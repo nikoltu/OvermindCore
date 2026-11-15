@@ -350,6 +350,7 @@ void ActorInstance::pump(float dt_ms) {
             } else if (r.verb == "AnimPlay" && r.args.size() >= 2) {
                 const AnimArgs a2 = anim_args_of(r.args);
                 anim_play(r.args[0], a2.props, a2.looping,   1);
+                fit_slot_to_event(r.args[0], ev);
                 static const bool kPlayOnceOld = std::getenv("OMC_ANIM_PLAY_ONCE_OLD") != nullptr;
                 if (!clip_loop_old() && !a2.loop_flagged && model)
                     for (AnimSlot& sl : slots)
@@ -403,6 +404,17 @@ void ActorInstance::pump(float dt_ms) {
                 if (r.verb == "AnimBracketStart" && r.args.size() >= 3 && r.args[2] != "IGNORE")
                     content = split(r.args[2]);
                 anim_play(slot_name, opening,   false,   1);
+                if (r.verb == "AnimGroupApply") fit_slot_to_event(slot_name, ev);
+                static const bool kInstantOld = std::getenv("OMC_BURROW_FIRST_EDGE_OLD") != nullptr;
+                bool morph_edge = false;
+                for (const auto& kv : ev.ctx) if (kv.first == "MorphEdge") morph_edge = true;
+                if (!kInstantOld && !morph_edge && r.verb == "AnimGroupApply" && model)
+                    for (std::size_t ai = 3; ai < r.args.size(); ++ai)
+                        for (const std::string& fl : split(r.args[ai]))
+                            if (fl == "Instant")
+                                for (AnimSlot& sl : slots)
+                                    if (sl.name == slot_name && sl.sequence >= 0 && std::size_t(sl.sequence) < model->sequences.size())
+                                        sl.time_ms = float(model->sequences[std::size_t(sl.sequence)].length_ms());
                 bool once = false;
                 if (host_owned && r.verb == "AnimBracketStart")
                     for (std::size_t ai = 4; ai < r.args.size(); ++ai)
@@ -471,6 +483,7 @@ void ActorInstance::pump(float dt_ms) {
                         if (sl.name == tgt) {
                             sl.group = tgt;
                             sl.closing_phase = true;
+                            sl.rate = 1.0f;
                             if (sl.sequence < 0) closed_now = true;
                         }
                 }
@@ -608,6 +621,20 @@ void ActorInstance::set_status(const std::string& name, int value, bool raise_se
 static bool is_global_set(const std::vector<std::string>& props) {
     static const bool kOff = std::getenv("OMC_NO_GLOBAL_LAYER") != nullptr;
     return !kOff && !props.empty() && props[0].size() > 2 && props[0].compare(0, 2, "GL") == 0;
+}
+
+void ActorInstance::fit_slot_to_event(const std::string& slot, const ActorEvent& ev) {
+    static const bool kOld = std::getenv("OMC_MORPH_ANIM_FIT_OLD") != nullptr;
+    if (kOld || !model) return;
+    float fit = -1.0f;
+    for (const auto& kv : ev.ctx)
+        if (kv.first == "FitMs") fit = float(std::atof(kv.second.c_str()));
+    if (!(fit > 0.0f)) return;
+    for (AnimSlot& sl : slots) {
+        if (sl.name != slot || sl.looping || sl.sequence < 0 || std::size_t(sl.sequence) >= model->sequences.size()) continue;
+        const float len = float(model->sequences[std::size_t(sl.sequence)].length_ms());
+        if (len > 0.0f) sl.rate = len / fit;
+    }
 }
 
 void ActorInstance::anim_play(const std::string& name, const std::vector<std::string>& props,
@@ -887,7 +914,7 @@ void ActorInstance::advance(float dt_ms) {
     if (AnimSlot* sl = top_slot()) {
         const float len = clip_len(*model, sl->sequence);
         const float from = sl->time_ms;
-        float to = from + dt_ms;
+        float to = from + dt_ms * sl->rate;
         if (to <= len) {
             collect_events(*model, uint32_t(sl->sequence), from, to, last_events);
         } else {
@@ -921,6 +948,7 @@ void ActorInstance::advance(float dt_ms) {
                 sl->sequence = cseq;
                 sl->looping = !(host_owned && sl->content_once);
                 sl->time_ms = 0.0f;
+                sl->rate = 1.0f;
                 sl->content_playing = true;
             } else if (host_owned && sl->content_once) {
                 once_done = true;
@@ -1098,6 +1126,12 @@ void ActorDriver::observe(const sim::World& world, float dt_ms, bool sim_ticked)
             s.x = u.x; s.y = u.y; s.cooldown = u.cooldown; s.cast_count = u.cast_count;
             s.flying = u.flying;
             s.burrowed = burrow_state(u);
+            static const bool kFirstEdgeOld = std::getenv("OMC_BURROW_FIRST_EDGE_OLD") != nullptr;
+            if (!kFirstEdgeOld && u.burrow_timer.raw() > 0) s.burrowed = !u.burrow_to;
+            if (!kFirstEdgeOld && u.burrow_timer.raw() <= 0 && u.burrowed && burrow_pair && !u.catalog_id.empty()) {
+                const BurrowPair bp = burrow_pair(u.catalog_id);
+                if (!bp.variant.empty()) a.raise("UnitBirth", bp.variant, std::string());
+            }
             s.lowered = u.lowered;
             if (u.lowered && depot_pair && unit_rules && !u.catalog_id.empty()) {
                 const BurrowPair dp = depot_pair(u.catalog_id);
@@ -1153,13 +1187,15 @@ void ActorDriver::observe(const sim::World& world, float dt_ms, bool sim_ticked)
                     const std::string& key = down ? bp.down_key : bp.up_key;
                     const std::string& from = down ? u.catalog_id : bp.variant;
                     const std::string& to = down ? bp.variant : u.catalog_id;
-                    if (down) a.raise("UnitBirth", bp.variant, std::string());
+                    if (down) a.raise("UnitBirth", bp.variant, std::string(), {{"MorphEdge", "1"}});
                     const std::vector<std::pair<std::string, std::string>> ctx = {
                         {"AbilKey", key}, {"MorphFrom", from}, {"MorphTo", to}};
                     if (!abil.empty()) {
-                        a.raise("AbilMorph", abil, "Start", ctx);
                         s.burrow_finish_ms = u.burrow_timer.raw() > 0 ? float(u.burrow_timer.to_double() * 1000.0)
                                                                        : float(down ? bp.down_ms : bp.up_ms);
+                        std::vector<std::pair<std::string, std::string>> fctx = ctx;
+                        if (s.burrow_finish_ms > 0.0f) fctx.push_back({"FitMs", std::to_string(s.burrow_finish_ms)});
+                        a.raise("AbilMorph", abil, "Start", fctx);
                         s.burrow_finish_down = down;
                         s.burrow_sim_timed = u.burrow_timer.raw() > 0;
                     }
@@ -1188,11 +1224,12 @@ void ActorDriver::observe(const sim::World& world, float dt_ms, bool sim_ticked)
                         if (u.alive && depot_state(u) != s.lowered) {
                             if (s.depot_finish_ms >= 0.0f) depot_finish(dp);
                             const bool down = depot_state(u);
-                            a.raise("AbilMorph", down ? dp.down_ability : dp.up_ability, "Start",
-                                    {{"MorphFrom", down ? u.catalog_id : dp.variant},
-                                     {"MorphTo", down ? dp.variant : u.catalog_id}});
                             s.depot_finish_ms = u.depot_timer.raw() > 0 ? float(u.depot_timer.to_double() * 1000.0)
                                                                      : float(down ? dp.down_ms : dp.up_ms);
+                            std::vector<std::pair<std::string, std::string>> dctx = {{"MorphFrom", down ? u.catalog_id : dp.variant},
+                                                                                     {"MorphTo", down ? dp.variant : u.catalog_id}};
+                            if (s.depot_finish_ms > 0.0f) dctx.push_back({"FitMs", std::to_string(s.depot_finish_ms)});
+                            a.raise("AbilMorph", down ? dp.down_ability : dp.up_ability, "Start", dctx);
                             s.depot_finish_down = down;
                             s.depot_sim_timed = u.depot_timer.raw() > 0;
                         } else if (s.depot_finish_ms >= 0.0f) {
@@ -1273,10 +1310,41 @@ void ActorDriver::observe(const sim::World& world, float dt_ms, bool sim_ticked)
                     a.raise("Abil", a.harvest_abil, gathering_now ? "Start" : "Stop");
                     s.gathering = gathering_now;
                 }
+            }
+            static const bool kAirMorphOld = std::getenv("OMC_AIR_MORPH_EVENTS_OLD") != nullptr;
+            if (!u.flying || !kAirMorphOld) {
                 const std::string& cid = world.morph_shown_id(u.id);
                 const std::string mt = (morph_target && s.catalog_id == cid) ? morph_target(u.id) : std::string();
                 if (!mt.empty() && s.morph_to.empty() && !cid.empty()) {
-                    a.raise("AbilMorph", std::string(), "Start", {{"MorphTo", mt}, {"MorphFrom", cid}});
+                    std::vector<std::pair<std::string, std::string>> mctx = {{"MorphTo", mt}, {"MorphFrom", cid}};
+                    if (u.morph_timer.raw() > 0) mctx.push_back({"FitMs", std::to_string(u.morph_timer.to_double() * 1000.0)});
+                    static const bool kStartActorOld = std::getenv("OMC_MORPH_START_ACTOR_OLD") != nullptr;
+                    if (!kStartActorOld && unit_rules && mt != cid) {
+                        const std::vector<ActorEventRule>& nr = unit_rules(mt);
+                        bool created = false;
+                        for (const ActorEventRule& r : nr) {
+                            if (r.head != "AbilMorph" || r.sub != "Start" || r.verb != "Create" || !r.args.empty()) continue;
+                            bool to = false, from = false;
+                            for (const auto& f : r.filters) {
+                                if (f.first == "MorphTo" && f.second == mt) to = true;
+                                if (f.first == "MorphFrom" && f.second == cid) from = true;
+                            }
+                            if (to && from) { created = true; break; }
+                        }
+                        if (created) {
+                            a.raise("AbilMorph", std::string(), "Start", mctx);
+                            a.slots.clear();
+                            a.baseline_stopped = false;
+                            a.anim_groups.clear();
+                            a.birth_clips.clear();
+                            for (int& cs : a.cached_seq) cs = -2;
+                            a.bind_event_rules(nr);
+                            a.raise("ActorCreation", mt, std::string(), creation_ctx(a, u.player, validate_player));
+                            a.apply_birth_groups(mt);
+                            s.reborn_start = mt;
+                        }
+                    }
+                    a.raise("AbilMorph", std::string(), "Start", mctx);
                     if (OMC_ENV_ONCE("OMC_MORPH_TRACE")) std::fprintf(stderr, "[morph] tick %d unit %u %s start -> %s\n", world.tick(), unsigned(u.id), cid.c_str(), mt.c_str());
                     s.morph_to = mt;
                 } else if (mt.empty() && !s.morph_to.empty() && s.catalog_id == cid) {
@@ -1289,10 +1357,12 @@ void ActorDriver::observe(const sim::World& world, float dt_ms, bool sim_ticked)
                             a.raise("AbilMorph", std::string(), "Start",
                                     {{"MorphTo", cid}, {"MorphFrom", s.catalog_id}});
                         bool reborn = false;
+                        const bool reborn_done = !s.reborn_start.empty() && s.reborn_start == cid;
+                        s.reborn_start.clear();
                         if (OMC_ENV_ONCE("OMC_MORPH_TRACE"))
                             std::fprintf(stderr, "[morph] tick %d unit %u id %s -> %s (start raised for '%s', rules %zu, slots %zu, groups %zu)\n", world.tick(), unsigned(u.id),
                                          s.catalog_id.c_str(), cid.c_str(), s.morph_to.c_str(), a.event_rules.size(), a.slots.size(), a.anim_groups.size());
-                        if (unit_rules && !OMC_ENV_ONCE("OMC_MORPH_KEEP_ACTOR")) {
+                        if (unit_rules && !reborn_done && !OMC_ENV_ONCE("OMC_MORPH_KEEP_ACTOR")) {
                             const std::vector<ActorEventRule>& nr = unit_rules(cid);
                             for (const ActorEventRule& r : nr) {
                                 static const bool kRebornOld = std::getenv("OMC_MORPH_REBORN_OLD") != nullptr;

@@ -1,4 +1,6 @@
 #include <cstdio>
+#include "omc/campaign/mission_load.hpp"
+#include "omc/app/mission_overlay.hpp"
 #include "omc/app/front_end.hpp"
 #include "omc/render/frame_prof.hpp"
 #include "omc/ui/layout.hpp"
@@ -2111,12 +2113,12 @@ void FrontEnd::plan_load() {
     auto add = [&](LoadStep::Kind k, std::string arg, std::string label) {
         load_plan_.steps.push_back(LoadStep{k, std::move(arg), std::move(label)});
     };
-    const bool synthetic = api_map_bytes_.empty() &&
+    const bool synthetic = api_map_bytes_.empty() && mission_map_path_.empty() &&
                            (sel_map_ <= 0 || sel_map_ >= int(maps_.size()) ||
                             maps_[std::size_t(sel_map_)].path.empty());
-    match_map_path_ = synthetic || !api_map_bytes_.empty()
-                          ? std::string()
-                          : maps_[std::size_t(sel_map_)].path;
+    match_map_path_ = !mission_map_path_.empty() && api_map_bytes_.empty()
+                          ? mission_map_path_
+                          : (synthetic || !api_map_bytes_.empty() ? std::string() : maps_[std::size_t(sel_map_)].path);
     invalidate_map_if_changed(match_map_path_);
     if (!synthetic) {
         add(LoadStep::Kind::MapBytes, {}, "Reading the map archive");
@@ -2174,11 +2176,20 @@ bool FrontEnd::step_load(std::uint32_t view_w, std::uint32_t view_h) {
     return true;
 }
 
+std::vector<std::uint8_t> FrontEnd::map_document_header() const {
+    if (pending_map_bytes_.empty() && !mission_map_path_.empty())
+        return store_.read_by_name(mission_map_path_ + "/DocumentHeader");
+    const formats::Mpq arc = formats::Mpq::open(pending_map_bytes_);
+    return arc.read_file("DocumentHeader");
+}
+
 bool FrontEnd::build_real_map_phase(int phase) {
     if (map_built_) return true;
     try {
         if (phase == 0) {
-            if (!api_map_bytes_.empty()) {
+            if (!mission_map_path_.empty() && api_map_bytes_.empty()) {
+                pending_map_bytes_.clear();
+            } else if (!api_map_bytes_.empty()) {
                 pending_map_bytes_ = std::move(api_map_bytes_);
                 api_map_bytes_.clear();
             } else if (maps_[std::size_t(sel_map_)].casc) {
@@ -2191,7 +2202,7 @@ bool FrontEnd::build_real_map_phase(int phase) {
         } else if (phase == 1) {
             {
                 std::unordered_map<std::string, std::vector<std::uint8_t>> ov;
-                if (!std::getenv("OMC_NO_MAP_ASSETS")) {
+                if (!std::getenv("OMC_NO_MAP_ASSETS") && !pending_map_bytes_.empty()) {
                     try {
                         const formats::Mpq arc = formats::Mpq::open(pending_map_bytes_);
                         for (const std::string& name : arc.list()) {
@@ -2207,9 +2218,8 @@ bool FrontEnd::build_real_map_phase(int phase) {
             }
             if (!std::getenv("OMC_NO_MAP_CAMPAIGN_UNITS") && !std::getenv("OMC_MAP_DEPENDENCY_OLD")) {
                 try {
-                    const formats::Mpq arc = formats::Mpq::open(pending_map_bytes_);
                     const std::vector<std::string> deps =
-                        formats::parse_document_dependencies(arc.read_file("DocumentHeader"));
+                        formats::parse_document_dependencies(map_document_header());
                     const std::size_t added = cat_.load_dependencies(store_, deps);
                     if (std::getenv("OMC_PLACED_DROP_TRACE"))
                         std::fprintf(stderr, "[map-dependency] %zu declared, %zu data root(s) added (missing ids only)\n",
@@ -2218,8 +2228,7 @@ bool FrontEnd::build_real_map_phase(int phase) {
                 }
             } else if (!std::getenv("OMC_NO_MAP_CAMPAIGN_UNITS")) {
                 try {
-                    const formats::Mpq arc = formats::Mpq::open(pending_map_bytes_);
-                    const std::vector<std::uint8_t> hb = arc.read_file("DocumentHeader");
+                    const std::vector<std::uint8_t> hb = map_document_header();
                     std::string header(hb.begin(), hb.end());
                     for (char& c : header) c = char(std::tolower(static_cast<unsigned char>(c)));
                     int depth = 0;
@@ -2241,7 +2250,9 @@ bool FrontEnd::build_real_map_phase(int phase) {
                 }
             }
             real_map_ = std::make_unique<formats::LoadedMap>(
-                formats::load_map_terrain(std::move(pending_map_bytes_)));
+                pending_map_bytes_.empty() && !mission_map_path_.empty()
+                    ? campaign::load_mission_map_full(store_, mission_map_path_)
+                    : formats::load_map_terrain(std::move(pending_map_bytes_)));
             pending_map_bytes_.clear();
             models_.set_tileset(store_, real_map_->tileset);
             app::stamp_map_doodads(cat_, *real_map_);
@@ -2348,9 +2359,11 @@ bool FrontEnd::build_real_map_phase(int phase) {
 
 bool FrontEnd::begin_match() {
     match_error_.clear();
-    const bool synthetic = api_map_bytes_.empty() && (sel_map_ <= 0 || sel_map_ >= int(maps_.size()) ||
-                                                      maps_[sel_map_].path.empty());
-    match_map_path_ = synthetic || !api_map_bytes_.empty() ? std::string() : maps_[sel_map_].path;
+    const bool synthetic = api_map_bytes_.empty() && mission_map_path_.empty() &&
+                           (sel_map_ <= 0 || sel_map_ >= int(maps_.size()) || maps_[sel_map_].path.empty());
+    match_map_path_ = !mission_map_path_.empty() && api_map_bytes_.empty()
+                          ? mission_map_path_
+                          : (synthetic || !api_map_bytes_.empty() ? std::string() : maps_[sel_map_].path);
     invalidate_map_if_changed(match_map_path_);
     MeleeSetup setup;
     {
@@ -2475,6 +2488,19 @@ bool FrontEnd::begin_match() {
     render::mem_mark("match: setup chosen, race models");
     skirmish_ = std::make_unique<MeleeGame>(cfg);
     render::mem_mark("match: MeleeGame constructed");
+    std::string mission_path = mission_map_path_;
+    if (mission_path.empty() && sel_map_ > 0 && std::size_t(sel_map_) < maps_.size() && maps_[std::size_t(sel_map_)].casc)
+        mission_path = maps_[std::size_t(sel_map_)].path;
+    if (real_map_ && !replay_pending_ && is_mission_map_path(mission_path) && !std::getenv("OMC_MISSION_TEXT_OLD")) {
+        std::shared_ptr<MissionOverlay> mo = MissionOverlay::open(store_, cat_, mission_path);
+        if (mo) {
+            skirmish_->set_mission_text([mo](int tick) {
+                mo->advance_to(tick);
+                return mo->text();
+            });
+            render::mem_mark("match: mission script started");
+        }
+    }
     if (!replay_pending_) apply_settings_to_match();
     skirmish_->set_ground_fog(ground_fog_);
     skirmish_->set_reveal_map(reveal_map_);

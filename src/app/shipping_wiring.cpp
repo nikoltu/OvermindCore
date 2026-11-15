@@ -137,6 +137,15 @@ void apply_shipping_wiring(MeleeGame& game, const data::Catalog& cat,
     game.world().set_crowd_chain_wait(std::getenv("OMC_CROWD_CHAIN_OLD") == nullptr ? 4 : 0);
     game.world().set_gather_even(std::getenv("OMC_GATHER_EVEN_OLD") == nullptr);
     game.world().set_builder_orphan_cancel(std::getenv("OMC_BUILDER_ORPHAN_OLD") == nullptr);
+    if (std::getenv("OMC_INNATE_BEHAVIOR_OLD") == nullptr) {
+        game.world().set_innate_behaviors(build_innate_behaviors(cat, game.world()));
+        for (std::size_t i = 0; i < game.world().units().size(); ++i)
+            game.world().apply_innate_behaviors(game.world().unit(std::uint32_t(i)));
+    }
+    if (std::getenv("OMC_STRIKE_SPACING_OLD") == nullptr) game.world().set_weapon_strikes(build_weapon_strikes(cat));
+    if (std::getenv("OMC_WEAPON_SIDE_FX_OLD") == nullptr) game.world().set_weapon_side_fx(build_weapon_side_effects(cat, game.world()));
+    for (std::size_t i = 0; i < game.world().units().size(); ++i)
+        game.world().assign_weapon_side_fx(game.world().unit(std::uint32_t(i)));
     game.world().set_sep_push_rules(std::getenv("OMC_SEP_PUSH_RULES_ON") != nullptr);
 
     if (up && setup) {

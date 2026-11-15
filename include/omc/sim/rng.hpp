@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cassert>
 #include <cstdint>
 
 namespace omc::sim {
@@ -18,7 +19,11 @@ public:
         return x * 0x2545F4914F6CDD1Dull;
     }
 
-    uint32_t below(uint32_t n) { return uint32_t(next() % n); }
+    uint32_t below(uint32_t n) {
+        assert(n != 0);
+        if (n == 0) return 0;
+        return uint32_t(next() % n);
+    }
 
     uint64_t state() const { return state_; }
 

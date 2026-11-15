@@ -81,6 +81,7 @@ class ScriptRuntime {
                      const EventContext& ev);
 
     std::int64_t resolve_unitref(std::int64_t ref) const;
+    bool fire_registration(std::size_t index, const EventContext& ev);
 
     const std::vector<EventReg>& registrations() const { return regs_; }
     std::vector<TimelineEntry>& timeline() { return timeline_; }
@@ -95,6 +96,10 @@ class ScriptRuntime {
 
     void set_external_strings(std::unordered_map<std::string, std::string> s) { external_ = std::move(s); }
     std::size_t external_hits() const { return external_hits_; }
+    const std::string* external(const std::string& key) const {
+        auto it = external_.find(key);
+        return it == external_.end() ? nullptr : &it->second;
+    }
     std::size_t external_misses() const { return external_misses_; }
     void set_point_lookup(std::function<bool(int id, PointObj&)> f) { point_lookup_ = std::move(f); }
 
@@ -116,6 +121,9 @@ class ScriptRuntime {
     std::unordered_map<std::string, std::string> external_;
     std::size_t external_hits_ = 0;
     std::size_t external_misses_ = 0;
+    std::vector<std::pair<std::string, Value>> global_table_;
+    std::unordered_map<std::uint32_t, std::vector<std::pair<std::string, Value>>> local_tables_;
+    std::vector<std::pair<std::string, Value>>& data_table(NativeCall& c);
     std::function<bool(int, PointObj&)> point_lookup_;
     std::unordered_map<std::uint32_t, std::int64_t> thread_trigger_;
     std::uint32_t queue_owner_ = 0;

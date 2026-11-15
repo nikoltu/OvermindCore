@@ -209,6 +209,7 @@ void UnitOverlay::render_status_into(std::vector<uint8_t>& rgba, int& dirty_y0, 
 
     for (const sim::Unit& u : w.units()) {
         if (!u.alive || u.player < 0 || u.loaded || u.in_gas_structure || u.hp_max.raw() <= 0) continue;
+        if (sim::World::not_drawn(u)) continue;
         const float bar_off = (o.bar_offset && u.id < o.bar_offset->size()) ? (*o.bar_offset)[u.id] : 0.0f;
         if (bar_off > 0.0f) {
             const bool own = o.own_rows && u.player == o.viewer_player && !u.constructing;

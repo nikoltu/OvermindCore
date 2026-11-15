@@ -647,7 +647,7 @@ public:
         bool invulnerable = false;
         bool uncommandable = false;
         bool untargetable = false;
-        bool suppress_cloak = false, benign = false, passive = false;
+        bool suppress_cloak = false, benign = false, passive = false, summoned = false;
         bool cloak = false;
         bool disable_abils = false;
         bool disable_production = false, disable_spawner = false;
@@ -658,6 +658,7 @@ public:
         double move_speed_max = -1.0;
         double decel_mult = 1.0;
         double accel_mult = 1.0;
+        double move_speed_bonus = 0.0, accel_bonus = 0.0, decel_bonus = 0.0;
         std::vector<std::pair<std::string, double>> damage_attr_bonus;
         bool suppress_collision = false;
         bool suppress_passenger = false;
@@ -670,6 +671,8 @@ public:
         std::string initial_effect, periodic_effect, expire_effect, final_effect;
         double food = 0.0, life_max_bonus = 0.0;
         bool no_life_regen = false, no_shield_regen = false, no_energy_regen = false;
+        bool reveal = false;
+        bool no_draw = false;
         double weapon_scan_bonus = 0.0;
     };
     std::optional<BehaviorBuff> behavior_buff(const std::string& behavior_id) const;
@@ -691,6 +694,20 @@ public:
         bool fatal = false;
     };
     DamageResponse behavior_damage_response(const std::string& behavior_id) const;
+
+    struct DeathResponse {
+        bool present = false;
+        std::string effect;
+        double chance = 1.0;
+        std::vector<std::string> off_types;
+    };
+    DeathResponse behavior_death_response(const std::string& behavior_id) const;
+    bool behavior_buff_flag(const std::string& behavior_id, const std::string& flag) const {
+        bool on = false;
+        for (const core::XmlNode& n : resolved("CBehavior", behavior_id))
+            if (n.name == "BuffFlags" && n.attr_or("index", "") == flag) on = n.attr_or("value", "1") != "0";
+        return on;
+    }
 
     std::vector<std::string> effect_apply_behaviors(const std::string& effect_id) const {
         std::vector<std::string> out;
@@ -1933,6 +1950,8 @@ public:
     struct RecallSpec {
         std::string search_effect;
         double radius = 0;
+        double delay = 0;
+        std::string hold_behavior;
     };
     std::optional<RecallSpec> recall_spec(const std::string& abil_id) const {
         const Entry* ae = find("CAbil", abil_id);
@@ -1942,7 +1961,14 @@ public:
         auto ea = effect_enum_area(root);
         if (!ea || ea->radius <= 0) return std::nullopt;
         bool has_teleport = false;
-        std::vector<std::string> stack{root}, seen;
+        struct Step {
+            std::string id;
+            double delay = 0;
+            std::string hold;
+        };
+        RecallSpec spec{root, ea->radius, 0.0, {}};
+        std::vector<Step> stack{Step{root, 0.0, {}}};
+        std::vector<std::string> seen;
         seen.reserve(16);
         auto mark = [&seen](const std::string& s) {
             for (const std::string& o : seen)
@@ -1951,35 +1977,45 @@ public:
             return false;
         };
         while (!stack.empty() && seen.size() < 64) {
-            const std::string cur = stack.back();
+            const Step cur = stack.back();
             stack.pop_back();
-            if (cur.empty() || mark(cur)) continue;
-            const Entry* e = find("CEffect", cur);
+            if (cur.id.empty() || mark(cur.id)) continue;
+            const Entry* e = find("CEffect", cur.id);
             if (!e) continue;
             if (e->tag == "CEffectTeleport") {
+                if (!has_teleport || cur.delay > spec.delay) {
+                    spec.delay = cur.delay;
+                    spec.hold_behavior = cur.hold;
+                }
                 has_teleport = true;
             } else if (e->tag == "CEffectSet") {
-                for (const std::string& c : array_links("CEffect", cur, "EffectArray"))
-                    if (!c.empty()) stack.push_back(c);
+                for (const std::string& c : array_links("CEffect", cur.id, "EffectArray"))
+                    if (!c.empty()) stack.push_back(Step{c, cur.delay, cur.hold});
             } else if (e->tag == "CEffectEnumArea") {
-                for (const core::XmlNode& n : resolved("CEffect", cur))
+                for (const core::XmlNode& n : resolved("CEffect", cur.id))
                     if (n.name == "AreaArray") {
                         if (const std::string* a = n.attr("Effect")) {
-                            if (!a->empty()) stack.push_back(*a);
+                            if (!a->empty()) stack.push_back(Step{*a, cur.delay, cur.hold});
                         }
                         break;
                     }
             } else if (e->tag == "CEffectApplyBehavior") {
-                const std::string beh = scalar("CEffect", cur, "Behavior").value_or("");
-                if (!beh.empty())
+                const std::string beh = scalar("CEffect", cur.id, "Behavior").value_or("");
+                if (!beh.empty()) {
+                    const double dur = scalar_num("CBehavior", beh, "Duration").value_or(0.0);
                     for (const char* k : {"ExpireEffect", "FinalEffect", "PeriodicEffect"}) {
                         const std::string nx = scalar("CBehavior", beh, k).value_or("");
-                        if (!nx.empty()) stack.push_back(nx);
+                        if (nx.empty()) continue;
+                        if (std::string(k) == "ExpireEffect" && dur > 0)
+                            stack.push_back(Step{nx, cur.delay + dur, beh});
+                        else
+                            stack.push_back(Step{nx, cur.delay, cur.hold});
                     }
+                }
             }
         }
         if (!has_teleport) return std::nullopt;
-        return RecallSpec{root, ea->radius};
+        return spec;
     }
 
     bool effect_flag_set(const std::string& id, const char* name) const {
@@ -2109,6 +2145,7 @@ public:
         double search_radius = 0;
         double reveal_radius = 0;
         double duration = 0;
+        bool detect = false;
     };
     RevelationInfo reveal_ability(const std::string& abil_id) const {
         if (abil_id.empty() || !find("CAbil", abil_id)) return {};
@@ -2116,7 +2153,7 @@ public:
         if (root.empty()) return {};
         {
             double area_radius = 0, reveal_radius = 0, reveal_dur = 0;
-            bool has_reveal = false;
+            bool has_reveal = false, detect = false;
             std::vector<std::string> stack{root}, seen;
             seen.reserve(16);
             auto mark = [&seen](const std::string& s) {
@@ -2136,6 +2173,9 @@ public:
                         has_reveal = true;
                         reveal_radius = *rr;
                         if (auto ed = scalar_num("CEffect", cur, "ExpireDelay")) reveal_dur = *ed;
+                        for (const core::XmlNode& rf : resolved("CEffect", cur))
+                            if (rf.name == "RevealFlags" && rf.attr_or("index", "") == "Detect")
+                                detect = rf.attr_or("value", "1") != "0";
                     }
                     if (auto s = scalar("CEffect", cur, "InitialEffect"); s && !s->empty()) stack.push_back(*s);
                 } else if (e->tag == "CEffectSet") {
@@ -2162,7 +2202,7 @@ public:
                 }
             }
             if (has_reveal && reveal_dur > 0)
-                return {true, abil_id, area_radius, reveal_radius, reveal_dur};
+                return {true, abil_id, area_radius, reveal_radius, reveal_dur, detect};
         }
         return {};
     }
@@ -2304,6 +2344,8 @@ public:
         int count = 0;
         double delay = 0;
         double stun = 0;
+        int stack_max = 0;
+        double stack_delay = 0;
     };
     InjectSpec inject_spec(const std::string& abil_id) const {
         const Entry* ae = find("CAbil", abil_id);
@@ -2366,7 +2408,30 @@ public:
             if (auto c = scalar_num("CEffect", cur, "Count")) count = int(*c);
         });
         if (count <= 0) return {};
-        return {true, count, delay, stun};
+        int stack_max = 0;
+        double stack_delay = 0;
+        walk(root, [&](const std::string& cur, const Entry& ee) {
+            if (stack_max > 0 || ee.tag != "CEffectApplyBehavior") return;
+            const std::string buff = scalar("CEffect", cur, "Behavior").value_or("");
+            if (buff.empty()) return;
+            const Entry* be = find("CBehavior", buff);
+            if (!be || be->tag != "CBehaviorBuff") return;
+            if (scalar_num("CBehavior", buff, "Duration").value_or(0.0) > 0) return;
+            const int mx = int(scalar_num("CBehavior", buff, "MaxStackCount").value_or(0.0));
+            const std::string fin = scalar("CBehavior", buff, "FinalEffect").value_or("");
+            if (mx <= 1 || fin.empty()) return;
+            const Entry* fe = find("CEffect", fin);
+            if (!fe || fe->tag != "CEffectCreatePersistent") return;
+            const std::vector<std::string> pp = array_links("CEffect", fin, "PeriodicPeriodArray");
+            const double per = pp.empty() ? 0.0 : std::strtod(pp[0].c_str(), nullptr);
+            const double cnt = scalar_num("CEffect", fin, "PeriodCount").value_or(1.0);
+            stack_max = mx;
+            stack_delay = per * (cnt > 0 ? cnt : 1.0);
+        });
+        InjectSpec out{true, count, delay, stun};
+        out.stack_max = stack_max;
+        out.stack_delay = stack_delay;
+        return out;
     }
     InjectInfo inject_ability(const std::string& unit_id) const {
         for (const std::string& ab : array_links("CUnit", unit_id, "AbilArray")) {

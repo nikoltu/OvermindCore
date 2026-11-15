@@ -168,6 +168,11 @@ bool Vm::run_now(int fn, std::vector<Value> args, Value* result) {
     return t->state == ThreadState::Done;
 }
 
+void Vm::run_thread_now(std::uint32_t id) {
+    Thread* t = thread(id);
+    if (t && t->state == ThreadState::Runnable) execute(*t);
+}
+
 void Vm::run_ready() {
     for (;;) {
         Thread* best = nullptr;

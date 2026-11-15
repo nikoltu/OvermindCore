@@ -649,6 +649,7 @@ void EffectActorHost::observe(const sim::World& w, float dt_ms, bool ticked) {
         for (const sim::Unit& u : w.units()) {
             if (!u.alive || u.behaviors.empty()) continue;
             for (const sim::BehaviorInstance& b : u.behaviors) {
+                if (b.innate) continue;
                 const std::uint32_t tag = b.src != 0 ? b.src : b.present_src;
                 if (tag != 0) now[u.id].insert(tag);
             }

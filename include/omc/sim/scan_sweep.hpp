@@ -9,8 +9,16 @@ namespace omc::sim {
 
 class ScanSweep {
 public:
-    int drop(Fixed x, Fixed y, Fixed radius, Fixed duration) {
-        scans_.push_back(Scan{x, y, radius, duration.raw() > 0 ? duration : Fixed::from_raw(1)});
+    struct Scan {
+        Fixed x, y, radius, remaining;
+        std::int32_t player = -1;
+        bool detect = false;
+        std::uint32_t follow = 0xFFFFFFFFu;
+    };
+
+    int drop(Fixed x, Fixed y, Fixed radius, Fixed duration, std::int32_t player = -1, bool detect = false,
+             std::uint32_t follow = 0xFFFFFFFFu) {
+        scans_.push_back(Scan{x, y, radius, duration.raw() > 0 ? duration : Fixed::from_raw(1), player, detect, follow});
         return int(scans_.size()) - 1;
     }
 
@@ -25,6 +33,8 @@ public:
     }
 
     int active_count() const { return int(scans_.size()); }
+    const std::vector<Scan>& all() const { return scans_; }
+    std::vector<Scan>& all() { return scans_; }
 
     bool covers(Fixed x, Fixed y) const {
         for (const Scan& s : scans_) {
@@ -44,9 +54,6 @@ public:
     }
 
 private:
-    struct Scan {
-        Fixed x, y, radius, remaining;
-    };
     std::vector<Scan> scans_;
 };
 

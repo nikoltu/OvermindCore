@@ -3,6 +3,7 @@
 #include "omc/core/env_once.hpp"
 #include <cstdint>
 #include <cstdlib>
+#include <functional>
 #include <map>
 #include <set>
 #include <memory>
@@ -18,6 +19,7 @@
 
 #include "omc/ai/difficulty.hpp"
 #include "omc/ai/melee_ai.hpp"
+#include "omc/app/mission_text.hpp"
 #include "omc/app/hud.hpp"
 #include "omc/app/ability.hpp"
 #include "omc/app/overlay_draw.hpp"
@@ -321,6 +323,7 @@ public:
     double player_abil_field(std::int32_t player, const std::string& abil, const std::string& field, double base) const;
     sim::Unit research_body(const std::string& unit_id, std::int32_t player) const;
     void set_timed_burrow(bool on) { timed_burrow_ = on; }
+    void burrow_last_target(std::uint32_t id, bool down, const std::string& abil);
     void set_morph_cocoon_models(bool on) { morph_cocoon_models_ = on; }
     void set_zone_markers(bool on) { zone_markers_ = on; }
     void set_actor_game_clock(bool on) { actor_game_clock_ = on; }
@@ -537,6 +540,9 @@ public:
     }
     const formats::Model* placement_ghost_model() const;
     std::string card_unit_id(const sim::Unit& u) const;
+    std::string cocoon_unit(const sim::Unit& u) const;
+    std::string cocoon_of(const sim::Unit& u) const;
+    const data::Catalog* catalog() const { return cat_; }
     bool land_site(std::uint32_t id, sim::Fixed& x, sim::Fixed& y) const;
     struct PaneQueueSlot {
         std::string subject;
@@ -732,6 +738,7 @@ public:
     bool step(const render::InputState& in, float dt_ms,
               std::vector<render::SceneInstance>& scene, render::Camera& cam);
 
+    void set_mission_text(std::function<MissionText(int)> f) { mission_text_ = std::move(f); }
     sim::World& world() { return world_; }
     const sim::World& world() const { return world_; }
     struct Corpse {
@@ -750,8 +757,11 @@ public:
     const std::vector<Corpse>& corpses() const { return corpses_; }
     struct DeathSplat {
         formats::Model mesh;
+        std::uint64_t mesh_key = 0;
         float x = 0.0f, y = 0.0f;
         float age_ms = 0.0f, attack_ms = 0.0f, hold_ms = 0.0f, decay_ms = 0.0f;
+        int seq = -1;
+        float length_ms = 0.0f;
         int player = -1;
         int fog_visibility = 0;
         float opacity() const;
@@ -893,6 +903,8 @@ public:
     void hud_ui_tick(float dt_s);
     void hud_menu_hotkeys(const render::InputState& in);
     void hud_menu_draw(std::uint32_t view_w, std::uint32_t view_h, std::vector<std::uint8_t>& out);
+    void mission_text_draw(std::uint32_t view_w, std::uint32_t view_h, std::vector<std::uint8_t>& out);
+    std::function<MissionText(int)> mission_text_;
     bool hud_minimap_take_click(const render::InputState& in, bool have_point, float wx, float wy);
     void hud_minimap_apply(HudContent& content, MinimapBackdrop& backdrop);
     void steal_control_groups(int keep);
@@ -1068,6 +1080,7 @@ private:
     std::vector<BuildCardEntry> selection_build_entries() const;
     std::vector<BuildCardEntry> merge_selection_build(CommandCard& card) const;
     std::uint32_t selected_training_producer() const;
+    std::vector<std::uint32_t> selected_cancel_eggs() const;
     std::uint32_t selected_constructing_building() const;
     std::uint32_t selected_liberator() const;
     std::uint32_t selected_liberator_ag() const;
@@ -1317,6 +1330,7 @@ private:
     PortraitRenderer portrait_renderer_;
     const HudAuthoredRects* hud_authored_ = nullptr;
     bool console_tried_ = false;
+    int console_race_ = -1;
     std::uint32_t console_view_w_ = 0, console_view_h_ = 0;
     void ensure_console_texture(std::uint32_t view_w = 0, std::uint32_t view_h = 0);
     static constexpr const char* kHudReadoutStyle = "ResourcePanel";

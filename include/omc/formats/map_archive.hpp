@@ -160,8 +160,8 @@ inline float map_vertex_height(const LoadedMap& map, std::uint32_t col, std::uin
 
 inline bool measure_lowest_tier_height(const LoadedMap& map, float& lowest_height, float& tier_step);
 
-inline LoadedMap load_map_terrain(std::vector<std::uint8_t> map_bytes) {
-    Mpq arc = Mpq::open(std::move(map_bytes));
+template <class Archive>
+inline LoadedMap load_map_terrain_from(const Archive& arc) {
     if (!arc.contains("t3HeightMap"))
         throw std::runtime_error("map_archive: no t3HeightMap (not a terrain map?)");
 
@@ -578,6 +578,11 @@ inline LoadedMap load_map_terrain(std::vector<std::uint8_t> map_bytes) {
                            out.tileset_textures.size() >= 2 &&
                            out.texture_mask.mask_w % 8 == 0 && out.texture_mask.mask_h % 8 == 0;
     return out;
+}
+
+inline LoadedMap load_map_terrain(std::vector<std::uint8_t> map_bytes) {
+    const Mpq arc = Mpq::open(std::move(map_bytes));
+    return load_map_terrain_from(arc);
 }
 
 inline Model build_map_mesh(const LoadedMap& map, float cell = 1.0f, std::uint32_t max_dim = 128) {

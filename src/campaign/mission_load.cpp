@@ -1,9 +1,12 @@
 #include "omc/campaign/mission_load.hpp"
 
+#include <cctype>
 #include <exception>
+#include <map>
 #include <stdexcept>
 #include <utility>
 
+#include "omc/casc/mndx.hpp"
 #include "omc/casc/storage.hpp"
 #include "omc/formats/map_info.hpp"
 #include "omc/formats/placed_objects.hpp"
@@ -27,6 +30,55 @@ static std::string trim_slash(std::string p) {
 std::string mission_local_data_root(const std::string& map_prefix) {
     if (map_prefix.empty()) return {};
     return trim_slash(map_prefix) + "/base.sc2data";
+}
+
+namespace {
+
+std::string lower_slash(std::string s) {
+    for (char& c : s) c = c == '\\' ? '/' : char(std::tolower(static_cast<unsigned char>(c)));
+    return s;
+}
+
+struct StoreFolder {
+    const casc::Storage& store;
+    std::string base;
+    mutable std::map<std::string, std::vector<std::uint8_t>> cache;
+    mutable std::map<std::string, bool> present;
+
+    bool contains(const std::string& name) const {
+        auto it = present.find(name);
+        if (it != present.end()) return it->second;
+        bool ok = true;
+        try {
+            cache[name] = store.read_by_name(base + name);
+        } catch (const std::exception&) {
+            ok = false;
+        }
+        present[name] = ok;
+        return ok;
+    }
+    std::vector<std::uint8_t> read_file(const std::string& name) const {
+        if (!contains(name)) throw std::runtime_error("mission folder: no " + name);
+        return cache[name];
+    }
+    std::vector<std::string> list() const {
+        std::vector<std::string> out;
+        if (!store.has_mndx()) return out;
+        const std::string lb = lower_slash(base);
+        for (const auto& entry : store.mndx().enumerate()) {
+            const std::string& p = entry.first;
+            if (p.size() <= lb.size() || lower_slash(p.substr(0, lb.size())) != lb) continue;
+            out.push_back(p.substr(lb.size()));
+        }
+        return out;
+    }
+};
+
+}
+
+formats::LoadedMap load_mission_map_full(const casc::Storage& store, const std::string& map_prefix) {
+    const StoreFolder folder{store, trim_slash(map_prefix) + "/", {}, {}};
+    return formats::load_map_terrain_from(folder);
 }
 
 std::vector<std::uint8_t> load_mission_trigger_chunk(const casc::Storage& store,

@@ -321,7 +321,12 @@ ConsoleTexture render_console_models(casc::Storage& store, const data::Catalog& 
             {
                 std::string light_id = "Console";
                 if (auto l = cat.scalar("CConsoleSkin", skin_id, "Light"); l && !l->empty()) light_id = *l;
-                if (!std::getenv("OMC_CONSOLE_NO_LIGHT")) env = data::resolve_environment_light(cat, light_id);
+                if (!std::getenv("OMC_CONSOLE_NO_LIGHT")) {
+                    static const bool kRaceLightOld = std::getenv("OMC_CONSOLE_RACE_LIGHT_OLD") != nullptr;
+                    const std::string race = app::console_skin_race(skin_id);
+                    if (!kRaceLightOld && !race.empty() && cat.find("CLight", light_id + race)) env = data::resolve_environment_light(cat, light_id + race);
+                    if (!env.found) env = data::resolve_environment_light(cat, light_id);
+                }
                 env.params["ExposureAsAuthored"] = 1.0;
                 env.params["NoShadows"] = 1.0;
                 env.params["SpecNoEnergyDim"] = 1.0;

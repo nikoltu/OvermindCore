@@ -128,6 +128,7 @@ class Vm {
     }
     void kill(std::uint32_t id);
     bool run_now(int fn, std::vector<Value> args, Value* result = nullptr);
+    void run_thread_now(std::uint32_t id);
 
     Thread* current() { return current_; }
     Thread* thread(std::uint32_t id);

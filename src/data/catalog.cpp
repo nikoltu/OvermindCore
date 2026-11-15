@@ -589,6 +589,18 @@ std::optional<Catalog::BehaviorBuff> Catalog::behavior_buff(const std::string& b
         }
         if (const std::string* v = n.attr("MoveSpeedMaximum"); v && !v->empty())
             bb.move_speed_max = std::strtod(v->c_str(), nullptr);
+        if (!std::getenv("OMC_SPEED_BONUS_OLD")) {
+            if (const std::string* v = n.attr("MoveSpeedBonus"); v && !v->empty()) bb.move_speed_bonus += std::strtod(v->c_str(), nullptr);
+            if (const std::string* v = n.attr("AccelerationBonus"); v && !v->empty()) bb.accel_bonus += std::strtod(v->c_str(), nullptr);
+            if (const std::string* v = n.attr("DecelerationBonus"); v && !v->empty()) bb.decel_bonus += std::strtod(v->c_str(), nullptr);
+            for (const core::XmlNode& g : n.children) {
+                const std::string v2 = g.attr_or("value", "");
+                if (v2.empty()) continue;
+                if (g.name == "MoveSpeedBonus") bb.move_speed_bonus += std::strtod(v2.c_str(), nullptr);
+                if (g.name == "AccelerationBonus") bb.accel_bonus += std::strtod(v2.c_str(), nullptr);
+                if (g.name == "DecelerationBonus") bb.decel_bonus += std::strtod(v2.c_str(), nullptr);
+            }
+        }
         for (const core::XmlNode& g : n.children)
             if (g.name == "MoveSpeedMaximum")
                 if (const std::string v2 = g.attr_or("value", ""); !v2.empty())
@@ -649,16 +661,19 @@ std::optional<Catalog::BehaviorBuff> Catalog::behavior_buff(const std::string& b
                 if (idx == "SuppressCollision" && on) bb.suppress_collision = true;
                 if (idx == "SuppressPassenger" && on) bb.suppress_passenger = true;
                 if (idx == "Benign" && on) bb.benign = true;
+                if (idx == "Summoned" && on) bb.summoned = true;
                 if (idx == "Passive" && on) bb.passive = true;
                 if (idx == "SuppressLifeRegen" && on) bb.no_life_regen = true;
                 if (idx == "SuppressShieldsRegen" && on) bb.no_shield_regen = true;
                 if (idx == "SuppressEnergyRegen" && on) bb.no_energy_regen = true;
+                if (idx == "NoDraw" && on && !std::getenv("OMC_NODRAW_OLD")) { bb.no_draw = true; any = true; }
             }
         for (const core::XmlNode& g : n.children)
             if (g.name == "ModifyFlags" && g.attr_or("value", "") == "1") {
                 const std::string idx = g.attr_or("index", "");
                 if (idx == "DisableAbils") { bb.disable_abils = true; any = true; }
                 if (idx == "SuppressMoving") { bb.root = true; any = true; }
+                if (idx == "Reveal" && !std::getenv("OMC_SCAN_VISION_OLD")) { bb.reveal = true; any = true; }
             }
         for (const core::XmlNode& g : n.children)
             if (g.name == "AbilClassDisableArray" && g.attr_or("value", "") == "1") {
@@ -808,6 +823,43 @@ Catalog::DamageResponse Catalog::behavior_damage_response(const std::string& beh
             if (bit) { if (k.attr_or("value", "1") == "0") r.kinds &= std::uint8_t(~bit); else r.kinds |= bit; }
         }
     }
+    return r;
+}
+
+Catalog::DeathResponse Catalog::behavior_death_response(const std::string& behavior_id) const {
+    DeathResponse r;
+    if (!find("CBehavior", behavior_id)) return r;
+    std::vector<std::pair<std::string, bool>> types;
+    auto read_type = [&](const core::XmlNode& c) {
+        if (c.name != "Type") return;
+        const std::string idx = c.attr_or("index", "");
+        if (idx.empty()) return;
+        const bool on = c.attr_or("value", "1") != "0";
+        for (auto& t : types)
+            if (t.first == idx) { t.second = on; return; }
+        types.emplace_back(idx, on);
+    };
+    for (const core::XmlNode& n : singleton_fields(family_of("SDeathResponse"))) read_type(n);
+    auto take = [&](const core::XmlNode& dr) {
+        r.present = true;
+        if (const std::string* e = dr.attr("Effect"); e && !e->empty()) r.effect = *e;
+        if (const std::string* c = dr.attr("Chance"); c && !c->empty()) r.chance = std::strtod(c->c_str(), nullptr);
+        for (const core::XmlNode& c : dr.children) {
+            if (c.name == "Effect")
+                if (const std::string* v = c.attr("value"); v && !v->empty()) r.effect = *v;
+            if (c.name == "Chance")
+                if (const std::string* v = c.attr("value"); v && !v->empty()) r.chance = std::strtod(v->c_str(), nullptr);
+            read_type(c);
+        }
+    };
+    for (const core::XmlNode& n : resolved("CBehavior", behavior_id)) {
+        if (n.name == "DeathResponse") take(n);
+        if (n.name == "Modification")
+            for (const core::XmlNode& m : n.children)
+                if (m.name == "DeathResponse") take(m);
+    }
+    for (const auto& t : types)
+        if (!t.second) r.off_types.push_back(t.first);
     return r;
 }
 

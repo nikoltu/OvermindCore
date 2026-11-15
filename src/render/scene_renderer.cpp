@@ -3149,7 +3149,7 @@ void SceneRenderer::prepare(const std::vector<const SceneInstance*>& live, const
     aabb_max_ = wmx;
 }
 
-static float cutout_threshold(const formats::M3Material& mm) {
+static float cutout_threshold(const formats::M3Material& mm, const SceneInstance* inst = nullptr) {
     const float t = float(mm.cutout_thresh) / 255.0f;
     static const bool kRaw = std::getenv("OMC_CUTOUT_RAW_ALPHA") != nullptr;
     if (kRaw) return t;
@@ -3166,7 +3166,13 @@ static float cutout_threshold(const formats::M3Material& mm) {
         for (std::size_t i = 0; i < mask->image_path.size(); ++i)
             if (std::tolower(static_cast<unsigned char>(mask->image_path[i])) != std::tolower(static_cast<unsigned char>(diff->image_path[i]))) return t;
     }
-    const float mul = mask->anim.bright_mult, add = mask->anim.midtone_offset;
+    float mul = mask->anim.bright_mult, add = mask->anim.midtone_offset;
+    static const bool kCutAnimOld = std::getenv("OMC_CUTOUT_MASK_ANIM_OLD") != nullptr;
+    if (!kCutAnimOld && inst && inst->model && inst->seq >= 0) {
+        const formats::M3Layer::AnimRefs& a = mask->anim;
+        animated_layer_field(*inst->model, std::uint32_t(inst->seq), a.bright_mult_interp, a.bright_mult_flags, a.bright_mult_id, inst->time_ms, 1, &a.bright_mult, &mul, &inst->global_layers);
+        animated_layer_field(*inst->model, std::uint32_t(inst->seq), a.midtone_interp, a.midtone_flags, a.midtone_id, inst->time_ms, 1, &a.midtone_offset, &add, &inst->global_layers);
+    }
     if (mul <= 0.0f) return t;
     return std::min(1.0f, std::max(1.0f / 255.0f, (t - add) / mul));
 }
@@ -3976,7 +3982,7 @@ void SceneRenderer::record(VkCommandBuffer cmd, const std::vector<const SceneIns
                 if (!kRgbCutout)
                     for (const formats::M3Layer& ly : sm.layers)
                         if (ly.usage == "Diffuse" && !ly.raw_record.empty() && ly.word44 == 0) diffuse_rgb = true;
-                maskpc[2] = (sm.cutout_thresh > 0 && !(diffuse_rgb && !has_mask)) ? cutout_threshold(sm) : (has_mask ? 0.5f : 0.0f);
+                maskpc[2] = (sm.cutout_thresh > 0 && !(diffuse_rgb && !has_mask)) ? cutout_threshold(sm, &inst) : (has_mask ? 0.5f : 0.0f);
                 if (const int cm = cutout_mask_channel(sm); cm > 0 && !masked) {
                     maskpc[0] = 2.0f;
                     maskpc[1] = float(cm);
@@ -4139,7 +4145,7 @@ void SceneRenderer::record(VkCommandBuffer cmd, const std::vector<const SceneIns
                     if (!kRgbCutout)
                         for (const formats::M3Layer& ly : mm.layers)
                             if (ly.usage == "Diffuse" && !ly.raw_record.empty() && ly.word44 == 0) diffuse_rgb = true;
-                    if (mm.cutout_thresh > 0 && !(diffuse_rgb && !mask)) mpc[1] = cutout_threshold(mm) * 0.5f;
+                    if (mm.cutout_thresh > 0 && !(diffuse_rgb && !mask)) mpc[1] = cutout_threshold(mm, &inst) * 0.5f;
                     else if (!mask) mpc[1] = -1.0f;
                     if (mpc[1] > 0.0f) mpc[2] += float(cutout_mask_channel(mm));
                     static const bool kTeamAlways = std::getenv("OMC_TEAM_ALPHA_ALWAYS") != nullptr;

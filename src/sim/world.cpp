@@ -102,7 +102,10 @@ int32_t World::winning_team() const {
 }
 
 bool World::visible_to(int32_t player, const Unit& target) const {
+    if (script_revealed(player, target.x, target.y)) return true;
     if (target.reveal_timer.raw() > 0 && target.reveal_to >= 0 && are_allied(target.reveal_to, player)) return true;
+    if (revealed_by_behavior(player, target)) return true;
+    if (scan_reveals(player, target.x, target.y, false)) return true;
     for (const Unit& a : units_) {
         if (!a.alive || a.sight.raw() <= 0) continue;
         const bool by_team = are_allied(a.player, player);
@@ -361,34 +364,43 @@ bool World::harvest_brake(bool drop) {
     return kBrake == "both" || kBrake == (drop ? "drop" : "mine");
 }
 
-Fixed World::move_step(Unit& u, Fixed dt, Fixed brake_dist) {
-    static const bool kBurrowCastOld = std::getenv("OMC_BURROW_CAST_OLD") != nullptr;
-    if (!kBurrowCastOld && u.burrowed) {
-        if (!u.can_burrow_move) return Fixed();
-        if (u.burrow_speed.raw() > 0) return u.burrow_speed * dt;
-    }
+Fixed World::top_speed(const Unit& u) const {
     Fixed speed = (u.flying && u.speed_air.raw() > 0) ? u.speed_air : u.speed;
+    if (!u.behaviors.empty()) {
+        speed = speed + behavior_speed_bonus(u, 0);
+        if (speed.raw() < 0) speed = Fixed();
+    }
     if (creep_.is_creep(u.x, u.y)) speed = speed * u.speed_mult_creep;
     if (!u.behaviors.empty()) speed = speed * behavior_speed_mult(u);
     if (!u.behaviors.empty()) {
         const Fixed cap = behavior_speed_cap(u);
         if (cap.raw() >= 0 && speed > cap) speed = cap;
     }
+    return speed;
+}
+
+Fixed World::move_step(Unit& u, Fixed dt, Fixed brake_dist) {
+    static const bool kBurrowCastOld = std::getenv("OMC_BURROW_CAST_OLD") != nullptr;
+    if (!kBurrowCastOld && u.burrowed) {
+        if (!u.can_burrow_move) return Fixed();
+        if (u.burrow_speed.raw() > 0) return u.burrow_speed * dt;
+    }
+    Fixed speed = top_speed(u);
     if (!acceleration_ || u.accel.raw() <= 0) return speed * dt;
     u.moving_now = true;
     if (brake_dist.raw() >= 0) {
         Fixed d = u.decel.raw() > 0 ? u.decel : u.accel;
-        if (!u.behaviors.empty()) d = d * behavior_decel_mult(u);
+        if (!u.behaviors.empty()) d = (d + behavior_speed_bonus(u, 2)) * behavior_decel_mult(u);
         const Fixed cap = isqrt(Fixed::from_int(2) * d * brake_dist) + d * dt;
         if (cap < speed) speed = cap;
     }
     if (u.cur_speed < speed) {
-        const Fixed a = u.behaviors.empty() ? u.accel : u.accel * behavior_accel_mult(u);
+        const Fixed a = u.behaviors.empty() ? u.accel : (u.accel + behavior_speed_bonus(u, 1)) * behavior_accel_mult(u);
         u.cur_speed = u.cur_speed + a * dt;
         if (u.cur_speed > speed) u.cur_speed = speed;
     } else if (u.cur_speed > speed) {
         Fixed d = u.decel.raw() > 0 ? u.decel : u.accel;
-        if (!u.behaviors.empty()) d = d * behavior_decel_mult(u);
+        if (!u.behaviors.empty()) d = (d + behavior_speed_bonus(u, 2)) * behavior_decel_mult(u);
         u.cur_speed = u.cur_speed - d * dt;
         if (u.cur_speed < speed) u.cur_speed = speed;
     }
@@ -497,6 +509,67 @@ void World::glide_idle(Unit& u, Fixed step) {
     }
     u.x = nx;
     u.y = ny;
+}
+
+void World::release_after_build() {
+    for (Unit& u : units_) {
+        if (u.after_build.empty() || !u.alive || is_building_now(u.id)) continue;
+        std::vector<Order> q;
+        q.swap(u.after_build);
+        for (const Order& o : q) issue(u.id, o, true);
+    }
+}
+
+void World::step_builder_fidget(Fixed dt) {
+    if (builder_fidget_old()) return;
+    static const int8_t kOx[8] = {-1, 0, 1, -1, 1, -1, 0, 1};
+    static const int8_t kOy[8] = {-1, -1, -1, 0, 0, 1, 1, 1};
+    for (Unit& u : units_) {
+        if (!u.alive || u.fidget_max.raw() <= 0 || u.speed.raw() <= 0 || u.in_gas_structure) continue;
+        if (!is_building_now(u.id)) {
+            u.fidget_site = kNoTarget;
+            u.fidget_going = false;
+            continue;
+        }
+        const Unit& b = units_[u.construct_target];
+        if (b.requires_vespene) continue;
+        if (u.fidget_site != b.id) {
+            u.fidget_site = b.id;
+            u.fidget_timer = Fixed();
+            u.fidget_going = false;
+        }
+        u.fidget_timer = u.fidget_timer - dt;
+        if (u.fidget_timer.raw() <= 0 && !u.fidget_going) {
+            Fixed off = site_half_extent(b) - u.radius;
+            if (off.raw() < 0) off = Fixed();
+            const int k = int(rng_.below(8));
+            u.fidget_x = b.x + off * Fixed::from_int(kOx[k]);
+            u.fidget_y = b.y + off * Fixed::from_int(kOy[k]);
+            u.fidget_going = true;
+            const Fixed span = u.fidget_max - u.fidget_min;
+            u.fidget_timer = u.fidget_min + span * Fixed::from_ratio(int(rng_.below(4096)), 4096);
+        }
+        if (!u.fidget_going) continue;
+        const Fixed dx = u.fidget_x - u.x, dy = u.fidget_y - u.y;
+        const Fixed d = raw_length(dx, dy);
+        if (d.raw() == 0) {
+            u.fidget_going = false;
+            u.cur_speed = Fixed();
+            continue;
+        }
+        advance_turn(u, u.fidget_x, u.fidget_y);
+        const Fixed step = move_step(u, dt, d);
+        u.moved_this_tick = true;
+        if (step >= d) {
+            u.x = u.fidget_x;
+            u.y = u.fidget_y;
+            u.fidget_going = false;
+            u.cur_speed = Fixed();
+        } else {
+            u.x = u.x + dx * step / d;
+            u.y = u.y + dy * step / d;
+        }
+    }
 }
 
 bool World::move_unit_toward(Unit& u, Fixed gx, Fixed gy, Fixed step) {
@@ -834,8 +907,9 @@ void World::apply_separation() {
     std::vector<Fixed>& pass_y0 = sep_y0_;
     for (size_t i = 0; i < n; ++i) {
         const Unit& u = units_[i];
+        static const bool kSepSpeedOld = std::getenv("OMC_SEP_TOP_SPEED_OLD") != nullptr;
         const Fixed step = u.speed * dt();
-        allowance[i] = step;
+        allowance[i] = (kSepSpeedOld || u.speed.raw() == 0) ? step : top_speed(u) * dt();
         budget[i] = step;
         const bool walked = u.loco_moved.raw() > 0;
         pass_x0[i] = walked ? u.loco_x0 : u.x;
@@ -1420,6 +1494,7 @@ int32_t World::add_ability(AbilityDef def) {
     n.vit_energy = def.energy_change;
     n.vit_energy_frac = def.energy_change_frac;
     n.radius = def.radius;
+    n.reveal_detect = def.reveal_detect;
     n.period = def.period;
     n.move_speed_mult = def.move_speed_mult;
     n.attack_speed_mult = def.attack_speed_mult;
@@ -1441,6 +1516,9 @@ int32_t World::add_ability(AbilityDef def) {
     n.beh_disable_spawner = def.beh_disable_spawner;
     n.beh_disabled_abils = def.beh_disabled_abils;
     n.beh_disabled_weapons = def.beh_disabled_weapons;
+    n.beh_speed_bonus = def.beh_speed_bonus;
+    n.beh_accel_bonus = def.beh_accel_bonus;
+    n.beh_decel_bonus = def.beh_decel_bonus;
     n.beh_decel_mult = def.beh_decel_mult;
     n.beh_accel_mult = def.beh_accel_mult;
     n.beh_wpn_bonus_attr = def.beh_wpn_bonus_attr;
@@ -1451,6 +1529,7 @@ int32_t World::add_ability(AbilityDef def) {
     n.beh_no_shield_regen = def.beh_no_shield_regen;
     n.beh_no_energy_regen = def.beh_no_energy_regen;
     n.beh_benign = def.beh_benign;
+    n.beh_summoned = def.beh_summoned;
     n.beh_passive = def.beh_passive;
     n.beh_life_armor = def.beh_life_armor;
     n.beh_shield_armor = def.beh_shield_armor;
@@ -1464,8 +1543,12 @@ int32_t World::add_ability(AbilityDef def) {
     n.period_count = def.period_count;
     n.spawn_proto = def.spawn_proto;
     n.spawn_count = def.spawn_count;
+    n.inject_stack_max = def.inject_stack_max;
+    n.inject_stack_delay = def.inject_stack_delay;
     n.spawn_range = def.spawn_range;
     n.spawn_snap_resource = def.spawn_snap_resource;
+    n.spawn_delay = def.spawn_delay;
+    n.spawn_snap_unit_only = def.spawn_snap_unit_only;
     n.spawn_neutral = def.spawn_neutral;
     n.spawn_blocks_ground = def.spawn_blocks_ground;
     n.spawn_unit_tag = def.spawn_unit_tag;
@@ -1480,6 +1563,54 @@ int32_t World::add_ability(AbilityDef def) {
     def.root = add_effect(std::move(n));
     abilities_.push_back(def);
     return int32_t(abilities_.size()) - 1;
+}
+
+void World::apply_innate_behaviors(Unit& u) {
+    const auto it = innate_behaviors_.find(u.catalog_id);
+    if (it == innate_behaviors_.end()) return;
+    for (const EffectRef r : it->second) {
+        if (r < 0 || std::size_t(r) >= effects_.size()) continue;
+        const EffectNode& n = effects_[std::size_t(r)];
+        bool held = false;
+        for (const BehaviorInstance& e : u.behaviors)
+            if (e.src == n.behavior_tag) { held = true; break; }
+        if (held) continue;
+        BehaviorInstance b;
+        b.kind = kCastBehaviorKind;
+        b.src = n.behavior_tag;
+        b.permanent = true;
+        b.timer = Fixed::from_raw(1);
+        b.innate = true;
+        b.caster = u.id;
+        b.fx_caster = u.id;
+        b.fx_origin = u.player;
+        b.fx_final = n.final_effect;
+        b.fx_death = n.death_resp;
+        b.death_off = n.death_resp_off;
+        b.off_constructing = n.beh_off_constructing;
+        b.fx_resp_handled = u.barrier_max.raw() > 0 ? kNoEffect : n.resp_handled;
+        b.resp_fatal = n.beh_resp_fatal;
+        if (!n.beh_disable_roots.empty()) {
+            b.dis_ops = n.beh_disable_ops;
+            b.dis_roots = n.beh_disable_roots;
+        }
+        u.behaviors.push_back(std::move(b));
+    }
+}
+
+bool World::innate_enabled(const Unit& u, const BehaviorInstance& b) const {
+    if (b.off_constructing && u.constructing) return false;
+    if (b.dis_roots.empty()) return true;
+    EffectContext c;
+    c.source = b.fx_caster;
+    c.target = u.id;
+    c.holder = u.id;
+    c.origin = b.fx_origin;
+    c.sx = c.tx = u.x;
+    c.sy = c.ty = u.y;
+    for (const std::uint16_t r : b.dis_roots)
+        if (!validator_passes(b.dis_ops, r, c)) return false;
+    return true;
 }
 
 bool World::add_behavior(uint32_t id, const BehaviorInstance& b) {
@@ -1693,7 +1824,9 @@ void World::step_cast(Unit& u, Fixed dt) {
     const bool has_root = ab.root >= 0 && ab.root < EffectRef(effects_.size());
     const EffectKind kind = has_root ? effects_[ab.root].kind : ab.kind;
 
-    if (has_root ? root_is_point_cast(ab.root) : is_point_self(kind)) {
+    static const bool kSetPointOld = std::getenv("OMC_SPAWN_OFFSET_OLD") != nullptr;
+    const bool set_point = !kSetPointOld && has_root && o.target == kNoTarget && root_has_point_part(ab.root);
+    if (has_root ? (root_is_point_cast(ab.root) || set_point) : is_point_self(kind)) {
         if (o.walk_in && ab.range.raw() > 0 && o.target == kNoTarget) {
             const Fixed reach = ab.range + u.radius;
             const Fixed ddx = o.tx - u.x, ddy = o.ty - u.y;
@@ -1926,7 +2059,7 @@ void World::execute_effect(EffectRef ref, const EffectContext& ctx_in, int depth
             if (n.children.empty()) return;
             const EffectRef child = n.children[0];
             Fixed cx = ctx.tx, cy = ctx.ty;
-            const Fixed rad = n.radius;
+            const Fixed rad = effect_field(ctx.origin, n.frame_tag, 0, 0, n.radius);
             if (n.area_at_source) {
                 if (ctx.source < units_.size()) { cx = units_[ctx.source].x; cy = units_[ctx.source].y; }
                 else { cx = ctx.sx; cy = ctx.sy; }
@@ -2014,7 +2147,9 @@ void World::execute_effect(EffectRef ref, const EffectContext& ctx_in, int depth
             return;
         }
         case EffectKind::IssueOrder: {
-            const uint32_t who = n.beh_on_caster ? ctx.source : ctx.target;
+            const uint32_t who = n.issue_on_source && ctx.holder < units_.size() ? ctx.holder
+                                 : n.beh_on_caster                                ? ctx.source
+                                                                                  : ctx.target;
             if (who >= units_.size() || !units_[who].alive) return;
             if (!n.issue_morph.empty()) {
                 if (order_morph_ && !order_morph_(who, n.issue_morph)) ++order_morph_failures_;
@@ -2056,10 +2191,49 @@ void World::execute_effect(EffectRef ref, const EffectContext& ctx_in, int depth
                 for (EffectRef c : n.children) execute_effect(c, ctx, depth + 1);
             return;
         case EffectKind::Teleport: {
+            if (n.teleport_delay.raw() > 0 && !n.children.empty()) {
+                PendingEffect pe;
+                pe.impact = n.children[0];
+                pe.ctx = ctx;
+                static const bool kPlaceOld = std::getenv("OMC_RECALL_PLACE_OLD") != nullptr;
+                pe.remaining = kPlaceOld ? n.teleport_delay : n.teleport_delay - Fixed::from_ratio(1, kTicksPerSecond);
+                pending_effects_.push_back(pe);
+                return;
+            }
             if (n.teleport_to_source) {
                 static const int DX[8] = {1, 1, 0, -1, -1, -1, 0, 1};
                 static const int DY[8] = {0, 1, 1, 1, 0, -1, -1, -1};
-                if (ctx.recall_index >= 0) {
+                static const bool kRecallOld = std::getenv("OMC_RECALL_DELAY_OLD") != nullptr;
+                static const bool kPlaceOld = std::getenv("OMC_RECALL_PLACE_OLD") != nullptr;
+                const bool by_caster = ctx.source < units_.size() && units_[ctx.source].alive && ctx.source != ctx.target &&
+                                       ctx.target < units_.size() && units_[ctx.source].flying == units_[ctx.target].flying;
+                if (ctx.recall_index >= 0 && !kRecallOld && !kPlaceOld && by_caster) {
+                    static const int RX[8] = {1, 0, -1, 0, 1, -1, -1, 1};
+                    static const int RY[8] = {0, 1, 0, -1, 1, 1, -1, -1};
+                    static const Fixed kDiag = Fixed::from_double(0.70710678);
+                    const int k = ctx.recall_index, ring = k / 8 + 1;
+                    const Unit& t = units_[ctx.target];
+                    // A distance: the caster radius plus 1/16 of a world unit, raw so it does not read as the tick rate.
+                    const Fixed clear = units_[ctx.source].radius + Fixed::from_raw(Fixed::kOne >> 4) + Fixed::from_int(ring - 1);
+                    const Fixed scale = (k & 7) >= 4 ? kDiag : Fixed::from_int(1);
+                    Fixed px = ctx.sx + Fixed::from_int(RX[k & 7]) * scale * clear;
+                    Fixed py = ctx.sy + Fixed::from_int(RY[k & 7]) * scale * clear;
+                    if (!t.flying) nearest_open_spot(px, py, Fixed(), t.mover_avoids_nospawn);
+                    teleport_unit(ctx.target, px, py);
+                } else if (ctx.recall_index >= 0 && !kRecallOld && ctx.target < units_.size()) {
+                    static const Fixed kDiag = Fixed::from_double(0.70710678);
+                    const int k = ctx.recall_index, ring = k / 8 + 1;
+                    const Unit& t = units_[ctx.target];
+                    Fixed clear = t.radius + Fixed::from_int(ring - 1);
+                    if (ctx.source < units_.size() && units_[ctx.source].alive && ctx.source != ctx.target &&
+                        units_[ctx.source].flying == t.flying)
+                        clear = clear + units_[ctx.source].radius;
+                    const Fixed scale = (k & 1) ? kDiag : Fixed::from_int(1);
+                    Fixed px = ctx.sx + Fixed::from_int(DX[k & 7]) * scale * clear;
+                    Fixed py = ctx.sy + Fixed::from_int(DY[k & 7]) * scale * clear;
+                    if (!t.flying) nearest_open_spot(px, py, t.radius, t.mover_avoids_nospawn);
+                    teleport_unit(ctx.target, px, py);
+                } else if (ctx.recall_index >= 0) {
                     const int k = ctx.recall_index, ring = k / 8 + 1;
                     teleport_unit(ctx.target, ctx.sx + Fixed::from_int(DX[k & 7] * ring),
                                   ctx.sy + Fixed::from_int(DY[k & 7] * ring));
@@ -2108,6 +2282,7 @@ void World::execute_effect(EffectRef ref, const EffectContext& ctx_in, int depth
                 const double ramp = (v - v0) / a, ramp_d = v0 * ramp + 0.5 * a * ramp * ramp;
                 flight = Fixed::from_double(d <= ramp_d ? (std::sqrt(v0 * v0 + 2.0 * a * d) - v0) / a : ramp + (d - ramp_d) / v);
             }
+            if (n.missile_flight.raw() > 0) flight = n.missile_flight;
             if (flight.raw() <= 0 && n.missile_never_instant) flight = Fixed::from_raw(1);
             if (flight.raw() <= 0) {
                 execute_effect(n.impact, ictx, depth + 1);
@@ -2127,13 +2302,15 @@ void World::execute_effect(EffectRef ref, const EffectContext& ctx_in, int depth
             return;
         }
         case EffectKind::CreatePersistent: {
+            const int32_t period_count =
+                effect_field(ctx.origin, n.frame_tag, 1, 0, Fixed::from_int(n.period_count)).floor();
             PersistentInstance p;
             p.x = ctx.tx;
             p.y = ctx.ty;
             p.radius = n.radius;
             p.period = n.period;
             p.timer = Fixed();
-            p.count = n.period_count + 1;
+            p.count = period_count + 1;
             apply_persistent_now_ = true;
             p.amount = n.amount;
             p.owner = ctx.origin;
@@ -2173,16 +2350,16 @@ void World::execute_effect(EffectRef ref, const EffectContext& ctx_in, int depth
             p.present_tag = n.persist_src != 0 ? n.persist_src : n.fx_tag;
             if (n.persist_wait_first) {
                 p.timer = n.period;
-                p.count = n.period_count;
+                p.count = period_count;
                 apply_persistent_now_ = false;
             } else if (n.persist_initial_delay.raw() > 0) {
                 p.timer = n.persist_initial_delay;
-                p.count = n.period_count;
+                p.count = period_count;
                 p.initial_deferred = n.initial;
                 apply_persistent_now_ = false;
             } else if (n.initial >= 0) {
                 p.timer = n.period;
-                p.count = n.period_count;
+                p.count = period_count;
                 apply_persistent_now_ = false;
                 execute_effect(n.initial, ctx, depth + 1);
             }
@@ -2213,8 +2390,14 @@ void World::execute_effect(EffectRef ref, const EffectContext& ctx_in, int depth
                         ps.x = units_[at].x;
                         ps.y = units_[at].y;
                     }
+                    ps.x = ps.x + n.spawn_off_x;
+                    ps.y = ps.y + n.spawn_off_y;
                 }
-                if (n.spawn_snap_resource) {
+                const bool snap_target = !n.spawn_snap_unit_only ||
+                                         (ctx.target < units_.size() && units_[ctx.target].alive &&
+                                          units_[ctx.target].resource_left > 0 && !units_[ctx.target].is_gas);
+                if (n.spawn_snap_resource && !snap_target) ps.exact_point = true;
+                if (n.spawn_snap_resource && snap_target) {
                     const uint32_t node = nearest_mineral_node(ctx.tx, ctx.ty);
                     if (node != kNoTarget) {
                         ps.x = units_[node].x;
@@ -2248,12 +2431,30 @@ void World::execute_effect(EffectRef ref, const EffectContext& ctx_in, int depth
                     for (DelayedPresentation& dp : presentation_delayed_)
                         if (dp.e.instance == 0) dp.e.instance = inst;
                 }
-                pending_spawns_.push_back(ps);
+                if (n.spawn_delay.raw() > 0) {
+                    ps.delay = n.spawn_delay;
+                    delayed_spawns_.push_back(ps);
+                } else {
+                    pending_spawns_.push_back(ps);
+                }
             }
             return;
         }
         case EffectKind::Reveal: {
-            drop_scan(ctx.tx, ctx.ty, n.radius, n.duration);
+            static const bool kScanOld = std::getenv("OMC_SCAN_VISION_OLD") != nullptr;
+            if (kScanOld) {
+                drop_scan(ctx.tx, ctx.ty, n.radius, n.duration);
+            } else {
+                const int32_t owner = ctx.origin >= 0 ? ctx.origin : (ctx.source < units_.size() ? units_[ctx.source].player : -1);
+                Fixed rx = ctx.tx, ry = ctx.ty;
+                std::uint32_t follow = kNoTarget;
+                if (n.reveal_follow && ctx.target < units_.size() && units_[ctx.target].alive) {
+                    follow = ctx.target;
+                    rx = units_[ctx.target].x;
+                    ry = units_[ctx.target].y;
+                }
+                drop_scan(rx, ry, n.radius, n.duration, owner, n.reveal_detect, follow);
+            }
             static const bool kRevealEdgeOld = std::getenv("OMC_REVEAL_EDGE_OLD") != nullptr;
             if (!kRevealEdgeOld && fx_stop.w && n.duration.raw() > 0) {
                 DelayedPresentation dp;
@@ -2308,9 +2509,16 @@ void World::execute_effect(EffectRef ref, const EffectContext& ctx_in, int depth
             if (ctx.target >= units_.size() || !units_[ctx.target].alive) return;
             Unit& hall = units_[ctx.target];
             if (hall.spawner_proto < 0 || n.spawn_count <= 0 || n.duration.raw() <= 0) return;
-            hall.inject_proto = hall.spawner_proto;
-            hall.inject_count = n.spawn_count;
-            hall.inject_timer = n.duration;
+            static const bool kInjectStackOld = std::getenv("OMC_INJECT_STACK_OLD") != nullptr;
+            if (!kInjectStackOld && n.inject_stack_max > 0 && hall.inject_proto >= 0 && hall.inject_count > 0) {
+                if (hall.inject_stack < n.inject_stack_max) ++hall.inject_stack;
+                hall.inject_stack_count = n.spawn_count;
+                hall.inject_stack_period = n.duration + n.inject_stack_delay;
+            } else {
+                hall.inject_proto = hall.spawner_proto;
+                hall.inject_count = n.spawn_count;
+                hall.inject_timer = n.duration;
+            }
             if (n.period.raw() > 0) {
                 BehaviorInstance b;
                 b.kind = kCastBehaviorKind;
@@ -2338,9 +2546,10 @@ void World::execute_effect(EffectRef ref, const EffectContext& ctx_in, int depth
         }
         case EffectKind::Damage:
             if (n.damage_kill) {
-                if (ctx.target < units_.size() && units_[ctx.target].alive) {
-                    units_[ctx.target].hp = Fixed();
-                    units_[ctx.target].alive = false;
+                const std::uint32_t victim = n.kill_source ? ctx.source : ctx.target;
+                if (victim < units_.size() && units_[victim].alive) {
+                    units_[victim].hp = Fixed();
+                    units_[victim].alive = false;
                 }
                 return;
             }
@@ -2350,9 +2559,12 @@ void World::execute_effect(EffectRef ref, const EffectContext& ctx_in, int depth
                     if (ctx.source < units_.size()) { ax = units_[ctx.source].x; ay = units_[ctx.source].y; }
                     else { ax = ctx.sx; ay = ctx.sy; }
                 }
+                Fixed ring_r[3];
+                for (std::uint8_t k = 0; k < n.area_ring_count && k < 3; ++k)
+                    ring_r[k] = effect_field(ctx.origin, n.frame_tag, 0, k, n.area_ring_r[k]);
                 Fixed widest;
                 for (std::uint8_t k = 0; k < n.area_ring_count; ++k)
-                    if (n.area_ring_r[k] > widest) widest = n.area_ring_r[k];
+                    if (ring_r[k] > widest) widest = ring_r[k];
                 const int32_t caster_team = ctx.origin >= 0 ? team_of(ctx.origin) : -1;
                 std::vector<std::pair<uint32_t, Fixed>> hits;
                 for (const Unit& u : units_) {
@@ -2364,14 +2576,17 @@ void World::execute_effect(EffectRef ref, const EffectContext& ctx_in, int depth
                     else if (caster_team >= 0 && team_of(u.player) == caster_team) rel = kAffilAlly;
                     else rel = kAffilEnemy;
                     if (n.area_affiliation != 0 && !(n.area_affiliation & rel)) continue;
+                    const std::uint8_t plane = u.flying ? 2 : 1;
+                    if ((n.search_req_plane != 0 && !(n.search_req_plane & plane)) || (n.search_exc_plane & plane)) continue;
+                    if ((u.attributes & n.search_req_attr) != n.search_req_attr || (u.attributes & n.search_exc_attr)) continue;
                     const Fixed dx = u.x - ax, dy = u.y - ay, d2 = dx * dx + dy * dy;
                     const Fixed reach = widest + u.radius;
                     if (d2 > reach * reach) continue;
                     Fixed frac;
                     Fixed best_r = widest + Fixed::from_int(1);
                     for (std::uint8_t k = 0; k < n.area_ring_count; ++k) {
-                        const Fixed rr = n.area_ring_r[k] + u.radius;
-                        if (d2 <= rr * rr && n.area_ring_r[k] < best_r) { best_r = n.area_ring_r[k]; frac = n.area_ring_frac[k]; }
+                        const Fixed rr = ring_r[k] + u.radius;
+                        if (d2 <= rr * rr && ring_r[k] < best_r) { best_r = ring_r[k]; frac = n.area_ring_frac[k]; }
                     }
                     if (frac.raw() <= 0) continue;
                     Fixed dmg = n.amount * frac;
@@ -2548,6 +2763,8 @@ void World::execute_effect(EffectRef ref, const EffectContext& ctx_in, int depth
             b.invulnerable = n.beh_invulnerable;
             b.uncommandable = n.beh_uncommandable;
             b.untargetable = n.beh_untargetable;
+            b.reveal = n.beh_reveal;
+            b.no_draw = n.beh_no_draw;
             b.suppress_cloak = n.beh_suppress_cloak;
             b.disable_abils = n.beh_disable_abils;
             b.disable_production = n.beh_disable_production;
@@ -2560,6 +2777,9 @@ void World::execute_effect(EffectRef ref, const EffectContext& ctx_in, int depth
             b.disabled_weapons = n.beh_disabled_weapons;
             b.decel_mult = n.beh_decel_mult;
             b.accel_mult = n.beh_accel_mult;
+            b.speed_bonus = n.beh_speed_bonus;
+            b.accel_bonus = n.beh_accel_bonus;
+            b.decel_bonus = n.beh_decel_bonus;
             b.wpn_bonus_attr = n.beh_wpn_bonus_attr;
             b.wpn_bonus_amount = n.beh_wpn_bonus_amount;
             {
@@ -2580,6 +2800,7 @@ void World::execute_effect(EffectRef ref, const EffectContext& ctx_in, int depth
             b.rv_frames[0] = ctx.frames[0];
             b.rv_frames[1] = ctx.frames[1];
             b.benign = n.beh_benign;
+            b.summoned = n.beh_summoned;
             b.passive = n.beh_passive;
             if (!n.beh_remove_roots.empty()) {
                 b.rv_ops = n.beh_remove_ops;
@@ -2805,6 +3026,8 @@ bool World::validator_passes(const std::vector<ValidatorOp>& ops, std::uint16_t 
             if (validator_passes(ops, k, ctx, no_unit_passes)) { r = true; break; }
     } else if (v.kind == ValidatorOp::ConstFalse) {
         r = false;
+    } else if (v.kind >= ValidatorOp::BehaviorState) {
+        r = validator_passes_ext(ops, v, ctx, no_unit_passes);
     } else if (v.kind == ValidatorOp::Pathable) {
         const Fixed px = ctx.has_cast_point || ctx.target >= units_.size() ? ctx.tx : units_[ctx.target].x;
         const Fixed py = ctx.has_cast_point || ctx.target >= units_.size() ? ctx.ty : units_[ctx.target].y;
@@ -2919,6 +3142,7 @@ bool World::validator_passes(const std::vector<ValidatorOp>& ops, std::uint16_t 
             }
             case ValidatorOp::Filters: {
                 if (v.exc_dead && !u.alive) { r = false; break; }
+                if (v.exc_constructing && u.constructing) { r = false; break; }
                 if (v.exc_stunned && behavior_stunned(u)) { r = false; break; }
                 if (v.exc_hidden && u.loaded) { r = false; break; }
                 if (v.exc_warping && u.warp_forming && u.constructing) { r = false; break; }
@@ -3075,6 +3299,43 @@ void World::record_flee_trigger(Unit& t, uint32_t attacker, Fixed vitals_before,
 void World::apply_weapon_fire(uint32_t attacker, uint32_t target, Fixed w_dmg, uint32_t w_battr,
                               Fixed w_bamt, int hits, Fixed w_ar, std::uint8_t w_slot) {
     if (attacker >= units_.size() || target >= units_.size()) return;
+    if (w_slot == 1 ? units_[attacker].wpn2_whole_tree : units_[attacker].wpn_whole_tree) {
+        if (hit_log_.size() < 4096)
+            hit_log_.push_back({attacker, target, w_slot, units_[target].x, units_[target].y, w_dmg,
+                                units_[target].shields.raw() > 0});
+        EffectContext ctx;
+        ctx.source = units_[attacker].id;
+        ctx.target = units_[target].id;
+        ctx.origin = units_[attacker].player;
+        ctx.sx = units_[attacker].x;
+        ctx.sy = units_[attacker].y;
+        ctx.tx = units_[target].x;
+        ctx.ty = units_[target].y;
+        execute_effect(w_slot == 1 ? units_[attacker].wpn2_side_fx : units_[attacker].wpn_side_fx, ctx);
+        return;
+    }
+    const std::int16_t st = w_slot == 1 ? units_[attacker].wpn2_strikes : units_[attacker].wpn_strikes;
+    if (st >= 0 && hits > 1 && std::size_t(st) < strike_tables_.size() && strike_tables_[std::size_t(st)].size() == std::size_t(hits)) {
+        const std::vector<Fixed>& at = strike_tables_[std::size_t(st)];
+        const Fixed per = w_dmg / Fixed::from_int(hits);
+        apply_weapon_fire_core(attacker, target, per, w_battr, w_bamt, 1, w_ar, w_slot);
+        for (int k = 1; k < hits; ++k)
+            pending_strikes_.push_back({attacker, target, k == hits - 1 ? w_dmg - per * Fixed::from_int(hits - 1) : per,
+                                        w_bamt, w_ar, at[std::size_t(k)], w_battr, w_slot});
+    } else {
+        apply_weapon_fire_core(attacker, target, w_dmg, w_battr, w_bamt, hits, w_ar, w_slot);
+    }
+    const EffectRef side = w_slot == 1 ? units_[attacker].wpn2_side_fx : units_[attacker].wpn_side_fx;
+    if (side < 0 || !units_[target].alive || !units_[attacker].alive) return;
+    EffectContext ctx;
+    ctx.source = units_[attacker].id;
+    ctx.target = units_[target].id;
+    ctx.origin = units_[attacker].player;
+    execute_effect(side, ctx);
+}
+
+void World::apply_weapon_fire_core(uint32_t attacker, uint32_t target, Fixed w_dmg, uint32_t w_battr,
+                             Fixed w_bamt, int hits, Fixed w_ar, std::uint8_t w_slot) {
     Unit& u = units_[attacker];
     struct DeathScope {
         std::uint8_t& slot;
@@ -3143,7 +3404,8 @@ void World::apply_weapon_fire(uint32_t attacker, uint32_t target, Fixed w_dmg, u
             if (o.loaded || o.burrowed || o.in_gas_structure) continue;
             const Fixed dx = o.x - tx, dy = o.y - ty;
             const Fixed d2 = dx * dx + dy * dy;
-            const Fixed slack = area.splash_offset_by_radius ? o.radius : Fixed();
+            static const bool kEdgeOld = std::getenv("OMC_SPLASH_EDGE_OLD") != nullptr;
+            const Fixed slack = (area.splash_offset_by_radius || !kEdgeOld) ? o.radius : Fixed();
             const Fixed ri = area.splash_inner + slack, rm = area.splash_mid + slack, ro = area.splash_outer + slack;
             Fixed frac;
             if (d2 <= ri * ri) frac = area.splash_inner_frac;
@@ -3367,7 +3629,23 @@ void World::queue_projectile(std::uint32_t attacker, Fixed px, Fixed py, std::ui
     }
     Fixed flife = Fixed::from_int(1);
     if (target < units_.size()) flife = dist * Fixed::from_int(4) / speed + Fixed::from_int(1);
-    pending_hits_.push_back({attacker, target, px, py, speed, dmg, battr, bamt, flife, ar, hits, slot, px, py, accel, vmax});
+    pending_hits_.push_back({attacker, target, px, py, speed, dmg, battr, bamt, flife, ar, hits, slot, px, py, accel, vmax, tick_});
+}
+
+void World::step_strikes(Fixed dt) {
+    if (pending_strikes_.empty()) return;
+    std::vector<PendingStrike> due;
+    std::size_t w = 0;
+    for (std::size_t r = 0; r < pending_strikes_.size(); ++r) {
+        PendingStrike p = pending_strikes_[r];
+        if (p.attacker >= units_.size() || p.target >= units_.size() || !units_[p.target].alive) continue;
+        p.wait = p.wait - dt;
+        if (p.wait.raw() <= 0) due.push_back(p);
+        else pending_strikes_[w++] = p;
+    }
+    pending_strikes_.resize(w);
+    for (const PendingStrike& p : due)
+        if (units_[p.target].alive) apply_weapon_fire_core(p.attacker, p.target, p.dmg, p.battr, p.bamt, 1, p.ar, p.slot);
 }
 
 void World::step_projectiles(Fixed dt) {
@@ -3377,13 +3655,19 @@ void World::step_projectiles(Fixed dt) {
         PendingHit p = pending_hits_[r];
         if (p.attacker >= units_.size() || p.target >= units_.size() || !units_[p.target].alive)
             continue;
+        static const bool kStartOld = std::getenv("OMC_MISSILE_START_OLD") != nullptr;
+        if (!kStartOld && in_step_ && tick_ - p.born < 2) {
+            pending_hits_[w++] = p;
+            continue;
+        }
         p.life = p.life - dt;
         if (p.life.raw() <= 0) continue;
         const Unit& t = units_[p.target];
         const Fixed step = p.speed * dt;
         const Fixed dx = t.x - p.px, dy = t.y - p.py;
         const Fixed d2 = dx * dx + dy * dy;
-        if (d2 <= step * step) {
+        const Fixed reach = kStartOld ? step : step + step / Fixed::from_int(4);
+        if (d2 <= reach * reach) {
             apply_weapon_fire(p.attacker, p.target, p.dmg, p.battr, p.bamt, p.hits, p.ar, p.slot);
             continue;
         }
@@ -3571,6 +3855,18 @@ bool World::cancel_train_slot(uint32_t producer, int slot) {
     for (std::size_t i = 0; i < pending_.size(); ++i)
         if (pending_[i].producer == producer && seen++ == slot) { idx = int(i); break; }
     if (idx < 0) return false;
+    return cancel_pending_at(std::size_t(idx));
+}
+
+bool World::cancel_egg(uint32_t egg) {
+    if (egg == kNoTarget) return false;
+    for (std::size_t i = 0; i < pending_.size(); ++i)
+        if (pending_[i].egg == egg) return cancel_pending_at(i);
+    return false;
+}
+
+bool World::cancel_pending_at(std::size_t idx) {
+    if (idx >= pending_.size()) return false;
     const Pending& pd = pending_[idx];
     Player& pp = player(pd.proto.player);
     pp.minerals += pd.mineral_cost;
@@ -3583,7 +3879,7 @@ bool World::cancel_train_slot(uint32_t producer, int slot) {
         if (at == scan_ids_.end() || *at != pd.consumed_larva) scan_ids_.insert(at, uint32_t(pd.consumed_larva));
     }
     if (train_sink_) train_sink_->on_train_cancel(tick_, pd.producer, pd.egg, pd.proto.catalog_id);
-    pending_.erase(pending_.begin() + idx);
+    pending_.erase(pending_.begin() + std::ptrdiff_t(idx));
     return true;
 }
 
@@ -3592,8 +3888,11 @@ bool World::cancel_construction(uint32_t building, int32_t mineral_cost, int32_t
     Unit& u = units_[building];
     if (!u.alive || !u.constructing) return false;
     Player& pp = player(u.player);
-    pp.minerals += int32_t((int64_t(mineral_cost) * refund.raw()) / Fixed::from_int(1).raw());
-    pp.gas += int32_t((int64_t(gas_cost) * refund.raw()) / Fixed::from_int(1).raw());
+    static const bool kRoundOld = std::getenv("OMC_CANCEL_ROUND_OLD") != nullptr;
+    const int64_t one = Fixed::from_int(1).raw();
+    const int64_t up = kRoundOld ? 0 : one - 1 - one / 8;
+    pp.minerals += int32_t((int64_t(mineral_cost) * refund.raw() + up) / one);
+    pp.gas += int32_t((int64_t(gas_cost) * refund.raw() + up) / one);
     const Fixed bx = u.x, by = u.y;
     const int32_t bplayer = u.player;
     u.alive = false;
@@ -4159,7 +4458,7 @@ void World::step_construction(Unit& u, Fixed dt) {
         const Fixed reach = u.radius + b.radius + Fixed::from_int(2);
         if (dx * dx + dy * dy > reach * reach) return;
         if (!b.orders.empty()) b.orders.clear();
-        {
+        if (builder_fidget_old() || b.fidget_max.raw() <= 0 || u.requires_vespene) {
             const Fixed h = site_half_extent(u);
             Fixed ring = h - b.radius;
             if (ring.raw() < 0) ring = Fixed();
@@ -4195,10 +4494,26 @@ void World::step_construction(Unit& u, Fixed dt) {
         dp = p - u.build_progress;
     }
     u.build_progress = u.build_progress + dp;
-    u.hp = u.hp + (u.hp_max - u.build_hp0) * dp;
+    const Fixed hp_step = (u.hp_max - u.build_hp0) * dp;
+    u.hp = u.hp + hp_step;
+    u.build_hp_acc = u.build_hp_acc + hp_step;
+    if (u.build_sh_grows) {
+        const Fixed sh_step = (u.shields_max - u.build_sh0) * dp;
+        u.shields = u.shields + sh_step;
+        u.build_sh_acc = u.build_sh_acc + sh_step;
+        if (u.shields > u.shields_max) u.shields = u.shields_max;
+    }
     if (u.build_progress >= Fixed::from_int(1)) {
+        static const bool kSnapOld = std::getenv("OMC_BURNDOWN_BUILD_OLD") != nullptr;
         u.build_progress = Fixed::from_int(1);
-        u.hp = u.hp_max;
+        if (kSnapOld) u.hp = u.hp_max;
+        else u.hp = u.hp + (u.hp_max - u.build_hp0 - u.build_hp_acc);
+        if (u.hp > u.hp_max) u.hp = u.hp_max;
+        if (u.build_sh_grows) {
+            u.shields = u.shields + (u.shields_max - u.build_sh0 - u.build_sh_acc);
+            if (u.shields > u.shields_max) u.shields = u.shields_max;
+        }
+        u.build_sh_grows = false;
         u.constructing = false;
         arm_spawner_on_completion(u);
         if (u.builder < units_.size() && units_[u.builder].construct_target == u.id) {
@@ -4710,6 +5025,7 @@ void World::step_production(Fixed dt) {
                         }
                     }
                     u.facing = fixed_atan2(fdy, fdx);
+                    u.facing_random = false;
                 } else {
                     u.x = pr.x + pr.radius + Fixed::from_int(1);
                     u.y = pr.y;
@@ -5349,6 +5665,7 @@ void World::step() {
     in_step_ = true;
     scan_ids_.clear();
     for (Unit& u : units_) {
+        u.prev_moved = u.loco_moved;
         u.loco_moved = Fixed();
         if (u.alive) scan_ids_.push_back(u.id);
     }
@@ -5360,6 +5677,8 @@ void World::step() {
     creep_.tick();
     death_reveal_.advance(dt);
     scan_sweep_.advance(dt);
+    follow_scans();
+    update_toggled_creep();
     step_power();
     step_production(dt);
     step_worker_builds();
@@ -5438,6 +5757,7 @@ void World::step() {
     step_windup(dt);
     step_landing(dt);
     step_point_defense(dt);
+    step_strikes(dt);
     step_projectiles(dt);
     step_effect_missiles(dt);
     step_turret_aims();
@@ -5465,6 +5785,8 @@ void World::step() {
                 regen_held = true;
             }
         }
+        static const bool kMorphRegenOld = std::getenv("OMC_MORPH_REGEN_OLD") != nullptr;
+        if (!kMorphRegenOld && u.constructing) regen_held = true;
         if (!regen_held && regen.raw() > 0 && u.hp.raw() > 0 && u.hp < u.hp_max && !regen_off(u, &BehaviorInstance::no_life_regen)) {
             u.hp = u.hp + regen * dt;
             if (u.hp > u.hp_max) u.hp = u.hp_max;
@@ -5475,7 +5797,7 @@ void World::step() {
             if (total < u.shield_last_total) u.shield_since_hit = Fixed();
             if (u.shield_since_hit < u.shield_regen_delay) {
                 u.shield_since_hit = u.shield_since_hit + dt;
-            } else if (u.shields < u.shields_max && !regen_off(u, &BehaviorInstance::no_shield_regen)) {
+            } else if (u.shields < u.shields_max && !u.build_sh_grows && !regen_off(u, &BehaviorInstance::no_shield_regen)) {
                 u.shields = u.shields + u.shield_regen_rate * dt;
                 if (u.shields > u.shields_max) u.shields = u.shields_max;
             }
@@ -5494,7 +5816,15 @@ void World::step() {
             }
         }
         if (building_burndown_enabled_ && u.burns_down && u.hp.raw() > 0) {
-            if (u.hp * Fixed::from_int(3) < u.hp_max) {
+            static const bool kBurnOld = std::getenv("OMC_BURNDOWN_BUILD_OLD") != nullptr;
+            bool burning = u.hp * Fixed::from_int(3) < u.hp_max;
+            if (!kBurnOld) {
+                const BehaviorInstance* fire = nullptr;
+                for (const BehaviorInstance& b : u.behaviors)
+                    if (b.innate && b.src == u.burn_src) { fire = &b; break; }
+                burning = fire && !fire->dis_roots.empty() ? innate_enabled(u, *fire) : burning && !u.constructing;
+            }
+            if (burning) {
                 u.burn_timer = u.burn_timer + dt;
                 if (u.burn_timer >= u.burn_period) {
                     u.burn_timer = u.burn_timer - u.burn_period;
@@ -5577,6 +5907,15 @@ void World::step() {
             if (u.burrow_timer.raw() <= 0) {
                 u.burrow_timer = Fixed();
                 u.burrow_total = Fixed();
+                if (u.last_target_pending) {
+                    u.last_target_pending = false;
+                    const Order& o = u.last_target_order;
+                    if (u.has_last_target && o.target != kNoTarget && (o.target >= units_.size() || !units_[o.target].alive))
+                        u.has_last_target = false;
+                    const bool moves = o.type == OrderType::Move;
+                    if (u.has_last_target && (!u.burrowed || (moves ? u.can_burrow_move : u.can_burrow_attack)))
+                        u.orders.assign(1, o);
+                }
             }
             continue;
         }
@@ -5711,13 +6050,21 @@ void World::step() {
                 if (n > 0)
                     pending_spawns_.push_back(
                         {u.inject_proto, n, u.x, u.y, u.player, u.id, true});
-                u.inject_proto = -1;
-                u.inject_count = 0;
+                if (u.inject_stack > 0 && u.spawner_proto >= 0) {
+                    --u.inject_stack;
+                    u.inject_proto = u.spawner_proto;
+                    u.inject_count = u.inject_stack_count;
+                    u.inject_timer = u.inject_timer + u.inject_stack_period;
+                } else {
+                    u.inject_proto = -1;
+                    u.inject_count = 0;
+                }
             }
         }
 
         if (!u.behaviors.empty()) {
             for (BehaviorInstance& b : u.behaviors) {
+                if (b.innate) continue;
                 if (!b.dis_roots.empty()) {
                     EffectContext dctx;
                     dctx.source = b.fx_caster;
@@ -6334,8 +6681,12 @@ void World::step() {
         for (Unit& dead : units_) {
             if (dead.alive || dead.death_finals_fired || dead.behaviors.empty()) continue;
             dead.death_finals_fired = true;
-            for (const BehaviorInstance& bi : dead.behaviors)
+            for (const BehaviorInstance& bi : dead.behaviors) {
                 if (bi.permanent || bi.timer.raw() > 0) queue_behavior_final(dead, bi);
+                if (bi.innate && bi.fx_death != kNoEffect && dead.death_code < 16 &&
+                    !(bi.death_off & (1u << dead.death_code)) && innate_enabled(dead, bi))
+                    behavior_fx_.push_back({bi.fx_death, dead.id, bi.fx_caster, bi.fx_origin, Fixed(), Fixed(), false, 0, true});
+            }
         }
     for (int round = 0; round < 8 && !behavior_fx_.empty(); ++round) {
         std::vector<BehaviorFx> fx;
@@ -6360,6 +6711,15 @@ void World::step() {
             c.has_cast_point = f.has_point;
             execute_effect(f.ref, c);
         }
+    }
+    for (std::size_t k = 0; k < delayed_spawns_.size();) {
+        delayed_spawns_[k].delay = delayed_spawns_[k].delay - dt;
+        if (delayed_spawns_[k].delay.raw() > 0) {
+            ++k;
+            continue;
+        }
+        pending_spawns_.push_back(delayed_spawns_[k]);
+        delayed_spawns_.erase(delayed_spawns_.begin() + long(k));
     }
     if (!pending_spawns_.empty()) {
         static const int DX[8] = {1, 1, 0, -1, -1, -1, 0, 1};
@@ -6471,6 +6831,8 @@ void World::step() {
             u.moving_now = false;
         }
     }
+    step_builder_fidget(dt);
+    release_after_build();
     apply_separation();
     if (unstick_bodies_) unstick_bodies();
     in_step_ = false;
@@ -6787,9 +7149,11 @@ uint64_t World::state_hash() const {
         if (u.inject_proto >= 0) {
             h = mix(h, uint32_t(u.inject_timer.raw()));
             h = mix(h, uint32_t(u.inject_count));
+            if (u.inject_stack > 0) h = mix(h, uint32_t(u.inject_stack) ^ 0x1B5Cu);
         }
         if (u.warp_cd.raw() > 0) h = mix(h, uint32_t(u.warp_cd.raw()));
         for (const BehaviorInstance& b : u.behaviors) {
+            if (b.innate) continue;
             h = mix(h, b.kind);
             h = mix(h, uint32_t(b.timer.raw()));
             if (b.permanent) h = mix(h, b.src);
@@ -6910,6 +7274,8 @@ void World::morph_become(Unit& u, int32_t proto, bool vitals) {
     const Fixed keep_sper = u.spawner_period, keep_stimer = u.spawner_timer;
     const int32_t keep_ip = u.inject_proto, keep_icnt = u.inject_count;
     const Fixed keep_itimer = u.inject_timer;
+    const int32_t keep_istack = u.inject_stack, keep_istack_cnt = u.inject_stack_count;
+    const Fixed keep_istack_per = u.inject_stack_period;
     const Fixed keep_zx = u.zone_x, keep_zy = u.zone_y, keep_zr = u.zone_radius;
     const Fixed keep_mtimer = u.morph_timer, keep_mtotal = u.morph_total;
     const Fixed keep_heal_life = u.morph_heal_life_frac, keep_heal_shield = u.morph_heal_shield_frac;
@@ -6921,7 +7287,7 @@ void World::morph_become(Unit& u, int32_t proto, bool vitals) {
     std::vector<BehaviorInstance> keep_perm;
     Fixed keep_food, keep_life;
     for (const BehaviorInstance& b : u.behaviors)
-        if (morph_keep_behaviors_ || b.permanent) {
+        if ((morph_keep_behaviors_ || b.permanent) && !b.innate) {
             keep_perm.push_back(b);
             keep_food = keep_food + b.food;
             keep_life = keep_life + b.life_max;
@@ -6951,6 +7317,9 @@ void World::morph_become(Unit& u, int32_t proto, bool vitals) {
         u.inject_proto = keep_ip;
         u.inject_count = keep_icnt;
         u.inject_timer = keep_itimer;
+        u.inject_stack = keep_istack;
+        u.inject_stack_count = keep_istack_cnt;
+        u.inject_stack_period = keep_istack_per;
     }
     if (keep_zr.raw() > 0) {
         u.zone_x = keep_zx;
@@ -6958,6 +7327,8 @@ void World::morph_become(Unit& u, int32_t proto, bool vitals) {
         u.zone_radius = keep_zr;
     }
     u.behaviors.insert(u.behaviors.end(), keep_perm.begin(), keep_perm.end());
+    if (!innate_behaviors_.empty()) apply_innate_behaviors(u);
+    if (!weapon_side_fx_.empty() || !strike_index_.empty()) assign_weapon_side_fx(u);
     if (keep_mproto >= 0) u.morph_beh_off = std::move(keep_beh_off);
     if (keep_staged) {
         u.morph_timer = keep_mtimer;

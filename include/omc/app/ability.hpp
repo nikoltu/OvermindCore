@@ -2,6 +2,7 @@
 
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "omc/data/catalog.hpp"
@@ -33,6 +34,8 @@ double armor_upgrade_bonus(const data::UpgradeCatalog& up, const std::string& un
 void apply_unit_upgrades(const data::Catalog& cat, const data::UpgradeCatalog& up,
                          const std::string& unit_name, const std::vector<std::string>& researched,
                          sim::Unit& u);
+
+std::string form_unit_id(const data::Catalog& cat, const sim::Unit& u);
 
 sim::Unit make_unit_upgraded(const data::Catalog& cat, const data::UpgradeCatalog& up,
                              const std::string& unit_id, int player,
@@ -97,6 +100,13 @@ std::vector<std::string> effect_tree_gaps(const data::Catalog& cat, const std::s
 int32_t build_effect(const data::Catalog& cat, const std::string& effect_id, AbilityBuild& b);
 
 int32_t register_ability(sim::World& world, const AbilityBuild& b);
+
+std::vector<std::string> innate_behavior_gaps(const data::Catalog& cat, const std::string& beh);
+std::vector<std::string> weapon_side_gaps(const data::Catalog& cat, const std::string& weapon);
+std::unordered_map<std::string, sim::EffectRef> build_weapon_side_effects(const data::Catalog& cat, sim::World& world);
+std::unordered_map<std::string, std::vector<sim::Fixed>> build_weapon_strikes(const data::Catalog& cat);
+std::unordered_map<std::string, std::vector<sim::EffectRef>> build_innate_behaviors(const data::Catalog& cat,
+                                                                                   sim::World& world);
 
 std::optional<AbilityBuild> make_ability(const data::Catalog& cat, const std::string& abil_id);
 std::optional<AbilityBuild> make_ability_flat(const data::Catalog& cat, const std::string& abil_id);

@@ -5,6 +5,8 @@
 #include <optional>
 #include <set>
 #include <stdexcept>
+#include <string>
+#include <vector>
 
 #include "omc/script/program.hpp"
 
@@ -23,6 +25,35 @@ struct LocalVar {
 };
 
 constexpr int kTypeNull = 7;
+
+bool old_implicit_protos() {
+    static const bool v = [] {
+        const char* e = std::getenv("OMC_IMPLICIT_PROTO_OLD");
+        return e && *e && *e != '0';
+    }();
+    return v;
+}
+
+struct ImplicitProto {
+    const char* name;
+    const char* ret;
+    std::vector<const char*> params;
+};
+
+const ImplicitProto* implicit_proto(const std::string& name) {
+    static const std::vector<ImplicitProto> table = {
+        {"DataTableInstanceSetInt", "void", {"int", "string", "int"}},
+        {"DataTableInstanceGetInt", "int", {"int", "string"}},
+        {"UnitLootDropPoint", "void", {"int", "point", "string", "int"}},
+        {"UnitSetInfoButtonTooltip", "void", {"unit", "string", "text"}},
+        {"UnitClearInfoButtonTooltip", "void", {"unit", "string"}},
+        {"StringToDateTime", "datetime", {"string"}},
+    };
+    if (old_implicit_protos()) return nullptr;
+    for (const ImplicitProto& p : table)
+        if (name == p.name) return &p;
+    return nullptr;
+}
 
 class Compiler {
   public:
@@ -753,6 +784,11 @@ class Compiler {
         n.name = e.text;
         n.ret = intern(TypeKind::Handle, "undeclared");
         for (const ExprP& a : e.kids) n.params.push_back(type_of(*a));
+        if (const ImplicitProto* known = implicit_proto(e.text)) {
+            n.ret = base_type(known->ret, e.line);
+            if (known->params.size() == e.kids.size())
+                for (std::size_t k = 0; k < known->params.size(); ++k) n.params[k] = base_type(known->params[k], e.line);
+        }
         const int idx = int(p_.natives.size());
         p_.native_index[e.text] = idx;
         p_.natives.push_back(n);

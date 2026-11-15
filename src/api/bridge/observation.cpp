@@ -7,6 +7,7 @@
 #include "omc/api/bridge.hpp"
 #include "omc/api/orders.hpp"
 #include "omc/api/truth_pack.hpp"
+#include "omc/app/ability.hpp"
 #include "omc/app/melee_game.hpp"
 #include "omc/sim/world.hpp"
 
@@ -68,7 +69,7 @@ void fill_observation(Host& host, const View& view, SC2APIProtocol::ResponseObse
         if (!unscoped && u.player != joined_sim_side &&
             vision.state_at(u.x, u.y) != sim::Visibility::Visible)
             continue;
-        const auto row = pack.id_by_name.find(u.catalog_id);
+        const auto row = pack.id_by_name.find(game->catalog() ? app::form_unit_id(*game->catalog(), u) : u.catalog_id);
         if (row == pack.id_by_name.end()) continue;
 
         SC2APIProtocol::Unit* out_u = raw->add_units();

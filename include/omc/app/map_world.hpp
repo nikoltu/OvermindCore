@@ -17,6 +17,14 @@ inline bool placed_no_create_old() {
     return v;
 }
 
+inline bool placed_hidden_old() {
+    static const bool v = [] {
+        const char* e = std::getenv("OMC_PLACED_HIDDEN_OLD");
+        return e && *e && *e != '0';
+    }();
+    return v;
+}
+
 inline bool placed_unit_spawns(const formats::PlacedUnit& pu) { return !pu.no_create || placed_no_create_old(); }
 
 template <typename StampFn>
@@ -40,6 +48,7 @@ std::size_t spawn_placed_units(sim::World& world, const formats::PlacedObjects& 
             u.hp = u.hp_max = sim::Fixed::from_int(1);
             stamp(pu.unit_type, u);
         }
+        u.hidden = pu.hidden && !placed_hidden_old();
         world.add_unit(u);
         ++n;
     }

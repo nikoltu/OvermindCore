@@ -11,6 +11,7 @@
 #include "omc/app/map_world.hpp"
 #include "omc/casc/storage.hpp"
 #include "omc/core/xml.hpp"
+#include "omc/formats/map_info.hpp"
 #include "omc/formats/document_header.hpp"
 
 namespace omc::campaign {
@@ -122,10 +123,45 @@ MissionScriptLoad load_mission_script(const casc::Storage& store, const std::str
         }
     }
     try {
+        out.player_control = formats::parse_map_info(store.read_by_name(map_root + "/MapInfo")).player_control;
+    } catch (const std::exception&) {
+    }
+    out.conversations = std::make_shared<ConversationStates>();
+    std::vector<std::string> asset_roots;
+    for (const std::string& r : roots) {
+        std::string base = r;
+        const std::size_t sl = base.rfind('/');
+        if (sl != std::string::npos && base.compare(sl, std::string::npos, "/base.sc2data") == 0) base.resize(sl);
+        asset_roots.push_back(base);
+    }
+    out.sounds = std::make_shared<SoundLengths>(store, asset_roots);
+    for (auto it = roots.rbegin(); it != roots.rend(); ++it) {
+        const std::string data = *it == map_root ? map_root + "/base.sc2data" : *it;
+        try {
+            out.conversations->add_catalog_xml(store.read_by_name(data + "/GameData/ConversationStateData.xml"));
+        } catch (const std::exception&) {
+        }
+        try {
+            out.sounds->add_catalog_xml(store.read_by_name(data + "/GameData/SoundData.xml"));
+        } catch (const std::exception&) {
+        }
+    }
+    try {
         out.regions = formats::parse_regions(store.read_by_name(map_root + "/Regions"));
     } catch (const std::exception&) {
     }
     return out;
+}
+
+void MissionScript::attach(const MissionScriptLoad& ld) {
+    set_conversations(ld.conversations);
+    player_control_ = ld.player_control;
+    const char* old = std::getenv("OMC_SOUND_LENGTH_OLD");
+    sounds_ = ld.sounds;
+    if (ld.sounds && !(old && *old && *old != '0')) {
+        std::shared_ptr<SoundLengths> s = ld.sounds;
+        set_sound_length([s](const std::string& sound, int index) { return s->seconds(sound, index); });
+    }
 }
 
 MissionScript::MissionScript(std::shared_ptr<const script::Program> program, sim::World& world,
@@ -193,6 +229,7 @@ std::int64_t MissionScript::new_group(std::vector<std::int64_t> units) {
 bool MissionScript::start() {
     const bool ok = rt_.start("InitMap");
     scan_deaths();
+    scan_regions();
     return ok;
 }
 
@@ -220,10 +257,80 @@ void MissionScript::scan_deaths() {
     }
 }
 
+void MissionScript::scan_regions() {
+    static const bool old = [] {
+        const char* e = std::getenv("OMC_REGION_EVENTS_OLD");
+        return e && *e && *e != '0';
+    }();
+    if (old) return;
+    const std::size_t n = world_.units().size();
+    for (std::size_t i = 0; i < rt_.registrations().size(); ++i) {
+        if (region_state_.size() <= i) region_state_.resize(i + 1);
+        {
+            const std::string& e = rt_.registrations()[i].event;
+            if (e != "UnitRegion" && e != "UnitRange" && e != "UnitRangePoint") continue;
+        }
+        const script::EventReg r = rt_.registrations()[i];
+        const bool is_region = r.event == "UnitRegion";
+        const bool is_range = r.event == "UnitRange";
+        const bool is_point = r.event == "UnitRangePoint";
+        if ((!is_region && !is_range && !is_point) || r.done || r.args.size() < 4) continue;
+        const script::TriggerObj* tr = rt_.trigger(r.trigger);
+        if (!tr || tr->destroyed) continue;
+        const std::int64_t filter = r.args[1].i ? rt_.resolve_unitref(r.args[1].i) : 0;
+        const bool want_enter = r.args.size() > (is_region ? 3u : 4u) ? r.args[is_region ? 3 : 4].i != 0 : true;
+        const RegionObj* reg = is_region ? rt_.vm().as<RegionObj>(r.args[2].i) : nullptr;
+        if (is_region && !reg) continue;
+        double cx = 0, cy = 0, range = 0;
+        std::int64_t center_unit = 0;
+        if (is_range) {
+            center_unit = r.args[2].i;
+            sim::Unit* cu = unit(center_unit);
+            if (!cu || !cu->alive) continue;
+            cx = cu->x.to_double();
+            cy = cu->y.to_double();
+            range = r.args[3].fixed();
+        } else if (is_point) {
+            const script::PointObj* p = rt_.vm().as<script::PointObj>(r.args[2].i);
+            if (!p) continue;
+            cx = p->x;
+            cy = p->y;
+            range = r.args[3].fixed();
+        }
+        std::vector<std::int8_t>& st = region_state_[i];
+        const bool baseline = st.empty();
+        if (st.size() < n) st.resize(n, std::int8_t(baseline ? -1 : 0));
+        for (std::size_t u = 0; u < n; ++u) {
+            const sim::Unit& su = world_.units()[u];
+            const std::int64_t h = unit_handle(std::uint32_t(u));
+            bool inside = false;
+            if (su.alive && !su.hidden && h != center_unit && (!filter || filter == h)) {
+                const double x = su.x.to_double(), y = su.y.to_double();
+                if (is_region) {
+                    inside = reg->entire_map || reg->region.contains(float(x), float(y));
+                } else {
+                    const double dx = x - cx, dy = y - cy;
+                    inside = dx * dx + dy * dy <= range * range;
+                }
+            }
+            const std::int8_t before = st[u];
+            st[u] = inside ? 1 : 0;
+            if (before < 0 || (before == 1) == inside) continue;
+            if (inside != want_enter) continue;
+            script::EventContext ev;
+            ev.unit = h;
+            ev.player = su.player;
+            ev.region = is_region ? r.args[2].i : 0;
+            if (rt_.fire_registration(i, ev)) ++region_fires_;
+        }
+    }
+}
+
 void MissionScript::step_to(std::int64_t tick) {
     for (std::int64_t k = rt_.vm().now() + 1; k <= tick; ++k) {
         rt_.vm().set_now(k - 1);
         scan_deaths();
+        scan_regions();
         rt_.step_to(k);
     }
     scan_deaths();
@@ -480,6 +587,8 @@ void MissionScript::bind() {
     (void)fx;
     bind_presentation();
     bind_banks();
+    bind_data();
+    bind_world();
 }
 
 double MissionScript::sound_seconds(std::int64_t soundlink) {
@@ -487,6 +596,52 @@ double MissionScript::sound_seconds(std::int64_t soundlink) {
     if (!l || !sound_length_) return 0.0;
     const double v = sound_length_(l->sound, l->index);
     return v > 0 ? v : 0.0;
+}
+
+std::string MissionScript::transmission_line(const std::string& sound, const std::string& given,
+                                             std::string& speaker) const {
+    const char* old = std::getenv("OMC_TRANSMISSION_TEXT_OLD");
+    if ((old && *old && *old != '0') || !sounds_ || sound.empty()) return given;
+    if (speaker.empty()) {
+        const std::string who = sounds_->attr(sound, "Speaker");
+        if (!who.empty()) {
+            const std::string* name = rt_.external("ConversationState/Characters/" + who);
+            speaker = name ? *name : who;
+        }
+    }
+    if (!given.empty()) return given;
+    const std::string sub = sounds_->attr(sound, "Subtitle"), line = sounds_->attr(sound, "Line");
+    if (sub.empty() || line.empty()) return given;
+    const std::string* text = rt_.external("Conversation/" + sub + "/Line" + line);
+    return text ? *text : given;
+}
+
+bool MissionScript::caption(Caption& out) const {
+    const std::int64_t now = rt_.vm().now();
+    for (auto it = transmissions_.rbegin(); it != transmissions_.rend(); ++it)
+        if (it->start_tick <= now && now < it->end_tick && !it->text.empty()) {
+            out.speaker = it->speaker;
+            out.text = it->text;
+            return true;
+        }
+    return false;
+}
+
+std::size_t MissionScript::transmissions_with_text() const {
+    std::size_t n = 0;
+    for (const Transmission& t : transmissions_) n += t.text.empty() ? 0 : 1;
+    return n;
+}
+
+std::vector<std::string> MissionScript::overlay_lines() const {
+    std::vector<std::string> out;
+    for (int pass = 0; pass < 2; ++pass)
+        for (const Objective& o : objectives_) {
+            if (o.destroyed || !o.shown || o.state <= 0 || o.name.empty() || o.primary != (pass == 0)) continue;
+            const char* mark = o.state == 2 ? "[x] " : o.state == 3 ? "[-] " : "[ ] ";
+            out.push_back(std::string(mark) + (o.primary ? "" : "Bonus: ") + o.name);
+        }
+    return out;
 }
 
 void MissionScript::bind_presentation() {
@@ -513,8 +668,13 @@ void MissionScript::bind_presentation() {
             default: break;
         }
         const std::int64_t n = ticks(total);
-        transmissions_.push_back({rt_.vm().now() + n});
         const SoundLinkObj* l = rt_.vm().as<SoundLinkObj>(c.i(5));
+        Transmission tr;
+        tr.start_tick = rt_.vm().now();
+        tr.end_tick = tr.start_tick + n;
+        tr.speaker = c.s(6);
+        tr.text = transmission_line(l ? l->sound : std::string(), c.s(7), tr.speaker);
+        transmissions_.push_back(std::move(tr));
         rt_.log("transmission", (l ? l->sound : std::string("-")) + " " + std::to_string(n) + " ticks: " + c.s(7));
         if (c.b(10) && n > 0) c.wait_ticks(n);
         return Value::of_int(std::int64_t(transmissions_.size()));

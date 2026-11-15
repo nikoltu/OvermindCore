@@ -188,6 +188,7 @@ std::vector<Control::RayHit> Control::ray_hits(const sim::World& world, const Sc
     std::vector<PickVolume> vols;
     for (const sim::Unit& u : world.units()) {
         if (!u.alive || u.unselectable || u.loaded || u.in_gas_structure) continue;
+        if (sim::World::not_drawn(u)) continue;
         if (!volumes_->may_hit(u.id, o, d)) continue;
         vols.clear();
         if (!volumes_->volumes(u.id, vols)) continue;
@@ -326,7 +327,9 @@ std::vector<uint32_t> Control::box_select_672(const sim::World& world, const Scr
     auto rank_of = [&](const sim::Unit& u) { return box_rules_.rank ? box_rules_.rank(u) : 0; };
     for (const sim::Unit& u : world.units()) {
         if (!u.alive || u.unselectable || u.in_gas_structure) continue;
+        if (sim::World::not_drawn(u)) continue;
         if (u.loaded && world.cargo_hidden()) continue;
+        if (u.hidden) continue;
         const bool own = u.player == player_;
         if (!own && (u.cloaked || u.burrowed) && !world.revealed_to(player_, u.id)) continue;
         const float ux = float(u.x.to_double()), uy = float(u.y.to_double());
@@ -401,7 +404,7 @@ std::vector<uint32_t> Control::box_select(const sim::World& world, const ScreenR
     const float cxr = 0.5f * (minx + maxx), cyr = 0.5f * (miny + maxy);
     for (const sim::Unit& u : world.units()) {
         if (!u.alive || u.unselectable) continue;
-        if (u.loaded && world.cargo_hidden()) continue;
+        if ((u.loaded && world.cargo_hidden()) || u.hidden) continue;
         const bool own = u.player == player_;
         if (!own && u.player < 0) continue;
         const float ux = float(u.x.to_double()), uy = float(u.y.to_double());
@@ -535,7 +538,7 @@ uint32_t Control::pick_target(const sim::World& world, const ScreenPoint& p) con
     Fixed best_d2;
     for (const sim::Unit& u : world.units()) {
         if (!u.alive || u.player == player_ || u.resource_left > 0) continue;
-        if (u.loaded && world.cargo_hidden()) continue;
+        if ((u.loaded && world.cargo_hidden()) || u.hidden) continue;
         if (u.is_gas && u.player < 0 && world.gas_harvest_ordered()) continue;
         Fixed r = std::max(u.radius, pick_radius_);
         Fixed dx = u.x - gx, dy = u.y - gy;
@@ -556,7 +559,7 @@ uint32_t Control::pick_ally(const sim::World& world, const ScreenPoint& p) const
     Fixed best_d2;
     for (const sim::Unit& u : world.units()) {
         if (!u.alive || u.resource_left > 0 || !world.are_allied(u.player, player_)) continue;
-        if (u.loaded && world.cargo_hidden()) continue;
+        if ((u.loaded && world.cargo_hidden()) || u.hidden) continue;
         const Fixed r = std::max(u.radius, pick_radius_);
         const Fixed dx = u.x - gx, dy = u.y - gy, d2 = dx * dx + dy * dy;
         if (d2 > r * r) continue;
@@ -573,7 +576,7 @@ uint32_t Control::pick_own(const sim::World& world, const ScreenPoint& p) const 
     Fixed best_d2;
     for (const sim::Unit& u : world.units()) {
         if (!u.alive || u.player != player_ || u.resource_left > 0 || u.unselectable) continue;
-        if (u.loaded && world.cargo_hidden()) continue;
+        if ((u.loaded && world.cargo_hidden()) || u.hidden) continue;
         Fixed r = std::max(u.radius, pick_radius_);
         Fixed dx = u.x - gx, dy = u.y - gy;
         Fixed d2 = dx * dx + dy * dy;

@@ -27,6 +27,7 @@ struct MapInfoHeader {
     bool has_base_height = false;
     std::array<std::int32_t, 16> player_color{{-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}};
     bool has_players = false;
+    std::array<std::int32_t, 16> player_control{{-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}};
 
     std::uint32_t playable_x0 = 0, playable_y0 = 0, playable_x1 = 0, playable_y1 = 0;
 
@@ -127,6 +128,8 @@ inline MapInfoHeader parse_map_info(const std::vector<std::uint8_t>& b) {
                     q += 4;
                     std::array<std::int32_t, 16> col;
                     col.fill(-1);
+                    std::array<std::int32_t, 16> ctl;
+                    ctl.fill(-1);
                     ok = n >= 1 && n <= 16;
                     for (std::uint32_t i = 0; ok && i < n; ++i) {
                         if (q + 9 > b.size()) { ok = false; break; }
@@ -139,9 +142,11 @@ inline MapInfoHeader parse_map_info(const std::vector<std::uint8_t>& b) {
                         q += 12;
                         ok = skip_cstr(q);
                         if (ok && control == 1) col[pid] = c;
+                        if (ok) ctl[pid] = std::int32_t(control);
                     }
                     if (ok) {
                         h.player_color = col;
+                        h.player_control = ctl;
                         h.has_players = true;
                     }
                 }

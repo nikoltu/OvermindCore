@@ -16,6 +16,8 @@
 
 namespace omc::app {
 
+int compile_unit_validator(const data::Catalog& cat, const std::string& vid, std::vector<sim::ValidatorOp>& ops);
+
 using sim::Fixed;
 
 static Fixed field(const data::Catalog& cat, const char* fam, const std::string& id,
@@ -315,6 +317,15 @@ sim::Unit make_unit(const data::Catalog& cat, const std::string& unit_id,
     }
     for (const std::string& ab : cat.array_links("CUnit", unit_id, "AbilArray")) {
         const data::Catalog::Entry* ae = ab.empty() ? nullptr : cat.find("CAbil", ab);
+        if (!ae || ae->tag != "CAbilBuild") continue;
+        const Fixed fmax = field_or_class_default(cat, "CAbil", ab, "FidgetDelayMax");
+        if (fmax.raw() <= 0) continue;
+        u.fidget_min = field_or_class_default(cat, "CAbil", ab, "FidgetDelayMin");
+        u.fidget_max = fmax;
+        break;
+    }
+    for (const std::string& ab : cat.array_links("CUnit", unit_id, "AbilArray")) {
+        const data::Catalog::Entry* ae = ab.empty() ? nullptr : cat.find("CAbil", ab);
         if (!ae || ae->tag != "CAbilAugment") continue;
         std::string eff;
         if (auto s = cat.scalar("CAbil", ab, "Effect"); s && !s->empty()) eff = *s;
@@ -578,6 +589,17 @@ sim::Unit make_unit(const data::Catalog& cat, const std::string& unit_id,
     }
 
     read_attributes(cat, unit_id, u);
+    {
+        static const bool kFacingOld = std::getenv("OMC_SPAWN_FACING_OLD") != nullptr;
+        if (!kFacingOld && (u.attributes & sim::kAttrStructure)) {
+            double deg = field_or_class_default(cat, "CUnit", unit_id, "Facing").to_double() - 90.0;
+            while (deg > 180.0) deg -= 360.0;
+            while (deg <= -180.0) deg += 360.0;
+            u.facing = Fixed::from_double(deg * 3.14159265358979323846 / 180.0);
+        }
+        static const bool kRandomOld = std::getenv("OMC_SPAWN_FACING_RANDOM_OLD") != nullptr;
+        if (!kRandomOld && !(u.attributes & sim::kAttrStructure)) u.facing_random = true;
+    }
     u.flying = read_flying(cat, unit_id);
     {
         const std::string air = cat.liftoff_target(unit_id);
@@ -638,6 +660,13 @@ sim::Unit make_unit(const data::Catalog& cat, const std::string& unit_id,
         u.toggle_creep_radius = int(tcr);
         const double tp = cat.toggled_creep_period(unit_id);
         u.toggle_creep_period = tp > 0 ? int(tp * sim::World::kTicksPerSecond + 0.5) : 1;
+        const std::string beh = cat.unit_toggled_creep_source(unit_id);
+        const double delay = cat.scalar_num("CBehavior", beh, "Delay").value_or(0.0);
+        u.toggle_creep_delay = int(delay * sim::World::kTicksPerSecond + 0.5);
+        for (const std::string& vid : cat.array_links("CBehavior", beh, "DisableValidatorArray")) {
+            const int r = compile_unit_validator(cat, vid, u.toggle_creep_ops);
+            if (r >= 0) u.toggle_creep_roots.push_back(std::uint16_t(r));
+        }
     }
 
     if (auto offs = cat.unit_pathing_footprint_offsets(unit_id); !offs.empty()) {
@@ -681,6 +710,7 @@ sim::Unit make_unit(const data::Catalog& cat, const std::string& unit_id,
         }
     }
     u.needs_power = cat.requires_power(unit_id);
+    if (!OMC_ENV_ONCE("OMC_POWER_UNMANAGED_OLD")) u.power_managed = u.needs_power;
     u.turn_rate = field_or_class_default(cat, "CUnit", unit_id, "TurningRate");
     u.stationary_turn_rate =
         field_or_class_default(cat, "CUnit", unit_id, "StationaryTurningRate");
@@ -782,6 +812,7 @@ sim::Unit make_unit(const data::Catalog& cat, const std::string& unit_id,
         }
         if (b == "TerranBuildingBurnDown") {
             u.burns_down = true;
+            u.burn_src = behavior_id_hash(b);
             if (auto p = cat.scalar_num("CBehavior", b, "Period"); p && *p > 0) u.burn_period = Fixed::from_double(*p);
             if (const std::string eff = cat.scalar("CBehavior", b, "PeriodicEffect").value_or(""); !eff.empty())
                 if (auto a = cat.effect_amount(eff); a && *a > 0) u.burn_amount = Fixed::from_double(*a);

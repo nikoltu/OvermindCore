@@ -112,9 +112,17 @@ bool MeleeAI::is_structure(uint32_t id) const {
     return false;
 }
 
+static bool summoned_unit(const Unit& u) {
+    for (const sim::BehaviorInstance& b : u.behaviors)
+        if (b.summoned && (b.permanent || b.timer.raw() > 0)) return true;
+    return false;
+}
+
 bool MeleeAI::is_army(const Unit& u) const {
+    static const bool kSummonedOld = std::getenv("OMC_SUMMONED_AI_OLD") != nullptr;
     return u.alive && u.player == player_ && u.speed.raw() > 0 && !u.is_worker &&
-           !is_worker(u.id) && !is_structure(u.id) && !is_inject_queen(u.id);
+           !is_worker(u.id) && !is_structure(u.id) && !is_inject_queen(u.id) &&
+           (kSummonedOld || !summoned_unit(u));
 }
 
 bool MeleeAI::is_inject_queen(uint32_t id) const {

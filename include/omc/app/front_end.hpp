@@ -181,6 +181,7 @@ public:
         return begin_match();
     }
     void set_observe_next(bool on) { observe_next_ = on; }
+    void set_mission_map_path(std::string path) { mission_map_path_ = std::move(path); }
     bool begin_match();
     void end_match() {
         release_match();
@@ -443,6 +444,8 @@ private:
 
     std::unique_ptr<formats::LoadedMap> real_map_;
     std::vector<std::uint8_t> api_map_bytes_;
+    std::string mission_map_path_;
+    std::vector<std::uint8_t> map_document_header() const;
     data::EnvLight current_env_;
     formats::Model real_ground_;
     formats::Model real_water_;

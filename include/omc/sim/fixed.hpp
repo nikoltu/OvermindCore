@@ -40,9 +40,9 @@ public:
 
     double to_double() const { return double(raw_) / kOne; }
 
-    constexpr Fixed operator+(Fixed o) const { return from_raw(raw_ + o.raw_); }
-    constexpr Fixed operator-(Fixed o) const { return from_raw(raw_ - o.raw_); }
-    constexpr Fixed operator-() const { return from_raw(-raw_); }
+    constexpr Fixed operator+(Fixed o) const { return from_raw(int32_t(uint32_t(raw_) + uint32_t(o.raw_))); }
+    constexpr Fixed operator-(Fixed o) const { return from_raw(int32_t(uint32_t(raw_) - uint32_t(o.raw_))); }
+    constexpr Fixed operator-() const { return from_raw(int32_t(0u - uint32_t(raw_))); }
     constexpr Fixed operator*(Fixed o) const {
         return from_raw(int32_t((int64_t(raw_) * o.raw_) >> kShift));
     }

@@ -39,6 +39,7 @@ struct AnimSlot {
     bool stop_pending = false;
     bool global = false;
     bool clip_once = false;
+    float rate = 1.0f;
 };
 
 struct ActorEventRule {
@@ -191,6 +192,7 @@ struct ActorInstance {
 
     int construction_stage = -1;
     AnimState current() const { return has_oneshot ? oneshot : baseline; }
+    void fit_slot_to_event(const std::string& slot, const ActorEvent& ev);
     void anim_play(const std::string& name, const std::vector<std::string>& props,
                    bool looping = true, int priority = 0);
     void anim_clear(const std::string& name);
@@ -253,6 +255,7 @@ struct ActorDriver {
         bool depot_sim_timed = false;
         std::string catalog_id;
         std::string morph_to;
+        std::string reborn_start;
         bool constructing = false;
         bool moving = false;
         bool created_raised = false;

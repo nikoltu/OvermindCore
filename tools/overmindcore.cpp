@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <exception>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
@@ -637,8 +638,18 @@ int main(int argc, char** argv) {
 #endif
     if (want_skirmish) fe.enter_skirmish();
     if (!want_map.empty()) {
-        std::ifstream mf(want_map, std::ios::binary);
-        std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(mf)), std::istreambuf_iterator<char>());
+        std::vector<std::uint8_t> bytes;
+        const bool from_casc = want_map.rfind("casc:", 0) == 0;
+        if (from_casc) {
+            fe.set_mission_map_path(want_map.substr(5));
+            try {
+                bytes = store.read_by_name(want_map.substr(5));
+            } catch (const std::exception&) {
+            }
+        } else {
+            std::ifstream mf(want_map, std::ios::binary);
+            bytes.assign(std::istreambuf_iterator<char>(mf), std::istreambuf_iterator<char>());
+        }
         app::Race human_race = app::Race::Terran;
         if (const char* rc = std::getenv("OMC_MAP_RACE")) {
             const std::string r = rc;
@@ -653,7 +664,7 @@ int main(int argc, char** argv) {
         }
         fe.set_observe_next(std::getenv("OMC_MAP_AI_VS_AI") != nullptr);
         fe.set_portrait_full_rate(!png_at.empty());
-        const bool ok = !bytes.empty() && fe.begin_match(std::move(bytes), human_race, other_race);
+        const bool ok = (from_casc || !bytes.empty()) && fe.begin_match(std::move(bytes), human_race, other_race);
         mem_mark("match begun (map, setup)");
         if (const char* wt = std::getenv("OMC_WARM_TYPES"); wt && fe.active_match()) {
             const auto t0 = std::chrono::steady_clock::now();

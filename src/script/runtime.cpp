@@ -56,6 +56,7 @@ std::int64_t ScriptRuntime::resolve_unitref(std::int64_t ref) const {
 }
 
 void ScriptRuntime::on_thread_done(Thread& t) {
+    local_tables_.erase(t.id);
     auto it = thread_trigger_.find(t.id);
     if (it == thread_trigger_.end()) return;
     if (t.result.i != 0)
@@ -87,6 +88,15 @@ std::size_t ScriptRuntime::fire(const std::string& event, const std::function<bo
         ++n;
     }
     return n;
+}
+
+bool ScriptRuntime::fire_registration(std::size_t index, const EventContext& ev) {
+    if (index >= regs_.size() || regs_[index].done) return false;
+    const std::int64_t trig = regs_[index].trigger;
+    TriggerObj* tr = trigger(trig);
+    if (!tr || tr->destroyed || !tr->enabled) return false;
+    run_trigger_thread(trig, ev, true);
+    return true;
 }
 
 bool ScriptRuntime::start(const std::string& entry) {
@@ -154,6 +164,11 @@ void ScriptRuntime::advance_queue() {
     }
 }
 
+std::vector<std::pair<std::string, Value>>& ScriptRuntime::data_table(NativeCall& c) {
+    if (c.b(0)) return global_table_;
+    return local_tables_[c.th.id];
+}
+
 void ScriptRuntime::bind_core() {
     Vm& vm = vm_;
     auto fx = [](double v) { return Value::of_fixed(v); };
@@ -173,6 +188,48 @@ void ScriptRuntime::bind_core() {
             return Value{};
         });
     }
+
+    for (const NativeInfo& n : vm.program().natives) {
+        const bool set = n.name.rfind("DataTableSet", 0) == 0;
+        const bool get = n.name.rfind("DataTableGet", 0) == 0;
+        if (!set && !get) continue;
+        if (set)
+            vm.bind(n.name, [this](NativeCall& c) {
+                auto& tbl = data_table(c);
+                auto it = std::find_if(tbl.begin(), tbl.end(), [&](const auto& e) { return e.first == c.s(1); });
+                if (it == tbl.end()) tbl.emplace_back(c.s(1), c.args[2]);
+                else it->second = c.args[2];
+                return Value{};
+            });
+        else
+            vm.bind(n.name, [this](NativeCall& c) {
+                auto& tbl = data_table(c);
+                for (const auto& [k, v] : tbl)
+                    if (k == c.s(1)) return v;
+                return Value{};
+            });
+    }
+    vm.bind("DataTableClear", [this](NativeCall& c) {
+        data_table(c).clear();
+        return Value{};
+    });
+    vm.bind("DataTableValueCount", [this](NativeCall& c) { return Value::of_int(std::int64_t(data_table(c).size())); });
+    vm.bind("DataTableValueName", [this](NativeCall& c) {
+        auto& tbl = data_table(c);
+        const std::int64_t k = c.i(1);
+        if (k < 1 || k > std::int64_t(tbl.size())) return Value::of_string("");
+        return Value::of_string(tbl[std::size_t(k - 1)].first);
+    });
+    vm.bind("DataTableValueExists", [this](NativeCall& c) {
+        for (const auto& e : data_table(c))
+            if (e.first == c.s(1)) return Value::of_bool(true);
+        return Value::of_bool(false);
+    });
+    vm.bind("DataTableValueRemove", [this](NativeCall& c) {
+        auto& tbl = data_table(c);
+        tbl.erase(std::remove_if(tbl.begin(), tbl.end(), [&](const auto& e) { return e.first == c.s(1); }), tbl.end());
+        return Value{};
+    });
 
     vm.bind("TriggerCreate", [this](NativeCall& c) {
         auto t = std::make_unique<TriggerObj>();
@@ -243,7 +300,11 @@ void ScriptRuntime::bind_core() {
         } else {
             const std::uint32_t id = vm_.spawn(t->function, {Value::of_bool(c.b(1)), Value::of_bool(true)},
                                                EventContext{}, c.i(0));
-            (void)id;
+            static const bool defer_old = [] {
+                const char* e = std::getenv("OMC_TRIGGER_EXECUTE_DEFER_OLD");
+                return e && *e && *e != '0';
+            }();
+            if (!defer_old) vm_.run_thread_now(id);
         }
         return Value{};
     });
@@ -398,6 +459,79 @@ void ScriptRuntime::bind_core() {
         return Value::of_string(it == external_.end() ? c.s(0) : it->second);
     });
     vm.bind("StringLength", [](NativeCall& c) { return Value::of_int(std::int64_t(c.s(0).size())); });
+    vm.bind("BoolToInt", [](NativeCall& c) { return Value::of_int(c.b(0) ? 1 : 0); });
+    auto lower = [](std::string s) {
+        for (char& ch : s) ch = char(std::tolower(static_cast<unsigned char>(ch)));
+        return s;
+    };
+    vm.bind("StringCase", [](NativeCall& c) {
+        std::string s = c.s(0);
+        for (char& ch : s)
+            ch = char(c.b(1) ? std::toupper(static_cast<unsigned char>(ch)) : std::tolower(static_cast<unsigned char>(ch)));
+        return Value::of_string(s);
+    });
+    vm.bind("TextCase", [](NativeCall& c) {
+        std::string s = c.s(0);
+        for (char& ch : s)
+            ch = char(c.b(1) ? std::toupper(static_cast<unsigned char>(ch)) : std::tolower(static_cast<unsigned char>(ch)));
+        return Value::of_string(s);
+    });
+    vm.bind("StringFind", [lower](NativeCall& c) {
+        const std::string a = c.b(2) ? c.s(0) : lower(c.s(0));
+        const std::string b = c.b(2) ? c.s(1) : lower(c.s(1));
+        const std::size_t at = a.find(b);
+        return Value::of_int(at == std::string::npos ? -1 : std::int64_t(at) + 1);
+    });
+    vm.bind("StringContains", [lower](NativeCall& c) {
+        const std::string a = c.b(3) ? c.s(0) : lower(c.s(0));
+        const std::string b = c.b(3) ? c.s(1) : lower(c.s(1));
+        if (b.size() > a.size()) return Value::of_bool(false);
+        switch (c.i(2)) {
+            case 0: return Value::of_bool(a.compare(0, b.size(), b) == 0);
+            case 1: return Value::of_bool(a.compare(a.size() - b.size(), b.size(), b) == 0);
+            default: return Value::of_bool(a.find(b) != std::string::npos);
+        }
+    });
+    vm.bind("StringWord", [](NativeCall& c) {
+        const std::string& s = c.s(0);
+        std::int64_t k = 0;
+        std::size_t i = 0;
+        while (i < s.size()) {
+            while (i < s.size() && s[i] == ' ') ++i;
+            const std::size_t start = i;
+            while (i < s.size() && s[i] != ' ') ++i;
+            if (i > start && ++k == c.i(1)) return Value::of_string(s.substr(start, i - start));
+        }
+        return Value::of_string("");
+    });
+    vm.bind("StringReplace", [](NativeCall& c) {
+        std::string s = c.s(0);
+        std::int64_t a = std::max<std::int64_t>(1, c.i(2)), b = std::min<std::int64_t>(std::int64_t(s.size()), c.i(3));
+        if (b < a) return Value::of_string(s);
+        s.replace(std::size_t(a - 1), std::size_t(b - a + 1), c.s(1));
+        return Value::of_string(s);
+    });
+    vm.bind("StringReplaceWord", [lower](NativeCall& c) {
+        const std::string& s = c.s(0);
+        const std::string& w = c.s(1);
+        if (w.empty()) return Value::of_string(s);
+        const std::string hay = c.b(4) ? s : lower(s);
+        const std::string needle = c.b(4) ? w : lower(w);
+        std::string out;
+        std::size_t i = 0;
+        std::int64_t done = 0;
+        while (i < s.size()) {
+            const std::size_t at = hay.find(needle, i);
+            if (at == std::string::npos || (c.i(3) > 0 && done >= c.i(3))) break;
+            out.append(s, i, at - i);
+            out += c.s(2);
+            i = at + w.size();
+            ++done;
+        }
+        out.append(s, i, std::string::npos);
+        return Value::of_string(out);
+    });
+    vm.bind("TextWithColor", [](NativeCall& c) { return c.args[0]; });
     vm.bind("StringSub", [](NativeCall& c) {
         const std::string& s = c.s(0);
         std::int64_t a = c.i(1), b = c.i(2);

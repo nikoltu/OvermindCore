@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(overmindcore VERSION 0.1.44 LANGUAGES CXX)
+project(overmindcore VERSION 0.1.109 LANGUAGES CXX)
 
 set(OVERMINDCORE_STAGE "alpha")
 set(OMC_GENERATED_DIR ${CMAKE_CURRENT_BINARY_DIR}/generated)
@@ -111,6 +111,7 @@ add_library(omc_core STATIC
   src/data/audio.cpp
   src/data/sound_events.cpp
   src/sim/world.cpp
+  src/sim/validator_ext.cpp
   src/sim/hangar.cpp
   src/sim/vision.cpp
   src/sim/detection.cpp
@@ -122,6 +123,10 @@ add_library(omc_core STATIC
   src/campaign/trigger_vm.cpp
   src/campaign/mission_runtime.cpp
   src/campaign/mission_script.cpp
+  src/campaign/mission_natives.cpp
+  src/campaign/mission_world.cpp
+  src/campaign/conversation_state.cpp
+  src/campaign/sound_lengths.cpp
   src/script/lexer.cpp
   src/script/parser.cpp
   src/script/compiler.cpp
@@ -130,6 +135,7 @@ add_library(omc_core STATIC
   src/ai/melee_ai.cpp
   src/ai/hd_builds.cpp
   src/app/spawn.cpp
+  src/app/mission_overlay.cpp
   src/app/ability.cpp
   src/app/install.cpp
   src/app/boot.cpp

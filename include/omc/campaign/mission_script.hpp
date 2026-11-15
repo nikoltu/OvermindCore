@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -9,6 +10,8 @@
 #include <unordered_map>
 #include <vector>
 
+#include "omc/campaign/conversation_state.hpp"
+#include "omc/campaign/sound_lengths.hpp"
 #include "omc/formats/placed_objects.hpp"
 #include "omc/formats/regions.hpp"
 #include "omc/script/program.hpp"
@@ -17,6 +20,10 @@
 
 namespace omc::casc {
 class Storage;
+}
+
+namespace omc::data {
+class Catalog;
 }
 
 namespace omc::campaign {
@@ -30,6 +37,9 @@ struct MissionScriptLoad {
     std::unordered_map<std::string, std::string> trigger_strings;
     std::vector<formats::MapRegion> regions;
     std::size_t game_strings = 0;
+    std::shared_ptr<ConversationStates> conversations;
+    std::shared_ptr<SoundLengths> sounds;
+    std::array<std::int32_t, 16> player_control{{-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}};
     bool ok() const { return bundle.errors.empty() && compiled.ok(); }
 };
 
@@ -78,6 +88,18 @@ struct BankObj : script::Object {
     std::string key;
 };
 
+struct OrderObj : script::Object {
+    std::string ability;
+    int cmd = 0;
+    int kind = 0;
+    double x = 0, y = 0;
+    std::int64_t target = 0;
+};
+
+struct ActorObj : script::Object {
+    std::string name;
+};
+
 struct UnitFilterObj : script::Object {
     std::uint32_t req[2] = {0, 0};
     std::uint32_t exc[2] = {0, 0};
@@ -108,16 +130,60 @@ class MissionScript {
     int difficulty() const { return difficulty_; }
     void set_sound_length(std::function<double(const std::string& sound, int index)> f) { sound_length_ = std::move(f); }
     void set_bank_dir(std::string dir) { bank_dir_ = std::move(dir); }
+    void attach(const MissionScriptLoad& ld);
+    void set_conversations(std::shared_ptr<const ConversationStates> c) { conv_ = std::move(c); }
+    int conversation_value(const std::string& key) const;
+    bool ability_allowed(int player, const std::string& abil, int cmd) const;
+    std::size_t revealers_enabled() const;
     BankStore* bank(const std::string& name, int player);
     const std::map<std::string, BankStore>& banks() const { return banks_; }
     bool hidden(std::int64_t handle) const { return hidden_.count(handle) != 0; }
     std::size_t placed_not_created() const { return placed_not_created_; }
+    void set_catalog(const data::Catalog* c) { cat_ = c; }
+    void set_height_lookup(std::function<double(double, double)> f) { height_ = std::move(f); }
+
+    struct WorldStats {
+        std::size_t units_from_data = 0;
+        std::size_t orders_issued = 0;
+        std::size_t orders_unmapped = 0;
+        std::size_t actor_calls = 0;
+        std::size_t behaviors_added = 0;
+        std::size_t waves_formed = 0;
+        std::size_t wave_units = 0;
+        std::size_t wave_missing = 0;
+        std::size_t revealers_applied = 0;
+    };
+    const WorldStats& world_stats() const { return wstats_; }
+    struct OrderedUnit {
+        std::int64_t handle = 0;
+        double x = 0, y = 0;
+        std::int64_t tick = 0;
+        std::string ability;
+    };
+    const std::vector<OrderedUnit>& ordered_units() const { return ordered_; }
+    struct Wave {
+        int player = 0;
+        std::vector<std::int64_t> units;
+        bool has_target = false;
+        double tx = 0, ty = 0;
+        std::int64_t tick = 0;
+    };
+    const std::vector<Wave>& waves() const { return waves_; }
+    const std::map<std::string, std::size_t>& actor_messages() const { return actor_msgs_; }
 
   private:
     void bind();
     sim::Unit* unit(std::int64_t handle);
     std::int64_t new_group(std::vector<std::int64_t> units);
     void scan_deaths();
+    void scan_regions();
+    std::vector<std::vector<std::int8_t>> region_state_;
+    std::size_t region_fires_ = 0;
+
+  public:
+    std::size_t region_events_fired() const { return region_fires_; }
+
+  private:
 
     script::ScriptRuntime rt_;
     sim::World& world_;
@@ -128,6 +194,9 @@ class MissionScript {
     std::vector<char> alive_;
     std::int64_t last_created_ = 0;
     std::int64_t last_created_group_ = 0;
+    std::int64_t last_cargo_ = 0;
+    std::int64_t last_cargo_group_ = 0;
+    void bind_cargo();
     std::size_t deaths_seen_ = 0;
     std::size_t created_ = 0;
     int game_over_player_ = -1;
@@ -148,9 +217,21 @@ class MissionScript {
     std::int64_t last_bank_ = 0;
     struct Transmission {
         std::int64_t end_tick = 0;
+        std::int64_t start_tick = 0;
+        std::string speaker;
+        std::string text;
     };
     std::vector<Transmission> transmissions_;
+    std::shared_ptr<SoundLengths> sounds_;
+    std::string transmission_line(const std::string& sound, const std::string& given, std::string& speaker) const;
   public:
+    struct Caption {
+        std::string speaker;
+        std::string text;
+    };
+    bool caption(Caption& out) const;
+    std::size_t transmissions_with_text() const;
+    std::vector<std::string> overlay_lines() const;
     struct Objective {
         std::string name;
         std::string description;
@@ -165,6 +246,56 @@ class MissionScript {
     std::vector<Objective> objectives_;
     void bind_presentation();
     void bind_banks();
+    void bind_data();
+    void bind_world();
+    void bind_waves();
+    void bind_revealers();
+    const std::vector<std::string>& default_behaviors(const std::string& type);
+    int& behavior_count(std::int64_t handle, const std::string& name);
+    const data::Catalog* cat_ = nullptr;
+    std::function<double(double, double)> height_;
+    WorldStats wstats_;
+    std::vector<OrderedUnit> ordered_;
+    std::vector<Wave> waves_;
+    std::map<std::string, std::size_t> actor_msgs_;
+    std::unordered_map<std::string, std::vector<std::string>> default_behaviors_;
+    std::map<std::pair<std::int64_t, std::string>, int> behaviors_;
+    std::unordered_map<std::string, sim::Unit> type_protos_;
+    struct WaveAdd {
+        int difficulty = 0;
+        int count = 0;
+        std::string type;
+    };
+    std::vector<WaveAdd> wave_adds_;
+    struct WaveSetup {
+        std::vector<std::pair<double, double>> waypoints;
+        int target_kind = 0;
+        double tx = 0, ty = 0;
+        std::int64_t target_unit = 0;
+        std::vector<int> target_players;
+        std::vector<std::int64_t> use_units;
+    };
+    std::map<int, WaveSetup> wave_setup_;
+    std::set<std::int64_t> in_wave_;
+    std::shared_ptr<const ConversationStates> conv_;
+    std::unordered_map<std::string, int> conv_values_;
+    std::set<std::string> tech_disallowed_;
+    std::map<std::string, int> upgrade_levels_;
+    struct Revealer {
+        int player = 0;
+        std::int64_t region = 0;
+        bool enabled = true;
+        bool destroyed = false;
+        int world_id = -1;
+    };
+    std::vector<Revealer> revealers_;
+    std::size_t waves_sent_ = 0;
+    std::array<std::int32_t, 16> player_control_{{-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}};
+    std::map<std::int64_t, bool> ui_frames_;
+    std::map<std::int64_t, bool> alliances_;
+    std::map<std::int64_t, bool> player_states_;
+    std::map<std::pair<std::int64_t, std::int64_t>, std::int64_t> custom_values_;
+    std::map<std::pair<std::int64_t, std::string>, std::int64_t> table_instance_;
     double sound_seconds(std::int64_t soundlink);
 };
 

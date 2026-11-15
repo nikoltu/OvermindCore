@@ -920,7 +920,7 @@ void HudRender::render_into(std::vector<std::uint8_t>& img, const HudContent& co
             if (!u.alive) continue;
             if (blip_id < content.minimap_hidden.size() && content.minimap_hidden[blip_id]) continue;
             if (u.in_gas_structure) continue;
-            if (u.loaded && world.cargo_hidden()) continue;
+            if ((u.loaded && world.cargo_hidden()) || u.hidden) continue;
             float fx = float(u.x.to_double()) / map_w;
             float fy = float(u.y.to_double()) / map_h;
             if (fx < 0.0f) fx = 0.0f;
