@@ -26,6 +26,8 @@ struct VariationTakes {
 };
 VariationTakes variation_takes(const formats::Model& model, const std::string& token);
 
+bool warp_build_phase(const formats::Model& model, double progress, double total_ms, int& seq, float& time_ms);
+
 struct VariationWalk {
     bool valid = false;
     uint64_t seed = 0;

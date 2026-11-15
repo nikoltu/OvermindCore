@@ -1004,12 +1004,12 @@ bool MeleeAI::place_structure(sim::World& w, const BuildItem& item) {
             if (!o.alive || o.speed.raw() != 0 || o.flying) continue;
             if (o.player == player_ && o.addon_slot_host) {
                 Fixed sx, sy;
-                sim::World::addon_slot(o.x, o.y, sx, sy);
+                sim::World::addon_slot(o, o.x, o.y, sx, sy);
                 if (boxes_meet(x, y, item_h, sx, sy, one)) return true;
             }
             if (item.proto.addon_slot_host) {
                 Fixed sx, sy;
-                sim::World::addon_slot(x, y, sx, sy);
+                sim::World::addon_slot(item.proto, x, y, sx, sy);
                 if (boxes_meet(sx, sy, one, o.x, o.y, w.site_half_extent(o))) return true;
             }
         }
@@ -1023,6 +1023,33 @@ bool MeleeAI::place_structure(sim::World& w, const BuildItem& item) {
         nav.to_cell(hx, hy, cx, cy);
         hall_level = nav.level_cell(cx, cy);
     }
+    // A site sits on its footprint grid: an even footprint side centres on a cell edge, an odd one on a cell centre,
+    // as the human placement snaps it. Offsets from a hall (odd footprint) put a 2x2 depot half a cell off its own
+    // footprint cells, and its round body then stood half a cell into the open lane beside it (workers penned behind
+    // a depot pair). OMC_AI_SITE_PHASE_OLD / set_site_phase(false) keeps the unsnapped site.
+    bool phase_x_half = false, phase_y_half = false;
+    const bool snap_site = site_phase_ && !item.proto.footprint_offsets.empty();
+    if (snap_site) {
+        int minx = 0, maxx = 0, miny = 0, maxy = 0;
+        for (const auto& o : item.proto.footprint_offsets) {
+            minx = std::min(minx, int(o.first));
+            maxx = std::max(maxx, int(o.first));
+            miny = std::min(miny, int(o.second));
+            maxy = std::max(maxy, int(o.second));
+        }
+        phase_x_half = ((maxx - minx + 1) & 1) != 0;
+        phase_y_half = ((maxy - miny + 1) & 1) != 0;
+    }
+    // Off-phase by half a cell, the site moves half a cell away from the hall, never towards it or its mineral line.
+    auto snap_axis = [](Fixed v, bool half, int away) {
+        const Fixed h = Fixed::from_ratio(1, 2);
+        const Fixed frac = v - Fixed::from_int(v.floor());
+        const bool on_phase = half ? frac == h : frac.raw() == 0;
+        if (on_phase) return v;
+        const Fixed lo = half ? Fixed::from_int(v.floor()) - h : Fixed::from_int(v.floor());
+        const Fixed below = lo + (half && frac > h ? Fixed::from_int(1) : Fixed());
+        return away < 0 ? below : below + Fixed::from_int(1);
+    };
     const int r0 = int((w.unit(base_.depot).radius + item.proto.radius).to_double()) + 2;
     for (int r = r0; r <= r0 + 14; ++r) {
         for (int dy = -r; dy <= r; ++dy)
@@ -1030,7 +1057,11 @@ bool MeleeAI::place_structure(sim::World& w, const BuildItem& item) {
                 if (dx != -r && dx != r && dy != -r && dy != r) continue;
                 if ((dx & 1) || (dy & 1)) continue;
                 if (has_mineral && (Fixed::from_int(dx) * mx + Fixed::from_int(dy) * my).raw() > 0) continue;
-                const Fixed x = hx + Fixed::from_int(dx), y = hy + Fixed::from_int(dy);
+                Fixed x = hx + Fixed::from_int(dx), y = hy + Fixed::from_int(dy);
+                if (snap_site) {
+                    x = snap_axis(x, phase_x_half, dx);
+                    y = snap_axis(y, phase_y_half, dy);
+                }
                 if (x.raw() <= 0 || y.raw() <= 0) continue;
                 if (hall_level >= 0) {
                     int cx = 0, cy = 0;

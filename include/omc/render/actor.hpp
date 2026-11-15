@@ -38,6 +38,7 @@ struct AnimSlot {
     bool content_playing = false;
     bool stop_pending = false;
     bool global = false;
+    bool clip_once = false;
 };
 
 struct ActorEventRule {
@@ -129,6 +130,7 @@ struct ActorInstance {
     bool anim_paused(const std::string& slot) const;
     std::vector<std::string> anim_groups;
     std::vector<std::string> birth_clips;
+    bool baseline_stopped = false;
 
     std::vector<formats::M3Event> last_events;
 

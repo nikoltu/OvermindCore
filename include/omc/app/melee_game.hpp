@@ -477,6 +477,10 @@ public:
         for (auto& a : ais_)
             if (a) a->set_seal_guard(on);
     }
+    void set_ai_site_phase(bool on) {
+        for (auto& a : ais_)
+            if (a) a->set_site_phase(on);
+    }
     int workers_transferred() const {
         int n = 0;
         for (const auto& a : ais_)
@@ -542,6 +546,8 @@ public:
     std::vector<PaneQueueSlot> pane_queue(std::uint32_t sel) const;
     bool morph_blocks_queue(std::uint32_t id) const;
     bool human_cancel_morph(const std::string& morph_abil);
+    bool human_halt_build(const std::string& abil);
+    std::uint32_t place_charged_build(std::uint32_t caster, sim::Fixed x, sim::Fixed y);
     bool human_cancel_effect(const std::string& abil);
     bool effect_cancel_live(std::uint32_t id) const;
     bool morph_start_blocked(std::uint32_t id, const std::string& morph_abil) const;
@@ -742,6 +748,15 @@ public:
         bool hold = false;
     };
     const std::vector<Corpse>& corpses() const { return corpses_; }
+    struct DeathSplat {
+        formats::Model mesh;
+        float x = 0.0f, y = 0.0f;
+        float age_ms = 0.0f, attack_ms = 0.0f, hold_ms = 0.0f, decay_ms = 0.0f;
+        int player = -1;
+        int fog_visibility = 0;
+        float opacity() const;
+    };
+    const std::vector<DeathSplat>& death_splats() const { return death_splats_; }
     static bool advance_corpse(Corpse& c, float dt_ms, bool dead_phase);
     struct WarpGhost {
         bool active = false;
@@ -1376,6 +1391,7 @@ private:
     bool halluc_look_resolved_ = false;
     std::uint32_t halluc_tag_ = 0;
     std::vector<Corpse> corpses_;
+    std::vector<DeathSplat> death_splats_;
     struct ImpactFx {
         const formats::Model* model = nullptr;
         int seq = -1;

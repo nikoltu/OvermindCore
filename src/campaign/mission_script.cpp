@@ -1,0 +1,918 @@
+#include "omc/campaign/mission_script.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <exception>
+#include <functional>
+#include <set>
+
+#include "omc/app/map_world.hpp"
+#include "omc/casc/storage.hpp"
+#include "omc/core/xml.hpp"
+#include "omc/formats/document_header.hpp"
+
+namespace omc::campaign {
+
+using script::NativeCall;
+using script::Value;
+
+namespace {
+
+constexpr double kPi = 3.14159265358979323846;
+constexpr int kPlayerAny = 16;
+constexpr int kCountAlive = 1;
+constexpr int kCountDead = 2;
+
+std::string trim_slash(std::string p) {
+    while (!p.empty() && (p.back() == '/' || p.back() == '\\')) p.pop_back();
+    return p;
+}
+
+bool read_text(const casc::Storage& store, const std::string& name, std::string& out) {
+    try {
+        std::vector<std::uint8_t> b = store.read_by_name(name);
+        out.assign(b.begin(), b.end());
+        return true;
+    } catch (const std::exception&) {
+        return false;
+    }
+}
+
+}
+
+std::vector<std::string> mission_script_roots(const casc::Storage& store, const std::string& map_prefix) {
+    std::vector<std::string> deps;
+    std::set<std::string> seen;
+    std::function<void(const std::string&)> visit = [&](const std::string& d) {
+        const std::string key = formats::normalize_dependency_path(d);
+        if (key.empty() || !seen.insert(key).second) return;
+        try {
+            for (const std::string& inner :
+                 formats::parse_document_dependencies(store.read_by_name(key + "/DocumentHeader")))
+                visit(inner);
+        } catch (const std::exception&) {
+        }
+        deps.push_back(key + "/base.sc2data");
+    };
+    try {
+        for (const std::string& d :
+             formats::parse_document_dependencies(store.read_by_name(trim_slash(map_prefix) + "/DocumentHeader")))
+            visit(d);
+    } catch (const std::exception&) {
+    }
+    std::vector<std::string> roots;
+    roots.push_back(trim_slash(map_prefix));
+    for (auto it = deps.rbegin(); it != deps.rend(); ++it) roots.push_back(*it);
+    const std::string core = "mods/core.sc2mod/base.sc2data";
+    if (std::find(roots.begin(), roots.end(), core) == roots.end()) roots.push_back(core);
+    return roots;
+}
+
+std::unordered_map<std::string, std::string> parse_trigger_strings(const std::vector<std::uint8_t>& txt) {
+    std::unordered_map<std::string, std::string> out;
+    std::string line;
+    auto flush = [&]() {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        const std::size_t eq = line.find('=');
+        if (eq != std::string::npos && eq > 0) out[line.substr(0, eq)] = line.substr(eq + 1);
+        line.clear();
+    };
+    std::size_t i = 0;
+    if (txt.size() >= 3 && txt[0] == 0xEF && txt[1] == 0xBB && txt[2] == 0xBF) i = 3;
+    for (; i < txt.size(); ++i) {
+        if (txt[i] == '\n') flush();
+        else line.push_back(char(txt[i]));
+    }
+    flush();
+    return out;
+}
+
+MissionScriptLoad load_mission_script(const casc::Storage& store, const std::string& map_prefix) {
+    MissionScriptLoad out;
+    out.roots = mission_script_roots(store, map_prefix);
+    const std::string map_root = trim_slash(map_prefix);
+    const std::vector<std::string>& roots = out.roots;
+    script::SourceReader reader = [&](const std::string& inc, std::string& resolved, std::string& text) {
+        if (inc == "MapScript.galaxy") {
+            resolved = map_root + "/MapScript.galaxy";
+            return read_text(store, resolved, text);
+        }
+        for (const std::string& r : roots) {
+            resolved = r + "/" + inc;
+            if (read_text(store, resolved, text)) return true;
+        }
+        return false;
+    };
+    out.bundle = script::load_bundle("MapScript.galaxy", reader);
+    if (out.bundle.errors.empty()) out.compiled = script::compile(out.bundle.ordered());
+    for (const std::string& r : roots) {
+        std::string base = r;
+        const std::size_t sl = base.rfind('/');
+        if (sl != std::string::npos && base.compare(sl, std::string::npos, "/base.sc2data") == 0) base.resize(sl);
+        for (const char* file : {"/enus.sc2data/LocalizedData/GameStrings.txt",
+                                 "/enus.sc2data/LocalizedData/TriggerStrings.txt"}) {
+            try {
+                auto m = parse_trigger_strings(store.read_by_name(base + file));
+                if (std::string(file).find("GameStrings") != std::string::npos) out.game_strings += m.size();
+                for (auto& [k, v] : m) out.trigger_strings.emplace(k, v);
+            } catch (const std::exception&) {
+            }
+        }
+    }
+    try {
+        out.regions = formats::parse_regions(store.read_by_name(map_root + "/Regions"));
+    } catch (const std::exception&) {
+    }
+    return out;
+}
+
+MissionScript::MissionScript(std::shared_ptr<const script::Program> program, sim::World& world,
+                             const formats::PlacedObjects& objects, std::vector<formats::MapRegion> regions,
+                             std::unordered_map<std::string, std::string> strings, std::uint64_t seed)
+    : rt_(std::move(program), seed), world_(world) {
+    types_.resize(world_.units().size());
+    std::uint32_t wid = 0;
+    for (const formats::PlacedUnit& pu : objects.units) {
+        if (!app::placed_unit_spawns(pu)) {
+            ++placed_not_created_;
+            continue;
+        }
+        if (wid >= world_.units().size()) break;
+        placed_to_world_[pu.id] = wid;
+        types_[wid] = pu.unit_type;
+        if (pu.hidden) hidden_.insert(unit_handle(wid));
+        ++wid;
+    }
+    for (const formats::PlacedCamera& c : objects.cameras) cameras_[c.id] = c;
+    for (const formats::PlacedDoodad& d : objects.doodads) doodads_[d.id] = d.type;
+    for (const formats::PlacedPoint& p : objects.points) {
+        script::PointObj po;
+        po.x = p.x;
+        po.y = p.y;
+        po.height = p.z;
+        po.facing = p.rotation * 180.0 / kPi;
+        points_[p.id] = po;
+    }
+    for (formats::MapRegion& r : regions) regions_[r.id] = std::move(r);
+    alive_.resize(world_.units().size());
+    for (std::size_t i = 0; i < world_.units().size(); ++i) alive_[i] = world_.units()[i].alive ? 1 : 0;
+    rt_.set_external_strings(std::move(strings));
+    rt_.set_point_lookup([this](int id, script::PointObj& out) {
+        auto it = points_.find(id);
+        if (it == points_.end()) return false;
+        out = it->second;
+        return true;
+    });
+    bind();
+}
+
+std::int64_t MissionScript::handle_for_placed(int placed_id) const {
+    auto it = placed_to_world_.find(placed_id);
+    return it == placed_to_world_.end() ? 0 : unit_handle(it->second);
+}
+
+const std::string& MissionScript::unit_type(std::int64_t handle) const {
+    static const std::string kNone;
+    if (handle <= 0 || std::size_t(handle - 1) >= types_.size()) return kNone;
+    return types_[std::size_t(handle - 1)];
+}
+
+sim::Unit* MissionScript::unit(std::int64_t handle) {
+    if (handle <= 0 || std::size_t(handle - 1) >= world_.units().size()) return nullptr;
+    return &world_.unit(std::uint32_t(handle - 1));
+}
+
+std::int64_t MissionScript::new_group(std::vector<std::int64_t> units) {
+    auto g = std::make_unique<script::UnitGroupObj>();
+    g->units = std::move(units);
+    return rt_.vm().add_object(std::move(g));
+}
+
+bool MissionScript::start() {
+    const bool ok = rt_.start("InitMap");
+    scan_deaths();
+    return ok;
+}
+
+void MissionScript::scan_deaths() {
+    const std::size_t n = world_.units().size();
+    if (alive_.size() < n) alive_.resize(n, 0);
+    if (types_.size() < n) types_.resize(n);
+    for (std::size_t i = 0; i < n; ++i) {
+        const bool now_alive = world_.units()[i].alive;
+        if (alive_[i] && !now_alive) {
+            ++deaths_seen_;
+            script::EventContext ev;
+            ev.unit = unit_handle(std::uint32_t(i));
+            ev.player = world_.units()[i].player;
+            rt_.log("unit_died", types_[i] + "#" + std::to_string(i + 1));
+            const std::int64_t h = ev.unit;
+            rt_.fire("UnitDied",
+                     [this, h](const script::EventReg& r) {
+                         if (r.args.size() < 2 || r.args[1].i == 0) return true;
+                         return rt_.resolve_unitref(r.args[1].i) == h;
+                     },
+                     ev);
+        }
+        alive_[i] = now_alive ? 1 : 0;
+    }
+}
+
+void MissionScript::step_to(std::int64_t tick) {
+    for (std::int64_t k = rt_.vm().now() + 1; k <= tick; ++k) {
+        rt_.vm().set_now(k - 1);
+        scan_deaths();
+        rt_.step_to(k);
+    }
+    scan_deaths();
+    rt_.vm().run_ready();
+}
+
+void MissionScript::bind() {
+    script::Vm& vm = rt_.vm();
+    auto fx = [](double v) { return Value::of_fixed(v); };
+
+    vm.bind("UnitFromId", [this](NativeCall& c) {
+        const std::int64_t h = handle_for_placed(int(c.i(0)));
+        if (!h) rt_.vm().note_error("UnitFromId: unknown placed unit " + std::to_string(c.i(0)));
+        return Value::of_handle(h);
+    });
+    vm.bind("UnitIsAlive", [this](NativeCall& c) {
+        sim::Unit* u = unit(c.i(0));
+        return Value::of_bool(u && u->alive);
+    });
+    vm.bind("UnitGetOwner", [this](NativeCall& c) {
+        sim::Unit* u = unit(c.i(0));
+        return Value::of_int(u ? u->player : 0);
+    });
+    vm.bind("UnitGetType", [this](NativeCall& c) { return Value::of_string(unit_type(c.i(0))); });
+    vm.bind("UnitGetPosition", [this](NativeCall& c) {
+        sim::Unit* u = unit(c.i(0));
+        if (!u) return Value{};
+        return Value::of_handle(rt_.make_point(u->x.to_double(), u->y.to_double()));
+    });
+    vm.bind("UnitSetOwner", [this](NativeCall& c) {
+        if (sim::Unit* u = unit(c.i(0))) u->player = std::int32_t(c.i(1));
+        return Value{};
+    });
+    vm.bind("UnitSetPosition", [this](NativeCall& c) {
+        sim::Unit* u = unit(c.i(0));
+        const script::PointObj* p = rt_.vm().as<script::PointObj>(c.i(1));
+        if (u && p) {
+            u->x = sim::Fixed::from_double(p->x);
+            u->y = sim::Fixed::from_double(p->y);
+        }
+        return Value{};
+    });
+    auto kill = [this](NativeCall& c) {
+        if (sim::Unit* u = unit(c.i(0))) u->alive = false;
+        return Value{};
+    };
+    vm.bind("UnitKill", kill);
+    vm.bind("UnitRemove", kill);
+    vm.bind("UnitCreate", [this](NativeCall& c) {
+        const script::PointObj* p = rt_.vm().as<script::PointObj>(c.i(4));
+        const std::string type = c.s(1);
+        const int player = int(c.i(3));
+        std::vector<std::int64_t> made;
+        for (std::int64_t k = 0; k < c.i(0) && k < 500; ++k) {
+            sim::Unit u;
+            u.x = sim::Fixed::from_double(p ? p->x : 0.0);
+            u.y = sim::Fixed::from_double(p ? p->y : 0.0);
+            u.player = player;
+            u.alive = true;
+            u.hp = u.hp_max = sim::Fixed::from_int(1);
+            const std::uint32_t id = world_.add_unit(u);
+            if (types_.size() <= id) types_.resize(id + 1);
+            if (alive_.size() <= id) alive_.resize(id + 1, 0);
+            types_[id] = type;
+            alive_[id] = 1;
+            made.push_back(unit_handle(id));
+            ++created_;
+        }
+        rt_.log("unit_create", std::to_string(made.size()) + "x" + type + " p" + std::to_string(player));
+        last_created_ = made.empty() ? 0 : made.front();
+        last_created_group_ = new_group(made);
+        return Value::of_handle(last_created_group_);
+    });
+    vm.bind("UnitLastCreated", [this](NativeCall&) { return Value::of_handle(last_created_); });
+    vm.bind("UnitLastCreatedGroup", [this](NativeCall&) {
+        const script::UnitGroupObj* g = rt_.vm().as<script::UnitGroupObj>(last_created_group_);
+        return Value::of_handle(new_group(g ? g->units : std::vector<std::int64_t>{}));
+    });
+
+    vm.bind("RegionFromId", [this](NativeCall& c) {
+        auto it = regions_.find(int(c.i(0)));
+        if (it == regions_.end()) {
+            rt_.vm().note_error("RegionFromId: unknown region " + std::to_string(c.i(0)));
+            return Value{};
+        }
+        auto r = std::make_unique<RegionObj>();
+        r->region = it->second;
+        return Value::of_handle(rt_.vm().add_object(std::move(r)));
+    });
+    vm.bind("RegionEntireMap", [this](NativeCall&) {
+        auto r = std::make_unique<RegionObj>();
+        r->entire_map = true;
+        return Value::of_handle(rt_.vm().add_object(std::move(r)));
+    });
+    vm.bind("RegionContainsPoint", [this](NativeCall& c) {
+        const RegionObj* r = rt_.vm().as<RegionObj>(c.i(0));
+        const script::PointObj* p = rt_.vm().as<script::PointObj>(c.i(1));
+        if (!r || !p) return Value::of_bool(false);
+        return Value::of_bool(r->entire_map || r->region.contains(float(p->x), float(p->y)));
+    });
+    vm.bind("RegionGetCenter", [this](NativeCall& c) {
+        const RegionObj* r = rt_.vm().as<RegionObj>(c.i(0));
+        float x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+        if (!r) return Value{};
+        if (r->entire_map) {
+            x1 = float(world_.nav().width());
+            y1 = float(world_.nav().height());
+        } else if (!r->region.bounds(x0, y0, x1, y1)) {
+            return Value{};
+        }
+        return Value::of_handle(rt_.make_point((x0 + x1) * 0.5, (y0 + y1) * 0.5));
+    });
+
+    vm.bind("UnitFilter", [this](NativeCall& c) {
+        auto f = std::make_unique<UnitFilterObj>();
+        f->req[0] = std::uint32_t(c.i(0));
+        f->req[1] = std::uint32_t(c.i(1));
+        f->exc[0] = std::uint32_t(c.i(2));
+        f->exc[1] = std::uint32_t(c.i(3));
+        return Value::of_handle(rt_.vm().add_object(std::move(f)));
+    });
+
+    auto query = [this](const std::string& type, int player, std::int64_t region, int max_count,
+                        const std::vector<std::int64_t>* within) {
+        const RegionObj* r = rt_.vm().as<RegionObj>(region);
+        std::vector<std::int64_t> out;
+        auto consider = [&](std::uint32_t i) {
+            const sim::Unit& u = world_.units()[i];
+            if (!u.alive) return;
+            if (!type.empty() && (i >= types_.size() || types_[i] != type)) return;
+            if (player != kPlayerAny && u.player != player) return;
+            if (r && !r->entire_map && !r->region.contains(float(u.x.to_double()), float(u.y.to_double()))) return;
+            out.push_back(unit_handle(i));
+        };
+        if (within) {
+            for (std::int64_t h : *within)
+                if (h > 0 && std::size_t(h - 1) < world_.units().size()) consider(std::uint32_t(h - 1));
+        } else {
+            for (std::uint32_t i = 0; i < world_.units().size(); ++i) consider(i);
+        }
+        if (max_count > 0 && int(out.size()) > max_count) out.resize(std::size_t(max_count));
+        return out;
+    };
+    vm.bind("UnitGroup", [this, query](NativeCall& c) {
+        return Value::of_handle(new_group(query(c.s(0), int(c.i(1)), c.i(2), int(c.i(4)), nullptr)));
+    });
+    vm.bind("UnitGroupFilter", [this, query](NativeCall& c) {
+        const script::UnitGroupObj* g = rt_.vm().as<script::UnitGroupObj>(c.i(2));
+        std::vector<std::int64_t> none;
+        return Value::of_handle(new_group(query(c.s(0), int(c.i(1)), 0, int(c.i(4)), g ? &g->units : &none)));
+    });
+    vm.bind("UnitGroupFilterPlayer", [this, query](NativeCall& c) {
+        const script::UnitGroupObj* g = rt_.vm().as<script::UnitGroupObj>(c.i(0));
+        std::vector<std::int64_t> none;
+        return Value::of_handle(new_group(query("", int(c.i(1)), 0, int(c.i(2)), g ? &g->units : &none)));
+    });
+    vm.bind("UnitGroupFilterRegion", [this, query](NativeCall& c) {
+        const script::UnitGroupObj* g = rt_.vm().as<script::UnitGroupObj>(c.i(0));
+        std::vector<std::int64_t> none;
+        return Value::of_handle(new_group(query("", kPlayerAny, c.i(1), int(c.i(2)), g ? &g->units : &none)));
+    });
+    vm.bind("UnitGroupEmpty", [this](NativeCall&) { return Value::of_handle(new_group({})); });
+    vm.bind("UnitGroupCopy", [this](NativeCall& c) {
+        const script::UnitGroupObj* g = rt_.vm().as<script::UnitGroupObj>(c.i(0));
+        return Value::of_handle(new_group(g ? g->units : std::vector<std::int64_t>{}));
+    });
+    vm.bind("UnitGroupClear", [this](NativeCall& c) {
+        if (auto* g = rt_.vm().as<script::UnitGroupObj>(c.i(0))) g->units.clear();
+        return Value{};
+    });
+    vm.bind("UnitGroupAdd", [this](NativeCall& c) {
+        auto* g = rt_.vm().as<script::UnitGroupObj>(c.i(0));
+        if (g && c.i(1) > 0 && std::find(g->units.begin(), g->units.end(), c.i(1)) == g->units.end())
+            g->units.push_back(c.i(1));
+        return Value{};
+    });
+    vm.bind("UnitGroupAddUnitGroup", [this](NativeCall& c) {
+        auto* g = rt_.vm().as<script::UnitGroupObj>(c.i(0));
+        const auto* a = rt_.vm().as<script::UnitGroupObj>(c.i(1));
+        if (g && a)
+            for (std::int64_t h : a->units)
+                if (std::find(g->units.begin(), g->units.end(), h) == g->units.end()) g->units.push_back(h);
+        return Value{};
+    });
+    vm.bind("UnitGroupRemove", [this](NativeCall& c) {
+        if (auto* g = rt_.vm().as<script::UnitGroupObj>(c.i(0)))
+            g->units.erase(std::remove(g->units.begin(), g->units.end(), c.i(1)), g->units.end());
+        return Value{};
+    });
+    vm.bind("UnitGroupHasUnit", [this](NativeCall& c) {
+        const auto* g = rt_.vm().as<script::UnitGroupObj>(c.i(0));
+        return Value::of_bool(g && std::find(g->units.begin(), g->units.end(), c.i(1)) != g->units.end());
+    });
+    auto filtered = [this](const script::UnitGroupObj* g, int count_type) {
+        std::vector<std::int64_t> out;
+        if (!g) return out;
+        for (std::int64_t h : g->units) {
+            sim::Unit* u = unit(h);
+            const bool a = u && u->alive;
+            if (count_type == kCountAlive && !a) continue;
+            if (count_type == kCountDead && a) continue;
+            out.push_back(h);
+        }
+        return out;
+    };
+    vm.bind("UnitGroupCount", [this, filtered](NativeCall& c) {
+        return Value::of_int(std::int64_t(filtered(rt_.vm().as<script::UnitGroupObj>(c.i(0)), int(c.i(1))).size()));
+    });
+    vm.bind("UnitGroupUnit", [this](NativeCall& c) {
+        const auto* g = rt_.vm().as<script::UnitGroupObj>(c.i(0));
+        const std::int64_t k = c.i(1);
+        if (!g || k < 1 || k > std::int64_t(g->units.size())) return Value{};
+        return Value::of_handle(g->units[std::size_t(k - 1)]);
+    });
+    vm.bind("UnitGroupUnitFromEnd", [this](NativeCall& c) {
+        const auto* g = rt_.vm().as<script::UnitGroupObj>(c.i(0));
+        const std::int64_t k = c.i(1);
+        if (!g || k < 1 || k > std::int64_t(g->units.size())) return Value{};
+        return Value::of_handle(g->units[g->units.size() - std::size_t(k)]);
+    });
+    vm.bind("UnitGroupLoopBegin", [this](NativeCall& c) {
+        const auto* g = rt_.vm().as<script::UnitGroupObj>(c.i(0));
+        GroupLoop l;
+        if (g) l.units = g->units;
+        loops_[c.th.id].push_back(std::move(l));
+        return Value{};
+    });
+    vm.bind("UnitGroupLoopStep", [this](NativeCall& c) {
+        auto& v = loops_[c.th.id];
+        if (!v.empty()) ++v.back().at;
+        return Value{};
+    });
+    vm.bind("UnitGroupLoopDone", [this](NativeCall& c) {
+        auto& v = loops_[c.th.id];
+        return Value::of_bool(v.empty() || v.back().at >= v.back().units.size());
+    });
+    vm.bind("UnitGroupLoopCurrent", [this](NativeCall& c) {
+        auto& v = loops_[c.th.id];
+        if (v.empty() || v.back().at >= v.back().units.size()) return Value{};
+        return Value::of_handle(v.back().units[v.back().at]);
+    });
+    vm.bind("UnitGroupLoopEnd", [this](NativeCall& c) {
+        auto& v = loops_[c.th.id];
+        if (!v.empty()) v.pop_back();
+        return Value{};
+    });
+    vm.bind("GameOver", [this](NativeCall& c) {
+        game_over_player_ = int(c.i(0));
+        game_over_type_ = int(c.i(1));
+        rt_.log("game_over", "p" + std::to_string(c.i(0)) + " type " + std::to_string(c.i(1)));
+        return Value{};
+    });
+    vm.bind("PlayerDifficulty", [this](NativeCall&) { return Value::of_int(difficulty_); });
+    (void)fx;
+    bind_presentation();
+    bind_banks();
+}
+
+double MissionScript::sound_seconds(std::int64_t soundlink) {
+    const SoundLinkObj* l = rt_.vm().as<SoundLinkObj>(soundlink);
+    if (!l || !sound_length_) return 0.0;
+    const double v = sound_length_(l->sound, l->index);
+    return v > 0 ? v : 0.0;
+}
+
+void MissionScript::bind_presentation() {
+    script::Vm& vm = rt_.vm();
+    auto ticks = [](double seconds) {
+        return seconds <= 0 ? std::int64_t(0) : std::int64_t(std::ceil(seconds * script::Vm::kTicksPerSecond));
+    };
+
+    vm.bind("SoundLink", [this](NativeCall& c) {
+        auto l = std::make_unique<SoundLinkObj>();
+        l->sound = c.s(0);
+        l->index = int(c.i(1));
+        return Value::of_handle(rt_.vm().add_object(std::move(l)));
+    });
+    vm.bind("SoundLengthSync", [this](NativeCall& c) { return Value::of_fixed(sound_seconds(c.i(0))); });
+    vm.bind("TransmissionSendForPlayer", [this, ticks](NativeCall& c) {
+        const double len = sound_seconds(c.i(5));
+        const double d = c.f(8);
+        double total = len;
+        switch (c.i(9)) {
+            case 1: total = len + d; break;
+            case 2: total = len - d; break;
+            case 3: total = d; break;
+            default: break;
+        }
+        const std::int64_t n = ticks(total);
+        transmissions_.push_back({rt_.vm().now() + n});
+        const SoundLinkObj* l = rt_.vm().as<SoundLinkObj>(c.i(5));
+        rt_.log("transmission", (l ? l->sound : std::string("-")) + " " + std::to_string(n) + " ticks: " + c.s(7));
+        if (c.b(10) && n > 0) c.wait_ticks(n);
+        return Value::of_int(std::int64_t(transmissions_.size()));
+    });
+    vm.bind("TransmissionLastSent", [this](NativeCall&) { return Value::of_int(std::int64_t(transmissions_.size())); });
+    vm.bind("TransmissionWait", [this, ticks](NativeCall& c) {
+        const std::int64_t id = c.i(0);
+        if (id < 1 || id > std::int64_t(transmissions_.size())) return Value{};
+        const std::int64_t until = transmissions_[std::size_t(id - 1)].end_tick + ticks(c.f(1));
+        if (until > rt_.vm().now()) c.wait_ticks(until - rt_.vm().now());
+        return Value{};
+    });
+    auto fade = [this, ticks](const char* what) {
+        return [this, ticks, what](NativeCall& c) {
+            const std::int64_t n = ticks(c.f(1));
+            rt_.log(what, std::string(c.b(0) ? "in " : "out ") + std::to_string(n) + " ticks");
+            if (c.b(c.argc - 1) && n > 0) c.wait_ticks(n);
+            return Value{};
+        };
+    };
+    vm.bind("CinematicFade", fade("fade"));
+    vm.bind("CinematicOverlay", fade("overlay"));
+    vm.bind("CinematicMode", [this](NativeCall& c) {
+        rt_.log("cinematic", c.b(1) ? "on" : "off");
+        return Value{};
+    });
+    vm.bind("CameraInfoFromId", [this](NativeCall& c) {
+        auto it = cameras_.find(int(c.i(0)));
+        if (it == cameras_.end()) {
+            rt_.vm().note_error("CameraInfoFromId: unknown camera " + std::to_string(c.i(0)));
+            return Value{};
+        }
+        auto o = std::make_unique<CameraInfoObj>();
+        o->camera = it->second;
+        return Value::of_handle(rt_.vm().add_object(std::move(o)));
+    });
+    vm.bind("CameraApplyInfo", [this](NativeCall& c) {
+        const CameraInfoObj* o = rt_.vm().as<CameraInfoObj>(c.i(1));
+        rt_.log("camera", o ? o->camera.name : std::string("-"));
+        return Value{};
+    });
+    vm.bind("DoodadFromId", [this](NativeCall& c) {
+        auto it = doodads_.find(int(c.i(0)));
+        if (it == doodads_.end()) {
+            rt_.vm().note_error("DoodadFromId: unknown doodad " + std::to_string(c.i(0)));
+            return Value{};
+        }
+        auto o = std::make_unique<DoodadObj>();
+        o->placed_id = it->first;
+        o->type = it->second;
+        return Value::of_handle(rt_.vm().add_object(std::move(o)));
+    });
+
+    auto obj = [this](std::int64_t id) -> Objective* {
+        if (id < 1 || id > std::int64_t(objectives_.size())) return nullptr;
+        return &objectives_[std::size_t(id - 1)];
+    };
+    auto create = [this](NativeCall& c) {
+        Objective o;
+        o.name = c.s(0);
+        o.description = c.s(1);
+        o.state = int(c.i(2));
+        o.primary = c.b(3);
+        objectives_.push_back(o);
+        rt_.log("objective", "create " + o.name + " state " + std::to_string(o.state));
+        return Value::of_int(std::int64_t(objectives_.size()));
+    };
+    vm.bind("ObjectiveCreate", create);
+    vm.bind("ObjectiveCreateForPlayers", create);
+    vm.bind("ObjectiveLastCreated", [this](NativeCall&) { return Value::of_int(std::int64_t(objectives_.size())); });
+    vm.bind("ObjectiveDestroy", [obj](NativeCall& c) {
+        if (Objective* o = obj(c.i(0))) o->destroyed = true;
+        return Value{};
+    });
+    vm.bind("ObjectiveShow", [obj](NativeCall& c) {
+        if (Objective* o = obj(c.i(0))) o->shown = c.b(2);
+        return Value{};
+    });
+    vm.bind("ObjectiveVisible", [obj](NativeCall& c) {
+        Objective* o = obj(c.i(0));
+        return Value::of_bool(o && o->shown && !o->destroyed);
+    });
+    vm.bind("ObjectiveSetState", [this, obj](NativeCall& c) {
+        if (Objective* o = obj(c.i(0))) {
+            o->state = int(c.i(1));
+            rt_.log("objective", "state " + o->name + " " + std::to_string(o->state));
+        }
+        return Value{};
+    });
+    vm.bind("ObjectiveGetState", [obj](NativeCall& c) {
+        Objective* o = obj(c.i(0));
+        return Value::of_int(o ? o->state : 0);
+    });
+    vm.bind("ObjectiveSetName", [obj](NativeCall& c) {
+        if (Objective* o = obj(c.i(0))) o->name = c.s(1);
+        return Value{};
+    });
+    vm.bind("ObjectiveGetName", [obj](NativeCall& c) {
+        Objective* o = obj(c.i(0));
+        return o ? Value::of_string(o->name) : Value{};
+    });
+    vm.bind("ObjectiveSetDescription", [obj](NativeCall& c) {
+        if (Objective* o = obj(c.i(0))) o->description = c.s(1);
+        return Value{};
+    });
+    vm.bind("ObjectiveSetPrimary", [obj](NativeCall& c) {
+        if (Objective* o = obj(c.i(0))) o->primary = c.b(1);
+        return Value{};
+    });
+    vm.bind("ObjectiveGetPrimary", [obj](NativeCall& c) {
+        Objective* o = obj(c.i(0));
+        return Value::of_bool(o && o->primary);
+    });
+}
+
+std::vector<std::pair<std::string, BankStoreValue>>* BankStore::section(const std::string& n, bool create) {
+    for (auto& [name, keys] : sections)
+        if (name == n) return &keys;
+    if (!create) return nullptr;
+    sections.emplace_back(n, std::vector<std::pair<std::string, BankStoreValue>>{});
+    return &sections.back().second;
+}
+
+BankStoreValue* BankStore::value(const std::string& sec, const std::string& key, bool create) {
+    auto* keys = section(sec, create);
+    if (!keys) return nullptr;
+    for (auto& [k, v] : *keys)
+        if (k == key) return &v;
+    if (!create) return nullptr;
+    keys->emplace_back(key, BankStoreValue{});
+    return &keys->back().second;
+}
+
+namespace {
+
+std::string xml_escape(const std::string& s) {
+    std::string o;
+    for (char ch : s) {
+        switch (ch) {
+            case '&': o += "&amp;"; break;
+            case '<': o += "&lt;"; break;
+            case '>': o += "&gt;"; break;
+            case '"': o += "&quot;"; break;
+            default: o.push_back(ch);
+        }
+    }
+    return o;
+}
+
+}
+
+std::string BankStore::to_xml() const {
+    std::string o = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<Bank version=\"1\">\n";
+    for (const auto& [sec, keys] : sections) {
+        o += "    <Section name=\"" + xml_escape(sec) + "\">\n";
+        for (const auto& [k, v] : keys) {
+            o += "        <Key name=\"" + xml_escape(k) + "\">\n            <Value ";
+            char buf[96];
+            switch (v.type) {
+                case BankStoreValue::Type::Int: o += "int=\"" + std::to_string(v.i) + "\""; break;
+                case BankStoreValue::Type::Fixed:
+                    std::snprintf(buf, sizeof buf, "fixed=\"%.6g\"", double(v.i) / script::kFixedOne);
+                    o += buf;
+                    break;
+                case BankStoreValue::Type::Flag: o += std::string("flag=\"") + (v.i ? "1" : "0") + "\""; break;
+                case BankStoreValue::Type::String: o += "string=\"" + xml_escape(v.s) + "\""; break;
+                case BankStoreValue::Type::Text: o += "text=\"" + xml_escape(v.s) + "\""; break;
+                case BankStoreValue::Type::Point:
+                    std::snprintf(buf, sizeof buf, "point=\"%.6g,%.6g\"", v.x, v.y);
+                    o += buf;
+                    break;
+            }
+            o += "/>\n        </Key>\n";
+        }
+        o += "    </Section>\n";
+    }
+    o += "</Bank>\n";
+    return o;
+}
+
+bool BankStore::from_xml(const std::string& xml) {
+    core::XmlNode root = core::xml_parse(xml);
+    const core::XmlNode* b = root.name == "Bank" ? &root : nullptr;
+    if (!b)
+        for (const auto& ch : root.children)
+            if (ch.name == "Bank") b = &ch;
+    if (!b) return false;
+    sections.clear();
+    for (const core::XmlNode* sec : b->elements("Section")) {
+        auto* keys = section(sec->attr_or("name", ""), true);
+        for (const core::XmlNode* k : sec->elements("Key")) {
+            BankStoreValue v;
+            for (const core::XmlNode* val : k->elements("Value")) {
+                if (const std::string* a = val->attr("int")) {
+                    v.type = BankStoreValue::Type::Int;
+                    v.i = std::strtoll(a->c_str(), nullptr, 10);
+                } else if (const std::string* a2 = val->attr("fixed")) {
+                    v.type = BankStoreValue::Type::Fixed;
+                    v.i = std::llround(std::strtod(a2->c_str(), nullptr) * script::kFixedOne);
+                } else if (const std::string* a3 = val->attr("flag")) {
+                    v.type = BankStoreValue::Type::Flag;
+                    v.i = *a3 == "1" ? 1 : 0;
+                } else if (const std::string* a4 = val->attr("string")) {
+                    v.type = BankStoreValue::Type::String;
+                    v.s = *a4;
+                } else if (const std::string* a5 = val->attr("text")) {
+                    v.type = BankStoreValue::Type::Text;
+                    v.s = *a5;
+                } else if (const std::string* a6 = val->attr("point")) {
+                    v.type = BankStoreValue::Type::Point;
+                    std::sscanf(a6->c_str(), "%lf,%lf", &v.x, &v.y);
+                }
+            }
+            keys->emplace_back(k->attr_or("name", ""), v);
+        }
+    }
+    return true;
+}
+
+BankStore* MissionScript::bank(const std::string& name, int player) {
+    auto it = banks_.find(name + "#" + std::to_string(player));
+    return it == banks_.end() ? nullptr : &it->second;
+}
+
+void MissionScript::bind_banks() {
+    script::Vm& vm = rt_.vm();
+    auto store = [this](std::int64_t h) -> BankStore* {
+        const BankObj* b = rt_.vm().as<BankObj>(h);
+        if (!b) return nullptr;
+        auto it = banks_.find(b->key);
+        return it == banks_.end() ? nullptr : &it->second;
+    };
+    auto path_of = [this](const std::string& name, int player) {
+        return bank_dir_ + "/" + std::to_string(player) + "_" + name + ".bank";
+    };
+    vm.bind("BankLoad", [this, path_of](NativeCall& c) {
+        const std::string key = c.s(0) + "#" + std::to_string(c.i(1));
+        auto it = banks_.find(key);
+        if (it == banks_.end()) {
+            BankStore b;
+            b.name = c.s(0);
+            b.player = int(c.i(1));
+            if (!bank_dir_.empty()) {
+                if (std::FILE* f = std::fopen(path_of(b.name, b.player).c_str(), "rb")) {
+                    std::string xml;
+                    char buf[4096];
+                    std::size_t n;
+                    while ((n = std::fread(buf, 1, sizeof buf, f)) > 0) xml.append(buf, n);
+                    std::fclose(f);
+                    b.exists = b.from_xml(xml);
+                }
+            }
+            it = banks_.emplace(key, std::move(b)).first;
+        }
+        auto o = std::make_unique<BankObj>();
+        o->key = key;
+        last_bank_ = rt_.vm().add_object(std::move(o));
+        rt_.log("bank", "load " + key);
+        return Value::of_handle(last_bank_);
+    });
+    vm.bind("BankLastCreated", [this](NativeCall&) { return Value::of_handle(last_bank_); });
+    vm.bind("BankExists", [this, path_of](NativeCall& c) {
+        if (BankStore* b = bank(c.s(0), int(c.i(1)))) return Value::of_bool(b->exists);
+        if (bank_dir_.empty()) return Value::of_bool(false);
+        std::FILE* f = std::fopen(path_of(c.s(0), int(c.i(1))).c_str(), "rb");
+        if (f) std::fclose(f);
+        return Value::of_bool(f != nullptr);
+    });
+    vm.bind("BankName", [store](NativeCall& c) {
+        BankStore* b = store(c.i(0));
+        return b ? Value::of_string(b->name) : Value{};
+    });
+    vm.bind("BankPlayer", [store](NativeCall& c) {
+        BankStore* b = store(c.i(0));
+        return Value::of_int(b ? b->player : 0);
+    });
+    vm.bind("BankSave", [this, store, path_of](NativeCall& c) {
+        BankStore* b = store(c.i(0));
+        if (!b) return Value{};
+        b->exists = true;
+        rt_.log("bank", "save " + b->name);
+        if (!bank_dir_.empty())
+            if (std::FILE* f = std::fopen(path_of(b->name, b->player).c_str(), "wb")) {
+                const std::string xml = b->to_xml();
+                std::fwrite(xml.data(), 1, xml.size(), f);
+                std::fclose(f);
+            }
+        return Value{};
+    });
+    vm.bind("BankRemove", [store](NativeCall& c) {
+        if (BankStore* b = store(c.i(0))) {
+            b->sections.clear();
+            b->exists = false;
+        }
+        return Value{};
+    });
+    vm.bind("BankVerify", [](NativeCall&) { return Value::of_bool(true); });
+    vm.bind("BankWait", [](NativeCall&) { return Value{}; });
+    vm.bind("BankOptionSet", [](NativeCall&) { return Value{}; });
+    vm.bind("BankSectionCount", [store](NativeCall& c) {
+        BankStore* b = store(c.i(0));
+        return Value::of_int(b ? std::int64_t(b->sections.size()) : 0);
+    });
+    vm.bind("BankSectionExists", [store](NativeCall& c) {
+        BankStore* b = store(c.i(0));
+        return Value::of_bool(b && b->section(c.s(1), false));
+    });
+    vm.bind("BankSectionCreate", [store](NativeCall& c) {
+        if (BankStore* b = store(c.i(0))) b->section(c.s(1), true);
+        return Value{};
+    });
+    vm.bind("BankSectionName", [store](NativeCall& c) {
+        BankStore* b = store(c.i(0));
+        const std::int64_t k = c.i(1);
+        if (!b || k < 1 || k > std::int64_t(b->sections.size())) return Value{};
+        return Value::of_string(b->sections[std::size_t(k - 1)].first);
+    });
+    vm.bind("BankSectionRemove", [store](NativeCall& c) {
+        if (BankStore* b = store(c.i(0)))
+            for (std::size_t k = 0; k < b->sections.size(); ++k)
+                if (b->sections[k].first == c.s(1)) {
+                    b->sections.erase(b->sections.begin() + std::ptrdiff_t(k));
+                    break;
+                }
+        return Value{};
+    });
+    vm.bind("BankKeyCount", [store](NativeCall& c) {
+        BankStore* b = store(c.i(0));
+        auto* keys = b ? b->section(c.s(1), false) : nullptr;
+        return Value::of_int(keys ? std::int64_t(keys->size()) : 0);
+    });
+    vm.bind("BankKeyName", [store](NativeCall& c) {
+        BankStore* b = store(c.i(0));
+        auto* keys = b ? b->section(c.s(1), false) : nullptr;
+        const std::int64_t k = c.i(2);
+        if (!keys || k < 1 || k > std::int64_t(keys->size())) return Value{};
+        return Value::of_string((*keys)[std::size_t(k - 1)].first);
+    });
+    vm.bind("BankKeyExists", [store](NativeCall& c) {
+        BankStore* b = store(c.i(0));
+        return Value::of_bool(b && b->value(c.s(1), c.s(2), false));
+    });
+    vm.bind("BankKeyRemove", [store](NativeCall& c) {
+        BankStore* b = store(c.i(0));
+        auto* keys = b ? b->section(c.s(1), false) : nullptr;
+        if (keys)
+            for (std::size_t k = 0; k < keys->size(); ++k)
+                if ((*keys)[k].first == c.s(2)) {
+                    keys->erase(keys->begin() + std::ptrdiff_t(k));
+                    break;
+                }
+        return Value{};
+    });
+    auto setter = [store](BankStoreValue::Type type) {
+        return [store, type](NativeCall& c) {
+            BankStore* b = store(c.i(0));
+            if (!b) return Value{};
+            BankStoreValue* v = b->value(c.s(1), c.s(2), true);
+            v->type = type;
+            v->i = c.i(3);
+            v->s = c.s(3);
+            return Value{};
+        };
+    };
+    vm.bind("BankValueSetFromInt", setter(BankStoreValue::Type::Int));
+    vm.bind("BankValueSetFromFixed", setter(BankStoreValue::Type::Fixed));
+    vm.bind("BankValueSetFromFlag", setter(BankStoreValue::Type::Flag));
+    vm.bind("BankValueSetFromString", setter(BankStoreValue::Type::String));
+    vm.bind("BankValueSetFromText", setter(BankStoreValue::Type::Text));
+    vm.bind("BankValueSetFromPoint", [this, store](NativeCall& c) {
+        BankStore* b = store(c.i(0));
+        const script::PointObj* p = rt_.vm().as<script::PointObj>(c.i(3));
+        if (!b || !p) return Value{};
+        BankStoreValue* v = b->value(c.s(1), c.s(2), true);
+        v->type = BankStoreValue::Type::Point;
+        v->x = p->x;
+        v->y = p->y;
+        return Value{};
+    });
+    auto getter = [store](bool want_string) {
+        return [store, want_string](NativeCall& c) {
+            BankStore* b = store(c.i(0));
+            BankStoreValue* v = b ? b->value(c.s(1), c.s(2), false) : nullptr;
+            if (!v) return Value{};
+            return want_string ? Value::of_string(v->s) : Value::of_int(v->i);
+        };
+    };
+    vm.bind("BankValueGetAsInt", getter(false));
+    vm.bind("BankValueGetAsFixed", getter(false));
+    vm.bind("BankValueGetAsFlag", getter(false));
+    vm.bind("BankValueGetAsString", getter(true));
+    vm.bind("BankValueGetAsText", getter(true));
+    vm.bind("BankValueGetAsPoint", [this, store](NativeCall& c) {
+        BankStore* b = store(c.i(0));
+        BankStoreValue* v = b ? b->value(c.s(1), c.s(2), false) : nullptr;
+        if (!v || v->type != BankStoreValue::Type::Point) return Value{};
+        return Value::of_handle(rt_.make_point(v->x, v->y));
+    });
+}
+
+}

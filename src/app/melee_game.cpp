@@ -62,6 +62,25 @@
 
 namespace omc::app {
 
+static bool self_lit_model(std::unordered_map<const formats::Model*, bool>& cache, const formats::Model* m) {
+    if (!m) return false;
+    auto it = cache.find(m);
+    if (it == cache.end()) {
+        bool lit = false;
+        for (const formats::M3Material& mm : m->materials) {
+            if (mm.emis_op != 4) continue;
+            std::string dif, emi;
+            for (const formats::M3Layer& ly : mm.layers) {
+                if (ly.usage == "Diffuse") dif = ly.image_path;
+                else if (ly.usage == "Emissive") emi = ly.image_path;
+            }
+            if (!emi.empty() && emi == dif) lit = true;
+        }
+        it = cache.emplace(m, lit).first;
+    }
+    return it->second;
+}
+
 static int fog_ground_state(int state, bool type_hidden) {
     static const bool black = std::getenv("OMC_FOG_BLACK_MASK") != nullptr;
     return !black && !type_hidden && state == int(sim::Visibility::Hidden) ? int(sim::Visibility::Explored) : state;
@@ -2425,6 +2444,21 @@ bool MeleeGame::human_cancel_effect(const std::string& abil) {
     return any;
 }
 
+bool MeleeGame::human_halt_build(const std::string& abil) {
+    if (!cat_ || cfg_.human_player < 0) return false;
+    const data::Catalog::Entry* ce = cat_->find("CAbil", abil);
+    if (!ce || ce->tag != "CAbilBuild") return false;
+    bool any = false;
+    for (std::uint32_t id : selection_) {
+        if (id >= world_.units().size()) continue;
+        const sim::Unit& u = world_.units()[id];
+        if (!u.alive || u.player != cfg_.human_player || !world_.is_building_now(id)) continue;
+        world_.issue(id, sim::Order{sim::OrderType::Move, u.x, u.y, sim::kNoTarget});
+        any = true;
+    }
+    return any;
+}
+
 bool MeleeGame::human_cancel_morph(const std::string& morph_abil) {
     if (!cat_ || cfg_.human_player < 0) return false;
     bool any = false;
@@ -3062,6 +3096,38 @@ CommandCard MeleeGame::compose_subgroup_card(std::vector<BuildCardEntry>& builds
                                            return std::find(drop.begin(), drop.end(), e.slot) != drop.end();
                                        }),
                         abils.end());
+        static const bool kBuilderHaltOld = std::getenv("OMC_BUILDER_HALT_OLD") != nullptr;
+        if (!kBuilderHaltOld && card_page_ == 0 && lu.alive && lu.player == cfg_.human_player &&
+            world_.is_building_now(lead_id)) {
+            for (const data::Catalog::AbilityCardButton& b : cat_->unit_ability_card_buttons(card_unit_id(lu))) {
+                if (b.command != "Halt" || b.card != 0 || b.row < 0 || b.col < 0) continue;
+                const data::Catalog::Entry* ce = cat_->find("CAbil", b.ability);
+                if (!ce || ce->tag != "CAbilBuild") continue;
+                AbilityCardEntry e;
+                e.ability = b.ability;
+                e.command = b.command;
+                e.face = e.name = b.face;
+                if (auto nm = cat_->button_display_name(b.face)) e.name = std::move(*nm);
+                if (auto ic = cat_->button_icon(b.face)) e.icon = std::move(*ic);
+                if (auto hk = cat_->button_hotkey(b.face)) e.hotkey = std::move(*hk);
+                e.slot = b.row * 5 + b.col;
+                if (e.slot >= CommandCard::kSlots) continue;
+                CommandButton btn;
+                btn.icon = e.icon;
+                btn.name = e.name;
+                btn.hotkey = e.hotkey;
+                btn.state = ButtonState::Enabled;
+                card.slots[e.slot] = btn;
+                abils.erase(std::remove_if(abils.begin(), abils.end(),
+                                           [&](const AbilityCardEntry& o) { return o.slot == e.slot; }),
+                            abils.end());
+                builds.erase(std::remove_if(builds.begin(), builds.end(),
+                                            [&](const BuildCardEntry& o) { return o.slot == e.slot; }),
+                             builds.end());
+                abils.push_back(e);
+                break;
+            }
+        }
     }
     return card;
 }
@@ -3607,7 +3673,10 @@ static int timed_ladder_stage(const formats::Model& model, const std::vector<std
     int stands = 0;
     for (std::size_t si = 0; si < ladder.size(); ++si) {
         const std::vector<std::string>& sp = ladder[si];
-        const bool stand = std::find(sp.begin(), sp.end(), "Stand") != sp.end();
+        static const bool kWarpOld = std::getenv("OMC_WARPIN_PHASES_OLD") != nullptr;
+        const bool transition = !kWarpOld && (std::find(sp.begin(), sp.end(), "Start") != sp.end() ||
+                                              std::find(sp.begin(), sp.end(), "End") != sp.end());
+        const bool stand = !transition && std::find(sp.begin(), sp.end(), "Stand") != sp.end();
         const int sq = stand ? -1 : render::select_sequence(model, sp, 0);
         if (!stand && sq >= 0 && std::size_t(sq) < model.sequences.size()) {
             len[si] = double(model.sequences[std::size_t(sq)].length_ms());
@@ -3759,6 +3828,18 @@ bool MeleeGame::human_build(std::uint32_t worker, const std::string& structure_u
     }
     build_time_ = time;
     return true;
+}
+
+std::uint32_t MeleeGame::place_charged_build(std::uint32_t caster, sim::Fixed x, sim::Fixed y) {
+    static const bool kChargedCostOld = std::getenv("OMC_CHARGED_BUILD_COST_OLD") != nullptr;
+    sim::Player& cp = world_.player(cfg_.human_player);
+    if (!kChargedCostOld && (cp.minerals < build_cost_ || cp.gas < build_gas_cost_)) return sim::kNoTarget;
+    const std::uint32_t id = world_.found_charged_build(caster, build_proto_, x, y, build_time_);
+    if (id != sim::kNoTarget && !kChargedCostOld) {
+        cp.minerals -= build_cost_;
+        cp.gas -= build_gas_cost_;
+    }
+    return id;
 }
 
 bool MeleeGame::human_land_addon(std::uint32_t host, sim::Fixed x, sim::Fixed y, const std::string& addon) {
@@ -5208,6 +5289,39 @@ void MeleeGame::spawn_corpse(const sim::Unit& u) {
     static const bool kUnturned = std::getenv("OMC_CORPSE_UNTURNED") != nullptr;
     if (!kUnturned && u.id < driver_.actors.size()) c.orient = driver_.actors[u.id].orient();
     corpses_.push_back(c);
+    static const bool kDeathSplatOld = std::getenv("OMC_DEATH_SPLAT_OLD") != nullptr;
+    if (kDeathSplatOld || model->projectors.empty()) return;
+    DeathSplat ds;
+    bool any = false;
+    for (const formats::M3Projector& pj : model->projectors)
+        if (pj.type == 1 && pj.life_hold + pj.life_decay > 0.0f) {
+            ds.attack_ms = std::max(ds.attack_ms, pj.life_attack * 1000.0f);
+            ds.hold_ms = std::max(ds.hold_ms, pj.life_hold * 1000.0f);
+            ds.decay_ms = std::max(ds.decay_ms, pj.life_decay * 1000.0f);
+            any = true;
+        }
+    if (!any) return;
+    formats::PlacedDoodad d{};
+    d.rotation = float(u.facing.to_double());
+    d.sx = c.scale[0];
+    d.sy = c.scale[1];
+    d.sz = c.scale[2];
+    const float cx = c.x, cy = c.y;
+    ds.mesh = build_projector_items(std::vector<ProjectorItem>{{model, d}}, 0.0f, [&](float x, float y) { return ground_z_at(cx + x, cy + y); });
+    if (!ds.mesh.vertex_count) return;
+    ds.x = c.x;
+    ds.y = c.y;
+    ds.player = c.player;
+    ds.fog_visibility = c.fog_visibility;
+    death_splats_.push_back(std::move(ds));
+}
+
+float MeleeGame::DeathSplat::opacity() const {
+    if (attack_ms > 0.0f && age_ms < attack_ms) return age_ms / attack_ms;
+    const float after = age_ms - attack_ms - hold_ms;
+    if (after <= 0.0f) return 1.0f;
+    if (decay_ms <= 0.0f) return 0.0f;
+    return std::max(0.0f, 1.0f - after / decay_ms);
 }
 
 const render::ActorRules* MeleeGame::rules_for(const std::string& catalog_id) {
@@ -5810,6 +5924,7 @@ void MeleeGame::handle_commands(const render::InputState& in, float aspect) {
                                 } else if (!kLibOld && ab.ability == "LiberatorAATarget" &&
                                            selected_liberator_ag() != sim::kNoTarget) {
                                     human_morph(selected_liberator_ag(), "LiberatorMorphtoAA");
+                                } else if (ab.command == "Halt" && human_halt_build(ab.ability)) {
                                 } else if (ab.command == "LoadAll" && human_load_all(ab.ability)) {
                                 } else if (human_toggle_cloak(ab.ability, ab.command)) {
                                 } else if (human_toggle_weapon(ab.ability, ab.command)) {
@@ -6023,7 +6138,7 @@ void MeleeGame::handle_commands(const render::InputState& in, float aspect) {
                 if (clear && build_proto_.needs_power && !world_.powered_at(wx, wy, cfg_.human_player))
                     clear = false;
                 if (clear && build_caster_ != sim::kNoTarget) {
-                    placed = world_.found_charged_build(bw, build_proto_, wx, wy, build_time_) != sim::kNoTarget;
+                    placed = place_charged_build(bw, wx, wy) != sim::kNoTarget;
                 } else if (clear) {
                     build_queue_.push_back({bw, wx, wy, build_proto_, build_cost_, build_gas_cost_,
                                             build_time_,
@@ -7170,6 +7285,14 @@ void MeleeGame::emit_scene(std::vector<render::SceneInstance>& scene) {
                         if (p > 1.0) p = 1.0;
                         inst.time_ms = float(p) * float(m->sequences[std::size_t(inst.seq)].length_ms());
                     }
+                    {
+                        int wseq = -1;
+                        float wt = 0.0f;
+                        if (render::warp_build_phase(*m, u.build_progress.to_double(), u.build_time.to_double() * 1000.0, wseq, wt)) {
+                            inst.seq = wseq;
+                            inst.time_ms = wt;
+                        }
+                    }
                 } else if (!ladder.empty()) {
                     double p = u.build_progress.to_double();
                     if (!(p >= 0.0)) p = 0.0;
@@ -7426,7 +7549,7 @@ void MeleeGame::emit_scene(std::vector<render::SceneInstance>& scene) {
             if (halluc_look_ && !u.behaviors.empty()) {
                 bool illusion = false;
                 for (const sim::BehaviorInstance& b : u.behaviors)
-                    if (b.src == halluc_tag_) { illusion = true; break; }
+                    if (b.src == halluc_tag_ || b.present_src == halluc_tag_) { illusion = true; break; }
                 if (illusion) {
                     const bool own_side = cfg_.human_player < 0 || u.player == cfg_.human_player ||
                                           world_.are_allied(u.player, cfg_.human_player);
@@ -7752,25 +7875,7 @@ void MeleeGame::emit_scene(std::vector<render::SceneInstance>& scene) {
                 c.team = inst.team;
                 static const bool kChildEmissive = std::getenv("OMC_CHILD_NO_TEAM_EMISSIVE") == nullptr;
                 if (kChildEmissive) c.team_emissive = inst.team_emissive;
-                bool self_lit_team = false;
-                if (!construction_child_team_ && c.model) {
-                    std::unordered_map<const formats::Model*, bool>& self_lit_of = self_lit_cache_;
-                    auto sl = self_lit_of.find(c.model);
-                    if (sl == self_lit_of.end()) {
-                        bool lit = false;
-                        for (const formats::M3Material& mm : c.model->materials) {
-                            if (mm.emis_op != 4) continue;
-                            std::string dif, emi;
-                            for (const formats::M3Layer& ly : mm.layers) {
-                                if (ly.usage == "Diffuse") dif = ly.image_path;
-                                else if (ly.usage == "Emissive") emi = ly.image_path;
-                            }
-                            if (!emi.empty() && emi == dif) lit = true;
-                        }
-                        sl = self_lit_of.emplace(c.model, lit).first;
-                    }
-                    self_lit_team = sl->second;
-                }
+                const bool self_lit_team = !construction_child_team_ && self_lit_model(self_lit_cache_, c.model);
                 if (self_lit_team) {
                     c.team = {0.0f, 0.0f, 0.0f, -1.0f};
                     c.team_emissive = {0.0f, 0.0f, 0.0f, -1.0f};
@@ -8105,6 +8210,20 @@ void MeleeGame::emit_scene(std::vector<render::SceneInstance>& scene) {
         inst.team_emissive = team_emissive_for(cat_, c.player);
         scene.push_back(inst);
     }
+    for (const DeathSplat& s : death_splats_) {
+        if (fog_ready && s.player != cfg_.human_player &&
+            vision_.state_at(sim::Fixed::from_double(s.x), sim::Fixed::from_double(s.y)) != sim::Visibility::Visible)
+            continue;
+        const float op = s.opacity();
+        if (op <= 0.0f) continue;
+        render::SceneInstance inst;
+        inst.model = &s.mesh;
+        inst.world = render::translation(s.x, s.y, 0.03f);
+        inst.team = {0.0f, 0.0f, 0.0f, -1.0f};
+        inst.seq = -1;
+        inst.opacity = op;
+        scene.push_back(inst);
+    }
     for (const ImpactFx& f : impact_fx_) {
         if (!f.model) continue;
         if (fog_ready && f.player != cfg_.human_player &&
@@ -8154,8 +8273,10 @@ void MeleeGame::emit_scene(std::vector<render::SceneInstance>& scene) {
             }
             if (!kVisualsOld) {
                 if (a.unit < driver_.actors.size()) fx_yaw = driver_.actors[a.unit].facing + 1.5707963f;
+                static const bool kAutoScaleOld = std::getenv("OMC_AUTOSCALE_OLD") != nullptr;
                 if (a.auto_scale > 0.0f) {
-                    for (float& v : fx_scale) v *= a.auto_scale * float(hu.radius.to_double());
+                    const float ref = kAutoScaleOld ? 1.0f : a.auto_ref;
+                    for (float& v : fx_scale) v *= a.auto_scale * float(hu.radius.to_double()) / ref;
                 } else if (a.inherit_scale && cat_) {
                     const std::array<float, 3> hs = data::resolve_unit_model_scale(*cat_, data::unit_actor_id(*cat_, hu.catalog_id));
                     for (int k = 0; k < 3; ++k) fx_scale[k] *= hs[std::size_t(k)];
@@ -8196,7 +8317,7 @@ void MeleeGame::emit_scene(std::vector<render::SceneInstance>& scene) {
             const float total = addon_total_ms_[host.id];
             const double p = total > 0.0f ? std::clamp(1.0 - double(left_ms) / double(total), 0.0, 1.0) : 0.0;
             sim::Fixed ax, ay;
-            sim::World::addon_slot(host.x, host.y, ax, ay);
+            sim::World::addon_slot(host, host.x, host.y, ax, ay);
             const float fx = float(ax.to_double()), fy = float(ay.to_double()), fz = ground_z_at(fx, fy);
             auto ladder_pose = [&](const formats::Model& m, const std::vector<std::vector<std::string>>& ladder, int& seq,
                                    float& t) {
@@ -8263,6 +8384,11 @@ void MeleeGame::emit_scene(std::vector<render::SceneInstance>& scene) {
                 ladder_pose(*sm, ladder, c.seq, c.time_ms);
                 c.team = team_colour_for(cat_, host.player, false);
                 c.team_emissive = team_emissive_for(cat_, host.player);
+                static const bool kFrameTeamOld = std::getenv("OMC_ADDON_FRAME_TEAM_OLD") != nullptr;
+                if (!kFrameTeamOld && !construction_child_team_ && self_lit_model(self_lit_cache_, c.model)) {
+                    c.team = {0.0f, 0.0f, 0.0f, -1.0f};
+                    c.team_emissive = {0.0f, 0.0f, 0.0f, -1.0f};
+                }
                 scene.push_back(c);
             }
         }
@@ -9381,6 +9507,8 @@ bool MeleeGame::step(const render::InputState& in, float dt_ms,
     const float actor_dt = !actor_game_clock_ ? dt_ms
                                               : (clock_.paused() ? 0.0f : dt_ms * float(clock_.multiplier(clock_.speed())));
     driver_.observe(world_, actor_dt, ticked);
+    static const bool kFxWallClockOld = std::getenv("OMC_FX_WALL_CLOCK_OLD") != nullptr;
+    const float fx_dt_ms = kFxWallClockOld ? dt_s * 1000.0f : actor_dt;
     cloak_clock_ms_ += double(actor_dt);
     step_lap.lap("st.driver");
     drain_train_events();
@@ -9682,7 +9810,7 @@ bool MeleeGame::step(const render::InputState& in, float dt_ms,
     }
     if (!effect_doodads_.empty()) {
         for (EffectDoodad& d : effect_doodads_) {
-            d.time_ms += dt_s * 1000.0f;
+            d.time_ms += fx_dt_ms;
             const int sq = d.seq[d.phase];
             const float len = (d.model && sq >= 0) ? float(d.model->sequences[std::size_t(sq)].length_ms()) : 0.0f;
             if (d.phase == 0 && d.time_ms >= len) { d.phase = 1; d.time_ms = 0.0f; }
@@ -9704,7 +9832,7 @@ bool MeleeGame::step(const render::InputState& in, float dt_ms,
             if (unit < driver_.actors.size()) driver_.actors[unit].send(verb, args);
         });
     }
-    fx_host_.observe(world_, dt_s * 1000.0f, ticked);
+    fx_host_.observe(world_, fx_dt_ms, ticked);
     static const bool kFieldLifeOld = std::getenv("OMC_FIELD_LIFE_OLD") != nullptr;
     if (!kFieldLifeOld && models_ && ui_store_)
         for (const Unit& u : world_.units()) {
@@ -9723,21 +9851,26 @@ bool MeleeGame::step(const render::InputState& in, float dt_ms,
             }
     }
     if (!impact_fx_.empty()) {
-        for (ImpactFx& f : impact_fx_) f.time_ms += dt_s * 1000.0f;
+        for (ImpactFx& f : impact_fx_) f.time_ms += fx_dt_ms;
         impact_fx_.erase(std::remove_if(impact_fx_.begin(), impact_fx_.end(),
                                         [](const ImpactFx& f) { return f.length_ms <= 0.0f || f.time_ms >= f.length_ms; }),
                          impact_fx_.end());
     }
     if (!corpses_.empty()) {
         static const bool kDeadOld = std::getenv("OMC_CORPSE_DEAD_OLD") != nullptr;
-        const float dt_ms = dt_s * 1000.0f;
         std::size_t keep = 0;
         for (std::size_t i = 0; i < corpses_.size(); ++i)
-            if (advance_corpse(corpses_[i], dt_ms, !kDeadOld)) {
+            if (advance_corpse(corpses_[i], fx_dt_ms, !kDeadOld)) {
                 if (keep != i) corpses_[keep] = corpses_[i];
                 ++keep;
             }
         corpses_.resize(keep);
+    }
+    if (!death_splats_.empty()) {
+        for (DeathSplat& s : death_splats_) s.age_ms += fx_dt_ms;
+        death_splats_.erase(std::remove_if(death_splats_.begin(), death_splats_.end(),
+                                           [](const DeathSplat& s) { return s.age_ms >= s.attack_ms + s.hold_ms + s.decay_ms; }),
+                            death_splats_.end());
     }
     if (layout_.players.size() > 2 && !MatchResult::sole_player_rule()) world_.refresh_defeats();
     if (!cfg_.no_victory && surrendered_player_ < 0)

@@ -357,6 +357,17 @@ sim::Unit make_unit(const data::Catalog& cat, const std::string& unit_id,
         u.build_range_to_centre = pm.found && !pm.range_includes_building;
     }
     if (auto ox = cat.scalar("CUnit", unit_id, "AddOnOffsetX"); ox && !ox->empty()) u.addon_slot_host = true;
+    static const bool kAddonOffsetOld = std::getenv("OMC_ADDON_OFFSET_OLD") != nullptr;
+    if (!kAddonOffsetOld)
+        for (const data::Catalog::BuildProduct& bp : cat.unit_build_products(unit_id)) {
+            if (!bp.instant_placement) continue;
+            const auto ox = cat.scalar("CUnit", bp.unit, "AddOnOffsetX");
+            const auto oy = cat.scalar("CUnit", bp.unit, "AddOnOffsetY");
+            if (!ox || ox->empty() || !oy || oy->empty()) continue;
+            u.addon_dx = Fixed::from_double(std::atof(ox->c_str()));
+            u.addon_dy = Fixed::from_double(std::atof(oy->c_str()));
+            break;
+        }
     u.unload_period = Fixed::from_double(cat.transport_field(unit_id, "UnloadPeriod"));
     u.unload_initial_delay = Fixed::from_double(cat.transport_field(unit_id, "InitialUnloadDelay"));
     u.max_cargo_size = int32_t(cat.transport_field(unit_id, "MaxCargoSize"));
@@ -633,6 +644,8 @@ sim::Unit make_unit(const data::Catalog& cat, const std::string& unit_id,
         u.footprint_offsets.reserve(offs.size());
         for (const auto& [dx, dy] : offs)
             u.footprint_offsets.emplace_back(int16_t(dx), int16_t(dy));
+        if (const double cut = cat.unit_footprint_corner_cut(unit_id); cut > 0)
+            u.footprint_cut = Fixed::from_ratio_round(int32_t(cut * 16.0 + 0.5), 16);
     }
     u.requires_creep = cat.requires_creep(unit_id);
     if (auto ccs = cat.creep_check_offsets(unit_id); !ccs.empty()) {
@@ -750,8 +763,10 @@ sim::Unit make_unit(const data::Catalog& cat, const std::string& unit_id,
     }
     if (u.queue_size > 0)
         for (const core::XmlNode& n : cat.resolved("CBehavior", "ReactorQueue"))
-            if (n.name == "Modification")
+            if (n.name == "Modification") {
                 if (const std::string* qs = n.attr("QueueSize")) u.queue_bonus_reactor = std::atoi(qs->c_str());
+                if (const std::string* qc = n.attr("QueueCount")) u.reactor_slots = 1 + std::atoi(qc->c_str());
+            }
     if (auto rsp = cat.scalar("CUnit", unit_id, "Response"); rsp && *rsp == "Flee") u.flees_when_attacked = true;
     if (auto ht = cat.resource_harvest_time(unit_id)) u.harvest_time = Fixed::from_double(*ht);
     for (const std::string& b : cat.array_links("CUnit", unit_id, "BehaviorArray")) {

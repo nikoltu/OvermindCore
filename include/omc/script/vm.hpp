@@ -1,0 +1,184 @@
+#pragma once
+
+#include <cstdint>
+#include <functional>
+#include <map>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "omc/script/program.hpp"
+
+namespace omc::script {
+
+struct Value {
+    std::int64_t i = 0;
+    std::shared_ptr<const std::string> s;
+
+    static Value of_int(std::int64_t v) {
+        Value x;
+        x.i = std::int32_t(v);
+        return x;
+    }
+    static Value of_bool(bool v) { return of_int(v ? 1 : 0); }
+    static Value of_fixed_raw(std::int64_t raw) { return of_int(raw); }
+    static Value of_fixed(double v);
+    static Value of_handle(std::int64_t id) {
+        Value x;
+        x.i = id;
+        return x;
+    }
+    static Value of_string(std::string v) {
+        Value x;
+        x.s = std::make_shared<const std::string>(std::move(v));
+        return x;
+    }
+    const std::string& str() const;
+    double fixed() const { return double(i) / 4096.0; }
+};
+
+constexpr int kFixedOne = 4096;
+
+struct Object {
+    virtual ~Object() = default;
+};
+
+struct EventContext {
+    std::int64_t unit = 0;
+    std::int64_t other_unit = 0;
+    int player = -1;
+    std::int64_t timer = 0;
+    std::int64_t region = 0;
+};
+
+enum class ThreadState : std::uint8_t { Runnable, Waiting, Blocked, Done, Failed };
+
+struct Frame {
+    int fn = 0;
+    int pc = 0;
+    std::size_t base = 0;
+    bool discard = false;
+    std::int64_t trigger = 0;
+};
+
+struct Thread {
+    std::uint32_t id = 0;
+    std::uint64_t seq = 0;
+    std::vector<Value> stack;
+    std::vector<Frame> frames;
+    ThreadState state = ThreadState::Runnable;
+    std::int64_t wake_tick = 0;
+    EventContext ev;
+    std::string error;
+    Value result;
+};
+
+class Vm;
+
+struct NativeCall {
+    Vm& vm;
+    Thread& th;
+    const Value* args = nullptr;
+    int argc = 0;
+    int native = 0;
+
+    std::int64_t i(int k) const { return args[k].i; }
+    bool b(int k) const { return args[k].i != 0; }
+    double f(int k) const { return args[k].fixed(); }
+    const std::string& s(int k) const { return args[k].str(); }
+    void wait_ticks(std::int64_t ticks);
+    void block();
+    void call_function(int fn, std::vector<Value> call_args, std::int64_t trigger, bool discard);
+    void fail(const std::string& why);
+    std::int64_t trigger() const;
+};
+
+using NativeFn = std::function<Value(NativeCall&)>;
+
+struct VmStats {
+    std::uint64_t ops = 0;
+    std::uint64_t native_calls = 0;
+    std::uint64_t script_calls = 0;
+    std::uint64_t threads_started = 0;
+    std::uint64_t threads_finished = 0;
+    std::uint64_t threads_failed = 0;
+    std::uint64_t waits = 0;
+    std::map<std::string, std::uint64_t> implemented;
+    std::map<std::string, std::uint64_t> unimplemented;
+    std::vector<std::string> errors;
+};
+
+class Vm {
+  public:
+    explicit Vm(std::shared_ptr<const Program> program);
+
+    const Program& program() const { return *prog_; }
+
+    bool bind(const std::string& native, NativeFn fn);
+    bool bound(const std::string& native) const;
+
+    std::int64_t now() const { return now_; }
+    static constexpr int kTicksPerSecond = 16;
+
+    std::uint32_t spawn(int fn, std::vector<Value> args, const EventContext& ev, std::int64_t trigger);
+    void run_ready();
+    void advance_to(std::int64_t tick);
+    void set_now(std::int64_t tick) {
+        if (tick > now_) now_ = tick;
+    }
+    void kill(std::uint32_t id);
+    bool run_now(int fn, std::vector<Value> args, Value* result = nullptr);
+
+    Thread* current() { return current_; }
+    Thread* thread(std::uint32_t id);
+    void wake(std::uint32_t id);
+    std::size_t live_threads() const;
+
+    Value& global_slot(int offset) { return globals_[std::size_t(offset)]; }
+    const Value* global(const std::string& name) const;
+    bool set_global(const std::string& name, Value v);
+
+    std::int64_t add_object(std::unique_ptr<Object> o);
+    Object* object(std::int64_t id) const;
+    template <typename T>
+    T* as(std::int64_t id) const {
+        return dynamic_cast<T*>(object(id));
+    }
+    std::size_t object_count() const { return objects_.size() - 1; }
+
+    void set_op_budget(std::uint64_t ops) { op_budget_ = ops; }
+    VmStats& stats() { return stats_; }
+    const VmStats& stats() const { return stats_; }
+    void note_error(const std::string& e);
+    void set_done_hook(std::function<void(Thread&)> h) { done_hook_ = std::move(h); }
+
+  private:
+    friend struct NativeCall;
+    void execute(Thread& t);
+    void fail(Thread& t, const std::string& why);
+    Value& slot(Thread& t, std::int64_t addr);
+    void enter(Thread& t, int fn, std::size_t argc, bool discard, std::int64_t trigger);
+
+    std::shared_ptr<const Program> prog_;
+    std::vector<NativeFn> natives_;
+    std::vector<Value> globals_;
+    std::vector<std::shared_ptr<const std::string>> strings_;
+    std::vector<std::unique_ptr<Object>> objects_;
+    std::vector<std::unique_ptr<Thread>> threads_;
+    std::uint32_t next_thread_ = 1;
+    std::uint64_t next_seq_ = 1;
+    std::int64_t now_ = 0;
+    std::uint64_t op_budget_ = 2000000;
+    Thread* current_ = nullptr;
+    VmStats stats_;
+    std::function<void(Thread&)> done_hook_;
+    struct PendingCall {
+        bool active = false;
+        int fn = 0;
+        std::vector<Value> args;
+        std::int64_t trigger = 0;
+        bool discard = true;
+    } pending_;
+};
+
+}

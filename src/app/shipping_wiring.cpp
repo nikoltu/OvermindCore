@@ -115,6 +115,7 @@ void apply_shipping_wiring(MeleeGame& game, const data::Catalog& cat,
     game.set_hunt_gas(std::getenv("OMC_AI_HUNT_GAS_OLD") == nullptr);
     game.set_worker_transfer(std::getenv("OMC_AI_TRANSFER_OLD") == nullptr);
     game.set_ai_seal_guard(std::getenv("OMC_AI_SEAL_POCKET_OLD") == nullptr);
+    game.set_ai_site_phase(std::getenv("OMC_AI_SITE_PHASE_OLD") == nullptr);
     game.world().set_stall_unreachable(std::getenv("OMC_MOVE_UNREACHABLE_OLD") == nullptr);
     console_race_assets() = std::getenv("OMC_CONSOLE_RACE_OLD") == nullptr;
     ai::focus_skips_neutral() = std::getenv("OMC_AI_FOCUS_NEUTRAL") == nullptr;
@@ -131,6 +132,9 @@ void apply_shipping_wiring(MeleeGame& game, const data::Catalog& cat,
     game.world().set_rest_push_collide(std::getenv("OMC_REST_PUSH_COLLIDE_OLD") == nullptr);
     game.world().set_level_guard(std::getenv("OMC_MOVE_LEVEL_GUARD_OLD") == nullptr);
     game.world().set_closed_step_replan(std::getenv("OMC_CLOSED_STEP_REPLAN_OLD") == nullptr);
+    game.world().set_wall_rules(std::getenv("OMC_WALL_CORNER_OLD") == nullptr, std::getenv("OMC_WALL_FIT_RADIUS_OLD") == nullptr);
+    game.world().set_wall_gap_slack(std::getenv("OMC_WALL_GAP_SLACK_OLD") == nullptr);
+    game.world().set_crowd_chain_wait(std::getenv("OMC_CROWD_CHAIN_OLD") == nullptr ? 4 : 0);
     game.world().set_gather_even(std::getenv("OMC_GATHER_EVEN_OLD") == nullptr);
     game.world().set_builder_orphan_cancel(std::getenv("OMC_BUILDER_ORPHAN_OLD") == nullptr);
     game.world().set_sep_push_rules(std::getenv("OMC_SEP_PUSH_RULES_ON") != nullptr);

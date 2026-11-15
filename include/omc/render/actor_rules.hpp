@@ -16,6 +16,7 @@ bool anim_arg_is_flags(const std::string& arg);
 struct AnimArgs {
     std::vector<std::string> props;
     bool looping = true;
+    bool loop_flagged = false;
 };
 AnimArgs anim_args_of(const std::vector<std::string>& args);
 

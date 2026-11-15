@@ -263,6 +263,34 @@ int select_sequence(const formats::Model& m, const std::vector<std::string>& tok
     return cands[0];
 }
 
+bool warp_build_phase(const formats::Model& m, double progress, double total_ms, int& seq, float& time_ms) {
+    static const bool kOld = std::getenv("OMC_WARPIN_PHASES_OLD") != nullptr;
+    if (kOld) return false;
+    const int s0 = select_sequence(m, {"Build", "Start"});
+    const int s1 = select_sequence(m, {"Stand", "Build"});
+    const int s2 = select_sequence(m, {"Build", "End"});
+    if (s0 < 0 || s1 < 0 || s2 < 0 || s0 == s1 || s1 == s2 || s0 == s2 || !(total_ms > 0.0)) return false;
+    double p = progress;
+    if (!(p >= 0.0)) p = 0.0;
+    if (p > 1.0) p = 1.0;
+    const double el = p * total_ms;
+    const double l0 = m.sequences[std::size_t(s0)].length_ms();
+    const double l1 = m.sequences[std::size_t(s1)].length_ms();
+    const double l2 = m.sequences[std::size_t(s2)].length_ms();
+    const double end_at = std::max(total_ms - l2, std::min(l0, total_ms * 0.5));
+    if (el < std::min(l0, end_at)) {
+        seq = s0;
+        time_ms = float(el);
+    } else if (el >= end_at) {
+        seq = s2;
+        time_ms = float(std::min(el - end_at, l2));
+    } else {
+        seq = s1;
+        time_ms = l1 > 0.0 ? float(std::fmod(el - l0, l1)) : 0.0f;
+    }
+    return true;
+}
+
 VariationTakes variation_takes(const formats::Model& m, const std::string& token) {
     VariationTakes v;
     for (size_t i = 0; i < m.sequences.size(); ++i) {

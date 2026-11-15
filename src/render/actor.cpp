@@ -133,6 +133,11 @@ bool filters_match(const ActorEventRule& r, const ActorEvent& ev, std::size_t* u
     return true;
 }
 
+bool clip_loop_old() {
+    static const bool k = std::getenv("OMC_ANIM_CLIP_LOOP_OLD") != nullptr;
+    return k;
+}
+
 float timer_delay_ms(const std::string& arg) {
     const std::size_t comma = arg.find(',');
     const std::string hi = comma == std::string::npos ? arg : arg.substr(comma + 1);
@@ -345,6 +350,16 @@ void ActorInstance::pump(float dt_ms) {
             } else if (r.verb == "AnimPlay" && r.args.size() >= 2) {
                 const AnimArgs a2 = anim_args_of(r.args);
                 anim_play(r.args[0], a2.props, a2.looping,   1);
+                static const bool kPlayOnceOld = std::getenv("OMC_ANIM_PLAY_ONCE_OLD") != nullptr;
+                if (!clip_loop_old() && !a2.loop_flagged && model)
+                    for (AnimSlot& sl : slots)
+                        if (sl.name == r.args[0] && sl.sequence >= 0 && std::size_t(sl.sequence) < model->sequences.size() &&
+                            (!kPlayOnceOld || (model->sequences[std::size_t(sl.sequence)].flags & 0x1u) != 0)) {
+                            sl.looping = false;
+                            sl.clip_once = true;
+                        }
+            } else if ((r.verb == "AnimBaselineStop" || r.verb == "AnimBaselineStart") && !clip_loop_old()) {
+                baseline_stopped = r.verb == "AnimBaselineStop";
             } else if (r.verb == "AnimClear" && !r.args.empty()) {
                 anim_clear(r.args[0]);
             } else if (r.verb == "AnimGroupApply" || r.verb == "AnimBracketStart") {
@@ -541,6 +556,16 @@ void ActorInstance::pump(float dt_ms) {
                 opacity_left_ms = opacity_blend_ms;
                 bus_opacity = opacity_blend_ms > 0.0f ? opacity_from : opacity_to;
                 bus_opacity_set = true;
+            } else if (host_owned && r.verb == "ClearOpacity" && std::getenv("OMC_ACTOR_CLEAR_VERBS_OLD") == nullptr) {
+                opacity_from = bus_opacity_set ? bus_opacity : 1.0f;
+                opacity_to = 1.0f;
+                opacity_blend_ms = r.args.empty() ? 0.0f : float(std::atof(r.args[0].c_str())) * 1000.0f;
+                if (opacity_blend_ms < 0.0f) opacity_blend_ms = 0.0f;
+                opacity_left_ms = opacity_blend_ms;
+                bus_opacity = opacity_blend_ms > 0.0f ? opacity_from : 1.0f;
+                bus_opacity_set = true;
+            } else if (host_owned && r.verb == "ClearScale" && std::getenv("OMC_ACTOR_CLEAR_VERBS_OLD") == nullptr) {
+                if (bus_scale_set) bus_scale = 1.0f;
             } else if (host_owned && r.verb == "ModelSwap" && !r.args.empty()) {
                 if (bus_model_swap.empty()) bus_model_swap = r.args[0];
             } else {
@@ -600,7 +625,21 @@ void ActorInstance::anim_play(const std::string& name, const std::vector<std::st
     s.looping = looping;
     s.priority = priority;
     s.time_ms = 0;
-    s.sequence = model ? select_sequence(*model, props, seed) : -1;
+    s.sequence = -1;
+    static const bool kPlayGroupOld = std::getenv("OMC_ANIM_PLAY_GROUP_OLD") != nullptr;
+    if (model && !kPlayGroupOld && !anim_groups.empty()) {
+        std::vector<std::string> grouped = props;
+        grouped.insert(grouped.end(), anim_groups.begin(), anim_groups.end());
+        s.sequence = select_sequence(*model, grouped, seed);
+    }
+    if (model && s.sequence < 0) s.sequence = select_sequence(*model, props, seed);
+    static const bool kVariantOld = std::getenv("OMC_ANIM_VARIANT_FALLBACK_OLD") != nullptr;
+    if (model && s.sequence < 0 && !kVariantOld) {
+        std::vector<std::string> plain;
+        for (const std::string& p : props)
+            if (!(p.size() == 1 && p[0] >= 'A' && p[0] <= 'Z')) plain.push_back(p);
+        if (!plain.empty() && plain.size() < props.size()) s.sequence = select_sequence(*model, plain, seed);
+    }
     static const bool kSlotTakes = std::getenv("OMC_NO_SLOT_TAKES") == nullptr;
     if (kSlotTakes && model && s.sequence >= 0) s.sequence = select_take(*model, s.sequence, seed, ++slot_plays);
     s.global = is_global_set(props);
@@ -890,10 +929,17 @@ void ActorInstance::advance(float dt_ms) {
         }
         if (just_finished)
             raise("AnimDone", std::string(), "Complete", {{"AnimName", finished_slot}});
+        const bool drop_once = just_finished && sl->clip_once && !baseline_stopped && !sl->closing_phase && sl->content.empty();
         if (closing_done) {
             bracket_closed(finished_slot);
         } else if (once_done) {
             close_bracket_now(sl->name);
+        } else if (drop_once) {
+            for (std::size_t k = 0; k < slots.size(); ++k)
+                if (slots[k].name == finished_slot && slots[k].clip_once) {
+                    slots.erase(slots.begin() + long(k));
+                    break;
+                }
         }
         return;
     }
@@ -1261,6 +1307,7 @@ void ActorDriver::observe(const sim::World& world, float dt_ms, bool sim_ticked)
                             }
                             if (reborn) {
                                 a.slots.clear();
+                                a.baseline_stopped = false;
                                 a.anim_groups.clear();
                                 a.birth_clips.clear();
                                 for (int& cs : a.cached_seq) cs = -2;

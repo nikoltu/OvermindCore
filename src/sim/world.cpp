@@ -329,7 +329,7 @@ uint32_t World::acquire_target(const Unit& u, Fixed max_range) const {
 }
 
 namespace {
-constexpr Fixed kContactSlack = Fixed::from_raw(252);
+constexpr Fixed kContactSlack = kNavContactSlack;
 
 inline Fixed arrival_near(const Unit& u) { return u.radius + Fixed::from_ratio(1, 8); }
 
@@ -547,7 +547,8 @@ bool World::move_unit_toward_impl(Unit& u, Fixed gx, Fixed gy, Fixed step) {
         int leap = 1;
         if (cliff_leap_ && u.can_jump && u.jump_range.raw() > 0 && nav_.cell_size().raw() > 0)
             leap = std::max(1, int(u.jump_range.raw() / nav_.cell_size().raw()));
-        find_path(nav_, scx, scy, gcx, gcy, cells, u.can_jump, u.crushes_ff, u.walks_cliffs, &gx, &gy, u.radius, leap,
+        nav_.set_gap_slack(wall_gap_slack());
+        find_path(nav_, scx, scy, gcx, gcy, cells, u.can_jump, u.crushes_ff, u.walks_cliffs, &gx, &gy, wall_fit_radius(u), leap,
                   path_nearest_fallback_);
         ++nav_plans_;
         if (cells.empty()) ++nav_plan_failures_;
@@ -559,6 +560,12 @@ bool World::move_unit_toward_impl(Unit& u, Fixed gx, Fixed gy, Fixed step) {
         u.path_partial = cells.empty() || cells.back().x != gcx || cells.back().y != gcy;
         for (size_t k = 1; k < cells.size(); ++k) {
             Fixed wx, wy;
+            const int ddx = cells[k].x - cells[k - 1].x, ddy = cells[k].y - cells[k - 1].y;
+            if (ddx != 0 && ddy != 0 && nav_.has_cuts() && nav_.is_blocked_cell(cells[k - 1].x + ddx, cells[k - 1].y) &&
+                nav_.is_blocked_cell(cells[k - 1].x, cells[k - 1].y + ddy)) {
+                nav_.corner_point(cells[k - 1].x, cells[k - 1].y, ddx, ddy, wx, wy);
+                u.path.push_back(Waypoint{wx, wy});
+            }
             nav_.cell_center(cells[k].x, cells[k].y, wx, wy);
             u.path.push_back(Waypoint{wx, wy});
         }
@@ -579,7 +586,7 @@ bool World::move_unit_toward_impl(Unit& u, Fixed gx, Fixed gy, Fixed step) {
             std::vector<Waypoint> pulled;
             Fixed axp = u.x, ayp = u.y;
             std::size_t k = 0;
-            const Fixed pull_r = pull_with_radius_ ? u.radius : Fixed();
+            const Fixed pull_r = pull_with_radius_ ? wall_fit_radius(u) : Fixed();
             while (k < u.path.size()) {
                 std::size_t j = k;
                 while (j + 1 < u.path.size() &&
@@ -592,6 +599,7 @@ bool World::move_unit_toward_impl(Unit& u, Fixed gx, Fixed gy, Fixed step) {
             }
             u.path.swap(pulled);
         }
+        nav_.set_gap_slack(Fixed());
     }
 
     if (u.path_next < u.path.size()) {
@@ -610,6 +618,7 @@ bool World::move_unit_toward_impl(Unit& u, Fixed gx, Fixed gy, Fixed step) {
         if (guard_cells && !nav_.is_blocked_cell(fcx, fcy)) {
             int tcx = 0, tcy = 0;
             nav_.to_cell(u.x, u.y, tcx, tcy);
+            const Fixed fit_r = wall_fit_radius(u);
             const bool crushable_here =
                 (u.crushes_ff && nav_.has_ff() && nav_.is_ff_cell(tcx, tcy)) ||
                 (cliff_leap_ && u.can_jump && nav_.is_cliff_cell(tcx, tcy));
@@ -618,11 +627,23 @@ bool World::move_unit_toward_impl(Unit& u, Fixed gx, Fixed gy, Fixed step) {
                 if (!level_guard_ || (ax == bx && ay == by)) return false;
                 if (!nav_.can_traverse(ax, ay, bx, by, u.can_jump, u.walks_cliffs)) return true;
                 if (ax != bx && ay != by) {
+                    if (nav_.has_cuts() && nav_.corner_open(ax, ay, bx - ax, by - ay, fit_r)) return false;
                     if (nav_.is_blocked_cell(bx, ay) || !nav_.can_traverse(ax, ay, bx, ay, u.can_jump, u.walks_cliffs)) return true;
                     if (nav_.is_blocked_cell(ax, by) || !nav_.can_traverse(ax, ay, ax, by, u.can_jump, u.walks_cliffs)) return true;
                 }
                 return false;
             };
+            if (nav_.has_cuts() && nav_.is_blocked_cell(tcx, tcy)) {
+                const Fixed mdx = u.x - prev_x, mdy = u.y - prev_y;
+                const Fixed one = Fixed::from_raw(1);
+                int bcx = 0, bcy = 0;
+                nav_.to_cell(u.x + (mdx.raw() < 0 ? -one : (mdx.raw() > 0 ? one : Fixed())),
+                             u.y + (mdy.raw() < 0 ? -one : (mdy.raw() > 0 ? one : Fixed())), bcx, bcy);
+                if (!nav_.is_blocked_cell(bcx, bcy) && (bcx != fcx || bcy != fcy) && !closed_step(fcx, fcy, bcx, bcy)) {
+                    tcx = bcx;
+                    tcy = bcy;
+                }
+            }
             if ((tcx != fcx || tcy != fcy) && !crushable_here && closed_step(fcx, fcy, tcx, tcy)) {
                 const Fixed full_x = u.x, full_y = u.y;
                 u.x = prev_x;
@@ -648,7 +669,8 @@ bool World::move_unit_toward_impl(Unit& u, Fixed gx, Fixed gy, Fixed step) {
                 }
                 return false;
             }
-            const Fixed body_r = u.inner_radius.raw() > 0 ? u.inner_radius : u.radius;
+            const Fixed body_r = wall_fit_radius_old() ? (u.inner_radius.raw() > 0 ? u.inner_radius : u.radius) : fit_r;
+            const Fixed gap_s = wall_gap_slack();
             if (body_r.raw() > 0) {
                 auto disc_overlaps = [&](Fixed cx, Fixed cy) {
                     int x0 = 0, y0 = 0, x1 = 0, y1 = 0;
@@ -664,8 +686,10 @@ bool World::move_unit_toward_impl(Unit& u, Fixed gx, Fixed gy, Fixed step) {
                             nav_.cell_center(gx, gy, mx, my);
                             Fixed nx = cx < mx - half ? mx - half : (cx > mx + half ? mx + half : cx);
                             Fixed ny = cy < my - half ? my - half : (cy > my + half ? my + half : cy);
+                            Fixed reach = body_r - gap_s;
+                            if (nav_.has_cuts() && nav_.nearest_solid(gx, gy, cx, cy, nx, ny)) reach = body_r - kContactSlack;
                             const Fixed dx = nx - cx, dy = ny - cy;
-                            if (dx * dx + dy * dy < body_r * body_r) return true;
+                            if (reach.raw() > 0 && dx * dx + dy * dy < reach * reach) return true;
                         }
                     return false;
                 };
@@ -693,12 +717,14 @@ bool World::move_unit_toward_impl(Unit& u, Fixed gx, Fixed gy, Fixed step) {
                                         if (cliff_leap_ && u.can_jump && nav_.is_cliff_cell(gx, gy)) continue;
                                         Fixed mx, my;
                                         nav_.cell_center(gx, gy, mx, my);
-                                        const Fixed nx = sx < mx - half ? mx - half : (sx > mx + half ? mx + half : sx);
-                                        const Fixed ny = sy < my - half ? my - half : (sy > my + half ? my + half : sy);
+                                        Fixed nx = sx < mx - half ? mx - half : (sx > mx + half ? mx + half : sx);
+                                        Fixed ny = sy < my - half ? my - half : (sy > my + half ? my + half : sy);
+                                        Fixed reach = body_r - gap_s;
+                                        if (nav_.has_cuts() && nav_.nearest_solid(gx, gy, sx, sy, nx, ny)) reach = body_r - kContactSlack;
                                         const Fixed dx = sx - nx, dy = sy - ny;
                                         const Fixed d = isqrt(dx * dx + dy * dy);
-                                        if (d.raw() <= 0 || d >= body_r) continue;
-                                        const Fixed push = body_r - d + eps;
+                                        if (d.raw() <= 0 || d >= reach) continue;
+                                        const Fixed push = reach - d + eps;
                                         sx = sx + dx * push / d;
                                         sy = sy + dy * push / d;
                                     }
@@ -2226,9 +2252,28 @@ void World::execute_effect(EffectRef ref, const EffectContext& ctx_in, int depth
             }
             return;
         }
-        case EffectKind::Reveal:
+        case EffectKind::Reveal: {
             drop_scan(ctx.tx, ctx.ty, n.radius, n.duration);
+            static const bool kRevealEdgeOld = std::getenv("OMC_REVEAL_EDGE_OLD") != nullptr;
+            if (!kRevealEdgeOld && fx_stop.w && n.duration.raw() > 0) {
+                DelayedPresentation dp;
+                dp.left = n.duration;
+                dp.e.fx_tag = fx_stop.tag;
+                dp.e.stop = true;
+                dp.e.instance = fx_stop.start;
+                dp.e.source = ctx.source;
+                dp.e.target = ctx.target;
+                const bool has_src = ctx.source < units_.size();
+                dp.e.src_x = has_src ? units_[ctx.source].x : ctx.sx;
+                dp.e.src_y = has_src ? units_[ctx.source].y : ctx.sy;
+                dp.e.tx = ctx.tx;
+                dp.e.ty = ctx.ty;
+                dp.e.player = ctx.origin;
+                presentation_delayed_.push_back(dp);
+                fx_stop.w = nullptr;
+            }
             return;
+        }
         case EffectKind::Force: {
             if (ctx.target >= units_.size() || !units_[ctx.target].alive) return;
             const Unit& t = units_[ctx.target];
@@ -3228,6 +3273,22 @@ void World::step_landing(Fixed dt) {
                 }
                 continue;
             }
+            static const bool kLandGlideOld = std::getenv("OMC_LAND_GLIDE_OLD") != nullptr;
+            if (!kLandGlideOld) {
+                const Fixed gx = u.land_x - u.x, gy = u.land_y - u.y;
+                const Fixed d = isqrt(gx * gx + gy * gy);
+                if (d.raw() > 0) {
+                    const Fixed st = (u.speed.raw() > 0 ? u.speed : u.speed_air) * dt;
+                    if (st.raw() <= 0 || st >= d) {
+                        u.x = u.land_x;
+                        u.y = u.land_y;
+                    } else {
+                        u.x = u.x + gx * st / d;
+                        u.y = u.y + gy * st / d;
+                    }
+                    continue;
+                }
+            }
             u.land_timer = u.land_time;
             u.lift_lock = u.land_time;
         }
@@ -4024,6 +4085,11 @@ void World::evict_from_site(const Unit& structure, uint32_t builder) {
         }
         u.orders.insert(u.orders.begin(), mv);
         u.path.clear();
+        static const bool kEvictGuardOld = std::getenv("OMC_EVICT_GUARD_OLD") != nullptr;
+        if (!kEvictGuardOld) {
+            u.guarding = false;
+            u.guard_set = false;
+        }
     }
 }
 
@@ -5276,7 +5342,7 @@ void World::step() {
             continue;
         }
         if (presentation_log_)
-            log_presentation(dp.e.fx_tag, false, dp.e.instance, dp.e.source, dp.e.target, dp.e.src_x, dp.e.src_y,
+            log_presentation(dp.e.fx_tag, dp.e.stop, dp.e.instance, dp.e.source, dp.e.target, dp.e.src_x, dp.e.src_y,
                              dp.e.tx, dp.e.ty, dp.e.player);
         presentation_delayed_.erase(presentation_delayed_.begin() + long(k));
     }
@@ -5515,6 +5581,28 @@ void World::step() {
             continue;
         }
         if (u.morph_proto >= 0) {
+            static const bool kMorphBehOld = std::getenv("OMC_MORPH_BEHAVIOR_CLOCK_OLD") != nullptr;
+            if (!kMorphBehOld && !u.behaviors.empty()) {
+                for (BehaviorInstance& b : u.behaviors) {
+                    if (b.permanent || (b.disabled && !b.update_disabled) || b.ctrl_orig_owner != -2) continue;
+                    b.timer = b.timer - dt;
+                    if (b.timer.raw() > 0) continue;
+                    if (b.atk_speed_mult.raw() > 0 && b.atk_speed_mult.raw() != Fixed::from_int(1).raw()) {
+                        u.atk_speed_mult = u.atk_speed_mult / b.atk_speed_mult;
+                        b.atk_speed_mult = Fixed::from_int(1);
+                    }
+                    if (b.lift && u.alive) { u.flying = false; u.air_expand = 0; }
+                    if (b.fx_expire != kNoEffect)
+                        behavior_fx_.push_back({b.fx_expire, u.id, b.fx_caster, b.fx_origin, b.fx_px, b.fx_py, b.fx_has_point});
+                    behavior_stats_end(u, b);
+                    queue_behavior_final(u, b);
+                }
+                u.behaviors.erase(std::remove_if(u.behaviors.begin(), u.behaviors.end(),
+                                                 [](const BehaviorInstance& b) {
+                                                     return !b.permanent && b.timer.raw() <= 0 && b.ctrl_orig_owner == -2;
+                                                 }),
+                                  u.behaviors.end());
+            }
             Fixed run = chrono_dt(u, dt);
             if (u.morph_delay.raw() > 0) {
                 if (u.morph_delay >= dt) {
@@ -5945,8 +6033,9 @@ void World::step() {
                         if (u.stall_ticks >= 16 && (nav_.is_blocked(o.tx, o.ty) || (stall_unreachable_ && u.path_partial))) done = true;
                     }
                 }
+                bool chain = false;
+                const Fixed my_d2 = dx * dx + dy * dy;
                 if (!done && separation_ && !u.flying && !u.burrowed) {
-                    const Fixed my_d2 = dx * dx + dy * dy;
                     if (crowd_max_tick_ != tick_) {
                         crowd_max_radius_ = Fixed();
                         for (const Unit& r : units_)
@@ -5967,8 +6056,29 @@ void World::step() {
                         if (rx * rx + ry * ry > blob * blob) continue;
                         const Fixed cx = r.x - u.x, cy = r.y - u.y;
                         const Fixed touch = u.radius + r.radius + Fixed::from_ratio(4, 64);
-                        if (cx * cx + cy * cy <= touch * touch) { done = true; break; }
+                        if (cx * cx + cy * cy <= touch * touch) { chain = true; break; }
                     }
+                }
+                if (!chain) {
+                    u.chain_ticks = 0;
+                } else {
+                    bool tight = crowd_chain_wait_ > 0 && nav_.configured() && nav_.has_blocked();
+                    if (tight) {
+                        int qx = 0, qy = 0;
+                        nav_.to_cell(u.x, u.y, qx, qy);
+                        tight = nav_.clearance(qx, qy) < u.radius * Fixed::from_int(2) + Fixed::from_int(1);
+                    }
+                    if (!tight) done = true;
+                }
+                if (chain && !done) {
+                    const Fixed d = isqrt(my_d2);
+                    if (u.chain_ticks == 0 || d + Fixed::from_ratio(1, 64) < u.chain_best) {
+                        u.chain_best = d;
+                        u.chain_ticks = 1;
+                    } else if (u.chain_ticks < 0xFFFF) {
+                        ++u.chain_ticks;
+                    }
+                    if (u.chain_ticks >= crowd_chain_wait_) done = true;
                 }
                 static const bool kGoalPressStop = std::getenv("OMC_SEP_NO_GOAL_PRESS") == nullptr;
                 if (kGoalPressStop && !done && separation_ && !u.flying && !u.burrowed && !collision_suppressed(u)) {
@@ -5989,6 +6099,7 @@ void World::step() {
             }
             if (!done) break;
             u.stall_ticks = 0;
+            u.chain_ticks = 0;
             if (o.type == OrderType::Move || o.type == OrderType::AttackMove) {
                 u.arrived = true;
                 u.arrive_x = o.tx;
@@ -6386,7 +6497,7 @@ void World::unstick_bodies() {
         if (++u.block_ticks < kTicksPerSecond) continue;
         u.block_ticks = 0;
         Fixed x = u.x, y = u.y;
-        if (!nearest_open_spot(x, y, u.inner_radius.raw() > 0 ? u.inner_radius : u.radius)) continue;
+        if (!nearest_open_spot(x, y, wall_fit_radius_old() ? (u.inner_radius.raw() > 0 ? u.inner_radius : u.radius) : wall_fit_radius(u))) continue;
         u.x = x;
         u.y = y;
         u.path.clear();
@@ -6598,6 +6709,7 @@ uint64_t World::state_hash() const {
             h = mix(h, uint32_t(u.shield_since_hit.raw()));
         if (u.life_regen_delay.raw() > 0) h = mix(h, uint32_t(u.life_since_hit.raw()));
         if (u.stall_ticks != 0) h = mix(h, 0x7033u ^ (uint32_t(u.stall_ticks) << 16) ^ uint32_t(u.stall_dist.raw()));
+        if (u.chain_ticks != 0) h = mix(h, 0x7034u ^ (uint32_t(u.chain_ticks) << 16) ^ uint32_t(u.chain_best.raw()));
         if (u.atk_speed_mult.raw() != Fixed::from_int(1).raw())
             h = mix(h, uint32_t(u.atk_speed_mult.raw()));
         if (u.damage_reduction.raw() != 0) h = mix(h, uint32_t(u.damage_reduction.raw()));

@@ -579,6 +579,14 @@ private:
             if (b->spawn_dmg_fraction.raw() != sim::Fixed::from_int(1).raw())
                 proto.dmg_fraction = b->spawn_dmg_fraction;
             proto.deals_no_damage = b->spawn_no_damage;
+            static const bool kSpawnBehOld = std::getenv("OMC_HALLUC_LOOK_OLD") != nullptr;
+            if (!kSpawnBehOld)
+                for (const std::string& beh : b->spawn_behaviors) {
+                    sim::BehaviorInstance bi;
+                    bi.present_src = behavior_id_hash(beh);
+                    bi.permanent = true;
+                    proto.behaviors.push_back(bi);
+                }
             if (b->def.spawn_snap_resource) {
                 const sim::MuleSystem::MuleStats st;
                 const data::Catalog::HarvestSpec hs = cat_->harvest_spec(b->spawn_unit);

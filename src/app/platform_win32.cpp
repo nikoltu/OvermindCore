@@ -22,6 +22,7 @@
 #include <fstream>
 #include <map>
 #include <sstream>
+#include <vector>
 
 namespace fs = std::filesystem;
 
@@ -153,7 +154,16 @@ std::vector<MapEntry> list_maps(const std::string& root, int max_depth) {
 }
 
 struct LoadingScreen::Impl {
+    // Splash art is the project's own picture, linked into the executable as bitmap resource 101
+    // (assets/splash.bmp). The progress bar and status line are drawn on top in the art's free left area.
+    static constexpr int kSplashBitmap = 101;
+    static constexpr int kArtW = 960, kArtH = 540;
+    static constexpr int kBarX0 = 72, kBarX1 = 520, kBarY = 400, kBarH = 6, kTextY = 418;
+
     HWND hwnd = nullptr;
+    HBITMAP art = nullptr;
+    bool old_look = false;
+    bool shot_done = false;
     std::wstring title;
     std::wstring status;
     float frac = 0.0f;
@@ -176,6 +186,79 @@ struct LoadingScreen::Impl {
         return ::DefWindowProcW(h, msg, wp, lp);
     }
 
+    static void fill(HDC dc, int x0, int y0, int x1, int y1, COLORREF c) {
+        if (x1 <= x0 || y1 <= y0) return;
+        HBRUSH b = ::CreateSolidBrush(c);
+        RECT r = {x0, y0, x1, y1};
+        ::FillRect(dc, &r, b);
+        ::DeleteObject(b);
+    }
+
+    static COLORREF mix(COLORREF a, COLORREF b, float t) {
+        auto ch = [&](int x, int y) { return int(x + (y - x) * t + 0.5f); };
+        return RGB(ch(GetRValue(a), GetRValue(b)), ch(GetGValue(a), GetGValue(b)), ch(GetBValue(a), GetBValue(b)));
+    }
+
+    void paint_art(HDC mem, const RECT& rc) {
+        const int w = rc.right, hgt = rc.bottom;
+        HDC src = ::CreateCompatibleDC(mem);
+        HGDIOBJ prev = ::SelectObject(src, art);
+        ::SetStretchBltMode(mem, HALFTONE);
+        ::StretchBlt(mem, 0, 0, w, hgt, src, 0, 0, kArtW, kArtH, SRCCOPY);
+        ::SelectObject(src, prev);
+        ::DeleteDC(src);
+
+        const float sx = float(w) / kArtW, sy = float(hgt) / kArtH;
+        const int x0 = int(kBarX0 * sx), x1 = int(kBarX1 * sx);
+        const int y0 = int(kBarY * sy), y1 = y0 + std::max(2, int(kBarH * sy));
+        const int fx = x0 + int((x1 - x0) * std::max(0.0f, std::min(1.0f, frac)));
+        const COLORREF track = RGB(14, 28, 52), glow = RGB(42, 138, 255), core = RGB(90, 208, 255);
+        fill(mem, x0, y0, x1, y1, track);
+        if (fx > x0) {
+            // soft glow: widening rings that fade towards the track colour
+            for (int r = 4; r >= 1; --r) fill(mem, x0 - r, y0 - r, fx + r, y1 + r, mix(track, glow, 0.18f * float(5 - r)));
+            fill(mem, x0, y0, fx, y1, core);
+            fill(mem, std::max(x0, fx - 3), y0, fx, y1, RGB(225, 248, 255));
+        }
+
+        ::SetBkMode(mem, TRANSPARENT);
+        HFONT fstat = ::CreateFontW(-std::max(11, int(15 * sy)), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                                    DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                                    DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+        HGDIOBJ of = ::SelectObject(mem, fstat);
+        ::SetTextColor(mem, RGB(170, 205, 235));
+        RECT sr = {x0, int(kTextY * sy), w, int(kTextY * sy) + int(30 * sy)};
+        ::DrawTextW(mem, status.c_str(), -1, &sr, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+        ::SelectObject(mem, of);
+        ::DeleteObject(fstat);
+    }
+
+    // Debug aid: OMC_SPLASH_SHOT=<file.bmp> writes the first painted frame with progress >= 0.5.
+    void maybe_shot(HDC mem, HBITMAP bmp, int w, int hgt) {
+        if (shot_done || frac < 0.5f) return;
+        const char* path = std::getenv("OMC_SPLASH_SHOT");
+        if (!path || !*path) return;
+        shot_done = true;
+        BITMAPINFO bi = {};
+        bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bi.bmiHeader.biWidth = w;
+        bi.bmiHeader.biHeight = hgt;
+        bi.bmiHeader.biPlanes = 1;
+        bi.bmiHeader.biBitCount = 24;
+        bi.bmiHeader.biCompression = BI_RGB;
+        const std::size_t stride = std::size_t((w * 3 + 3) & ~3);
+        std::vector<char> px(stride * std::size_t(hgt));
+        if (!::GetDIBits(mem, bmp, 0, UINT(hgt), px.data(), &bi, DIB_RGB_COLORS)) return;
+        BITMAPFILEHEADER fh = {};
+        fh.bfType = 0x4D42;
+        fh.bfOffBits = sizeof(BITMAPFILEHEADER) + sizeof(BITMAPINFOHEADER);
+        fh.bfSize = DWORD(fh.bfOffBits + px.size());
+        std::ofstream f(path, std::ios::binary);
+        f.write(reinterpret_cast<const char*>(&fh), sizeof fh);
+        f.write(reinterpret_cast<const char*>(&bi.bmiHeader), sizeof(BITMAPINFOHEADER));
+        f.write(px.data(), std::streamsize(px.size()));
+    }
+
     void paint(HDC dc) {
         RECT rc;
         ::GetClientRect(hwnd, &rc);
@@ -183,6 +266,15 @@ struct LoadingScreen::Impl {
         HDC mem = ::CreateCompatibleDC(dc);
         HBITMAP bmp = ::CreateCompatibleBitmap(dc, w, hgt);
         HGDIOBJ old = ::SelectObject(mem, bmp);
+        if (art && !old_look) {
+            paint_art(mem, rc);
+            ::BitBlt(dc, 0, 0, w, hgt, mem, 0, 0, SRCCOPY);
+            ::SelectObject(mem, old);
+            maybe_shot(mem, bmp, w, hgt);
+            ::DeleteObject(bmp);
+            ::DeleteDC(mem);
+            return;
+        }
 
         HBRUSH bg = ::CreateSolidBrush(RGB(10, 14, 22));
         ::FillRect(mem, &rc, bg);
@@ -234,6 +326,11 @@ struct LoadingScreen::Impl {
 LoadingScreen::LoadingScreen(const std::string& title) : impl_(std::make_unique<Impl>()) {
     impl_->title = widen(title);
     impl_->status = L"Starting...";
+    const char* old_env = std::getenv("OMC_SPLASH_OLD");
+    impl_->old_look = old_env && *old_env && *old_env != '0';
+    if (!impl_->old_look)
+        impl_->art = static_cast<HBITMAP>(::LoadImageW(::GetModuleHandle(nullptr), MAKEINTRESOURCEW(Impl::kSplashBitmap),
+                                                       IMAGE_BITMAP, 0, 0, LR_CREATEDIBSECTION));
 
     WNDCLASSW wc = {};
     wc.lpfnWndProc = &Impl::proc;
@@ -243,10 +340,15 @@ LoadingScreen::LoadingScreen(const std::string& title) : impl_(std::make_unique<
     ::RegisterClassW(&wc);
 
     int sw = ::GetSystemMetrics(SM_CXSCREEN), sh = ::GetSystemMetrics(SM_CYSCREEN);
-    const int w = 640, h = 360;
+    int w = 640, h = 360;
+    if (impl_->art) {
+        // the art's own size, shrunk on small screens with its aspect kept
+        w = std::min(Impl::kArtW, sw * 3 / 4);
+        h = w * Impl::kArtH / Impl::kArtW;
+    }
     impl_->hwnd = ::CreateWindowExW(WS_EX_TOPMOST, wc.lpszClassName, impl_->title.c_str(),
-                                    WS_POPUP | WS_BORDER, (sw - w) / 2, (sh - h) / 2, w, h, nullptr,
-                                    nullptr, wc.hInstance, impl_.get());
+                                    WS_POPUP | (impl_->art ? 0 : WS_BORDER), (sw - w) / 2, (sh - h) / 2, w, h,
+                                    nullptr, nullptr, wc.hInstance, impl_.get());
     if (impl_->hwnd) {
         ::ShowWindow(impl_->hwnd, SW_SHOW);
         ::UpdateWindow(impl_->hwnd);
@@ -272,6 +374,10 @@ void LoadingScreen::close() {
     if (impl_ && impl_->hwnd) {
         ::DestroyWindow(impl_->hwnd);
         impl_->hwnd = nullptr;
+    }
+    if (impl_ && impl_->art) {
+        ::DeleteObject(impl_->art);
+        impl_->art = nullptr;
     }
 }
 

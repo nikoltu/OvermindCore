@@ -368,6 +368,13 @@ bool EffectActorHost::resolve_model(EffectActor& a, const std::string& cmodel_ov
     if (mid.empty() || mid.find("##") != std::string::npos) mid = a.actor;
     a.cmodel = mid;
     a.model = models_ ? models_(mid) : nullptr;
+    {
+        const float r = float(std::atof(cat_->scalar("CModel", mid, "Radius").value_or("0.5").c_str()));
+        a.auto_ref = r > 0.0f ? r : 0.5f;
+        static const bool kSpeedOld = std::getenv("OMC_MODEL_ANIM_SPEED_OLD") != nullptr;
+        const float sp = kSpeedOld ? 1.0f : float(std::atof(cat_->scalar("CModel", mid, "AnimSpeed").value_or("1").c_str()));
+        a.anim_speed = sp > 0.0f ? sp : 1.0f;
+    }
     float s_actor[3], s_model[3];
     read_scale3(cat_->scalar(a.family, a.actor, "Scale").value_or(""), s_actor);
     read_scale3(cat_->scalar("CModel", mid, "ScaleMax").value_or(""), s_model);
@@ -757,7 +764,7 @@ void EffectActorHost::observe(const sim::World& w, float dt_ms, bool ticked) {
         if (!gone) {
             const int s0 = a.inst.current_sequence();
             const float t0 = a.inst.current_time();
-            a.inst.advance(dt_ms);
+            a.inst.advance(dt_ms * a.anim_speed);
             model_events(a, s0, t0);
             std::vector<std::string> before;
             for (const render::ActorChild& c : a.inst.children) before.push_back(c.name);

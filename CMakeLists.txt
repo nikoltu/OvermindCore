@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(overmindcore VERSION 0.1.13 LANGUAGES CXX)
+project(overmindcore VERSION 0.1.44 LANGUAGES CXX)
 
 set(OVERMINDCORE_STAGE "alpha")
 set(OMC_GENERATED_DIR ${CMAKE_CURRENT_BINARY_DIR}/generated)
@@ -121,6 +121,12 @@ add_library(omc_core STATIC
   src/campaign/triggers.cpp
   src/campaign/trigger_vm.cpp
   src/campaign/mission_runtime.cpp
+  src/campaign/mission_script.cpp
+  src/script/lexer.cpp
+  src/script/parser.cpp
+  src/script/compiler.cpp
+  src/script/vm.cpp
+  src/script/runtime.cpp
   src/ai/melee_ai.cpp
   src/ai/hd_builds.cpp
   src/app/spawn.cpp

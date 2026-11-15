@@ -19,6 +19,15 @@ struct NavCell {
     int x = 0, y = 0;
 };
 
+inline constexpr Fixed kNavContactSlack = Fixed::from_raw(252);
+
+inline constexpr Fixed kNavHalfInvSqrt2 = Fixed::from_ratio_round(35355, 100000);
+
+// A distance, not a time: the gap fit allows a fit radius up to half the gap plus 1/16 of a world unit
+// (a sixteenth of a pathing cell). Written raw (Fixed::kOne / 16 = 256 at 12 fractional bits) so it does not
+// read as the tick rate.
+inline constexpr Fixed kNavGapSlack = Fixed::from_raw(Fixed::kOne >> 4);
+
 class NavGrid {
 public:
     void configure(int w, int h, Fixed cell_size, Fixed origin_x, Fixed origin_y) {
@@ -32,6 +41,8 @@ public:
         levels_.clear();
         ramps_.clear();
         level_count_ = 0;
+        cuts_.clear();
+        cut_count_ = 0;
     }
 
     int width() const { return w_; }
@@ -65,8 +76,10 @@ public:
         return Fixed::from_raw(int32_t(clearance_[idx(cx, cy)]) * (cell_.raw() / 16));
     }
     bool admits(int cx, int cy, Fixed radius) const {
-        return radius.raw() <= 0 || clearance(cx, cy) >= radius;
+        return radius.raw() <= 0 || clearance(cx, cy) + gap_slack_ >= radius;
     }
+    void set_gap_slack(Fixed s) { gap_slack_ = s; }
+    Fixed gap_slack() const { return gap_slack_; }
     bool is_blocked(Fixed wx, Fixed wy) const {
         int cx, cy;
         to_cell(wx, wy, cx, cy);
@@ -164,6 +177,66 @@ public:
         return (!ff_.empty() && in_bounds(cx, cy)) ? ff_[idx(cx, cy)] != 0 : false;
     }
 
+    bool has_cuts() const { return cut_count_ > 0; }
+    void set_corner_cut(int cx, int cy, uint8_t corners, Fixed cut) {
+        if (!in_bounds(cx, cy)) return;
+        const uint16_t v = corners ? uint16_t((corners & 15) | (uint16_t(cut.raw() >> 8) << 4)) : uint16_t(0);
+        if (cuts_.empty()) {
+            if (!v) return;
+            cuts_.assign(size_t(w_) * size_t(h_), 0);
+        }
+        uint16_t& c = cuts_[idx(cx, cy)];
+        if (c == v) return;
+        if (!c) ++cut_count_;
+        else if (!v) --cut_count_;
+        c = v;
+        ++revision_;
+    }
+    Fixed corner_cut(int cx, int cy, bool right, bool top) const {
+        if (cuts_.empty() || !in_bounds(cx, cy)) return Fixed();
+        const uint16_t c = cuts_[idx(cx, cy)];
+        if (!(c & (1u << ((right ? 1 : 0) | (top ? 2 : 0))))) return Fixed();
+        return Fixed::from_raw(int32_t(c >> 4) << 8);
+    }
+    bool corner_open(int cx, int cy, int dx, int dy, Fixed radius) const {
+        if (radius.raw() <= 0 || cuts_.empty()) return false;
+        const int ax = cx + dx, ay = cy, bx = cx, by = cy + dy;
+        if (!is_blocked_cell(ax, ay) || !is_blocked_cell(bx, by)) return false;
+        const Fixed ca = corner_cut(ax, ay, dx < 0, dy > 0);
+        const Fixed cb = corner_cut(bx, by, dx > 0, dy < 0);
+        if (ca.raw() <= 0 || cb.raw() <= 0) return false;
+        return radius <= (ca + cb) * kNavHalfInvSqrt2 + kNavContactSlack;
+    }
+    void corner_point(int cx, int cy, int dx, int dy, Fixed& px, Fixed& py) const {
+        px = ox_ + Fixed::from_int(dx > 0 ? cx + 1 : cx) * cell_;
+        py = oy_ + Fixed::from_int(dy > 0 ? cy + 1 : cy) * cell_;
+    }
+    bool nearest_solid(int cx, int cy, Fixed px, Fixed py, Fixed& nx, Fixed& ny) const {
+        const Fixed x0 = ox_ + Fixed::from_int(cx) * cell_, y0 = oy_ + Fixed::from_int(cy) * cell_;
+        const Fixed x1 = x0 + cell_, y1 = y0 + cell_;
+        nx = px < x0 ? x0 : (px > x1 ? x1 : px);
+        ny = py < y0 ? y0 : (py > y1 ? y1 : py);
+        if (cuts_.empty() || !in_bounds(cx, cy)) return false;
+        const uint16_t v = cuts_[idx(cx, cy)];
+        if (!(v & 15)) return false;
+        const Fixed c = Fixed::from_raw(int32_t(v >> 4) << 8);
+        for (int k = 0; k < 4; ++k) {
+            if (!(v & (1u << k))) continue;
+            const bool right = (k & 1) != 0, top = (k & 2) != 0;
+            const Fixed kx = right ? x1 : x0, ky = top ? y1 : y0;
+            const Fixed a = right ? kx - nx : nx - kx, b = top ? ky - ny : ny - ky;
+            if (a + b >= c) continue;
+            const Fixed qa = right ? kx - px : px - kx, qb = top ? ky - py : py - ky;
+            Fixed t = Fixed::from_raw((qa - qb + c).raw() / 2);
+            if (t.raw() < 0) t = Fixed();
+            if (t > c) t = c;
+            nx = right ? kx - t : kx + t;
+            ny = top ? ky - (c - t) : ky + (c - t);
+            return true;
+        }
+        return false;
+    }
+
     void set_ramp(int cx, int cy, bool r) {
         if (!in_bounds(cx, cy)) return;
         if (ramps_.empty()) {
@@ -257,6 +330,10 @@ public:
             h ^= c;
             h *= 1099511628211ull;
         }
+        for (uint16_t c : cuts_) {
+            h ^= c;
+            h *= 1099511628211ull;
+        }
         return h;
     }
 
@@ -307,6 +384,9 @@ private:
     std::vector<uint8_t> ramps_;
     std::vector<uint8_t> cliff_;
     std::vector<uint8_t> ff_;
+    std::vector<uint16_t> cuts_;
+    int cut_count_ = 0;
+    Fixed gap_slack_;
     int level_count_ = 0;
     int cliff_count_ = 0;
     int ff_count_ = 0;
@@ -472,9 +552,8 @@ inline void find_path(const NavGrid& g, int sx, int sy, int gx, int gy,
             if (!via_ff && goal != index(nx, ny) && !g.admits(nx, ny, radius)) continue;
             const bool diag = (DX[k] != 0 && DY[k] != 0);
             if (diag) {
-                if (g.is_blocked_cell(cx + DX[k], cy) ||
-                    g.is_blocked_cell(cx, cy + DY[k]))
-                    continue;
+                const bool ba = g.is_blocked_cell(cx + DX[k], cy), bb = g.is_blocked_cell(cx, cy + DY[k]);
+                if ((ba || bb) && !(ba && bb && g.corner_open(cx, cy, DX[k], DY[k], radius))) continue;
             }
             const int ni = index(nx, ny);
             if (closed[size_t(ni)]) continue;

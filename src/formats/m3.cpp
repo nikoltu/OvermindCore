@@ -1213,6 +1213,14 @@ std::vector<M3Projector> M3::decode_projectors() const {
             p.y_front = rd_f32(&data[base + 276]);
             p.y_back = rd_f32(&data[base + 296]);
             p.layer = rd32(&data[base + 372]);
+            if (s.version == 5) {
+                p.life_attack = std::max(0.0f, rd_f32(&data[base + 324]));
+                p.life_hold = std::max(0.0f, rd_f32(&data[base + 332]));
+                p.life_decay = std::max(0.0f, rd_f32(&data[base + 340]));
+                if (!std::isfinite(p.life_attack)) p.life_attack = 0.0f;
+                if (!std::isfinite(p.life_hold)) p.life_hold = 0.0f;
+                if (!std::isfinite(p.life_decay)) p.life_decay = 0.0f;
+            }
             if (const M3Section* ms = matm == UINT32_MAX ? nullptr : section_by_index(matm);
                 ms && p.material_ref_index < ms->count && ms->offset + size_t(p.material_ref_index) * 8 + 8 <= data.size()) {
                 p.material_type = rd32(&data[ms->offset + size_t(p.material_ref_index) * 8]);

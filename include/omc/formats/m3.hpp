@@ -75,6 +75,7 @@ struct M3Projector {
     uint32_t layer = 0;
     std::string diffuse, normal, specular;
     uint32_t version = 0;
+    float life_attack = 0.0f, life_hold = 0.0f, life_decay = 0.0f;
 };
 
 struct M3Ribbon {

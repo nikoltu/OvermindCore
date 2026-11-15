@@ -1,5 +1,6 @@
 #include "omc/core/env_once.hpp"
 #include <algorithm>
+#include <cmath>
 #include "omc/data/catalog.hpp"
 
 #include <cstdio>
@@ -2827,31 +2828,51 @@ void Catalog::build_range_rings() const {
                     }
         }
 
+    static const bool kRingFamilyOld = std::getenv("OMC_RANGE_RINGS_OLD") != nullptr;
+    std::vector<std::string> actor_fams;
+    if (kRingFamilyOld) actor_fams.push_back("CActor");
+    else
+        for (const auto& kv : families_)
+            if (kv.first.rfind("CActor", 0) == 0) actor_fams.push_back(kv.first);
+    std::sort(actor_fams.begin(), actor_fams.end());
+    auto fam_of = [&](const std::string& id) -> const std::string* {
+        for (const std::string& f : actor_fams)
+            if (find(f, id)) return &f;
+        return nullptr;
+    };
+    auto find_actor = [&](const std::string& id) -> const Entry* {
+        const std::string* f = fam_of(id);
+        return f ? find(*f, id) : nullptr;
+    };
     auto in_placement_chain = [&](const std::string& actor_id) {
         std::string cur = actor_id;
         for (int hops = 0; hops < 16 && !cur.empty(); ++hops) {
             if (cur == "PlacementModel") return true;
-            const Entry* e = find("CActor", cur);
+            const Entry* e = find_actor(cur);
             if (!e) return false;
             cur = e->parent;
         }
         return false;
     };
     auto field = [&](const std::string& id, const char* name, const char* key) -> std::string {
-        const auto& kids = resolved("CActor", id);
+        const std::string* f = fam_of(id);
+        if (!f) return std::string();
+        const auto& kids = resolved(*f, id);
         std::string v;
         for (const XmlNode& n : kids)
             if (n.name == name)
                 if (const std::string* a = n.attr(key)) v = *a;
         if (v.empty()) return v;
-        v = expand_entry_tokens("CActor", id, v);
+        v = expand_entry_tokens(*f, id, v);
         return v.find("##") == std::string::npos ? v : std::string();
     };
 
     std::unordered_set<std::string> placement_rings;
-    const std::vector<std::string> actors = ids("CActor");
+    std::vector<std::string> actors;
+    for (const std::string& f : actor_fams)
+        for (const std::string& id : ids(f)) actors.push_back(id);
     for (const std::string& id : actors) {
-        const Entry* e = find("CActor", id);
+        const Entry* e = find_actor(id);
         if (!e) continue;
         const bool placement_parent = in_placement_chain(id);
         for (const XmlNode& n : e->own) {
@@ -2861,14 +2882,15 @@ void Catalog::build_range_rings() const {
             if (terms.rfind("ActorCreation", 0) != 0 || send.rfind("Create ", 0) != 0) continue;
             if (!placement_parent && terms.find("Placement") == std::string::npos) continue;
             const std::string ring = send.substr(7);
-            const Entry* r = find("CActor", ring);
+            const Entry* r = find_actor(ring);
             if (r && r->tag == "CActorRange") placement_rings.insert(ring);
         }
     }
 
     for (const std::string& id : actors) {
-        const Entry* e = find("CActor", id);
+        const Entry* e = find_actor(id);
         if (!e || e->tag != "CActorRange") continue;
+        const std::string& afam = *fam_of(id);
         const std::string weapon = field(id, "Weapon", "value");
         const std::string abil = field(id, "Abil", "Link");
         const std::string sight = field(id, "Sight", "value");
@@ -2882,9 +2904,9 @@ void Catalog::build_range_rings() const {
 
         std::vector<std::string> selected_units;
         bool targeting = false;
-        for (const XmlNode& n : resolved("CActor", id)) {
+        for (const XmlNode& n : resolved(afam, id)) {
             if (n.name != "On") continue;
-            const std::string terms = expand_entry_tokens("CActor", id, n.attr_or("Terms", ""));
+            const std::string terms = expand_entry_tokens(afam, id, n.attr_or("Terms", ""));
             const std::string send = n.attr_or("Send", "");
             if (terms.rfind("SelectionLocalUpdate.", 0) == 0 && (send == "Create" || send == "SetVisibility 1")) {
                 const std::size_t a = 21, b = terms.find('.', a);
@@ -2904,9 +2926,17 @@ void Catalog::build_range_rings() const {
         ring.source = id;
         const bool placed = placement_rings.count(id) != 0;
         for (const std::string& unit : selected_units) {
+            std::vector<RangeRing>& rs = range_rings_[unit];
+            bool same = false;
+            for (RangeRing& r : rs)
+                if (r.source == id || (r.on_selection && std::fabs(r.radius - radius) < 1e-6)) {
+                    r.on_selection = true;
+                    same = true;
+                }
+            if (same) continue;
             RangeRing r = ring;
             r.on_selection = true;
-            range_rings_[unit].push_back(r);
+            rs.push_back(r);
         }
         if (placed) {
             for (const std::string& unit : ids("CUnit")) {

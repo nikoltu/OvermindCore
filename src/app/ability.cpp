@@ -722,6 +722,11 @@ static std::optional<AbilityBuild> make_ability_cascade(const data::Catalog& cat
         b.def.kind = sim::EffectKind::Reveal;
         b.def.radius = Fixed::from_double(rv.search_radius > 0 ? rv.search_radius : rv.reveal_radius);
         b.def.duration = Fixed::from_double(rv.duration);
+        if (std::getenv("OMC_REVEAL_EDGE_OLD") == nullptr) {
+            const std::string root = cat.cabil_effect_link(abil_id);
+            if (!root.empty() && (!cat.actors_on("Effect", root, "Start").empty() || !cat.actors_on("Effect", root, "Stop").empty()))
+                b.def.fx_tag = behavior_id_hash(root);
+        }
         if (auto r = cat.scalar("CAbil", abil_id, "Range"); r && !r->empty())
             b.def.range = Fixed::parse(*r);
         b.energy_cost = cabil_energy(cat, abil_id);
@@ -1244,6 +1249,7 @@ static std::optional<AbilityBuild> make_ability_cascade(const data::Catalog& cat
             if (const double f = cat.behavior_damage_response(beh).fraction; f > 0 && f != 1.0)
                 b.spawn_dmg_fraction = Fixed::from_double(f);
             if (cat.behavior_no_damage_dealt(beh)) b.spawn_no_damage = true;
+            b.spawn_behaviors.push_back(beh);
         }
     } else {
         return std::nullopt;
@@ -3057,22 +3063,6 @@ int add_sensor_tower(const data::Catalog& cat, sim::SensorTowerSystem& towers, s
     return towers.add(owner, x, y, sim::Fixed::from_double(r));
 }
 
-bool calldown_supply_drop(sim::World& world, sim::SupplyDropSystem& drops, std::uint32_t caster,
-                          std::uint32_t depot) {
-    using sim::Fixed;
-    const auto& us = world.units();
-    if (caster >= us.size() || depot >= us.size()) return false;
-    if (!us[caster].alive || !us[depot].alive) return false;
-    if (!world.are_allied(us[caster].player, us[depot].player)) return false;
-    if (!(us[depot].attributes & sim::kAttrStructure)) return false;
-    if (us[depot].supply_provides.raw() <= 0) return false;
-    const Fixed cost = Fixed::from_int(50);
-    if (us[caster].energy_max.raw() <= 0 || us[caster].energy < cost) return false;
-    world.unit(caster).energy = world.unit(caster).energy - cost;
-    drops.queue(depot, Fixed::from_double(sim::SupplyDropSystem::kEnRouteDelay));
-    return true;
-}
-
 sim::EffectRef route_primary_weapon_through_executor(sim::World& world, std::uint32_t unit) {
     if (unit >= world.units().size()) return sim::kNoEffect;
     const sim::Unit& u = world.units()[unit];
@@ -3084,24 +3074,6 @@ sim::EffectRef route_primary_weapon_through_executor(sim::World& world, std::uin
     const sim::EffectRef ref = world.add_effect(std::move(wn));
     world.unit(unit).wpn_effect = ref;
     return ref;
-}
-
-bool cast_abduct(sim::World& world, std::uint32_t caster, std::uint32_t target) {
-    using sim::Fixed;
-    const auto& us = world.units();
-    if (caster >= us.size() || target >= us.size() || caster == target) return false;
-    if (!us[caster].alive || !us[target].alive) return false;
-    if (us[target].player < 0) return false;
-    if (us[target].attributes & sim::kAttrStructure) return false;
-    const Fixed cost = Fixed::from_int(75);
-    if (us[caster].energy_max.raw() <= 0 || us[caster].energy < cost) return false;
-    const Fixed dx = us[target].x - us[caster].x, dy = us[target].y - us[caster].y;
-    const Fixed r = Fixed::from_int(9);
-    if (dx * dx + dy * dy > r * r) return false;
-    world.unit(caster).energy = world.unit(caster).energy - cost;
-    world.unit(target).x = us[caster].x;
-    world.unit(target).y = us[caster].y;
-    return true;
 }
 
 bool is_resource_drop_off(const data::Catalog& cat, const std::string& unit_id,

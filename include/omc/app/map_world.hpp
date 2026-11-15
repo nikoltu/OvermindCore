@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdlib>
 #include <string>
 
 #include "omc/formats/map_archive.hpp"
@@ -8,11 +9,22 @@
 
 namespace omc::app {
 
+inline bool placed_no_create_old() {
+    static const bool v = [] {
+        const char* e = std::getenv("OMC_PLACED_NOCREATE_OLD");
+        return e && *e && *e != '0';
+    }();
+    return v;
+}
+
+inline bool placed_unit_spawns(const formats::PlacedUnit& pu) { return !pu.no_create || placed_no_create_old(); }
+
 template <typename StampFn>
 std::size_t spawn_placed_units(sim::World& world, const formats::PlacedObjects& objs, StampFn stamp,
                                int mineral_amount = 1500, int gas_amount = 2250) {
     std::size_t n = 0;
     for (const formats::PlacedUnit& pu : objs.units) {
+        if (!placed_unit_spawns(pu)) continue;
         sim::Unit u;
         u.x = sim::Fixed::from_ratio(int(pu.x * 64.0f), 64);
         u.y = sim::Fixed::from_ratio(int(pu.y * 64.0f), 64);

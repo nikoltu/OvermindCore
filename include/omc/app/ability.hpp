@@ -10,7 +10,6 @@
 #include "omc/sim/mule.hpp"
 #include "omc/sim/scan_sweep.hpp"
 #include "omc/sim/sensor_tower.hpp"
-#include "omc/sim/supply_drop.hpp"
 #include "omc/sim/world.hpp"
 
 namespace omc::app {
@@ -79,6 +78,7 @@ struct AbilityBuild {
     sim::Fixed spawn_life;
     sim::Fixed spawn_dmg_fraction{sim::Fixed::from_int(1)};
     bool spawn_no_damage = false;
+    std::vector<std::string> spawn_behaviors;
     bool spawn_requires_creep = false;
     std::vector<sim::EffectNode> tree;
     int32_t tree_root = -1;
@@ -124,11 +124,6 @@ std::pair<int, int> morph_charge(const data::Catalog& cat, const std::string& so
 
 int add_sensor_tower(const data::Catalog& cat, sim::SensorTowerSystem& towers, std::int32_t owner,
                      sim::Fixed x, sim::Fixed y, const std::string& unit_id);
-
-bool calldown_supply_drop(sim::World& world, sim::SupplyDropSystem& drops, std::uint32_t caster,
-                          std::uint32_t depot);
-
-bool cast_abduct(sim::World& world, std::uint32_t caster, std::uint32_t target);
 
 bool is_resource_drop_off(const data::Catalog& cat, const std::string& unit_id,
                           const std::string& resource);

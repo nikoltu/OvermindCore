@@ -690,6 +690,7 @@ struct Unit {
     int32_t creep_birth_radius = 1;
     bool creep_starts_grown = false;
     std::vector<std::pair<int16_t, int16_t>> footprint_offsets;
+    Fixed footprint_cut;
     bool requires_creep = false;
     std::vector<std::pair<int16_t, int16_t>> creep_check_offsets;
     std::vector<std::pair<int16_t, int16_t>> near_resources_offsets;
@@ -752,8 +753,10 @@ struct Unit {
     int32_t train_slots = 0;
     int32_t queue_size = 0;
     int32_t queue_bonus_reactor = 0;
+    int32_t reactor_slots = 2;
     int32_t addon = 0;
     bool addon_slot_host = false;
+    Fixed addon_dx = Fixed::from_ratio(5, 2), addon_dy = Fixed::from_ratio(-1, 2);
     uint32_t addon_body = 0xFFFFFFFFu;
     uint32_t addon_host = 0xFFFFFFFFu;
     int32_t addon_body_kind = 0;
@@ -1155,6 +1158,8 @@ struct Unit {
     bool moved_this_tick = false;
     Fixed stall_gx, stall_gy, stall_dist;
     std::uint16_t stall_ticks = 0;
+    Fixed chain_best;
+    std::uint16_t chain_ticks = 0;
     bool path_partial = false;
     Fixed move_target_x, move_target_y;
     Fixed loco_moved = Fixed();
@@ -1647,10 +1652,22 @@ public:
         if (!in_step_ && !units_[id].commandable && !units_[id].flying) return;
         if (!in_step_ && uncommandable(units_[id])) return;
         if (order_sink_ && !in_step_) order_sink_->on_stop(tick_, id);
+        if (!in_step_ && !stop_halts_build_old() && is_building_now(id)) return;
         detach_builder(id);
         cancel_windup(units_[id]);
         units_[id].stop_slide = units_[id].cur_speed.raw() > 0;
         units_[id].orders.clear();
+    }
+
+    static bool stop_halts_build_old() {
+        static const bool kOld = std::getenv("OMC_STOP_HALT_BUILD_OLD") != nullptr;
+        return kOld;
+    }
+    bool is_building_now(uint32_t id) const {
+        if (id >= units_.size()) return false;
+        const uint32_t bld = units_[id].construct_target;
+        return bld != kNoTarget && bld < units_.size() && units_[bld].alive && units_[bld].constructing &&
+               units_[bld].builder == id;
     }
 
     static bool backswing_origin_old() {
@@ -2054,15 +2071,17 @@ public:
     void attach_addon(uint32_t building, int32_t kind) {
         if (building >= units_.size()) return;
         units_[building].addon = kind;
-        units_[building].train_slots = (kind == kAddonReactor) ? 2 : 1;
+        static const bool kReactorSlotsOld = std::getenv("OMC_REACTOR_SLOTS_OLD") != nullptr;
+        units_[building].train_slots =
+            (kind == kAddonReactor) ? (kReactorSlotsOld ? 2 : std::max<int32_t>(1, units_[building].reactor_slots)) : 1;
         if (addon_body_factory_ && kind != kAddonNone && units_[building].addon_body == kNoTarget) {
             if (in_step_) pending_addon_bodies_.push_back(building);
             else spawn_addon_body(building);
         }
     }
-    static void addon_slot(Fixed x, Fixed y, Fixed& ax, Fixed& ay) {
-        ax = x + Fixed::from_ratio(5, 2);
-        ay = y - Fixed::from_ratio(1, 2);
+    static void addon_slot(const Unit& host, Fixed x, Fixed y, Fixed& ax, Fixed& ay) {
+        ax = x + host.addon_dx;
+        ay = y + host.addon_dy;
     }
     void spawn_addon_body(uint32_t building) {
         if (building >= units_.size() || !addon_body_factory_) return;
@@ -2071,7 +2090,7 @@ public:
         Unit body;
         if (!addon_body_factory_(host, host.addon, body)) return;
         body.player = host.player;
-        addon_slot(host.x, host.y, body.x, body.y);
+        addon_slot(host, host.x, host.y, body.x, body.y);
         body.alive = true;
         body.constructing = false;
         body.speed = Fixed();
@@ -2100,7 +2119,7 @@ public:
             Unit probe;
             if (addon_body_factory_(b, kind, probe)) {
                 Fixed ax, ay;
-                addon_slot(b.x, b.y, ax, ay);
+                addon_slot(b, b.x, b.y, ax, ay);
                 if (site_blocked(probe, ax, ay, building)) {
                     refuse(b.player, CmdError::CantBuildLocationBlocked);
                     return false;
@@ -2128,7 +2147,7 @@ public:
         Unit body;
         if (!addon_body_factory_(host, kind, body)) return;
         body.player = host.player;
-        addon_slot(host.x, host.y, body.x, body.y);
+        addon_slot(host, host.x, host.y, body.x, body.y);
         body.alive = true;
         body.speed = Fixed();
         body.addon_host = building;
@@ -2239,7 +2258,7 @@ public:
     uint32_t free_addon_at_slot(uint32_t id, Fixed x, Fixed y) const {
         if (!addon_body_factory_ || id >= units_.size() || units_[id].addon_body != kNoTarget) return kNoTarget;
         Fixed ax, ay;
-        addon_slot(x, y, ax, ay);
+        addon_slot(units_[id], x, y, ax, ay);
         const Fixed tol = Fixed::from_ratio(1, 4);
         for (const Unit& o : units_) {
             if (!o.alive || o.addon_body_kind == 0 || o.addon_host != kNoTarget || o.player != units_[id].player) continue;
@@ -2281,7 +2300,7 @@ public:
         Unit probe;
         if (!addon_body_factory_(units_[id], kind, probe)) return true;
         Fixed ax, ay;
-        addon_slot(x, y, ax, ay);
+        addon_slot(units_[id], x, y, ax, ay);
         return !site_blocked(probe, ax, ay, id);
     }
     bool order_land_addon(uint32_t id, Fixed x, Fixed y, int32_t kind, Fixed build_time, int32_t minerals,
@@ -3235,7 +3254,49 @@ public:
             *c = 0;
         }
         nav_.set_blocked(x, y, false);
+        if (nav_.has_cuts()) nav_.set_corner_cut(x, y, 0, Fixed());
         return true;
+    }
+    bool wall_corner_old() const { return !wall_corner_; }
+    bool wall_fit_radius_old() const { return !wall_fit_; }
+    bool wall_gap_slack_old() const { return !wall_gap_slack_; }
+    void set_wall_rules(bool corner, bool fit) {
+        wall_corner_ = corner;
+        wall_fit_ = fit;
+    }
+    void set_wall_gap_slack(bool on) { wall_gap_slack_ = on; }
+    void arm_spawner(uint32_t id) {
+        if (id < units_.size()) arm_spawner_on_completion(units_[id]);
+    }
+    void set_crowd_chain_wait(int ticks) { crowd_chain_wait_ = ticks < 0 ? 0 : ticks; }
+    int crowd_chain_wait() const { return crowd_chain_wait_; }
+    Fixed wall_gap_slack() const { return wall_gap_slack_ ? kNavGapSlack : Fixed(); }
+    Fixed wall_fit_radius(const Unit& u) const {
+        if (!wall_fit_ || u.inner_radius.raw() <= 0 || u.inner_radius >= u.radius) return u.radius;
+        return u.inner_radius;
+    }
+    bool wall_corner_ = std::getenv("OMC_WALL_CORNER_OLD") == nullptr;
+    bool wall_fit_ = std::getenv("OMC_WALL_FIT_RADIUS_OLD") == nullptr;
+    bool wall_gap_slack_ = std::getenv("OMC_WALL_GAP_SLACK_OLD") == nullptr;
+    int crowd_chain_wait_ = std::getenv("OMC_CROWD_CHAIN_OLD") == nullptr ? 4 : 0;
+    void mark_footprint_corners(const std::vector<std::pair<int, int>>& cells, Fixed cut) {
+        if (cells.empty()) return;
+        int x0 = cells[0].first, x1 = x0, y0 = cells[0].second, y1 = y0;
+        for (const auto& [x, y] : cells) {
+            x0 = std::min(x0, x);
+            x1 = std::max(x1, x);
+            y0 = std::min(y0, y);
+            y1 = std::max(y1, y);
+        }
+        if (cells.size() != std::size_t((x1 - x0 + 1) * (y1 - y0 + 1))) return;
+        for (int k = 0; k < 4; ++k) {
+            const int x = (k & 1) ? x1 : x0, y = (k & 2) ? y1 : y0;
+            uint8_t corners = uint8_t(1u << k);
+            if (x0 == x1) corners |= uint8_t(1u << (k ^ 1));
+            if (y0 == y1) corners |= uint8_t(1u << (k ^ 2));
+            if (x0 == x1 && y0 == y1) corners = 15;
+            nav_.set_corner_cut(x, y, corners, cut);
+        }
     }
     void register_destructible(uint32_t unit_id, int cx0, int cy0, int cx1, int cy1) {
         Destructible d;
@@ -3263,6 +3324,7 @@ public:
             for (const auto& [dx, dy] : u.footprint_offsets)
                 cells.emplace_back(ocx + int(dx), ocy + int(dy));
             register_destructible_cells(id, cells);
+            if (u.footprint_cut.raw() > 0 && !wall_corner_old()) mark_footprint_corners(destructibles_.back().cells, u.footprint_cut);
         } else if (u.radius.raw() > 0) {
             int cx0, cy0, cx1, cy1;
             nav_.to_cell(u.x - u.radius, u.y - u.radius, cx0, cy0);

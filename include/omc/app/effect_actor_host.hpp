@@ -45,6 +45,8 @@ struct EffectActor {
     std::string death_model;
     std::uint32_t caster = sim::kNoTarget, target = sim::kNoTarget;
     float auto_scale = 0.0f;
+    float auto_ref = 0.5f;
+    float anim_speed = 1.0f;
     bool inherit_scale = false;
     bool held = false;
     bool beam() const { return family == "CActorBeamSimple"; }

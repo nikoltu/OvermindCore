@@ -1249,6 +1249,52 @@ public:
         return r;
     }
 
+    double footprint_corner_cut(const std::string& fp_id) const {
+        const auto rings = footprint_shape_rings(fp_id);
+        if (rings.size() != 1) return 0;
+        const std::vector<std::pair<int, int>> cells = pathing_footprint_offsets(fp_id);
+        if (cells.empty()) return 0;
+        int cminx = cells[0].first, cmaxx = cminx, cminy = cells[0].second, cmaxy = cminy;
+        for (const auto& c : cells) {
+            cminx = std::min(cminx, c.first);
+            cmaxx = std::max(cmaxx, c.first);
+            cminy = std::min(cminy, c.second);
+            cmaxy = std::max(cmaxy, c.second);
+        }
+        if (cells.size() != std::size_t((cmaxx - cminx + 1) * (cmaxy - cminy + 1))) return 0;
+        const auto& ring = rings[0];
+        double minx = 1e30, miny = 1e30, maxx = -1e30, maxy = -1e30;
+        for (const auto& v : ring) {
+            minx = std::min(minx, v.first);
+            maxx = std::max(maxx, v.first);
+            miny = std::min(miny, v.second);
+            maxy = std::max(maxy, v.second);
+        }
+        if (std::fabs((maxx - minx) - double(cmaxx - cminx + 1)) > 1e-6 ||
+            std::fabs((maxy - miny) - double(cmaxy - cminy + 1)) > 1e-6)
+            return 0;
+        double cut = -1;
+        for (int sx = -1; sx <= 1; sx += 2)
+            for (int sy = -1; sy <= 1; sy += 2) {
+                const double X = sx > 0 ? maxx : minx, Y = sy > 0 ? maxy : miny;
+                double along_x = -1e30, along_y = -1e30;
+                for (const auto& v : ring) {
+                    if (std::fabs(v.second - Y) < 1e-6) along_x = std::max(along_x, double(sx) * v.first);
+                    if (std::fabs(v.first - X) < 1e-6) along_y = std::max(along_y, double(sy) * v.second);
+                }
+                const double cx = double(sx) * X - along_x, cy = double(sy) * Y - along_y;
+                if (std::fabs(cx - cy) > 1e-6 || cx <= 1e-6 || cx > 0.5 + 1e-6) return 0;
+                if (cut >= 0 && std::fabs(cut - cx) > 1e-6) return 0;
+                cut = cx;
+            }
+        return cut > 0 ? cut : 0;
+    }
+
+    double unit_footprint_corner_cut(const std::string& unit_id) const {
+        const std::optional<std::string> fp = scalar("CUnit", unit_id, "Footprint");
+        return fp ? footprint_corner_cut(*fp) : 0;
+    }
+
     double unit_body_radius(const std::string& unit_id, double authored_radius) const {
         const std::optional<std::string> fp = scalar("CUnit", unit_id, "Footprint");
         if (!fp) return authored_radius;
@@ -3861,8 +3907,14 @@ public:
     std::optional<HallucinationLook> hallucination_look() const {
         HallucinationLook look;
         bool found = false;
-        for (const std::string& id : ids("CActor")) {
-            const Entry* e = find("CActor", id);
+        static const bool kFamOld = std::getenv("OMC_HALLUC_LOOK_OLD") != nullptr;
+        std::vector<std::pair<std::string, std::string>> cands;
+        for (const auto& kv : families_)
+            if (kFamOld ? kv.first == "CActor" : kv.first.rfind("CActor", 0) == 0)
+                for (const auto& ent : kv.second) cands.emplace_back(kv.first, ent.first);
+        std::sort(cands.begin(), cands.end());
+        for (const auto& [fam, id] : cands) {
+            const Entry* e = find(fam, id);
             if (!e) continue;
             std::string beh;
             bool tinter = false;

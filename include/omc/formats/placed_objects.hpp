@@ -14,10 +14,14 @@ struct PlacedUnit {
     float rotation = 0;
     int player = 0;
     int variation = -1;
+    int id = 0;
+    bool no_create = false;
+    bool hidden = false;
 };
 
 struct PlacedDoodad {
     std::string type;
+    int id = 0;
     float x = 0, y = 0, z = 0;
     float rotation = 0;
     float pitch = 0, roll = 0;
@@ -34,6 +38,17 @@ struct PlacedPoint {
     std::string type;
     std::string name;
     float x = 0, y = 0, z = 0;
+    float rotation = 0;
+    int id = 0;
+};
+
+struct PlacedCamera {
+    int id = 0;
+    std::string name;
+    float x = 0, y = 0, z = 0;
+    float target_x = 0, target_y = 0;
+    float rotation = 0;
+    std::vector<std::pair<std::string, float>> values;
 };
 
 struct PlacedObjects {
@@ -41,6 +56,7 @@ struct PlacedObjects {
     std::vector<PlacedUnit> units;
     std::vector<PlacedDoodad> doodads;
     std::vector<PlacedPoint> points;
+    std::vector<PlacedCamera> cameras;
     std::vector<std::pair<float, float>> start_locations;
 };
 
@@ -84,11 +100,18 @@ inline PlacedObjects parse_placed_objects(const std::vector<std::uint8_t>& objec
         pu.rotation = std::strtof(u->attr_or("Rotation", "0").c_str(), nullptr);
         pu.player = std::atoi(u->attr_or("Player", "0").c_str());
         if (const std::string* v = u->attr("Variation")) pu.variation = std::atoi(v->c_str());
+        pu.id = std::atoi(u->attr_or("Id", "0").c_str());
+        for (const core::XmlNode* f : u->elements("Flag")) {
+            const bool on = f->attr_or("Value", "") != "0";
+            if (f->attr_or("Index", "") == "UnitNoCreate") pu.no_create = on;
+            if (f->attr_or("Index", "") == "UnitHidden") pu.hidden = on;
+        }
         out.units.push_back(std::move(pu));
     }
     for (const core::XmlNode* d : po->elements("ObjectDoodad")) {
         PlacedDoodad pd;
         pd.type = d->attr_or("Type", "");
+        pd.id = std::atoi(d->attr_or("Id", "0").c_str());
         detail::parse_vec3(d->attr_or("Position", ""), pd.x, pd.y, pd.z);
         pd.rotation = std::strtof(d->attr_or("Rotation", "0").c_str(), nullptr);
         pd.pitch = std::strtof(d->attr_or("Pitch", "0").c_str(), nullptr);
@@ -117,8 +140,26 @@ inline PlacedObjects parse_placed_objects(const std::vector<std::uint8_t>& objec
         pp.type = pt->attr_or("Type", "");
         pp.name = pt->attr_or("Name", "");
         detail::parse_vec3(pt->attr_or("Position", ""), pp.x, pp.y, pp.z);
+        pp.rotation = std::strtof(pt->attr_or("Rotation", "0").c_str(), nullptr);
+        pp.id = std::atoi(pt->attr_or("Id", "0").c_str());
         if (pp.type == "StartLoc") out.start_locations.emplace_back(pp.x, pp.y);
         out.points.push_back(std::move(pp));
+    }
+    for (const core::XmlNode* c : po->elements("ObjectCamera")) {
+        PlacedCamera pc;
+        pc.id = std::atoi(c->attr_or("Id", "0").c_str());
+        pc.name = c->attr_or("Name", "");
+        detail::parse_vec3(c->attr_or("Position", ""), pc.x, pc.y, pc.z);
+        float tz = 0;
+        detail::parse_vec3_or(c->attr_or("CameraTarget", ""), pc.target_x, pc.target_y, tz, 0.0f);
+        if (!c->attr("CameraTarget")) {
+            pc.target_x = pc.x;
+            pc.target_y = pc.y;
+        }
+        pc.rotation = std::strtof(c->attr_or("Rotation", "0").c_str(), nullptr);
+        for (const core::XmlNode* v : c->elements("CameraValue"))
+            pc.values.emplace_back(v->attr_or("Index", ""), std::strtof(v->attr_or("Value", "0").c_str(), nullptr));
+        out.cameras.push_back(std::move(pc));
     }
     return out;
 }

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <cstdlib>
 #include <string>
 #include <utility>
 #include <array>
@@ -118,6 +119,7 @@ public:
     void set_hall_builder(bool on) { hall_builder_ = on; }
     void set_worker_transfer(bool on) { worker_transfer_ = on; }
     void set_seal_guard(bool on) { seal_guard_ = on; }
+    void set_site_phase(bool on) { site_phase_ = on; }
     int workers_transferred() const { return workers_transferred_; }
     bool hunting() const { return hunting_; }
     bool hunt_point_near(sim::Fixed x, sim::Fixed y) const {
@@ -184,6 +186,7 @@ private:
     bool hall_builder_ = false;
     bool worker_transfer_ = false;
     bool seal_guard_ = false;
+    bool site_phase_ = std::getenv("OMC_AI_SITE_PHASE_OLD") == nullptr;
     int workers_transferred_ = 0;
     int last_transfer_tick_ = -1000000;
     void run_worker_transfer(sim::World& w);
