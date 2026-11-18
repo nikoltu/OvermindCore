@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <ctime>
 #include <functional>
 #include <map>
 #include <memory>
@@ -19,6 +20,7 @@
 #include "omc/app/screen_router.hpp"
 #include "omc/app/shell_ui.hpp"
 #include "omc/app/shell_screens.hpp"
+#include "omc/app/shell_retail.hpp"
 #include "omc/app/race.hpp"
 #include "omc/render/input.hpp"
 #include "omc/render/scene.hpp"
@@ -29,6 +31,8 @@
 #include "omc/formats/map_archive.hpp"
 #include "omc/render/camera_control.hpp"
 #include "omc/render/font_ttf.hpp"
+#include "omc/campaign/flow.hpp"
+#include "omc/campaign/mission_script.hpp"
 
 namespace omc::casc {
 class Storage;
@@ -38,6 +42,8 @@ class Catalog;
 }
 
 namespace omc::app {
+
+class MissionMatch;
 
 struct ScoreRow {
     std::string id;
@@ -78,6 +84,8 @@ public:
     std::vector<shell::Control> shell_controls(std::uint32_t view_w, std::uint32_t view_h);
     const shell::UiState& shell_state() const { return ui_; }
     void set_clipboard_callback(std::function<std::string()> cb) { clipboard_cb_ = std::move(cb); }
+    void set_wall_clock(std::function<std::time_t()> cb) { wall_clock_cb_ = std::move(cb); }
+    std::time_t wall_time() const { return wall_clock_cb_ ? wall_clock_cb_() : std::time(nullptr); }
     void set_open_folder_callback(std::function<bool(const std::string&)> cb) { open_folder_cb_ = std::move(cb); }
     void set_about(std::string notice, std::string config_file) {
         about_notice_ = std::move(notice);
@@ -182,6 +190,13 @@ public:
     }
     void set_observe_next(bool on) { observe_next_ = on; }
     void set_mission_map_path(std::string path) { mission_map_path_ = std::move(path); }
+    const MissionMatch* mission_match() const { return mission_match_.get(); }
+    std::string mission_path_now() const {
+        if (!mission_map_path_.empty()) return mission_map_path_;
+        if (api_map_bytes_.empty() && sel_map_ > 0 && std::size_t(sel_map_) < maps_.size() && maps_[std::size_t(sel_map_)].folder)
+            return maps_[std::size_t(sel_map_)].path;
+        return std::string();
+    }
     bool begin_match();
     void end_match() {
         release_match();
@@ -189,6 +204,9 @@ public:
         prev_left_ = false;
     }
     MatchResult::Outcome last_outcome() const { return last_outcome_; }
+    bool campaign_mission_active() const { return camp_active_; }
+    const campaign::MissionScript::Transition& last_campaign_transition() const { return last_transition_; }
+    const campaign::CompletedSet& campaign_completed() const { return camp_done_; }
     const std::vector<ScoreRow>& last_score() const { return last_score_; }
     void clear_score() { last_score_.clear(); }
     void draw_score_table(std::uint32_t view_w, std::uint32_t view_h, std::vector<std::uint8_t>& out) const;
@@ -231,6 +249,7 @@ private:
     void remember_last_match();
     shell::UiState ui_;
     std::function<std::string()> clipboard_cb_;
+    std::function<std::time_t()> wall_clock_cb_;
     std::function<bool(const std::string&)> open_folder_cb_;
     std::string about_notice_;
     std::string about_config_;
@@ -322,6 +341,7 @@ private:
 
     ScreenRouter router_;
     void release_match() {
+        mission_match_.reset();
         capture_score();
         capture_players();
         skirmish_.reset();
@@ -370,6 +390,8 @@ private:
     bool settings_from_match_ = false;
     bool overlay_quit_held_ = false;
     bool settings_over_match() const;
+    bool result_over_match() const;
+    bool result_kept_ = false;
     std::string newest_save() const;
     std::string saves_dir_;
     std::string replay_name_;
@@ -437,6 +459,16 @@ private:
     const std::vector<LobbySlot>& edit_slots() const { return router_.top() == ScreenId::Custom ? custom_slots_ : lobby_slots_; }
     std::vector<std::string> campaign_titles_;
     bool campaigns_read_ = false;
+    std::vector<campaign::CampaignFlow> camp_flows_;
+    bool camp_flows_read_ = false;
+    int camp_sel_ = 0;
+    std::string camp_pick_;
+    int camp_difficulty_ = 2;
+    campaign::CompletedSet camp_done_;
+    bool camp_active_ = false;
+    std::vector<MissionObjectiveRow> last_mission_objectives_;
+    MissionPanelRows last_mission_panel_;
+    campaign::MissionScript::Transition last_transition_;
     std::map<std::string, int> map_starts_cache_;
     std::vector<PlayerCard> last_players_;
     bool match_any_pair_ = false;
@@ -445,6 +477,7 @@ private:
     std::unique_ptr<formats::LoadedMap> real_map_;
     std::vector<std::uint8_t> api_map_bytes_;
     std::string mission_map_path_;
+    std::shared_ptr<MissionMatch> mission_match_;
     std::vector<std::uint8_t> map_document_header() const;
     data::EnvLight current_env_;
     formats::Model real_ground_;
@@ -469,6 +502,9 @@ private:
     std::string face_path_[theme::kFaceCount];
     bool overlay_font_tried_ = false;
     void ensure_overlay_font();
+    std::unique_ptr<RetailGlue> retail_;
+    std::unique_ptr<shell::UiSkin> glue_skin_;
+    std::map<std::string, std::string> map_names_;
 };
 
 }

@@ -2,9 +2,11 @@
 #include "omc/campaign/mission_load.hpp"
 #include "omc/app/mission_overlay.hpp"
 #include "omc/app/front_end.hpp"
+#include "omc/app/ui_layout_source.hpp"
 #include "omc/render/frame_prof.hpp"
 #include "omc/ui/layout.hpp"
 #include "omc/app/shell_emblem.hpp"
+#include "omc/app/shell_glue_skin.hpp"
 #include "omc/app/ui_canvas.hpp"
 #include "omc/app/ui_theme.hpp"
 #include "omc/core/client_identity.hpp"
@@ -2113,11 +2115,11 @@ void FrontEnd::plan_load() {
     auto add = [&](LoadStep::Kind k, std::string arg, std::string label) {
         load_plan_.steps.push_back(LoadStep{k, std::move(arg), std::move(label)});
     };
-    const bool synthetic = api_map_bytes_.empty() && mission_map_path_.empty() &&
+    const bool synthetic = api_map_bytes_.empty() && mission_path_now().empty() &&
                            (sel_map_ <= 0 || sel_map_ >= int(maps_.size()) ||
                             maps_[std::size_t(sel_map_)].path.empty());
-    match_map_path_ = !mission_map_path_.empty() && api_map_bytes_.empty()
-                          ? mission_map_path_
+    match_map_path_ = !mission_path_now().empty() && api_map_bytes_.empty()
+                          ? mission_path_now()
                           : (synthetic || !api_map_bytes_.empty() ? std::string() : maps_[std::size_t(sel_map_)].path);
     invalidate_map_if_changed(match_map_path_);
     if (!synthetic) {
@@ -2177,8 +2179,8 @@ bool FrontEnd::step_load(std::uint32_t view_w, std::uint32_t view_h) {
 }
 
 std::vector<std::uint8_t> FrontEnd::map_document_header() const {
-    if (pending_map_bytes_.empty() && !mission_map_path_.empty())
-        return store_.read_by_name(mission_map_path_ + "/DocumentHeader");
+    if (pending_map_bytes_.empty() && !mission_path_now().empty())
+        return store_.read_by_name(mission_path_now() + "/DocumentHeader");
     const formats::Mpq arc = formats::Mpq::open(pending_map_bytes_);
     return arc.read_file("DocumentHeader");
 }
@@ -2187,7 +2189,7 @@ bool FrontEnd::build_real_map_phase(int phase) {
     if (map_built_) return true;
     try {
         if (phase == 0) {
-            if (!mission_map_path_.empty() && api_map_bytes_.empty()) {
+            if (!mission_path_now().empty() && api_map_bytes_.empty()) {
                 pending_map_bytes_.clear();
             } else if (!api_map_bytes_.empty()) {
                 pending_map_bytes_ = std::move(api_map_bytes_);
@@ -2250,8 +2252,8 @@ bool FrontEnd::build_real_map_phase(int phase) {
                 }
             }
             real_map_ = std::make_unique<formats::LoadedMap>(
-                pending_map_bytes_.empty() && !mission_map_path_.empty()
-                    ? campaign::load_mission_map_full(store_, mission_map_path_)
+                pending_map_bytes_.empty() && !mission_path_now().empty()
+                    ? campaign::load_mission_map_full(store_, mission_path_now())
                     : formats::load_map_terrain(std::move(pending_map_bytes_)));
             pending_map_bytes_.clear();
             models_.set_tileset(store_, real_map_->tileset);
@@ -2359,12 +2361,18 @@ bool FrontEnd::build_real_map_phase(int phase) {
 
 bool FrontEnd::begin_match() {
     match_error_.clear();
-    const bool synthetic = api_map_bytes_.empty() && mission_map_path_.empty() &&
+    const bool synthetic = api_map_bytes_.empty() && mission_path_now().empty() &&
                            (sel_map_ <= 0 || sel_map_ >= int(maps_.size()) || maps_[sel_map_].path.empty());
-    match_map_path_ = !mission_map_path_.empty() && api_map_bytes_.empty()
-                          ? mission_map_path_
+    match_map_path_ = !mission_path_now().empty() && api_map_bytes_.empty()
+                          ? mission_path_now()
                           : (synthetic || !api_map_bytes_.empty() ? std::string() : maps_[sel_map_].path);
     invalidate_map_if_changed(match_map_path_);
+    mission_match_.reset();
+    std::string mission_path = mission_path_now();
+    const bool mission_world = !synthetic && !replay_pending_ && api_map_bytes_.empty() &&
+                               is_mission_map_path(mission_path) && !mission_match_old();
+    if (mission_path.empty() && sel_map_ > 0 && std::size_t(sel_map_) < maps_.size() && maps_[std::size_t(sel_map_)].casc)
+        mission_path = maps_[std::size_t(sel_map_)].path;
     MeleeSetup setup;
     {
         std::array<int, 16> none;
@@ -2437,7 +2445,9 @@ bool FrontEnd::begin_match() {
         const std::uint64_t start_seed = replay_pending_ ? replay_log_pending_.seed : (match_seed_ ? match_seed_ : MeleeGameConfig{}.seed);
         const bool any_pair = replay_pending_ ? replay_log_pending_.any_start_pair : true;
         match_any_pair_ = any_pair && slots_.size() == 2 && map_melee_any_pair_rule(*real_map_);
-        if (slots_.size() == 2 && slots_[0].team == -1 && slots_[1].team == -1) {
+        if (mission_world) {
+            setup = mission_setup_for_map(*real_map_, cat_);
+        } else if (slots_.size() == 2 && slots_[0].team == -1 && slots_[1].team == -1) {
             setup = melee_setup_for_map(*real_map_, cat_, slots_[0].race, slots_[1].race, -1, 8, start_seed, any_pair);
         } else {
             try {
@@ -2476,7 +2486,8 @@ bool FrontEnd::begin_match() {
         if (!n.catalog_id.empty()) models_.ensure(store_, n.catalog_id);
 
     MeleeGameConfig cfg;
-    cfg.human_player = melee_human_player(slots_);
+    cfg.human_player = mission_world ? 0 : melee_human_player(slots_);
+    cfg.mission = mission_world;
     if (replay_pending_) cfg.seed = replay_log_pending_.seed;
     else if (match_seed_) cfg.seed = match_seed_;
     if (!replay_pending_) cfg.ai_difficulty = settings_.ai_difficulty();
@@ -2488,10 +2499,7 @@ bool FrontEnd::begin_match() {
     render::mem_mark("match: setup chosen, race models");
     skirmish_ = std::make_unique<MeleeGame>(cfg);
     render::mem_mark("match: MeleeGame constructed");
-    std::string mission_path = mission_map_path_;
-    if (mission_path.empty() && sel_map_ > 0 && std::size_t(sel_map_) < maps_.size() && maps_[std::size_t(sel_map_)].casc)
-        mission_path = maps_[std::size_t(sel_map_)].path;
-    if (real_map_ && !replay_pending_ && is_mission_map_path(mission_path) && !std::getenv("OMC_MISSION_TEXT_OLD")) {
+    if (real_map_ && !mission_world && !replay_pending_ && is_mission_map_path(mission_path) && !std::getenv("OMC_MISSION_TEXT_OLD")) {
         std::shared_ptr<MissionOverlay> mo = MissionOverlay::open(store_, cat_, mission_path);
         if (mo) {
             skirmish_->set_mission_text([mo](int tick) {
@@ -2578,6 +2586,15 @@ bool FrontEnd::begin_match() {
         cc.fovy = sc.fov_deg * render::kDegToRad;
         cc.yaw = -1.5707963f + (sc.yaw_deg - 180.0f) * render::kDegToRad;
         cc.height_offset = 0.0f;
+    }
+    if (real_map_ && mission_world) {
+        mission_match_ = MissionMatch::open(store_, cat_, mission_path, real_map_->objects, *skirmish_, camp_active_ ? camp_difficulty_ : 0);
+        if (mission_match_) {
+            std::shared_ptr<MissionMatch> mm = mission_match_;
+            skirmish_->set_tick_hook([mm](int tick) { mm->on_tick(tick); });
+            skirmish_->set_mission_text([mm](int) { return mm->text(); });
+            render::mem_mark("match: mission script bound to the match world");
+        }
     }
     if (real_map_) skirmish_->set_water(&real_water_, real_water_rgba_);
     if (real_map_)
@@ -2822,14 +2839,43 @@ bool FrontEnd::step(const render::InputState& in, float dt_ms,
         if (router_.top() == ScreenId::InGame &&
             skirmish_->outcome() != MatchResult::Outcome::Ongoing) {
             last_outcome_ = skirmish_->outcome();
+            last_mission_objectives_.clear();
+            last_mission_panel_ = MissionPanelRows{};
+            last_transition_ = mission_match_ ? mission_match_->script().transition() : campaign::MissionScript::Transition{};
+            if (mission_match_) {
+                const campaign::MissionScript::VictoryPanel& vp = mission_match_->script().victory_panel();
+                last_mission_panel_.shown = vp.shown;
+                for (const auto& kv : vp.text) last_mission_panel_.text[kv.first] = kv.first == "Background" || kv.first == "SummaryBackground" || kv.first == "PlanetModel" ? kv.second : strip_text_markup(kv.second);
+                for (const auto& st : vp.stats) last_mission_panel_.stats.emplace_back(strip_text_markup(st.first), strip_text_markup(st.second));
+            }
+            if (mission_match_)
+                for (const campaign::MissionScript::Objective& o : mission_match_->script().objectives()) {
+                    if (o.destroyed || !o.shown || o.state <= 0 || o.name.empty()) continue;
+                    last_mission_objectives_.push_back({strip_text_markup(o.name), o.state, o.primary});
+                }
+            std::stable_sort(last_mission_objectives_.begin(), last_mission_objectives_.end(),
+                             [](const MissionObjectiveRow& a, const MissionObjectiveRow& b) { return a.primary && !b.primary; });
+            if (camp_active_ && last_outcome_ == MatchResult::Outcome::Victory && !camp_pick_.empty()) camp_done_.insert(camp_pick_);
             record_match_replay();
             if (!skirmish_->replay_active()) settings_.record_match(last_outcome_ == MatchResult::Outcome::Victory);
             remember_last_match();
-            release_match();
+            result_kept_ = !shell::result_dialog_old() && !shell_v1() && !RetailGlue::switched_off();
+            if (result_kept_) {
+                if (!retail_) retail_ = std::make_unique<RetailGlue>(store_);
+                result_kept_ = retail_->ready();
+            }
+            if (result_kept_) {
+                capture_score();
+                capture_players();
+            } else {
+                release_match();
+            }
             router_.follow("win/lose condition met");
             prev_left_ = in.left_pressed;
-            scene.clear();
-            cam = menu_ctl_.camera();
+            if (!result_kept_) {
+                scene.clear();
+                cam = menu_ctl_.camera();
+            }
         }
         if (settings_from_match_ && skirmish_ && router_.top() == ScreenId::PauseMenu && router_.follow("Options")) prev_left_ = in.left_pressed;
         settings_from_match_ = false;
@@ -2882,7 +2928,20 @@ bool FrontEnd::step(const render::InputState& in, float dt_ms,
     {
         bool esc = false;
         const bool over_match = settings_over_match();
+        const bool result_over = result_over_match();
+        if (result_over) {
+            render::InputState idle{};
+            idle.view_w = in.view_w;
+            idle.view_h = in.view_h;
+            std::vector<render::SceneInstance> dropped;
+            render::Camera held = cam;
+            skirmish_->step(idle, dt_ms, dropped, held);
+        }
         if (run_shell_screen(shell::Pass::Input, in.view_w, in.view_h, &in, nullptr, dt_ms, nullptr, &esc)) {
+            if (result_kept_ && router_.top() != ScreenId::GameResult) {
+                result_kept_ = false;
+                if (skirmish_) release_match();
+            }
             fx_.tick(dt_ms, ui_.hot);
             if (over_match) overlay_quit_held_ = in.quit;
             if (esc && !router_.cancel() && router_.top() != ScreenId::GlueRoot && router_.top() != ScreenId::Lobby) {
@@ -2892,7 +2951,7 @@ bool FrontEnd::step(const render::InputState& in, float dt_ms,
             prev_left_ = in.left_pressed;
             if (router_.top() == ScreenId::Boot) return false;
             scene.clear();
-            if (over_match && skirmish_) {
+            if ((over_match || (result_over && result_kept_)) && skirmish_) {
                 skirmish_->emit_scene(scene);
                 cam = skirmish_->camera_control().camera();
             } else {
@@ -3159,7 +3218,7 @@ void FrontEnd::build_overlay_body(std::uint32_t view_w, std::uint32_t view_h,
         return;
     }
 
-    if (settings_over_match() && view_w && view_h && skirmish_) {
+    if ((settings_over_match() || result_over_match()) && view_w && view_h && skirmish_) {
         skirmish_->build_overlay(view_w, view_h, out);
         out.resize(std::size_t(view_w) * view_h * 4, 0);
         if (run_shell_screen(shell::Pass::Paint, view_w, view_h, nullptr, &out, 0.0f, nullptr, nullptr)) return;
@@ -3401,6 +3460,10 @@ void FrontEnd::build_overlay_body(std::uint32_t view_w, std::uint32_t view_h,
 
 void FrontEnd::request_boot_screen(const std::string& name) { boot_screen_request() = name; }
 
+bool FrontEnd::result_over_match() const {
+    return result_kept_ && skirmish_ != nullptr && router_.top() == ScreenId::GameResult;
+}
+
 bool FrontEnd::settings_over_match() const {
     return skirmish_ != nullptr && router_.top() == ScreenId::Options && router_.contains(ScreenId::PauseMenu);
 }
@@ -3449,6 +3512,12 @@ bool FrontEnd::run_shell_screen(shell::Pass pass, std::uint32_t view_w, std::uin
     shell::ShellCtx ctx{*this, settings_, fx_, router_};
     shell::Ui ui(pass, view_w, view_h, in, out, fx_, ui_, faces, dt_ms, double_click_ms_ > 0.0 ? double_click_ms_ : 500.0);
     ui.paste = clipboard_cb_;
+    if (pass == shell::Pass::Paint && !shell::GlueSkin::switched_off() && !RetailGlue::switched_off()) {
+        if (!glue_skin_) {
+            if (RetailGlue* rg = ctx.retail()) glue_skin_ = std::make_unique<shell::GlueSkin>(*rg);
+        }
+        ui.set_skin(glue_skin_.get());
+    }
     if (!fn(ui, ctx)) return false;
     ui.finish();
     if (controls) *controls = ui.controls();
@@ -3590,6 +3659,34 @@ std::string ShellCtx::map_title(int index) const {
     return index >= 0 && index < int(fe.maps_.size()) ? fe.maps_[std::size_t(index)].name : std::string();
 }
 
+std::string ShellCtx::map_display_name(int index) {
+    if (index < 0 || index >= int(fe.maps_.size())) return std::string();
+    const platform::MapEntry& e = fe.maps_[std::size_t(index)];
+    if (e.path.empty() || e.casc) return e.name;
+    auto it = fe.map_names_.find(e.path);
+    if (it != fe.map_names_.end()) return it->second;
+    std::string name = e.name;
+    try {
+        std::ifstream in(e.path, std::ios::binary);
+        std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        const formats::Mpq arc = formats::Mpq::open(std::move(bytes));
+        for (const char* f : {"enUS.SC2Data\\LocalizedData\\GameStrings.txt", "enus.sc2data\\LocalizedData\\GameStrings.txt"}) {
+            const std::vector<std::uint8_t> b = arc.read_file(f);
+            if (b.empty()) continue;
+            const std::string text(b.begin(), b.end());
+            const std::size_t k = text.find("DocInfo/Name=");
+            if (k == std::string::npos) continue;
+            std::size_t a = k + 13, z = a;
+            while (z < text.size() && text[z] != 13 && text[z] != 10) ++z;
+            if (z > a) name = text.substr(a, z - a);
+            break;
+        }
+    } catch (const std::exception&) {
+    }
+    fe.map_names_[e.path] = name;
+    return name;
+}
+
 std::string ShellCtx::stored_map_label() const {
     std::string p = settings.lobby_map();
     const std::size_t slash = p.find_last_of("/\\");
@@ -3622,6 +3719,10 @@ bool ShellCtx::start_match(const char* via) {
 
 bool ShellCtx::start_selected_match(const char* via) {
     if (fe.sel_map_ < 0 || fe.sel_map_ >= int(fe.maps_.size()) || !router.edge_for(via)) return false;
+    if (fe.camp_active_) {
+        fe.camp_active_ = false;
+        fe.mission_map_path_.clear();
+    }
     fe.replay_pending_ = false;
     fe.p0_pick_ = settings.profile_race();
     fe.p1_pick_ = settings.opponent_race();
@@ -3675,6 +3776,10 @@ bool ShellCtx::watch_replay(const std::string& path, const char* via) {
     if (!router.edge_for(via)) return false;
     OrderLog log;
     if (!read_order_log_file(path, log)) return false;
+    if (fe.camp_active_) {
+        fe.camp_active_ = false;
+        fe.mission_map_path_.clear();
+    }
     fe.replay_log_pending_ = std::move(log);
     fe.replay_pending_ = true;
     fe.replay_name_ = std::filesystem::path(path).stem().string();
@@ -3703,6 +3808,7 @@ ShellCtx::LoadView ShellCtx::loading() const {
     v.total = fe.load_plan_.steps.size();
     v.stage = fe.load_plan_.label;
     v.elapsed_ms = fe.loading_ms_;
+    if (fe.camp_active_) v.mission = picked_mission();
     return v;
 }
 
@@ -3719,6 +3825,11 @@ ShellCtx::ResultView ShellCtx::result() const {
     v.tier = last.tier;
     v.score = &fe.last_score_;
     v.players = &fe.last_players_;
+    if (fe.camp_active_) {
+        v.mission = picked_mission();
+        v.objectives = &fe.last_mission_objectives_;
+        v.panel = &fe.last_mission_panel_;
+    }
     return v;
 }
 
@@ -3838,11 +3949,77 @@ const std::string& ShellCtx::config_file() const { return fe.about_config_; }
 bool ShellCtx::open_folder(const std::string& path) { return fe.open_folder_cb_ && fe.open_folder_cb_(path); }
 bool ShellCtx::has_folder_opener() const { return bool(fe.open_folder_cb_); }
 
+const std::vector<campaign::CampaignFlow>& ShellCtx::campaign_flows() {
+    if (!fe.camp_flows_read_) {
+        fe.camp_flows_read_ = true;
+        try {
+            fe.camp_flows_ = campaign::load_campaign_flow(fe.store_);
+        } catch (const std::exception&) {
+            fe.camp_flows_.clear();
+        }
+    }
+    return fe.camp_flows_;
+}
+
+int ShellCtx::selected_campaign() const { return fe.camp_sel_; }
+
+void ShellCtx::select_campaign(int index) {
+    if (index == fe.camp_sel_) return;
+    fe.camp_sel_ = index;
+    fe.camp_pick_.clear();
+}
+
+const campaign::MissionInfo* ShellCtx::picked_mission() const {
+    if (fe.camp_sel_ < 0 || std::size_t(fe.camp_sel_) >= fe.camp_flows_.size() || fe.camp_pick_.empty()) return nullptr;
+    return fe.camp_flows_[std::size_t(fe.camp_sel_)].mission(fe.camp_pick_);
+}
+
+void ShellCtx::pick_mission(const std::string& id) { fe.camp_pick_ = id; }
+
+bool ShellCtx::mission_done(const std::string& id) const { return fe.camp_done_.count(id) != 0; }
+
+bool ShellCtx::mission_open(const std::string& id) const {
+    if (fe.camp_sel_ < 0 || std::size_t(fe.camp_sel_) >= fe.camp_flows_.size()) return false;
+    const campaign::CampaignFlow& f = fe.camp_flows_[std::size_t(fe.camp_sel_)];
+    const campaign::MissionInfo* m = f.mission(id);
+    if (!m || !m->mission || m->map_path.empty()) return false;
+    return mission_done(id) || f.available(id, fe.camp_done_);
+}
+
+int ShellCtx::campaign_difficulty() const { return fe.camp_difficulty_; }
+void ShellCtx::set_campaign_difficulty(int d) { fe.camp_difficulty_ = std::max(1, std::min(4, d)); }
+
+bool ShellCtx::start_mission(const char* via) {
+    const campaign::MissionInfo* m = picked_mission();
+    if (!m || !mission_open(m->id) || !router.edge_for(via)) return false;
+    fe.mission_map_path_ = m->map_path;
+    fe.camp_active_ = true;
+    fe.api_map_bytes_.clear();
+    fe.replay_pending_ = false;
+    fe.match_seed_ = new_match_seed();
+    fe.match_error_.clear();
+    fe.last_outcome_ = MatchResult::Outcome::Ongoing;
+    fe.setup_screen_ = ScreenId::Campaign;
+    fe.loading_frames_ = 0;
+    fe.load_plan_.reset();
+    return router.follow(via);
+}
+
+bool ShellCtx::leave_mission(const char* via) {
+    if (!router.edge_for(via)) return false;
+    fe.camp_active_ = false;
+    fe.mission_map_path_.clear();
+    if (fe.camp_done_.count(fe.camp_pick_)) fe.camp_pick_.clear();
+    return router.follow(via);
+}
+
+const IconAtlas::Icon* ShellCtx::data_image(const std::string& path) { return path.empty() ? nullptr : fe.portraits_.texture(fe.store_, path); }
+
 const std::vector<std::string>& ShellCtx::campaign_titles() {
     if (!fe.campaigns_read_) {
         fe.campaigns_read_ = true;
         try {
-            const std::vector<campaign::CampaignFlow> flows = campaign::load_campaign_flow(fe.store_);
+            const std::vector<campaign::CampaignFlow>& flows = campaign_flows();
             for (std::size_t i = 0; i < flows.size(); ++i) fe.campaign_titles_.push_back(campaign::campaign_title(flows, i, fe.cat_.strings()));
         } catch (const std::exception&) {
             fe.campaign_titles_.clear();
@@ -3871,8 +4048,19 @@ void ShellCtx::apply_settings() {
     fe.apply_settings_to_match();
     fe.apply_performance_settings();
 }
+bool ShellCtx::result_over_match() const { return fe.result_over_match(); }
+void ShellCtx::close_result_dialog() {
+    if (!fe.result_kept_) return;
+    fe.result_kept_ = false;
+    if (fe.skirmish_) fe.release_match();
+}
 bool ShellCtx::in_match() const { return fe.skirmish_ != nullptr && (router.contains(ScreenId::InGame) || router.contains(ScreenId::PauseMenu)); }
 const char* ShellCtx::version() const { return omc::kVersion; }
+RetailGlue* ShellCtx::retail() {
+    if (RetailGlue::switched_off()) return nullptr;
+    if (!fe.retail_) fe.retail_ = std::make_unique<RetailGlue>(fe.store_);
+    return fe.retail_->ready() ? fe.retail_.get() : nullptr;
+}
 bool ShellCtx::has_maps_folder_picker() const { return bool(fe.maps_folder_cb_); }
 bool ShellCtx::has_arena() const { return fe.arena_ != nullptr; }
 

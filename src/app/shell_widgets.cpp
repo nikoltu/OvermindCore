@@ -191,6 +191,14 @@ int Ui::fluid_columns(int columns, float pitch_pt, float span_pt) const {
 }
 
 Rect Ui::at(float x, float y, float w, float h) const {
+    const float cx = x + w * 0.5f, cy = y + h * 0.5f;
+    for (const Remap& m : remaps_) {
+        if (m.src.w <= 0.0f || m.src.h <= 0.0f || cx < m.src.x || cx > m.src.x + m.src.w || cy < m.src.y || cy > m.src.y + m.src.h) continue;
+        float kx = float(m.dst.w()) / m.src.w, ky = float(m.dst.h()) / m.src.h;
+        if (m.uniform) kx = ky = std::min(kx, ky);
+        return Rect{m.dst.x0 + int(std::lround((x - m.src.x) * kx)), m.dst.y0 + int(std::lround((y - m.src.y) * ky)),
+                    m.dst.x0 + int(std::lround((x + w - m.src.x) * kx)), m.dst.y0 + int(std::lround((y + h - m.src.y) * ky))};
+    }
     return Rect{ox_ + int(std::lround(map_x(x) * scale_)), oy_ + int(std::lround(y * scale_)), ox_ + int(std::lround(map_x(x + w) * scale_)),
                 oy_ + int(std::lround((y + h) * scale_))};
 }
@@ -348,7 +356,18 @@ void Ui::paint_button(Rect r, const std::string& label, ButtonKind kind, const L
     if (!painting() || r.empty()) return;
     const int dy = k.pressed ? 1 : 0;
     Rgb ink = v2::kTextBody;
-    if (kind == ButtonKind::Primary) {
+    const int skinned = skin_ ? skin_->button(*this, r, label, kind, k.hover, k.pressed, k.enabled) : 0;
+    if (skinned == 2) {
+        if (kind == ButtonKind::Menu && !o.tag.empty()) {
+            const int tw = text_width(o.tag, v2::kLabel);
+            label_in(Rect{r.x1 - px(24.0f) - tw, r.y0, r.x1 - px(24.0f), r.y1}, o.tag, v2::kLabel, k.enabled ? v2::kTextMuted : v2::kTextDisabled, Align::Right, dy);
+        }
+        focus_ring(r, k);
+        return;
+    }
+    if (skinned == 1) {
+        ink = !k.enabled ? v2::kTextDisabled : mix(v2::kTextBody, v2::kTextHi, k.hover);
+    } else if (kind == ButtonKind::Primary) {
         if (!k.enabled) {
             fill(r, v2::kSurface2);
             edge(r, v2::kLine2);
@@ -363,6 +382,7 @@ void Ui::paint_button(Rect r, const std::string& label, ButtonKind kind, const L
             fill(Rect{r.x0 + t, r.y0 + t, r.x1 - t, r.y0 + t + 1}, Rgb{255, 255, 255}, 40);
             ink = v2::kTextHi;
         }
+    } else if (skinned) {
     } else if (kind == ButtonKind::Ghost) {
         if (k.pressed) fill(r, v2::kSurface1);
         edge(r, k.enabled ? mix(v2::kLine2, v2::kLine3, k.hover) : v2::kLine1);
@@ -410,6 +430,25 @@ bool Ui::button(const std::string& id, Rect r, const std::string& label, ButtonK
     }
     if (painting()) paint_button(r, label, kind, look(id, r, o), o, kind == ButtonKind::Primary ? v2::kButtonLg : v2::kButton);
     return h.activated;
+}
+
+bool Ui::hotspot(const std::string& id, Rect r, const std::string& label, const Opts& o) { return interact(id, r, o, label, true).activated; }
+bool Ui::bare_button(const std::string& id, Rect r, const std::string& label, const Opts& o, BareLook* out) {
+    const Hit h = interact(id, r, o, label, true);
+    if (out) {
+        const Look k = look(id, r, o);
+        out->hover = k.hover;
+        out->pressed = k.pressed;
+        out->focused = k.focused;
+        out->enabled = k.enabled;
+    }
+    return h.activated;
+}
+
+void Ui::focus_outline(Rect r, bool focused) {
+    Look k;
+    k.focused = focused;
+    if (painting()) focus_ring(r, k);
 }
 
 bool Ui::segmented(const std::string& id, Rect r, const std::vector<std::string>& cells, int& value, const Opts& o) {
@@ -850,7 +889,8 @@ bool Ui::item(const std::string& id, Rect r, bool selected, const std::string& l
     const Hit h = interact(id, r, o, label, false);
     if (painting()) {
         const Look k = look(id, r, o);
-        if (selected) {
+        if (skin_ && skin_->item(*this, r, selected, k.hover)) {
+        } else if (selected) {
             fill(r, v2::kSurfaceSel);
             fill(Rect{r.x0, r.y0, r.x0 + px(4.0f), r.y1}, v2::kAccent);
         } else {
@@ -871,8 +911,10 @@ bool Ui::item(const std::string& id, Rect r, bool selected, const std::string& l
 
 void Ui::panel(Rect r, const std::string& title) {
     if (!painting()) return;
-    fill(r, v2::kSurface1);
-    edge(r, v2::kLine2);
+    if (!(skin_ && skin_->panel(*this, r))) {
+        fill(r, v2::kSurface1);
+        edge(r, v2::kLine2);
+    }
     if (!title.empty()) label_in(Rect{r.x0 + px(24.0f), r.y0 + px(20.0f), r.x1 - px(24.0f), r.y0 + px(44.0f)}, upper(title), v2::kLabel, v2::kTextMuted, Align::Left);
 }
 
@@ -934,6 +976,7 @@ void Ui::progress(Rect r, float frac) {
 
 void Ui::background(bool motion) {
     if (!painting()) return;
+    if (skin_ && skin_->background(*this)) return;
     draw::fill_a_c(*out_, w_, h_, 0, 0, int(w_), int(h_), v2::kBgBase.r, v2::kBgBase.g, v2::kBgBase.b, 255);
     const int gh = px(v2::kGlowH);
     draw::vgrad_c(*out_, w_, h_, 0, 0, int(w_), gh, v2::kBgGlow.r, v2::kBgGlow.g, v2::kBgGlow.b, v2::kBgBase.r, v2::kBgBase.g, v2::kBgBase.b);
@@ -969,5 +1012,113 @@ bool Ui::modal_begin(const std::string& id, Rect r, const std::string& title) {
 }
 
 void Ui::modal_end() { in_modal_ = false; }
+
+}
+
+namespace omc::app::shell {
+
+void Ui::stretch(Rect r, const IconAtlas::Icon* img, std::uint8_t alpha) {
+    if (!painting() || r.empty() || !img || !img->ok()) return;
+    draw::blit_fit(*out_, w_, h_, r.x0, r.y0, r.x1, r.y1, img->rgba.data(), img->w, img->h, draw::Fit::Fill, 0.0f, alpha);
+}
+
+void Ui::nineslice(Rect r, const IconAtlas::Icon* img, std::uint8_t alpha) {
+    if (!painting() || r.empty() || !img || !img->ok()) return;
+    const int tw = int(img->w), th = int(img->h);
+    const int cw = tw / 3, ch = th / 3;
+    if (cw < 1 || ch < 1) {
+        stretch(r, img, alpha);
+        return;
+    }
+    const int sx[4] = {0, cw, tw - cw, tw}, sy[4] = {0, ch, th - ch, th};
+    const int dcw = std::min(cw, r.w() / 2), dch = std::min(ch, r.h() / 2);
+    const int dx[4] = {r.x0, r.x0 + dcw, r.x1 - dcw, r.x1}, dy[4] = {r.y0, r.y0 + dch, r.y1 - dch, r.y1};
+    std::vector<std::uint8_t> part;
+    for (int j = 0; j < 3; ++j)
+        for (int i = 0; i < 3; ++i) {
+            const int pw = sx[i + 1] - sx[i], ph = sy[j + 1] - sy[j];
+            if (pw <= 0 || ph <= 0 || dx[i + 1] <= dx[i] || dy[j + 1] <= dy[j]) continue;
+            part.assign(std::size_t(pw) * std::size_t(ph) * 4, 0);
+            for (int y = 0; y < ph; ++y)
+                std::copy_n(&img->rgba[(std::size_t(sy[j] + y) * std::size_t(tw) + std::size_t(sx[i])) * 4], std::size_t(pw) * 4,
+                            &part[std::size_t(y) * std::size_t(pw) * 4]);
+            draw::blit_fit(*out_, w_, h_, dx[i], dy[j], dx[i + 1], dy[j + 1], part.data(), std::uint32_t(pw), std::uint32_t(ph), draw::Fit::Fill, 0.0f,
+                           alpha);
+        }
+}
+
+void Ui::border(Rect r, const IconAtlas::Icon* img, int corner_px, bool rotated_edges, std::uint8_t alpha) {
+    if (!painting() || r.empty() || !img || !img->ok()) return;
+    const int s = int(img->h), tiles = int(img->w) / std::max(1, s);
+    if (s < 1 || tiles < 8) {
+        stretch(r, img, alpha);
+        return;
+    }
+    const int d = std::max(1, std::min(corner_px, std::min(r.w(), r.h()) / 2));
+    std::vector<std::uint8_t> t;
+    auto tile = [&](int i, bool transpose) {
+        t.assign(std::size_t(s) * std::size_t(s) * 4, 0);
+        for (int y = 0; y < s; ++y)
+            for (int x = 0; x < s; ++x) {
+                const int sx = transpose ? y : x, sy = transpose ? x : y;
+                std::copy_n(&img->rgba[(std::size_t(sy) * img->w + std::size_t(i * s + sx)) * 4], 4, &t[(std::size_t(y) * std::size_t(s) + std::size_t(x)) * 4]);
+            }
+    };
+    auto put = [&](int x0, int y0, int x1, int y1) {
+        if (x1 > x0 && y1 > y0)
+            draw::blit_fit(*out_, w_, h_, x0, y0, x1, y1, t.data(), std::uint32_t(s), std::uint32_t(s), draw::Fit::Fill, 0.0f, alpha);
+    };
+    if (tiles > 8) {
+        tile(8, false);
+        put(r.x0 + d, r.y0 + d, r.x1 - d, r.y1 - d);
+    }
+    tile(4, false);
+    put(r.x0, r.y0 + d, r.x0 + d, r.y1 - d);
+    tile(5, false);
+    put(r.x1 - d, r.y0 + d, r.x1, r.y1 - d);
+    tile(6, rotated_edges);
+    put(r.x0 + d, r.y0, r.x1 - d, r.y0 + d);
+    tile(7, rotated_edges);
+    put(r.x0 + d, r.y1 - d, r.x1 - d, r.y1);
+    tile(0, false);
+    put(r.x0, r.y0, r.x0 + d, r.y0 + d);
+    tile(1, false);
+    put(r.x1 - d, r.y0, r.x1, r.y0 + d);
+    tile(2, false);
+    put(r.x0, r.y1 - d, r.x0 + d, r.y1);
+    tile(3, false);
+    put(r.x1 - d, r.y1 - d, r.x1, r.y1);
+}
+
+int Ui::face_text_width(const std::string& s, const render::OverlayFont* face, int em) const {
+    const render::OverlayFont* prev = draw::active_font();
+    if (face && face->valid()) draw::set_active_font(face);
+    const int w = draw::text_w_em(s, std::max(1, em), 0.0f);
+    draw::set_active_font(prev);
+    return w;
+}
+
+void Ui::face_text(Rect r, const std::string& s, const render::OverlayFont* face, int em, theme::Rgb c, Align a, bool shadow, int shadow_px) {
+    if (!painting() || s.empty() || r.empty()) return;
+    const render::OverlayFont* prev = draw::active_font();
+    if (face && face->valid()) draw::set_active_font(face);
+    em = std::max(1, em);
+    const std::string run = draw::text_ellipsis(s, em, 0.0f, r.w());
+    const int tw = draw::text_w_em(run, em, 0.0f);
+    int tx = r.x0;
+    if (a == Align::Centre) tx = r.x0 + (r.w() - tw) / 2;
+    else if (a == Align::Right) tx = r.x1 - tw;
+    const int ty = r.y0;
+    const draw::ClipRect cl = draw::clip_rect();
+    const bool was = draw::text_shadow_off();
+    draw::text_shadow_off() = true;
+    if (shadow) {
+        const int d = std::max(1, shadow_px);
+        draw::text_em(*out_, w_, h_, tx + d, ty + d, run, em, 0.0f, 0, 0, 0, std::max(cl.x0, r.x0), cl.y0, std::min(cl.x1, r.x1 + d), cl.y1);
+    }
+    draw::text_em(*out_, w_, h_, tx, ty, run, em, 0.0f, c.r, c.g, c.b, std::max(cl.x0, r.x0), cl.y0, std::min(cl.x1, r.x1), cl.y1);
+    draw::text_shadow_off() = was;
+    draw::set_active_font(prev);
+}
 
 }

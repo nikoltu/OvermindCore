@@ -13,10 +13,96 @@ const char* race_word(Race r) { return r == Race::Protoss ? "Protoss" : (r == Ra
 LobbyRace as_lobby(Race r) { return r == Race::Protoss ? LobbyRace::Protoss : (r == Race::Zerg ? LobbyRace::Zerg : LobbyRace::Terran); }
 }
 
+namespace {
+bool mission_loading_layout(Ui& ui, ShellCtx& ctx, const ShellCtx::LoadView& v, RetailGlue& rg, const RetailGlue::Scene& sc) {
+    const campaign::MissionInfo& m = *v.mission;
+    chrome(ui, ctx, "", kChromeBare, "");
+    const Rect full = ui.view();
+    ui.fill(full, theme::Rgb{0, 0, 0});
+    ui.picture(full, ctx.data_image(m.loading_image), draw::Fit::Contain);
+    ui.publish_region("loading/mission_image", full, m.loading_image);
+    const float frac = v.total ? float(v.done) / float(v.total) : 0.0f;
+    const std::map<std::string, std::string> text = {{"CampaignTitleLabel", m.title},
+                                                     {"CampaignSubtitleLabel", plain_text(m.subtitle)},
+                                                     {"CampaignTextLabel", m.summary},
+                                                     {"LoadingBarLabel", v.total ? v.stage : std::string("Preparing")}};
+    std::vector<std::string> skip = {"LoadingImage", "BackgroundImage", "MeleePanel", "CustomLoadingPanel", "LoadingHelpLabel",
+                                     "LoadingHelpBackgroundImage", "LoadingLegalLabelKRNGL", "LoadingLegalBackgroundImageKRNGL",
+                                     "LoadingStartupLabel", "LoadingBarCancelButton", "LoadingBarDownloadingFrame", "LoadingBarImage"};
+    for (const auto& t : text) skip.push_back(t.first);
+    paint_campaign_scene(ui, rg, sc, skip);
+    campaign_labels(ui, rg, sc, text);
+    if (const int ti = rg.find(sc, "CampaignTitleLabel"); ti >= 0) ui.publish_region("loading/mission_title", frame_rect(rg.px_rect(sc, ti)), m.title);
+    if (const int si = rg.find(sc, "CampaignTextLabel"); si >= 0)
+        ui.publish_region("loading/mission_summary", frame_rect(rg.px_rect(sc, si)), plain_text(m.summary));
+    const int fi = rg.find(sc, "LoadingBarFrameImage", "LoadingBar_Terr");
+    const int bi = rg.find(sc, "LoadingBarImage", "LoadingBar_Terr");
+    if (fi >= 0) {
+        const Rect b = frame_rect(rg.px_rect(sc, fi));
+        ui.publish_region("loading/bar", b);
+        std::vector<std::uint8_t>* out = ui.canvas();
+        if (out && bi >= 0 && frac > 0.0f) {
+            const ui::PaintProps& p = sc.props[std::size_t(bi)];
+            const ui::PaintImage img = rg.image(p.layer[0].texture);
+            if (img.ok()) {
+                const float k = sc.scale();
+                const int pad_x = int(21.0f * k), pad_y = int(23.0f * k);
+                const int x1 = b.x0 + int(float(b.w()) * frac);
+                ui::PaintTarget t;
+                t.rgba = out;
+                t.w = ui.view_w();
+                t.h = ui.view_h();
+                ui::blit_frame(t, b.x0 - pad_x, b.y0 - pad_y, x1 + pad_x, b.y1 + pad_y, img, ui::SliceKind::Stretch, false, k, 255, 255,
+                               255, p.alpha, p.additive);
+                paint_campaign_scene(ui, rg, sc, {}, {}, fi);
+            }
+        }
+    }
+    toasts(ui, ctx);
+    return true;
+}
+
+bool mission_loading(Ui& ui, ShellCtx& ctx, const ShellCtx::LoadView& v) {
+    const campaign::MissionInfo& m = *v.mission;
+    if (!campaign_layout_old())
+        if (RetailGlue* rg = ctx.retail()) {
+            const RetailGlue::SkinScope terran(*rg, "Terr");
+            if (const RetailGlue::Scene* sc = rg->scene("ScreenLoading/ScreenLoading", ui.view_w(), ui.view_h(), {"LoadingBar_Terr"}))
+                return mission_loading_layout(ui, ctx, v, *rg, *sc);
+        }
+    chrome(ui, ctx, "", kChromeBare, "");
+    const Rect full = ui.view();
+    ui.fill(full, v2::kBgBase);
+    ui.image(full, ctx.data_image(m.loading_image), draw::Fit::Cover, "");
+    ui.publish_region("loading/mission_image", full, m.loading_image);
+    const Rect band = ui.at(0.0f, 760.0f, layout::kCanvasW, 440.0f);
+    ui.fill(Rect{full.x0, band.y0, full.x1, full.y1}, v2::kBgBase, 200);
+    const Rect title = ui.at(120.0f, 790.0f, 1200.0f, 56.0f);
+    ui.text(title, m.title, v2::kH1, v2::kTextHi);
+    ui.publish_region("loading/mission_title", title, m.title);
+    ui.text(ui.at(120.0f, 852.0f, 1200.0f, 28.0f), plain_text(m.subtitle), v2::kLabel, v2::kTextMuted);
+    const Rect sum = ui.at(120.0f, 896.0f, 1300.0f, 150.0f);
+    text_block(ui, sum, m.summary, v2::kBody, v2::kTextBody, ui.px(30.0f));
+    ui.publish_region("loading/mission_summary", sum, plain_text(m.summary));
+    const Rect bar = ui.at(120.0f, 1068.0f, 1893.0f, 16.0f);
+    ui.progress(bar, v.total ? float(v.done) / float(v.total) : -1.0f);
+    ui.publish_region("loading/bar", bar);
+    ui.text(ui.at(120.0f, 1096.0f, 1200.0f, 28.0f), v.total ? v.stage : std::string("Preparing"), v2::kSmall, v2::kTextBody);
+    char buf[64];
+    const int secs = int(v.elapsed_ms / 1000.0f);
+    std::snprintf(buf, sizeof buf, "%d / %d   %d:%02d", int(v.done), int(v.total), secs / 60, secs % 60);
+    ui.text(ui.at(1613.0f, 1096.0f, 400.0f, 28.0f), buf, v2::kSmall, v2::kTextMuted, Align::Right);
+    toasts(ui, ctx);
+    return true;
+}
+}
+
 bool screen_loading(Ui& ui, ShellCtx& ctx) {
+    const ShellCtx::LoadView v = ctx.loading();
+    if (v.mission) return mission_loading(ui, ctx, v);
+    if (!loading_glue_old() && screen_loading_glue(ui, ctx)) return true;
     chrome(ui, ctx, "", kChromeBare, "ESC Cancel");
     ui.fluid_centred(L::kH1MapName.x, L::kH1MapName.x + L::kH1MapName.w);
-    const ShellCtx::LoadView v = ctx.loading();
 
     ui.text(ui.at(L::kH1MapName), v.map, v2::kH1, v2::kTextHi, Align::Centre);
     std::vector<int> teams;

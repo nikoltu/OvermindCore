@@ -18,6 +18,8 @@ std::optional<std::string> resolve_build_model(const Catalog& catalog,
 
 std::array<float, 3> resolve_unit_model_scale(const Catalog& catalog, const std::string& unit_id);
 
+std::string resolve_unit_squib_type(const Catalog& catalog, const std::string& unit_id);
+
 std::array<float, 3> resolve_model_scale(const Catalog& catalog, const std::string& model_id);
 std::array<float, 3> resolve_doodad_model_scale(const Catalog& catalog, const std::string& doodad_type);
 

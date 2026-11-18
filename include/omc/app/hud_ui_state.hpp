@@ -7,6 +7,7 @@ namespace omc::app {
 
 struct HudMinimapUi {
     bool show_terrain = true;
+    bool alliance_colors = false;
     bool ping_armed = false;
     struct Ping {
         float x = 0.0f, y = 0.0f;

@@ -1,3 +1,4 @@
+#include <cstdlib>
 #include "omc/app/replay.hpp"
 
 #include <cstring>
@@ -118,7 +119,7 @@ struct Reader {
 };
 
 void put_order(std::vector<uint8_t>& o, const sim::Order& r) {
-    put_u32(o, uint32_t(r.type));
+    put_u32(o, uint32_t(r.type) | (r.lone ? 0x80000000u : 0u));
     put_fx(o, r.tx);
     put_fx(o, r.ty);
     put_u32(o, r.target);
@@ -128,7 +129,9 @@ void put_order(std::vector<uint8_t>& o, const sim::Order& r) {
 }
 sim::Order get_order(Reader& r) {
     sim::Order o;
-    o.type = sim::OrderType(r.u32());
+    const uint32_t kind = r.u32();
+    o.type = sim::OrderType(kind & 0x7FFFFFFFu);
+    o.lone = (kind & 0x80000000u) != 0;
     o.tx = r.fx();
     o.ty = r.fx();
     o.target = r.u32();
@@ -340,8 +343,10 @@ sim::Command get_command(Reader& r, uint32_t version) {
 
 void write_order_log(const OrderLog& log, std::vector<uint8_t>& out) {
     out.insert(out.end(), kOrderLogMagic, kOrderLogMagic + 8);
-    const bool v6 = log.needs_v6_header();
-    put_u32(out, v6 ? kOrderLogVersion : kOrderLogVersionTeamless);
+    static const bool kCostOld = std::getenv("OMC_REPLAY_COST_OLD") != nullptr;
+    const bool v7 = !kCostOld && log.needs_v7_cost();
+    const bool v6 = v7 || log.needs_v6_header();
+    put_u32(out, v7 ? kOrderLogVersion : v6 ? kOrderLogVersionNoCost : kOrderLogVersionTeamless);
     put_u64(out, log.seed);
     put_str(out, log.map_id);
     put_u32(out, uint32_t(log.player_races.size()));
@@ -363,6 +368,17 @@ void write_order_log(const OrderLog& log, std::vector<uint8_t>& out) {
         put_u8(out, t.is_stop ? 1 : 0);
         put_u8(out, t.is_command ? 1 : 0);
         put_order(out, t.order);
+        if (v7) {
+            put_u8(out, t.order.pay_due ? 1 : 0);
+            if (t.order.pay_due) {
+                put_fx(out, t.order.pay.energy);
+                put_fx(out, t.order.pay.life);
+                put_fx(out, t.order.pay.cooldown);
+                put_i32(out, t.order.pay.charge);
+                put_i32(out, t.order.pay.charge_use);
+                put_u8(out, t.order.pay.wait ? 1 : 0);
+            }
+        }
         if (t.is_command) put_command(out, t.command);
     }
     return;
@@ -399,6 +415,15 @@ bool read_order_log(const uint8_t* data, size_t len, OrderLog& out) {
         t.is_stop = r.u8() != 0;
         if (version >= 3) t.is_command = r.u8() != 0;
         t.order = get_order(r);
+        if (version >= 7 && r.u8() != 0) {
+            t.order.pay_due = true;
+            t.order.pay.energy = r.fx();
+            t.order.pay.life = r.fx();
+            t.order.pay.cooldown = r.fx();
+            t.order.pay.charge = r.i32();
+            t.order.pay.charge_use = r.i32();
+            t.order.pay.wait = r.u8() != 0;
+        }
         if (t.is_command) t.command = get_command(r, version);
         log.orders.push_back(t);
     }

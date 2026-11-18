@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(overmindcore VERSION 0.1.109 LANGUAGES CXX)
+project(overmindcore VERSION 0.1.169 LANGUAGES CXX)
 
 set(OVERMINDCORE_STAGE "alpha")
 set(OMC_GENERATED_DIR ${CMAKE_CURRENT_BINARY_DIR}/generated)
@@ -67,10 +67,16 @@ add_library(omc_core STATIC
   src/app/shell_ui.cpp
   src/app/shell_widgets.cpp
   src/app/shell_chrome.cpp
+  src/app/shell_retail.cpp
   src/app/shell_screens_home.cpp
   src/app/shell_screens_setup.cpp
   src/app/shell_screens_loading.cpp
   src/app/shell_screens_result.cpp
+  src/app/shell_screens_result_glue.cpp
+  src/app/shell_screens_loading_glue.cpp
+  src/app/shell_screens_score_glue.cpp
+  src/app/shell_glue_skin.cpp
+  src/app/shell_screens_lobby_glue.cpp
   src/app/shell_screens_settings.cpp
   src/app/shell_screens_profile.cpp
   src/app/shell_screens_replays.cpp
@@ -112,6 +118,7 @@ add_library(omc_core STATIC
   src/data/sound_events.cpp
   src/sim/world.cpp
   src/sim/validator_ext.cpp
+  src/sim/spatial_grid.cpp
   src/sim/hangar.cpp
   src/sim/vision.cpp
   src/sim/detection.cpp
@@ -124,6 +131,7 @@ add_library(omc_core STATIC
   src/campaign/mission_runtime.cpp
   src/campaign/mission_script.cpp
   src/campaign/mission_natives.cpp
+  src/campaign/mission_cinematic.cpp
   src/campaign/mission_world.cpp
   src/campaign/conversation_state.cpp
   src/campaign/sound_lengths.cpp
@@ -164,6 +172,7 @@ add_library(omc_core STATIC
   src/app/console_panel.cpp
   src/app/menu.cpp
   src/app/glue_screen.cpp
+  src/app/shell_campaign_text.cpp
   src/app/screen_router.cpp
   src/app/control_groups.cpp
   src/render/anim.cpp
@@ -178,6 +187,7 @@ add_library(omc_core STATIC
   src/asset/manager.cpp
   src/app/melee_models.cpp
   src/ui/layout.cpp
+  src/ui/layout_paint.cpp
   src/ui/interact.cpp
   src/audio/mixer.cpp
   src/audio/ogg.cpp

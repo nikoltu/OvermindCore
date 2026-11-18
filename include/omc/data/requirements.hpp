@@ -40,4 +40,6 @@ long eval_node(const Catalog& cat, const std::string& node_id, const TechState& 
 
 bool requirement_hidden(const Catalog& cat, const std::string& req_id, const TechState& st);
 
+std::string unmet_requirement_text(const Catalog& cat, const std::string& req_id, const TechState& st);
+
 }

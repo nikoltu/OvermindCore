@@ -183,6 +183,7 @@ static sim::Unit::WeaponArea read_weapon_area(const data::Catalog& cat, const st
     auto lsplash = cat.effect_persistent(cat.weapon_effect_id(w));
     auto arcs = cat.weapon_arc_splash(w);
     if (lsplash && lsplash->line_count >= 2 && lsplash->radius > 0) {
+        out.splash_same_cliff = cat.weapon_splash_filters(w).same_cliff && !std::getenv("OMC_CLIFF_COMPARE_OLD");
         out.splash_line_count = lsplash->line_count;
         out.splash_line_radius = Fixed::from_double(lsplash->radius);
         out.splash_line_from_source = lsplash->line_from_source;
@@ -216,6 +217,7 @@ static sim::Unit::WeaponArea read_weapon_area(const data::Catalog& cat, const st
             out.splash_affiliation = sf.affiliation;
             out.splash_planes = sf.planes;
             out.splash_excludes_structure = sf.excludes_structure;
+            out.splash_same_cliff = sf.same_cliff && !std::getenv("OMC_CLIFF_COMPARE_OLD");
         }
     } else if (auto rings = cat.weapon_splash(w); rings.size() >= 1) {
         const data::Catalog::SplashFilters sf = cat.weapon_splash_filters(w);
@@ -223,6 +225,7 @@ static sim::Unit::WeaponArea read_weapon_area(const data::Catalog& cat, const st
         out.splash_planes = sf.planes;
         out.splash_excludes_structure = sf.excludes_structure;
         out.splash_offset_by_radius = sf.offset_by_radius;
+        out.splash_same_cliff = sf.same_cliff && !std::getenv("OMC_CLIFF_COMPARE_OLD");
         std::sort(rings.begin(), rings.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
         const auto& lo = rings.front();
         const auto& hi = rings.back();
@@ -386,6 +389,7 @@ sim::Unit make_unit(const data::Catalog& cat, const std::string& unit_id,
 
     u.sight = field(cat, "CUnit", unit_id, "Sight");
     u.vision_height = field(cat, "CUnit", unit_id, "VisionHeight");
+    u.fly_height = field(cat, "CUnit", unit_id, "Height");
     u.death_reveal_radius = field(cat, "CUnit", unit_id, "DeathRevealRadius", Fixed::from_int(2));
     u.minimap_radius = field_or_class_default(cat, "CUnit", unit_id, "MinimapRadius", Fixed::from_double(0.5));
     u.target_priority = int(field(cat, "CUnit", unit_id, "AttackTargetPriority", Fixed()).round());
@@ -584,6 +588,8 @@ sim::Unit make_unit(const data::Catalog& cat, const std::string& unit_id,
                 u.burrowed_wpn.splash_line_step = bu.splash_line_step;
                 u.burrowed_wpn.splash_line_radius = bu.splash_line_radius;
                 u.burrowed_wpn.splash_line_from_source = bu.splash_line_from_source;
+                u.burrowed_wpn.id = bu.wpn_id;
+                u.burrow_catalog_id = bv;
             }
         }
     }
@@ -675,6 +681,7 @@ sim::Unit make_unit(const data::Catalog& cat, const std::string& unit_id,
             u.footprint_offsets.emplace_back(int16_t(dx), int16_t(dy));
         if (const double cut = cat.unit_footprint_corner_cut(unit_id); cut > 0)
             u.footprint_cut = Fixed::from_ratio_round(int32_t(cut * 16.0 + 0.5), 16);
+        u.footprint_cuts4 = cat.unit_footprint_corner_cuts4(unit_id);
     }
     u.requires_creep = cat.requires_creep(unit_id);
     if (auto ccs = cat.creep_check_offsets(unit_id); !ccs.empty()) {
@@ -732,6 +739,7 @@ sim::Unit make_unit(const data::Catalog& cat, const std::string& unit_id,
     u.turn_before_move = cat.unit_flag(unit_id, "TurnBeforeMove");
     u.town_alert = cat.unit_flag(unit_id, "TownAlert");
     u.race_index = std::int8_t(cat.unit_race_index(unit_id));
+    u.race_code = std::int8_t(sim::race_code_of(cat.scalar("CUnit", unit_id, "Race").value_or("")));
     {
         const data::Catalog::LoadRule lr = cat.transport_load_rule(unit_id);
         u.load_require_race = std::int8_t(lr.require_race);

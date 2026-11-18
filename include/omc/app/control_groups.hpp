@@ -20,6 +20,8 @@ public:
 
     void prune(const sim::World& w);
 
+    void replace(uint32_t from, uint32_t to);
+
 private:
     static bool valid(int slot) { return slot >= 0 && slot < kSlotCount; }
 

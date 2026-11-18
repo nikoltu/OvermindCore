@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <map>
 
 #include "omc/render/anim.hpp"
@@ -22,6 +23,7 @@ bool CloakModelLook::bind(const formats::Model* model, const MaskLoader& load_ma
     composite_ = -1;
     children_.clear();
     masks_.clear();
+    energy_ = Child{};
     if (!model || model->composites.empty()) return false;
     std::vector<int> displacement;
     for (std::size_t i = 0; i < model->materials.size(); ++i)
@@ -45,10 +47,21 @@ bool CloakModelLook::bind(const formats::Model* model, const MaskLoader& load_ma
         if (ch.type != 1 || ch.index >= model->materials.size()) continue;
         const formats::M3Material& mt = model->materials[ch.index];
         if (mt.displace > 0.0f) continue;
-        bool body = false;
-        for (const formats::M3Layer& L : mt.layers)
+        bool body = false, plain_emissive = false;
+        for (const formats::M3Layer& L : mt.layers) {
             if (L.usage == "Diffuse" && !L.image_path.empty()) body = true;
-        if (!body) continue;
+            if (L.usage == "Emissive" && L.image_path.empty()) plain_emissive = true;
+        }
+        if (!body) {
+            const formats::M3Layer* em = formats::material_alpha_mask(mt);
+            if (plain_emissive && energy_.material < 0 && mt.blend_mode == formats::kBlendOpaque && em && !em->image_path.empty()) {
+                energy_ = c;
+                energy_.material = int(ch.index);
+                energy_.cutout = mt.cutout_thresh > 0;
+                energy_.cutout_level = float(mt.cutout_thresh) / 255.0f;
+            }
+            continue;
+        }
         if (mt.blend_mode == formats::kBlendOpaque) {
             c.cutout = mt.cutout_thresh > 0;
             c.cutout_level = float(mt.cutout_thresh) / 255.0f;
@@ -153,7 +166,111 @@ CloakLook CloakModelLook::sample(int seq, float time_ms) const {
     }
     out.opacity = std::min(1.0f, std::max(0.0f, 1.0f - clear));
     out.strength = strength;
+    out.energy = energy(seq, time_ms);
+    for (const Child& c : children_) {
+        if (c.displacement || c.mask < 0) continue;
+        const bool opaque = model_->materials[std::size_t(c.material)].blend_mode == formats::kBlendOpaque;
+        CloakSection& dst = opaque ? out.base : out.alpha;
+        if (dst.on) continue;
+        float w = c.alpha;
+        animated_layer_field(*model_, std::uint32_t(seq), c.alpha_interp, c.alpha_flags, c.alpha_id, time_ms, 1, &c.alpha, &w);
+        dst = section(c, std::min(1.0f, std::max(0.0f, w)), seq, time_ms);
+    }
     return out;
+}
+
+int CloakModelLook::section_material() const {
+    for (const Child& c : children_)
+        if (!c.displacement && c.mask >= 0) return c.material;
+    return -1;
+}
+
+CloakSection CloakModelLook::section(const Child& c, float w, int seq, float time_ms) const {
+    CloakSection s;
+    const formats::M3Material& mt = model_->materials[std::size_t(c.material)];
+    const formats::M3Layer* mask = formats::material_alpha_mask(mt);
+    if (!mask) return s;
+    if (energy_.material >= 0) {
+        const formats::M3Layer* em = formats::material_alpha_mask(model_->materials[std::size_t(energy_.material)]);
+        if (!em || em->image_path != mask->image_path) return s;
+    }
+    const formats::M3Layer::AnimRefs& a = mask->anim;
+    float mul = a.bright_mult, add = a.midtone_offset;
+    animated_layer_field(*model_, std::uint32_t(seq), a.bright_mult_interp, a.bright_mult_flags, a.bright_mult_id, time_ms, 1, &a.bright_mult, &mul);
+    animated_layer_field(*model_, std::uint32_t(seq), a.midtone_interp, a.midtone_flags, a.midtone_id, time_ms, 1, &a.midtone_offset, &add);
+    if ((mask->word36 & 0x10u) != 0) {
+        add = mul + add;
+        mul = -mul;
+    }
+    s.mul = mul;
+    s.add = add;
+    s.level = float(mt.cutout_thresh) / 255.0f;
+    s.weight = w;
+    s.channel = formats::material_alpha_mask_channel(mt);
+    animated_layer_field(*model_, std::uint32_t(seq), a.uv_tiling_interp, a.uv_tiling_flags, a.uv_tiling_id, time_ms, 2, a.uv_tiling, s.tiling);
+    animated_layer_field(*model_, std::uint32_t(seq), a.uv_offset_interp, a.uv_offset_flags, a.uv_offset_id, time_ms, 2, a.uv_offset, s.offset);
+    for (const formats::M3Layer& L : mt.layers) {
+        if (L.usage != "EnvironmentVIO" || !L.image_path.empty() || !L.const_colour || L.inline_rgba.size() < 3) continue;
+        const formats::M3Layer::AnimRefs& e = L.anim;
+        float bm = e.bright_mult, br = e.brightness;
+        animated_layer_field(*model_, std::uint32_t(seq), e.bright_mult_interp, e.bright_mult_flags, e.bright_mult_id, time_ms, 1, &e.bright_mult, &bm);
+        animated_layer_field(*model_, std::uint32_t(seq), e.brightness_interp, e.brightness_flags, e.brightness_id, time_ms, 1, &e.brightness, &br);
+        for (int k = 0; k < 3; ++k) s.env[k] = float(L.inline_rgba[std::size_t(k)]) / 255.0f * std::max(0.0f, bm) * std::max(0.0f, br);
+        std::uint32_t fm = 0;
+        float fe = 0.0f, fb = 0.0f, fs = 0.0f;
+        if (formats::layer_fresnel(L, fm, fe, fb, fs)) {
+            s.env_fresnel[0] = fe;
+            s.env_fresnel[1] = fb;
+            s.env_fresnel[2] = fs;
+            s.env_fresnel[3] = float(fm);
+        }
+    }
+    s.on = true;
+    return s;
+}
+
+CloakEnergy CloakModelLook::energy(int seq, float time_ms) const {
+    CloakEnergy e;
+    if (energy_.material < 0) return e;
+    float w = energy_.alpha;
+    animated_layer_field(*model_, std::uint32_t(seq), energy_.alpha_interp, energy_.alpha_flags, energy_.alpha_id, time_ms, 1, &energy_.alpha, &w);
+    w = std::min(1.0f, std::max(0.0f, w));
+    if (w <= 0.0f) return e;
+    const formats::M3Material& mt = model_->materials[std::size_t(energy_.material)];
+    const formats::M3Layer* mask = formats::material_alpha_mask(mt);
+    const formats::M3Layer* em = nullptr;
+    for (const formats::M3Layer& L : mt.layers)
+        if (L.usage == "Emissive") em = &L;
+    if (!mask || !em) return e;
+    float bright = em->anim.bright_mult;
+    animated_layer_field(*model_, std::uint32_t(seq), em->anim.bright_mult_interp, em->anim.bright_mult_flags, em->anim.bright_mult_id, time_ms, 1,
+                         &em->anim.bright_mult, &bright);
+    float base[3] = {em->anim.color[2], em->anim.color[1], em->anim.color[0]};
+    if (em->const_colour && em->inline_rgba.size() >= 3)
+        for (int k = 0; k < 3; ++k) base[k] = float(em->inline_rgba[std::size_t(k)]) / 255.0f;
+    for (int k = 0; k < 3; ++k) e.rgb[k] = base[k] * bright * w;
+    const formats::M3Layer::AnimRefs& a = mask->anim;
+    float mul = a.bright_mult, add = a.midtone_offset;
+    animated_layer_field(*model_, std::uint32_t(seq), a.bright_mult_interp, a.bright_mult_flags, a.bright_mult_id, time_ms, 1, &a.bright_mult, &mul);
+    animated_layer_field(*model_, std::uint32_t(seq), a.midtone_interp, a.midtone_flags, a.midtone_id, time_ms, 1, &a.midtone_offset, &add);
+    if ((mask->word36 & 0x10u) != 0) {
+        add = mul + add;
+        mul = -mul;
+    }
+    e.mul = mul;
+    e.add = add;
+    e.level = energy_.cutout ? energy_.cutout_level : 0.0f;
+    e.channel = formats::material_alpha_mask_channel(mt);
+    float tiling[2] = {a.uv_tiling[0], a.uv_tiling[1]};
+    animated_layer_field(*model_, std::uint32_t(seq), a.uv_tiling_interp, a.uv_tiling_flags, a.uv_tiling_id, time_ms, 2, a.uv_tiling, tiling);
+    float offset[2] = {a.uv_offset[0], a.uv_offset[1]};
+    animated_layer_field(*model_, std::uint32_t(seq), a.uv_offset_interp, a.uv_offset_flags, a.uv_offset_id, time_ms, 2, a.uv_offset, offset);
+    e.tiling[0] = tiling[0];
+    e.tiling[1] = tiling[1];
+    e.offset[0] = offset[0];
+    e.offset[1] = offset[1];
+    e.on = e.rgb[0] + e.rgb[1] + e.rgb[2] > 0.0f;
+    return e;
 }
 
 CloakTransitions::Out CloakTransitions::update(std::uint32_t id, CloakView view, double now_ms) {
@@ -168,11 +285,16 @@ CloakTransitions::Out CloakTransitions::update(std::uint32_t id, CloakView view,
         if (x.enter_ms <= 0.0f) x.enter_seq = -1;
     };
     const bool continuing = e.seen && (e.frame == frame_ || e.frame + 1 == frame_);
+    if (id >= ever_.size()) ever_.resize(std::size_t(id) + 1, false);
+    const bool first_sight = !ever_[id];
+    ever_[id] = true;
     if (!continuing) {
         e = Entry{};
         e.view = view;
         std::string enter;
         if (view != CloakView::None && lookup_) lookup_(CloakView::None, view, enter, e.loop);
+        static const bool kBirthEnterOld = std::getenv("OMC_CLOAK_BIRTH_ENTER_OLD") != nullptr;
+        if (!kBirthEnterOld && play_enter_ && first_sight && view == CloakView::Ally) e.enter = enter;
         e.start_ms = now_ms;
         resolve(e);
     } else if (e.view != view) {

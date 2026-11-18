@@ -72,6 +72,7 @@ public:
 
     void set_ground_height(const GroundHeight* g) { ground_ = g; }
     const GroundHeight* ground_height() const { return ground_; }
+    void set_pick_seen(std::function<bool(const sim::Unit&)> seen) { pick_seen_ = std::move(seen); }
 
     bool ground_point(const sim::World& world, const ScreenPoint& p, sim::Fixed& wx,
                       sim::Fixed& wy) const;
@@ -139,6 +140,7 @@ private:
     int32_t player_ = 0;
     sim::Fixed pick_radius_ = sim::Fixed::from_ratio(1, 2);
     const GroundHeight* ground_ = nullptr;
+    std::function<bool(const sim::Unit&)> pick_seen_;
     const PickVolumes* volumes_ = nullptr;
 
 };

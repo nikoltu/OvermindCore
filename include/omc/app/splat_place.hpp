@@ -14,6 +14,7 @@
 #include "omc/casc/storage.hpp"
 #include "omc/formats/m3.hpp"
 #include "omc/formats/map_archive.hpp"
+#include "omc/render/mat4.hpp"
 
 namespace omc::app {
 
@@ -26,7 +27,9 @@ using ProjectorSurfaceZ = std::function<float(float, float, float)>;
 
 template <class GroundZ>
 inline formats::Model build_projector_items(const std::vector<ProjectorItem>& items, float terrain_spec_exp, GroundZ&& ground_z,
-                                            float terrain_spec_gain = 1.0f, const ProjectorSurfaceZ* surface = nullptr) {
+                                            float terrain_spec_gain = 1.0f, const ProjectorSurfaceZ* surface = nullptr,
+                                            const std::vector<render::Mat4>* posed = nullptr,
+                                            const std::function<float(std::size_t)>* box_scale = nullptr) {
     using Item = ProjectorItem;
     formats::Model m;
     std::map<std::pair<const formats::Model*, std::uint64_t>, int> material_of;
@@ -136,8 +139,10 @@ inline formats::Model build_projector_items(const std::vector<ProjectorItem>& it
                             const char* nd = std::getenv("OMC_PROJ_NODIFFUSE");
                             if ((nd && std::string(nd) == "init") || mask->image_path.empty()) {
                                 dl.inline_w = dl.inline_h = 1;
-                                dl.inline_rgba = {std::uint8_t(mask->anim.color[0] * 255.0f), std::uint8_t(mask->anim.color[1] * 255.0f),
-                                                  std::uint8_t(mask->anim.color[2] * 255.0f), 255};
+                                static const bool kColourOld = std::getenv("OMC_SPLAT_MASK_COLOUR_OLD") != nullptr;
+                                const float* c = mask->anim.color;
+                                const int r = kColourOld ? 0 : 2, b = kColourOld ? 2 : 0;
+                                dl.inline_rgba = {std::uint8_t(c[r] * 255.0f), std::uint8_t(c[1] * 255.0f), std::uint8_t(c[b] * 255.0f), 255};
                             } else {
                                 dl.image_path = mask->image_path;
                             }
@@ -158,6 +163,11 @@ inline formats::Model build_projector_items(const std::vector<ProjectorItem>& it
             }
             if (mi < 0) continue;
             const auto bone_point = [&](float x, float y, float z, float out[3]) {
+                if (posed && p.bone < posed->size()) {
+                    const float* q = (*posed)[p.bone].m.data();
+                    for (int a = 0; a < 3; ++a) out[a] = q[a] * x + q[4 + a] * y + q[8 + a] * z + q[12 + a];
+                    return;
+                }
                 float v[3] = {x, y, z};
                 int b = int(p.bone);
                 for (int guard = 0; b >= 0 && std::size_t(b) < pm->bones.size() && guard < 16; ++guard) {
@@ -175,10 +185,21 @@ inline formats::Model build_projector_items(const std::vector<ProjectorItem>& it
                 }
                 for (int a = 0; a < 3; ++a) out[a] = v[a];
             };
+            float bx0 = p.x_left, bx1 = p.x_right, by0 = p.y_front, by1 = p.y_back;
+            if (box_scale && *box_scale) {
+                const float k = (*box_scale)(pi);
+                if (k > 0.0f && k != 1.0f) {
+                    const float mx = 0.5f * (bx0 + bx1), my = 0.5f * (by0 + by1);
+                    bx0 = mx + (bx0 - mx) * k;
+                    bx1 = mx + (bx1 - mx) * k;
+                    by0 = my + (by0 - my) * k;
+                    by1 = my + (by1 - my) * k;
+                }
+            }
             float e0[3], ex[3], ey[3];
-            bone_point(p.x_left + p.offset[0], p.y_front + p.offset[1], 0.0f, e0);
-            bone_point(p.x_right + p.offset[0], p.y_front + p.offset[1], 0.0f, ex);
-            bone_point(p.x_left + p.offset[0], p.y_back + p.offset[1], 0.0f, ey);
+            bone_point(bx0 + p.offset[0], by0 + p.offset[1], 0.0f, e0);
+            bone_point(bx1 + p.offset[0], by0 + p.offset[1], 0.0f, ex);
+            bone_point(bx0 + p.offset[0], by1 + p.offset[1], 0.0f, ey);
             const float wx = std::hypot((ex[0] - e0[0]) * d.sx, (ex[1] - e0[1]) * d.sy);
             const float wy = std::hypot((ey[0] - e0[0]) * d.sx, (ey[1] - e0[1]) * d.sy);
             const bool conform = surface != nullptr && p.material_type != 9;

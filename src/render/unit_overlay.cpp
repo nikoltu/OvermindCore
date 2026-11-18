@@ -106,10 +106,18 @@ void draw_status_row(std::vector<uint8_t>& buf, uint32_t w, uint32_t h, int left
 }
 
 void draw_shaded_row(std::vector<uint8_t>& buf, uint32_t w, uint32_t h, int left, int top, int width, double frac,
-                     const Color& fill, const Color& empty, int segments, double trail, const Color& reduction) {
+                     const Color& fill, const Color& empty, int segments, double trail, const Color& reduction,
+                     int H = UnitOverlay::kStatusBarHeight) {
     constexpr Color kFrame{17, 18, 27, 255};
-    static const double kShade[5] = {0.82, 1.04, 1.0, 1.0, 0.66};
-    const int H = UnitOverlay::kStatusBarHeight;
+    if (H < 3) H = 3;
+    std::vector<double> kShade(std::size_t(H - 2), 1.0);
+    kShade.back() = 0.66;
+    if (H - 2 >= 5) {
+        kShade[0] = 0.82;
+        kShade[1] = 1.04;
+    } else if (H - 2 >= 2) {
+        kShade[0] = 1.04;
+    }
     if (frac < 0.0) frac = 0.0;
     if (frac > 1.0) frac = 1.0;
     fill_rect(buf, w, h, left, top, left + width, top + H, kFrame);
@@ -240,8 +248,10 @@ void UnitOverlay::render_status_into(std::vector<uint8_t>& rgba, int& dirty_y0, 
             const int segs = std::max(1, int(std::lround(double(bw) / (10.0 * ps))));
             const int cx = int(std::lround(spx)), cy = int(std::lround(spy));
             if (cx < -bw || cx >= int(view_w) + bw || cy < 0 || cy >= int(view_h) + 400) continue;
+            static const bool kStackOld = std::getenv("OMC_STATUS_STACK_OLD") != nullptr;
+            const int RH = kStackOld ? kStatusBarHeight : std::max(3, int(std::lround(double(kStatusBarHeight) * ps)));
             const int left = cx - bw / 2 - 3, row_w = bw + 5;
-            const int last_top = cy - int(std::lround(double(bar_off + float(kStatusBarDistance - kStatusBarHeight)) * ps * 0.75)) - kStatusBarHeight;
+            const int last_top = cy - int(std::lround(double(bar_off + float(kStatusBarDistance - kStatusBarHeight)) * ps * 0.75)) - RH;
             auto treated = [](const Color& c) {
                 const double l = 0.299 * c.r + 0.587 * c.g + 0.114 * c.b;
                 auto ch = [&](double v, double k) { const double x = 0.478 * v + 0.356 * l + k; return uint8_t(x < 0.0 ? 0.0 : (x > 255.0 ? 255.0 : x)); };
@@ -250,18 +260,21 @@ void UnitOverlay::render_status_into(std::vector<uint8_t>& rgba, int& dirty_y0, 
             auto screen = [&](const Color& c) { return kColoursOld ? treated(c) : c; };
             constexpr Color kScreenLife[4] = {{141, 63, 71, 255}, {160, 115, 76, 255}, {147, 145, 73, 255}, {64, 165, 76, 255}};
             constexpr Color kScreenEmpty{70, 72, 92, 255};
-            struct Row { double frac; Color fill; Color empty; int segs; double trail; };
+            struct Row { double frac; Color fill; Color empty; int segs; double trail; bool joined = false; };
             Row rows[8];
             int n = 0;
             static const bool kWholeStack = std::getenv("OMC_STATUS_DAMAGED_WHOLE_STACK") != nullptr;
             const bool short_only = !kWholeStack && o.mode == Mode::Damaged && !o.reveal_all && !selected(u.id);
-            const bool row_shield = shield && (!short_only || u.shields < u.shields_max);
-            const bool row_life = !short_only || u.hp < u.hp_max;
+            const bool shield_hurt = shield && u.shields < u.shields_max;
+            const bool pair_hurt = !kStackOld && shield && (shield_hurt || u.hp < u.hp_max);
+            const bool row_shield = shield && (!short_only || shield_hurt || pair_hurt);
+            const bool row_life = !short_only || u.hp < u.hp_max || pair_hurt;
             const bool row_energy = energy && (!short_only || u.energy < u.energy_max);
             if (vitals) {
                 if (row_shield) {
                     const double st = (o.shield_trail && u.id < o.shield_trail->size()) ? double((*o.shield_trail)[u.id]) : -1.0;
-                    rows[n++] = Row{u.shields.to_double() / u.shields_max.to_double(), screen(kShield), kScreenEmpty, segs, kTrailOld ? st : -1.0};
+                    rows[n++] = Row{u.shields.to_double() / u.shields_max.to_double(), screen(kShield), kScreenEmpty, segs, kTrailOld ? st : -1.0,
+                                    !kStackOld && row_life};
                 }
                 const double lf = u.hp.to_double() / u.hp_max.to_double();
                 int band = int(std::floor((lf < 0.0 ? 0.0 : (lf > 1.0 ? 1.0 : lf)) * 7.0)) / 2;
@@ -280,17 +293,23 @@ void UnitOverlay::render_status_into(std::vector<uint8_t>& rgba, int& dirty_y0, 
             if (cargo)
                 rows[n++] = Row{double(w.cargo_used(u.id)) / double(u.cargo_space), screen(kSeat), Color{53, 49, 46, 255},
                                 int(u.cargo_space), -1.0};
+            const int pitch = RH + 2;
+            int row_top[8];
+            for (int i = n - 1, t = last_top; i >= 0; --i) {
+                row_top[i] = t;
+                if (i > 0) t -= rows[i - 1].joined ? RH - 1 : pitch;
+            }
             for (int i = 0; i < n; ++i)
-                draw_shaded_row(rgba, view_w, view_h, left, last_top - 9 * (n - 1 - i), row_w, rows[i].frac, rows[i].fill, rows[i].empty,
-                                rows[i].segs, rows[i].trail, treated(Color{255, 0, 0, 255}));
+                draw_shaded_row(rgba, view_w, view_h, left, row_top[i], row_w, rows[i].frac, rows[i].fill, rows[i].empty,
+                                rows[i].segs, rows[i].trail, treated(Color{255, 0, 0, 255}), RH);
             if (training) {
                 const double f = tpf.to_double();
-                draw_shaded_row(rgba, view_w, view_h, left, last_top + 18, row_w, f, Color{45, 141, 165, 255}, kScreenEmpty, 1, -1.0,
-                                Color{0, 0, 0, 255});
+                draw_shaded_row(rgba, view_w, view_h, left, last_top + 2 * pitch, row_w, f, Color{45, 141, 165, 255}, kScreenEmpty, 1, -1.0,
+                                Color{0, 0, 0, 255}, RH);
             }
             if (salvaging)
-                draw_shaded_row(rgba, view_w, view_h, left, last_top + 8, row_w, u.salvage_timer.to_double() / u.salvage_total.to_double(),
-                                screen(kDuration), screen(kDurationEmpty), 1, -1.0, Color{0, 0, 0, 255});
+                draw_shaded_row(rgba, view_w, view_h, left, last_top + pitch - 1, row_w, u.salvage_timer.to_double() / u.salvage_total.to_double(),
+                                screen(kDuration), screen(kDurationEmpty), 1, -1.0, Color{0, 0, 0, 255}, RH);
             continue;
         }
         if (o.own_rows && u.player == o.viewer_player && !u.constructing) {

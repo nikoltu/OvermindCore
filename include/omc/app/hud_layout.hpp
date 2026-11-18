@@ -39,12 +39,14 @@ struct HudAuthoredRects {
     HudMessageTiming warning_timing;
     std::string style_unit_name, style_unit_type, style_unit_info;
     std::string style_group_count, style_group_index;
+    R group_count_box;
     R vital_shield, vital_life, vital_energy;
     std::string style_vital;
     R army_button;
     R warp_button;
     R command;
     R info;
+    R unit_pane;
     R wireframe;
     R progress_bar, progress_button;
     bool progress_ok = false;
@@ -91,5 +93,25 @@ struct HudPauseRects {
 const HudPauseRects* hud_pause_rects(casc::Storage& store, float aspect);
 
 bool hud_console_color(casc::Storage& store, int race, const std::string& name, int rgb[3]);
+
+struct CommandTooltipBox {
+    using R = HudAuthoredRects::R;
+    struct Item {
+        std::string name;
+        R rect;
+        std::string style;
+        std::string texture;
+    };
+    bool ok = false;
+    float w = 0.0f, h = 0.0f;
+    std::vector<Item> items;
+    const Item* find(const std::string& name) const;
+};
+struct CommandTooltipFrameSize {
+    std::string name;
+    float w = 0.0f, h = 0.0f;
+};
+std::string command_tooltip_style(casc::Storage& store, const std::string& frame);
+CommandTooltipBox command_tooltip_box(casc::Storage& store, const std::vector<CommandTooltipFrameSize>& shown);
 
 }

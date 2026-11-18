@@ -200,6 +200,7 @@ struct MeleeGameConfig {
     int ai_difficulty = 0;
     std::vector<int> slot_difficulty;
     bool no_victory = false;
+    bool mission = false;
     float pan_speed = 68.5f;
     float edge_margin = 6.0f;
     float orbit_speed = 1.6f;
@@ -353,6 +354,7 @@ public:
         Control c(mvp, view_w, view_h, player);
         c.set_ground_height(&ground_height_);
         if (!OMC_ENV_ONCE("OMC_PICK_EXTENT_OLD")) c.set_pick_volumes(&pick_volumes_);
+        wire_pick_seen(c);
         if (select_rules_672_) {
             Control::BoxRules br;
             br.on = true;
@@ -361,6 +363,7 @@ public:
         }
         return c;
     }
+    void wire_pick_seen(Control& c) const;
     void set_select_rules_672(bool on) { select_rules_672_ = on; }
     int select_rank(const sim::Unit& u) const;
 
@@ -514,6 +517,7 @@ public:
     bool human_cast(const std::string& abil_id, std::uint32_t target_id);
     int human_cast_instant(const std::string& abil_id);
     bool human_cast_by(const std::string& abil_id, std::uint32_t caster);
+    const char* player_order_refusal(int player, const std::vector<std::uint32_t>& units) const;
     void set_group_self_cast(bool on) { group_self_cast_ = on; }
     void set_group_cast_cell(bool on) { group_cast_cell_ = on; }
     void set_best_unit_pick(bool on) { best_unit_pick_ = on; }
@@ -527,7 +531,8 @@ public:
     bool human_cast_point(const std::string& abil_id, sim::Fixed px, sim::Fixed py);
     std::size_t effect_doodad_count() const { return effect_doodads_.size(); }
     const EffectActorHost& effect_actors() const { return fx_host_; }
-    void set_placement_ghost(const std::string& unit_id, sim::Fixed x, sim::Fixed y, bool rules_ok);
+    void set_placement_ghost(const std::string& unit_id, sim::Fixed x, sim::Fixed y, bool rules_ok, bool append = false);
+    std::string land_addon_unit(std::uint32_t id) const;
     void clear_placement_ghost() { ghost_.active = false; }
     bool placement_ghost_active() const { return ghost_.active; }
     const auto& placement_ghost() const { return ghost_; }
@@ -579,6 +584,7 @@ public:
         double warp_charge = 0;
     };
     bool human_train(std::uint32_t producer, const std::string& unit_id);
+    std::vector<std::uint32_t> producers_by_queue(std::uint32_t first) const;
     bool human_warp_train(std::uint32_t producer, const std::string& unit_id, sim::Fixed tx,
                           sim::Fixed ty);
     std::vector<TrainCardEntry> selection_train_card();
@@ -643,6 +649,8 @@ public:
     bool human_toggle_creep(const std::string& abil_id, const std::string& command);
 
     bool human_salvage(const std::string& abil_id);
+    std::vector<std::string> unit_attribute_names(const sim::Unit& u);
+    std::unordered_map<std::string, std::vector<std::string>> attribute_names_;
     bool human_arm_hangar(const std::string& abil_id);
     bool toggle_hangar_auto_build(const std::string& abil_id);
     bool hangar_auto_build_shown(const std::string& abil_id) const;
@@ -657,6 +665,18 @@ public:
     const std::string& pending_ability_cast() const { return pending_cast_abil_; }
     void cancel_ability_cast() { pending_cast_abil_.clear(); pending_cast_cmd_.clear(); }
     const CastPolicy* cast_policy() const { return cast_policy_.get(); }
+    static bool card_refusal_old() {
+        static const bool v = std::getenv("OMC_CARD_REFUSAL_OLD") != nullptr;
+        return v;
+    }
+    bool refuse_cost(int minerals, int gas);
+    static bool card_queue_old() {
+        static const bool v = std::getenv("OMC_CARD_SHIFT_QUEUE_OLD") != nullptr;
+        return v;
+    }
+    std::vector<std::uint32_t> defer_busy(const std::vector<std::uint32_t>& ids, const std::string& cmd, bool shift);
+    void run_deferred(std::uint32_t id, const std::string& cmd);
+    bool refuse_ability_press(const AbilityCardEntry& e, float cell_cooldown);
     static bool cast_queue_old() {
         static const bool v = std::getenv("OMC_CAST_QUEUE_OLD") != nullptr;
         return v;
@@ -731,6 +751,9 @@ public:
 
     void build_overlay(std::uint32_t view_w, std::uint32_t view_h, std::vector<std::uint8_t>& out);
 
+    const CommandTooltipBox& last_command_tooltip() const { return last_command_tooltip_; }
+    int last_command_tooltip_x() const { return last_command_tooltip_origin_x_; }
+    int last_command_tooltip_y() const { return last_command_tooltip_origin_y_; }
     std::optional<TooltipInfo> hovered_card_tooltip(std::uint32_t view_w, std::uint32_t view_h,
                                                     float mx, float my,
                                                     const ConsolePanel* console = nullptr);
@@ -739,6 +762,14 @@ public:
               std::vector<render::SceneInstance>& scene, render::Camera& cam);
 
     void set_mission_text(std::function<MissionText(int)> f) { mission_text_ = std::move(f); }
+    void set_tick_hook(std::function<void(int)> f) { tick_hook_ = std::move(f); }
+    void set_mission_presentation(const MissionPresentation& p) { presentation_ = p; }
+    const MissionPresentation& mission_presentation() const { return presentation_; }
+    const std::string& mission_caption_shown() const { return caption_shown_; }
+    int human_player() const { return cfg_.human_player; }
+    void set_outcome(MatchResult::Outcome o) { outcome_ = o; }
+    void focus_camera(float x, float y) { camctl_.focus = {x, y, ground_z_at(x, y)}; }
+    bool mission() const { return cfg_.mission; }
     sim::World& world() { return world_; }
     const sim::World& world() const { return world_; }
     struct Corpse {
@@ -797,6 +828,7 @@ public:
     };
     const std::vector<HudGroupButton>& hud_group_buttons() const { return hud_group_buttons_; }
     void set_control_group(int slot, const std::vector<std::uint32_t>& ids) { groups_.set(slot, ids); }
+    std::vector<std::uint32_t> control_group(int slot) const { return groups_.recall(slot); }
     struct HudAlertItem {
         std::string text;
         std::string icon;
@@ -808,6 +840,8 @@ public:
         std::string name;
         std::string info;
         std::string type;
+        std::string kills_line, rank_line;
+        std::uint8_t label_rgb[3] = {0, 0, 0};
         float life_frac = 0.0f;
         HudGroupButton::Rect pane, life_bar;
     };
@@ -891,6 +925,8 @@ public:
     bool pause_menu_open() const { return pause_menu_open_; }
     const HudButtons& hud_buttons() const { return hud_buttons_; }
     const HudUiState& hud_ui() const { return hud_ui_; }
+    std::array<float, 4> unit_team_colour(std::uint32_t id, bool selected = false) const;
+    void publish_alliance_tint() const;
     void refresh_hud_buttons(std::uint32_t view_w, std::uint32_t view_h);
     bool on_hud_button(const HudPress& press);
     void hud_dispatch_hotkeys(const render::InputState& in);
@@ -903,8 +939,13 @@ public:
     void hud_ui_tick(float dt_s);
     void hud_menu_hotkeys(const render::InputState& in);
     void hud_menu_draw(std::uint32_t view_w, std::uint32_t view_h, std::vector<std::uint8_t>& out);
-    void mission_text_draw(std::uint32_t view_w, std::uint32_t view_h, std::vector<std::uint8_t>& out);
+    void mission_text_draw(std::uint32_t view_w, std::uint32_t view_h, std::vector<std::uint8_t>& out, bool objectives = true);
     std::function<MissionText(int)> mission_text_;
+    std::function<void(int)> tick_hook_;
+    MissionPresentation presentation_;
+    std::string caption_text_, caption_shown_;
+    int caption_tick_ = 0;
+    bool presentation_draw(std::uint32_t view_w, std::uint32_t view_h, std::vector<std::uint8_t>& out, bool console);
     bool hud_minimap_take_click(const render::InputState& in, bool have_point, float wx, float wy);
     void hud_minimap_apply(HudContent& content, MinimapBackdrop& backdrop);
     void steal_control_groups(int keep);
@@ -977,6 +1018,7 @@ public:
     std::uint32_t spawn(sim::Unit proto, const std::string& token,
                         const formats::Model* model, sim::Fixed x, sim::Fixed y);
     bool debug_create(const std::string& unit_id, float x, float y, float facing = -1000.0f);
+    void set_unit_facing(std::uint32_t id, float facing);
     bool debug_morph(const std::string& from_unit, const std::string& morph_abil);
 
     MeleeCommandContext command_context();
@@ -1037,6 +1079,9 @@ public:
     std::uint64_t creep_drawn_checksum_ = 0;
     bool creep_model_built_ = false;
     std::uint64_t creep_model_gen_ = 0;
+    std::vector<float> creep_engulf_level_;
+    double creep_engulf_clock_ms_ = -1.0;
+    int creep_engulf_ready_ = -1;
 
    public:
 
@@ -1191,6 +1236,9 @@ private:
     std::string pending_cast_abil_, pending_cast_cmd_;
     AbilTargetMode pending_cast_mode_ = AbilTargetMode::Unit;
     std::unordered_map<std::string, std::string> nova_ability_by_unit_;
+    std::unordered_map<std::string, std::string> nova_body_by_unit_;
+    std::unordered_map<std::string, std::string> nova_blast_by_unit_;
+    std::vector<sim::World::NovaBody> nova_prev_;
     MeleeLayout layout_;
     const formats::Model* ground_ = nullptr;
     const formats::Model* water_ = nullptr;
@@ -1212,6 +1260,7 @@ private:
     std::vector<uint32_t> selection_;
     bool dragging_ = false;
     bool minimap_drag_ = false;
+    bool minimap_rdrag_ = false;
     MinimapExtent minimap_extent() const;
     float drag_x0_ = 0, drag_y0_ = 0;
     float mouse_x_ = 0, mouse_y_ = 0;
@@ -1404,8 +1453,19 @@ private:
     std::optional<data::Catalog::HallucinationLook> halluc_look_;
     bool halluc_look_resolved_ = false;
     std::uint32_t halluc_tag_ = 0;
+    std::vector<double> halluc_since_ms_;
     std::vector<Corpse> corpses_;
     std::vector<DeathSplat> death_splats_;
+    struct FxDecal {
+        formats::Model mesh;
+        std::uint64_t key = 0;
+        std::vector<float> sig;
+        std::uint64_t frame = 0;
+        int seq = -1;
+        float attack_ms = 0.0f, hold_ms = 0.0f, decay_ms = 0.0f;
+    };
+    std::unordered_map<std::string, FxDecal> fx_decals_;
+    std::uint64_t fx_decal_frame_ = 0;
     struct ImpactFx {
         const formats::Model* model = nullptr;
         int seq = -1;
@@ -1446,6 +1506,7 @@ private:
         float to[3] = {0, 0, 0};
         const char* site = nullptr;
         bool held = false;
+        bool point = false;
     };
     std::vector<BeamFx> beams_;
     std::unordered_map<std::string, std::string> recharge_beam_;
@@ -1478,6 +1539,8 @@ private:
     double clock_ms_ = 0.0;
     struct SeenShot { render::SceneInstance inst; double last_ms = 0.0; float trail_s = 0.0f; };
     std::map<std::string, SeenShot> shots_seen_;
+    struct SpentFx { render::SceneInstance inst; double start_ms = 0.0; float life_ms = 0.0f; };
+    std::vector<SpentFx> spent_fx_;
     double last_click_ms_ = -1e9;
     float last_click_x_ = -1e9f, last_click_y_ = -1e9f;
     int last_recall_slot_ = -1;
@@ -1530,6 +1593,7 @@ private:
     bool modal_armed() const;
     void clear_armed_modals();
     bool minimap_place_armed(sim::Fixed wx, sim::Fixed wy, bool queued);
+    void place_pending_build(sim::Fixed wx, sim::Fixed wy, bool have, bool shift);
     bool root_site(const std::string& abil, std::uint32_t id, sim::Fixed& x, sim::Fixed& y) const;
     bool root_order(sim::Fixed wx, sim::Fixed wy);
     void step_root_walks();
@@ -1598,7 +1662,9 @@ private:
     bool ai_inject_ = false;
     int ai_injects_ = 0;
     std::map<std::string, std::string> inject_abil_;
-    bool timed_depot_ = false;
+    bool timed_depot_ = std::getenv("OMC_DEPOT_MORPH_INSTANT_OLD") == nullptr;
+    CommandTooltipBox last_command_tooltip_;
+    int last_command_tooltip_origin_x_ = 0, last_command_tooltip_origin_y_ = 0;
     bool train_gate_strict_ = false;
     bool hall_needs_builder_ = false;
     bool group_self_cast_ = false;
@@ -1632,6 +1698,7 @@ private:
     void cue_after_order(bool have_point, float x, float y, std::uint32_t target);
     void cue_cursor_point(bool have_point, float x, float y);
     void cue_build_issued(std::uint32_t worker, sim::Fixed x, sim::Fixed y, const std::string& unit_id);
+    void cue_ability_placeholder(std::uint32_t caster, const std::string& abil_id, sim::Fixed x, sim::Fixed y);
     void emit_order_cues(std::vector<render::SceneInstance>& scene);
     void draw_order_paths(std::uint32_t view_w, std::uint32_t view_h, std::vector<std::uint8_t>& out, const Control& ctrl,
                           const ConsolePanel* clip);

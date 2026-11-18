@@ -9,6 +9,13 @@ namespace omc::app {
 
 bool MeleeGame::hud_minimap_on_button(const HudPress& p) {
     if (!p.left) return false;
+    if (p.id == HudButtonId::MinimapColor) {
+        static const bool kOld = std::getenv("OMC_ALLIANCE_COLORS_OLD") != nullptr;
+        if (kOld) return false;
+        hud_ui_.minimap.alliance_colors = !hud_ui_.minimap.alliance_colors;
+        publish_alliance_tint();
+        return true;
+    }
     if (p.id == HudButtonId::MinimapTerrain) {
         hud_ui_.minimap.show_terrain = !hud_ui_.minimap.show_terrain;
         return true;

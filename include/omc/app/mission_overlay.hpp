@@ -22,6 +22,34 @@ namespace omc::app {
 
 bool is_mission_map_path(const std::string& path);
 std::string strip_text_markup(const std::string& s);
+MissionText mission_text_of(const campaign::MissionScript& ms);
+bool mission_match_old();
+std::string campaign_bank_dir();
+void set_campaign_bank_root(const std::string& profile_dir);
+
+class MeleeGame;
+
+class MissionMatch {
+  public:
+    static std::shared_ptr<MissionMatch> open(const casc::Storage& store, const data::Catalog& cat,
+                                              const std::string& map_path, const formats::PlacedObjects& objects,
+                                              MeleeGame& game, int difficulty = 0);
+
+    void on_tick(int tick);
+    MissionText text() const { return mission_text_of(*ms_); }
+    const campaign::MissionScript& script() const { return *ms_; }
+    campaign::MissionScript& script() { return *ms_; }
+
+  private:
+    MissionMatch() = default;
+    MeleeGame* game_ = nullptr;
+    formats::PlacedObjects objects_;
+    campaign::MissionScriptLoad load_;
+    std::unique_ptr<campaign::MissionScript> ms_;
+    std::uint64_t camera_seq_ = 0;
+    std::uint64_t selection_seq_ = 0;
+    bool ended_ = false;
+};
 
 class MissionOverlay {
   public:
@@ -32,6 +60,8 @@ class MissionOverlay {
     MissionText text() const;
     std::int64_t tick() const { return tick_; }
     const campaign::MissionScript& script() const { return *ms_; }
+    campaign::MissionScript& script() { return *ms_; }
+    sim::World& world() { return world_; }
 
   private:
     MissionOverlay() = default;

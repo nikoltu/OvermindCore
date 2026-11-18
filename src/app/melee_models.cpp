@@ -530,8 +530,10 @@ const formats::Model* MeleeModels::carry_model(casc::Storage& store, const std::
 
 const formats::Model* MeleeModels::death_model(casc::Storage& store, const std::string& actor_model_id) {
     if (actor_model_id.empty()) return nullptr;
+    static const bool kEmitterOnlyOld = std::getenv("OMC_DEATH_EMITTER_ONLY_OLD") != nullptr;
+    auto usable = [](const formats::Model& m) { return m.vertex_count > 0 || (!kEmitterOnlyOld && !m.particles.empty()); };
     if (auto it = deaths_.find(actor_model_id); it != deaths_.end())
-        return it->second.vertex_count > 0 ? &it->second : nullptr;
+        return usable(it->second) ? &it->second : nullptr;
     formats::Model model;
     data::Catalog& cat = catalog(store);
     std::optional<std::string> model_id = cat.scalar("CActorModel", actor_model_id, "Model");
@@ -542,12 +544,14 @@ const formats::Model* MeleeModels::death_model(casc::Storage& store, const std::
         if (!kRawPath && rel.find("##") != std::string::npos) rel = cat.expand_entry_tokens("CModel", *model_id, rel);
         for (char& c : rel)
             if (c == '\\') c = '/';
-        for (const char* root : kAssetRoots)
+        for (const char* root : kAssetRoots) {
             if (try_decode(store, std::string(root) + rel, model)) break;
+            if (!kEmitterOnlyOld && model.vertex_count == 0 && !model.particles.empty()) break;
+        }
     }
     formats::Model& slot = deaths_[actor_model_id];
     slot = std::move(model);
-    return slot.vertex_count > 0 ? &slot : nullptr;
+    return usable(slot) ? &slot : nullptr;
 }
 
 const formats::Model* MeleeModels::scaffold_model(casc::Storage& store, const std::string& actor_model_id, float scale[3]) {
@@ -1312,7 +1316,9 @@ const formats::Model* MeleeModels::doodad_model(casc::Storage& store, const std:
 void MeleeModels::set_tileset(casc::Storage& store, const std::string& tileset) {
     texture_prop_.clear();
     if (tileset.empty()) return;
-    if (std::optional<std::string> p = catalog(store).scalar("CTerrain", tileset, "TextureProp"))
+    std::optional<std::string> p = catalog(store).scalar("CTerrain", tileset, "TextureProp");
+    if (!p && !std::getenv("OMC_TEXTURE_PROP_ID_OLD")) p = tileset;
+    if (p)
         for (char c : *p) texture_prop_ += char(std::tolower(static_cast<unsigned char>(c)));
     if (!texture_prop_.empty()) {
         std::vector<std::string> loaded;

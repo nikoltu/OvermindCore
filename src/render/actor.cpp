@@ -66,6 +66,8 @@ int ActorInstance::sequence_of(AnimState s) {
                 r = select_sequence(*model, grouped, seed);
             }
             if (r < 0) r = select_sequence(*model, base, seed);
+            static const bool kFlyWalkOld = std::getenv("OMC_FLY_WALK_FALLBACK_OLD") != nullptr;
+            if (r < 0 && !kFlyWalkOld && s == AnimState::FlyWalk) r = select_sequence(*model, tokens_of(AnimState::Walk), seed);
             if (r < 0 && (s == AnimState::FlyStart || s == AnimState::FlyWalk ||
                           s == AnimState::FlyEnd))
                 r = select_sequence(*model, tokens_of(AnimState::FlyStand), seed);
@@ -294,7 +296,11 @@ void ActorInstance::pump(float dt_ms) {
             break;
         }
         const ActorEvent ev = queued[qi];
+        bool exact_sub = false;
+        for (const auto& c : ev.ctx)
+            if (c.first == "ExactSub") exact_sub = true;
         for (const ActorEventRule& r : event_rules) {
+            if (exact_sub && r.sub != ev.sub) continue;
             if (!trigger_field_matches(r.head, ev.head)) continue;
             if (!trigger_field_matches(r.subject, ev.subject)) continue;
             if (!trigger_field_matches(r.sub, ev.sub)) continue;
@@ -318,6 +324,11 @@ void ActorInstance::pump(float dt_ms) {
                     } else if (r.verb == "AnimPlay" && r.args.size() >= 2 && children[ci].rig) {
                         const AnimArgs ta = anim_args_of(r.args);
                         children[ci].rig->anim_play(r.args[0], ta.props, ta.looping, 2);
+                    } else if (r.verb.rfind("Anim", 0) == 0 && OMC_ENV_ONCE("OMC_MODEL_ADDITION_OLD") == nullptr) {
+                        if (children[ci].rig)
+                            children[ci].rig->send(r.verb, r.args);
+                        else
+                            children[ci].pending.emplace_back(r.verb, r.args);
                     }
                     break;
                 }
@@ -359,6 +370,16 @@ void ActorInstance::pump(float dt_ms) {
                             sl.looping = false;
                             sl.clip_once = true;
                         }
+                static const bool kBirthReplayOld = std::getenv("OMC_BIRTH_SLOT_REPLAY_OLD") != nullptr;
+                if (!kBirthReplayOld && model && has_oneshot && oneshot == AnimState::Birth && ev.head == "UnitBirth") {
+                    const int bseq = sequence_of(AnimState::Birth);
+                    for (const AnimSlot& sl : slots)
+                        if (sl.name == r.args[0] && bseq >= 0 && sl.sequence == bseq) {
+                            has_oneshot = false;
+                            clock = 0.0f;
+                            break;
+                        }
+                }
             } else if ((r.verb == "AnimBaselineStop" || r.verb == "AnimBaselineStart") && !clip_loop_old()) {
                 baseline_stopped = r.verb == "AnimBaselineStop";
             } else if (r.verb == "AnimClear" && !r.args.empty()) {
@@ -415,6 +436,21 @@ void ActorInstance::pump(float dt_ms) {
                                 for (AnimSlot& sl : slots)
                                     if (sl.name == slot_name && sl.sequence >= 0 && std::size_t(sl.sequence) < model->sequences.size())
                                         sl.time_ms = float(model->sequences[std::size_t(sl.sequence)].length_ms());
+                float open_rate = 1.0f, all_rate = 1.0f;
+                static const bool kBracketTimeOld = std::getenv("OMC_ANIM_BRACKET_TIME_OLD") != nullptr;
+                if (!kBracketTimeOld && host_owned && r.verb == "AnimBracketStart" && model && r.args.size() >= 7) {
+                    const std::string& kind = r.args[6];
+                    const float t = float(std::atof(r.args[5].c_str()));
+                    if (t > 0.0f && kind == "AsTimeScale") {
+                        open_rate = all_rate = t;
+                    } else if (t > 0.0f && kind == "AsDuration") {
+                        for (const AnimSlot& sl : slots)
+                            if (sl.name == slot_name && sl.sequence >= 0 && std::size_t(sl.sequence) < model->sequences.size()) {
+                                const float len = float(model->sequences[std::size_t(sl.sequence)].length_ms());
+                                if (len > 0.0f) open_rate = len / (t * 1000.0f);
+                            }
+                    }
+                }
                 bool once = false;
                 if (host_owned && r.verb == "AnimBracketStart")
                     for (std::size_t ai = 4; ai < r.args.size(); ++ai)
@@ -426,6 +462,8 @@ void ActorInstance::pump(float dt_ms) {
                         sl.closing = closing;
                         sl.content = content;
                         sl.content_once = once;
+                        if (open_rate != 1.0f) sl.rate = open_rate;
+                        sl.phase_rate = all_rate;
                         if (sl.global && sl.sequence < 0 && model && !content.empty()) {
                             const int cseq = select_sequence(*model, content, seed);
                             if (cseq >= 0) {
@@ -465,9 +503,11 @@ void ActorInstance::pump(float dt_ms) {
                         for (int& c : cached_seq) c = -2;
                     }
                 std::vector<std::string> closing;
+                float close_rate = 1.0f;
                 for (const AnimSlot& sl : slots)
                     if (sl.name == tgt || sl.group == tgt) {
                         closing = sl.closing;
+                        close_rate = sl.phase_rate;
                         break;
                     }
                 for (std::size_t k = 0; k < slots.size();) {
@@ -483,7 +523,8 @@ void ActorInstance::pump(float dt_ms) {
                         if (sl.name == tgt) {
                             sl.group = tgt;
                             sl.closing_phase = true;
-                            sl.rate = 1.0f;
+                            sl.rate = close_rate;
+                            sl.phase_rate = close_rate;
                             if (sl.sequence < 0) closed_now = true;
                         }
                 }
@@ -577,6 +618,12 @@ void ActorInstance::pump(float dt_ms) {
                 opacity_left_ms = opacity_blend_ms;
                 bus_opacity = opacity_blend_ms > 0.0f ? opacity_from : 1.0f;
                 bus_opacity_set = true;
+            } else if (r.verb == "AnimSetTimeScale" && r.args.size() >= 2 && std::getenv("OMC_ANIM_TIME_SCALE_OLD") == nullptr) {
+                const float v = float(std::atof(r.args[1].c_str()));
+                if (v > 0.0f) anim_time_scales[r.args[0]] = v;
+            } else if (host_owned && r.verb == "SetVisibility" && std::getenv("OMC_ACTOR_VISIBILITY_OLD") == nullptr) {
+                bus_visible = !r.args.empty() && std::atof(r.args[0].c_str()) != 0.0;
+                bus_visible_set = true;
             } else if (host_owned && r.verb == "ClearScale" && std::getenv("OMC_ACTOR_CLEAR_VERBS_OLD") == nullptr) {
                 if (bus_scale_set) bus_scale = 1.0f;
             } else if (host_owned && r.verb == "ModelSwap" && !r.args.empty()) {
@@ -667,9 +714,19 @@ void ActorInstance::anim_play(const std::string& name, const std::vector<std::st
             if (!(p.size() == 1 && p[0] >= 'A' && p[0] <= 'Z')) plain.push_back(p);
         if (!plain.empty() && plain.size() < props.size()) s.sequence = select_sequence(*model, plain, seed);
     }
+    static const bool kPropDropOld = std::getenv("OMC_ANIM_PROP_DROP_OLD") != nullptr;
+    if (model && s.sequence < 0 && !kPropDropOld)
+        for (std::size_t keep = props.size(); keep > 1 && s.sequence < 0;) {
+            --keep;
+            s.sequence = select_sequence(*model, std::vector<std::string>(props.begin(), props.begin() + long(keep)), seed);
+        }
     static const bool kSlotTakes = std::getenv("OMC_NO_SLOT_TAKES") == nullptr;
     if (kSlotTakes && model && s.sequence >= 0) s.sequence = select_take(*model, s.sequence, seed, ++slot_plays);
     s.global = is_global_set(props);
+    if (fit_next_ms > 0.0f && model && s.sequence >= 0) {
+        const float len = clip_len(*model, s.sequence);
+        if (len > fit_next_ms) s.rate = len / fit_next_ms;
+    }
     slots.push_back(s);
 }
 
@@ -827,8 +884,10 @@ void ActorInstance::settle_brackets() {
 }
 
 void ActorInstance::advance(float dt_ms) {
-    for (ActorChild& ch : children)
+    for (ActorChild& ch : children) {
+        ch.alive_ms += dt_ms;
         if (ch.rig) ch.rig->advance(dt_ms);
+    }
     last_events.clear();
     if (host_owned) settle_brackets();
     if (turret_bone >= 0 && turret_rate_rad > 0.0f) {
@@ -889,7 +948,10 @@ void ActorInstance::advance(float dt_ms) {
     for (AnimSlot& gl : slots) {
         if (!gl.global || gl.sequence < 0 || anim_paused(gl.name)) continue;
         const float len = clip_len(*model, gl.sequence);
-        float to = gl.time_ms + dt_ms;
+        float gscale = 1.0f;
+        if (!anim_time_scales.empty())
+            if (auto ts = anim_time_scales.find(gl.name); ts != anim_time_scales.end()) gscale = ts->second;
+        float to = gl.time_ms + dt_ms * gscale;
         if (len > 0.0f && to >= len) {
             if (gl.looping) {
                 to -= len * float(int(to / len));
@@ -914,7 +976,10 @@ void ActorInstance::advance(float dt_ms) {
     if (AnimSlot* sl = top_slot()) {
         const float len = clip_len(*model, sl->sequence);
         const float from = sl->time_ms;
-        float to = from + dt_ms * sl->rate;
+        float scale = 1.0f;
+        if (!anim_time_scales.empty())
+            if (auto ts = anim_time_scales.find(sl->name); ts != anim_time_scales.end()) scale = ts->second;
+        float to = from + dt_ms * sl->rate * scale;
         if (to <= len) {
             collect_events(*model, uint32_t(sl->sequence), from, to, last_events);
         } else {
@@ -948,7 +1013,7 @@ void ActorInstance::advance(float dt_ms) {
                 sl->sequence = cseq;
                 sl->looping = !(host_owned && sl->content_once);
                 sl->time_ms = 0.0f;
-                sl->rate = 1.0f;
+                sl->rate = sl->phase_rate;
                 sl->content_playing = true;
             } else if (host_owned && sl->content_once) {
                 once_done = true;
@@ -1110,10 +1175,17 @@ void ActorDriver::observe(const sim::World& world, float dt_ms, bool sim_ticked)
                 h ^= h >> 29; h *= 0xBF58476D1CE4E5B9ull; h ^= h >> 32;
                 a.clock = float(h & 0xFFFFFFu) / float(0x1000000u) * len;
             }
+            static const bool kSpawnFacingOld = std::getenv("OMC_SPAWN_DRAW_FACING_OLD") != nullptr;
             if (u.id < spawn_facing_set.size() && spawn_facing_set[u.id]) {
                 a.facing = spawn_facing[u.id];
                 a.facing_known = true;
+            } else if (!kSpawnFacingOld && !(u.attributes & sim::kAttrStructure)) {
+                a.facing = float(u.facing.to_double());
+                a.facing_known = true;
             }
+            static const bool kBirthNormalOld = std::getenv("OMC_UNIT_BIRTH_NORMAL_OLD") != nullptr;
+            if (!kBirthNormalOld && !s.created_raised && u.alive && !u.constructing && world.tick() > 0)
+                a.raise("UnitBirth", u.catalog_id, "Normal", {{"ExactSub", "1"}});
             if (!s.created_raised) {
                 a.raise("ActorCreation", u.catalog_id, std::string(), creation_ctx(a, u.player, validate_player));
                 s.created_raised = true;
@@ -1198,6 +1270,8 @@ void ActorDriver::observe(const sim::World& world, float dt_ms, bool sim_ticked)
                         a.raise("AbilMorph", abil, "Start", fctx);
                         s.burrow_finish_down = down;
                         s.burrow_sim_timed = u.burrow_timer.raw() > 0;
+                        static const bool kFitOld = std::getenv("OMC_BURROW_ANIM_FIT_OLD") != nullptr;
+                        if (!kFitOld) a.fit_next_ms = s.burrow_finish_ms;
                     }
                 }
             }
@@ -1451,6 +1525,7 @@ void ActorDriver::observe(const sim::World& world, float dt_ms, bool sim_ticked)
 
         a.advance(dt_ms);
         a.pump(dt_ms);
+        a.fit_next_ms = 0.0f;
         if (audio && !a.last_events.empty())
             emit_event_cues(*audio, a.last_events, u.id);
     }

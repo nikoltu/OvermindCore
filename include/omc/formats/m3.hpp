@@ -166,6 +166,8 @@ struct M3Particle {
     uint16_t force_channels[4] = {0, 0, 0, 0};
     float cutout_size[3] = {0, 0, 0};
     float cutout_radius = 0;
+    uint16_t area_radius_interp = 0, area_radius_flags = 0;
+    uint32_t area_radius_id = 0;
 };
 
 enum M3ParticleFlag : uint32_t {
@@ -205,6 +207,8 @@ int particle_count(const M3Particle& p);
 int particle_cap(const M3Particle& p);
 
 int particle_count_at_rate(const M3Particle& p, float rate);
+
+bool particle_area_offset(const M3Particle& p, float radius, float u4, float u5, float u6, float out[3]);
 
 struct Model;
 
@@ -368,6 +372,11 @@ struct M3MaterialRef {
     uint32_t index = 0;
 };
 
+struct M3CreepMaterial {
+    std::string name;
+    uint32_t flags = 0;
+};
+
 struct M3CompositeChild {
     uint32_t matref = 0;
     uint32_t type = 0;
@@ -491,6 +500,8 @@ struct Model {
     std::vector<M3Region> regions;
     std::vector<M3Material> materials;
     std::vector<M3MaterialRef> material_refs;
+    std::vector<M3CreepMaterial> creep_materials;
+    std::vector<int> displacement_materials;
     std::vector<int> region_material;
     std::vector<M3Composite> composites;
     std::vector<int> region_composite;
@@ -553,6 +564,14 @@ std::string m3_tag(uint32_t tag);
 
 constexpr int kUntexturedRegion = -2;
 
+inline bool unshaded_add_emis2_const(const M3Material& mat) {
+    static const bool kOld = std::getenv("OMC_UNSHADED_ADD_EMIS_OLD") != nullptr;
+    if (kOld || (mat.flags & 0x10u) == 0 || mat.blend_mode != kBlendAdd) return false;
+    for (const M3Layer& L : mat.layers)
+        if (L.usage == "Emissive2" && L.const_colour && !L.raw_record.empty()) return true;
+    return false;
+}
+
 inline bool fx_material_old() {
     static const bool kOld = std::getenv("OMC_FX_MATERIAL_OLD") != nullptr;
     return kOld;
@@ -568,6 +587,14 @@ inline int fx_standard_material(const Model& m, std::uint32_t ref) {
 }
 inline bool fx_material_drawable(const Model& m, std::uint32_t ref) {
     return fx_material_old() || fx_standard_material(m, ref) >= 0;
+}
+inline int fx_displace_material(const Model& m, std::uint32_t ref) {
+    static const bool kOld = std::getenv("OMC_PAR_DISPLACE_OLD") != nullptr;
+    if (kOld || ref >= m.material_refs.size()) return -1;
+    const M3MaterialRef& r = m.material_refs[ref];
+    if (r.type != 2 || r.index >= m.displacement_materials.size()) return -1;
+    const int mi = m.displacement_materials[r.index];
+    return mi >= 0 && std::size_t(mi) < m.materials.size() ? mi : -1;
 }
 inline int ribbon_material(const Model& m, const M3Ribbon& rb) {
     return fx_standard_material(m, rb.material_ref_index);

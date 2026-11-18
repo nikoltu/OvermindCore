@@ -36,6 +36,7 @@ void apply_unit_upgrades(const data::Catalog& cat, const data::UpgradeCatalog& u
                          sim::Unit& u);
 
 std::string form_unit_id(const data::Catalog& cat, const sim::Unit& u);
+const std::string& burrow_form_id(const data::Catalog& cat, const sim::Unit& u);
 
 sim::Unit make_unit_upgraded(const data::Catalog& cat, const data::UpgradeCatalog& up,
                              const std::string& unit_id, int player,

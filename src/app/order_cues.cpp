@@ -564,6 +564,20 @@ void MeleeGame::cue_build_issued(std::uint32_t worker, sim::Fixed x, sim::Fixed 
     st.issued.push_back(std::move(p));
 }
 
+void MeleeGame::cue_ability_placeholder(std::uint32_t caster, const std::string& abil_id, sim::Fixed x, sim::Fixed y) {
+    static const bool kOld = std::getenv("OMC_ABIL_PLACEHOLDER_OLD") != nullptr;
+    if (kOld || !cat_) return;
+    const std::string unit_id = cat_->scalar("CAbil", abil_id, "Placeholder").value_or("");
+    if (unit_id.empty() || !cat_->find("CUnit", unit_id)) return;
+    OrderCueState& st = cues();
+    OrderCueState::Placeholder p;
+    p.worker = caster;
+    p.x = float(x.to_double());
+    p.y = float(y.to_double());
+    p.unit_id = unit_id;
+    st.ability_issued.push_back(std::move(p));
+}
+
 void MeleeGame::emit_order_cues(std::vector<render::SceneInstance>& scene) {
     if (!cat_ || cfg_.human_player < 0) return;
     static const bool kConfirmOld = std::getenv("OMC_ORDER_CONFIRM_OLD") != nullptr;
@@ -675,6 +689,32 @@ void MeleeGame::emit_order_cues(std::vector<render::SceneInstance>& scene) {
             ++st.placeholders_drawn;
         };
         for (const OrderCueState::Placeholder& p : st.issued) ghost(p.unit_id, p.x, p.y);
+        for (std::size_t i = 0; i < st.ability_issued.size();) {
+            OrderCueState::Placeholder& p = st.ability_issued[i];
+            bool hidden = false, shown = false;
+            for (const sim::Unit& u : world_.units()) {
+                if (!u.alive || u.catalog_id != p.unit_id) continue;
+                const float dx = float(u.x.to_double()) - p.x, dy = float(u.y.to_double()) - p.y;
+                if (dx * dx + dy * dy > 1.0f) continue;
+                if (sim::World::not_drawn(u)) hidden = true;
+                else shown = true;
+            }
+            bool ordered = false;
+            if (p.worker < world_.units().size() && world_.units()[p.worker].alive)
+                for (const sim::Order& o : world_.units()[p.worker].orders) {
+                    if (o.ability == sim::kNoAbility) continue;
+                    const float tx = float(o.tx.to_double()) - p.x, ty = float(o.ty.to_double()) - p.y;
+                    const float qx = float(o.px.to_double()) - p.x, qy = float(o.py.to_double()) - p.y;
+                    if (tx * tx + ty * ty < 0.25f || qx * qx + qy * qy < 0.25f) ordered = true;
+                }
+            if (hidden) p.seen = true;
+            if (shown || (!hidden && !ordered)) {
+                st.ability_issued.erase(st.ability_issued.begin() + std::ptrdiff_t(i));
+                continue;
+            }
+            if (p.worker < world_.units().size() && world_.units()[p.worker].player == cfg_.human_player) ghost(p.unit_id, p.x, p.y);
+            ++i;
+        }
         for (const QueuedBuild& q : build_queue_) {
             if (q.worker >= world_.units().size() || !world_.units()[q.worker].alive ||
                 world_.units()[q.worker].player != cfg_.human_player)

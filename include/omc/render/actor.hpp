@@ -40,6 +40,7 @@ struct AnimSlot {
     bool global = false;
     bool clip_once = false;
     float rate = 1.0f;
+    float phase_rate = 1.0f;
 };
 
 struct ActorEventRule {
@@ -71,6 +72,11 @@ struct ActorChild {
     int construction_stage = -1;
     bool finishing = false;
     float finish_len_ms = 0.0f;
+    bool addition = false;
+    std::string site;
+    float offset[3] = {0.0f, 0.0f, 0.0f};
+    std::vector<std::pair<std::string, std::vector<std::string>>> pending;
+    float alive_ms = 0.0f;
 };
 
 struct ActorInstance {
@@ -170,6 +176,9 @@ struct ActorInstance {
     std::string bus_model_swap;
     float bus_opacity = 1.0f;
     bool bus_opacity_set = false;
+    std::map<std::string, float> anim_time_scales;
+    bool bus_visible = true;
+    bool bus_visible_set = false;
     float opacity_from = 1.0f, opacity_to = 1.0f, opacity_blend_ms = 0.0f, opacity_left_ms = 0.0f;
     int route_sends = 0;
     std::vector<ActorEventRule> outbox;
@@ -191,6 +200,7 @@ struct ActorInstance {
     std::string harvest_abil;
 
     int construction_stage = -1;
+    float fit_next_ms = 0.0f;
     AnimState current() const { return has_oneshot ? oneshot : baseline; }
     void fit_slot_to_event(const std::string& slot, const ActorEvent& ev);
     void anim_play(const std::string& name, const std::vector<std::string>& props,

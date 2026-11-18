@@ -13,9 +13,31 @@ enum class CloakView : std::uint8_t { None = 0, Ally = 1, Detected = 2, Enemy = 
 
 const char* cloak_view_name(CloakView v);
 
+struct CloakEnergy {
+    bool on = false;
+    float rgb[3] = {0.0f, 0.0f, 0.0f};
+    float mul = 1.0f, add = 0.0f, level = 0.0f;
+    int channel = 0;
+    float tiling[2] = {1.0f, 1.0f};
+    float offset[2] = {0.0f, 0.0f};
+};
+
+struct CloakSection {
+    bool on = false;
+    float mul = 1.0f, add = 0.0f, level = 0.0f, weight = 0.0f;
+    int channel = 0;
+    float tiling[2] = {1.0f, 1.0f};
+    float offset[2] = {0.0f, 0.0f};
+    float env[3] = {0.0f, 0.0f, 0.0f};
+    float env_fresnel[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+};
+
 struct CloakLook {
     float opacity = 1.0f;
     float strength = 0.0f;
+    CloakEnergy energy;
+    CloakSection base;
+    CloakSection alpha;
 };
 
 class CloakModelLook {
@@ -28,6 +50,8 @@ public:
     int sequence(const std::string& comma_tokens) const;
     float length_ms(int seq) const;
     CloakLook sample(int seq, float time_ms) const;
+    int energy_material() const { return energy_.material; }
+    int section_material() const;
 
 private:
     struct Child {
@@ -41,6 +65,9 @@ private:
         float alpha = 1.0f;
     };
     float coverage(const Child& c, int seq, float time_ms) const;
+    CloakEnergy energy(int seq, float time_ms) const;
+    CloakSection section(const Child& c, float w, int seq, float time_ms) const;
+    Child energy_;
 
     const formats::Model* model_ = nullptr;
     int composite_ = -1;
@@ -89,6 +116,7 @@ private:
     StateLookup lookup_;
     bool play_enter_ = true;
     std::uint64_t frame_ = 1;
+    std::vector<bool> ever_;
     std::vector<Entry> entries_;
 };
 

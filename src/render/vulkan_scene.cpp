@@ -196,6 +196,7 @@ RenderResult render_scene(const std::vector<SceneInstance>& instances,
     out.mvp = cam.view_proj(float(width) / float(height));
     out.lit_drawn = sr.lit_drawn();
     out.lit_culled = sr.lit_culled();
+    out.shadow_culled = sr.shadow_culled();
     out.rgba.resize(size_t(rbytes));
     void* mapped = nullptr;
     check(vkMapMemory(dev, readback.mem.get(), 0, rbytes, 0, &mapped), "vkMapMemory(readback)");
@@ -394,6 +395,7 @@ RenderResult render_scene_session(const std::string& key, const std::vector<Scen
     out.mvp = cam.view_proj(float(width) / float(height));
     out.lit_drawn = sr.lit_drawn();
     out.lit_culled = sr.lit_culled();
+    out.shadow_culled = sr.shadow_culled();
     out.rgba.resize(size_t(rbytes));
     void* mapped = nullptr;
     check(vkMapMemory(dev, S.readback.mem.get(), 0, rbytes, 0, &mapped), "vkMapMemory(session readback)");

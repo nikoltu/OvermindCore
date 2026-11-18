@@ -166,6 +166,34 @@ bool requirement_hidden(const Catalog& cat, const std::string& req_id, const Tec
     return eval_node(cat, ref.link, st) == 0;
 }
 
+static const std::string* node_tooltip(const Catalog& cat, const std::string& node_id) {
+    if (const auto key = cat.scalar("CRequirement", node_id, "Tooltip"); key && !key->empty())
+        if (const std::string* t = cat.strings().find(*key); t && !t->empty()) return t;
+    const std::string* t = cat.strings().find("RequirementNode/Tooltip/" + node_id);
+    return t && !t->empty() ? t : nullptr;
+}
+
+static std::string failing_node_text(const Catalog& cat, const std::string& node_id, const TechState& st, int depth) {
+    if (depth > 16 || node_id.empty() || is_int_literal(node_id)) return {};
+    if (!cat.find("CRequirement", node_id)) return {};
+    if (eval_node(cat, node_id, st) != 0) return {};
+    if (const std::string* t = node_tooltip(cat, node_id)) return *t;
+    for (const std::string& o : cat.array_links("CRequirement", node_id, "OperandArray")) {
+        if (is_int_literal(o)) continue;
+        if (const std::string* t = node_tooltip(cat, o); t && eval_node(cat, o, st) == 0) return *t;
+        std::string inner = failing_node_text(cat, o, st, depth + 1);
+        if (!inner.empty()) return inner;
+    }
+    return {};
+}
+
+std::string unmet_requirement_text(const Catalog& cat, const std::string& req_id, const TechState& st) {
+    if (req_id.empty()) return {};
+    const RequirementNodeRef ref = requirement_node(cat, req_id, "Use");
+    if (!ref.exists || !ref.has_node || ref.link.empty()) return {};
+    return failing_node_text(cat, ref.link, st, 0);
+}
+
 bool eval_requirement(const Catalog& cat, const std::string& req_id,
                       const std::string& index, const TechState& st) {
     const RequirementNodeRef ref = requirement_node(cat, req_id, index);

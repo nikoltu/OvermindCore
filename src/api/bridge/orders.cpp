@@ -18,7 +18,8 @@ const char* protocol_ability_name(sim::OrderType type) {
         case sim::OrderType::Gather:
         case sim::OrderType::Cast:
         case sim::OrderType::Load:
-        case sim::OrderType::Unload: return nullptr;
+        case sim::OrderType::Unload:
+        case sim::OrderType::Deferred: return nullptr;
     }
     return nullptr;
 }

@@ -197,6 +197,7 @@ bool map_picker(Ui& ui, ShellCtx& ctx, const std::string& key) {
 
 bool screen_setup(Ui& ui, ShellCtx& ctx) {
     chrome(ui, ctx, "SKIRMISH", kChromeBack | kChromePlate, "ENTER Start   ESC Back");
+    lobby_glue_layout(ui, ctx);
     ui.fluid({FluidSpan{L::kMapListViewport.x, L::kMapListViewport.x + L::kMapListViewport.w, 48.0f / 213.0f},
               FluidSpan{L::kRaceTerranZergProtoss.x, L::kRaceTerranZergProtoss.x + L::kRaceTerranZergProtoss.w, 165.0f / 213.0f}});
     const bool start_now = map_picker(ui, ctx, "setup");

@@ -23,9 +23,6 @@ inline constexpr Fixed kNavContactSlack = Fixed::from_raw(252);
 
 inline constexpr Fixed kNavHalfInvSqrt2 = Fixed::from_ratio_round(35355, 100000);
 
-// A distance, not a time: the gap fit allows a fit radius up to half the gap plus 1/16 of a world unit
-// (a sixteenth of a pathing cell). Written raw (Fixed::kOne / 16 = 256 at 12 fractional bits) so it does not
-// read as the tick rate.
 inline constexpr Fixed kNavGapSlack = Fixed::from_raw(Fixed::kOne >> 4);
 
 class NavGrid {
@@ -42,6 +39,7 @@ public:
         ramps_.clear();
         level_count_ = 0;
         cuts_.clear();
+        cuts4_.clear();
         cut_count_ = 0;
     }
 
@@ -185,6 +183,7 @@ public:
             if (!v) return;
             cuts_.assign(size_t(w_) * size_t(h_), 0);
         }
+        if (!cuts4_.empty()) cuts4_[idx(cx, cy)] = 0;
         uint16_t& c = cuts_[idx(cx, cy)];
         if (c == v) return;
         if (!c) ++cut_count_;
@@ -192,10 +191,33 @@ public:
         c = v;
         ++revision_;
     }
+    void set_corner_cuts4(int cx, int cy, const Fixed cut[4]) {
+        if (!in_bounds(cx, cy)) return;
+        uint8_t corners = 0;
+        uint32_t packed = 0;
+        Fixed most;
+        for (int k = 0; k < 4; ++k) {
+            int32_t q = cut[k].raw() >> 8;
+            if (q > 255) q = 255;
+            if (q <= 0) continue;
+            corners = uint8_t(corners | (1u << k));
+            packed |= uint32_t(q) << (8 * k);
+            if (cut[k] > most) most = cut[k];
+        }
+        set_corner_cut(cx, cy, corners, most);
+        if (!corners) return;
+        if (cuts4_.empty()) cuts4_.assign(size_t(w_) * size_t(h_), 0);
+        if (cuts4_[idx(cx, cy)] != packed) {
+            cuts4_[idx(cx, cy)] = packed;
+            ++revision_;
+        }
+    }
     Fixed corner_cut(int cx, int cy, bool right, bool top) const {
         if (cuts_.empty() || !in_bounds(cx, cy)) return Fixed();
         const uint16_t c = cuts_[idx(cx, cy)];
-        if (!(c & (1u << ((right ? 1 : 0) | (top ? 2 : 0))))) return Fixed();
+        const int k = (right ? 1 : 0) | (top ? 2 : 0);
+        if (!(c & (1u << k))) return Fixed();
+        if (!cuts4_.empty() && cuts4_[idx(cx, cy)]) return Fixed::from_raw(int32_t((cuts4_[idx(cx, cy)] >> (8 * k)) & 255u) << 8);
         return Fixed::from_raw(int32_t(c >> 4) << 8);
     }
     bool corner_open(int cx, int cy, int dx, int dy, Fixed radius) const {
@@ -206,6 +228,31 @@ public:
         const Fixed cb = corner_cut(bx, by, dx > 0, dy < 0);
         if (ca.raw() <= 0 || cb.raw() <= 0) return false;
         return radius <= (ca + cb) * kNavHalfInvSqrt2 + kNavContactSlack;
+    }
+    bool corner_flank(int cx, int cy, Fixed radius) const {
+        static const bool kFlankOld = std::getenv("OMC_CORNER_FLANK_OLD") != nullptr;
+        if (kFlankOld || cuts_.empty() || is_blocked_cell(cx, cy)) return false;
+        for (int k = 0; k < 4; ++k) {
+            const int dx = (k & 1) ? -1 : 1, dy = (k & 2) ? -1 : 1;
+            if (!is_blocked_cell(cx + dx, cy + dy) && corner_open(cx, cy, dx, dy, radius)) return true;
+        }
+        return false;
+    }
+    bool in_wide_cut_open(int cx, int cy, Fixed px, Fixed py) const {
+        if (cuts_.empty() || !in_bounds(cx, cy)) return false;
+        const uint16_t v = cuts_[idx(cx, cy)];
+        if (!(v & 15)) return false;
+        if (Fixed::from_raw(int32_t(v >> 4) << 8) <= cell_) return false;
+        const Fixed x0 = ox_ + Fixed::from_int(cx) * cell_, y0 = oy_ + Fixed::from_int(cy) * cell_;
+        for (int k = 0; k < 4; ++k) {
+            if (!(v & (1u << k))) continue;
+            const Fixed c = corner_cut(cx, cy, (k & 1) != 0, (k & 2) != 0);
+            if (c <= cell_) continue;
+            const Fixed a = (k & 1) ? x0 + cell_ - px : px - x0;
+            const Fixed b = (k & 2) ? y0 + cell_ - py : py - y0;
+            if (a + b < c) return true;
+        }
+        return false;
     }
     void corner_point(int cx, int cy, int dx, int dy, Fixed& px, Fixed& py) const {
         px = ox_ + Fixed::from_int(dx > 0 ? cx + 1 : cx) * cell_;
@@ -219,17 +266,19 @@ public:
         if (cuts_.empty() || !in_bounds(cx, cy)) return false;
         const uint16_t v = cuts_[idx(cx, cy)];
         if (!(v & 15)) return false;
-        const Fixed c = Fixed::from_raw(int32_t(v >> 4) << 8);
         for (int k = 0; k < 4; ++k) {
             if (!(v & (1u << k))) continue;
             const bool right = (k & 1) != 0, top = (k & 2) != 0;
+            const Fixed c = corner_cut(cx, cy, right, top);
             const Fixed kx = right ? x1 : x0, ky = top ? y1 : y0;
             const Fixed a = right ? kx - nx : nx - kx, b = top ? ky - ny : ny - ky;
             if (a + b >= c) continue;
             const Fixed qa = right ? kx - px : px - kx, qb = top ? ky - py : py - ky;
             Fixed t = Fixed::from_raw((qa - qb + c).raw() / 2);
-            if (t.raw() < 0) t = Fixed();
-            if (t > c) t = c;
+            const Fixed one = cell_;
+            const Fixed t_lo = c > one ? c - one : Fixed(), t_hi = c > one ? one : c;
+            if (t < t_lo) t = t_lo;
+            if (t > t_hi) t = t_hi;
             nx = right ? kx - t : kx + t;
             ny = top ? ky - (c - t) : ky + (c - t);
             return true;
@@ -334,6 +383,10 @@ public:
             h ^= c;
             h *= 1099511628211ull;
         }
+        for (uint32_t c : cuts4_) {
+            h ^= c;
+            h *= 1099511628211ull;
+        }
         return h;
     }
 
@@ -385,6 +438,7 @@ private:
     std::vector<uint8_t> cliff_;
     std::vector<uint8_t> ff_;
     std::vector<uint16_t> cuts_;
+    std::vector<uint32_t> cuts4_;
     int cut_count_ = 0;
     Fixed gap_slack_;
     int level_count_ = 0;
@@ -549,7 +603,7 @@ inline void find_path(const NavGrid& g, int sx, int sy, int gx, int gy,
                 if (crush_ff && g.has_ff() && g.is_ff_cell(nx, ny)) via_ff = true;
                 else continue;
             }
-            if (!via_ff && goal != index(nx, ny) && !g.admits(nx, ny, radius)) continue;
+            if (!via_ff && goal != index(nx, ny) && !g.admits(nx, ny, radius) && !g.corner_flank(nx, ny, radius)) continue;
             const bool diag = (DX[k] != 0 && DY[k] != 0);
             if (diag) {
                 const bool ba = g.is_blocked_cell(cx + DX[k], cy), bb = g.is_blocked_cell(cx, cy + DY[k]);

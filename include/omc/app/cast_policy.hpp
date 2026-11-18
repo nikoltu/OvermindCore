@@ -132,6 +132,8 @@ public:
         if (eff_kind != sim::EffectKind::ApplyBehavior) return false;
         Entry e = book_entry(world, unit_id, *b);
         e.self_cast = true;
+        static const bool kSelfReqOld = std::getenv("OMC_SELFCAST_REQ_OLD") != nullptr;
+        if (!kSelfReqOld) e.button_req = cat_->button_requirement(abil_id, "Execute");
         e.engage_range = engage_range;
         entries_.push_back(std::move(e));
         return true;
@@ -202,7 +204,7 @@ public:
             if (!u.alive || u.player != player || u.catalog_id.empty()) continue;
             if (u.loaded && !OMC_ENV_ONCE("OMC_AUTOCAST_LOADED_OLD")) continue;
             if (pending_cast(world, ci)) continue;
-            for (const Entry& e : autocast_entries(world, u.catalog_id)) {
+            for (const Entry& e : autocast_entries(world, burrow_form_id(*cat_, u))) {
                 if (!autocast_on(ci, e.abil_id, e.autocast_default_on)) continue;
                 if (!abils_.ready(world, ci, e.slot)) continue;
                 if (!autocast_caster_ok(u, e)) continue;
@@ -245,6 +247,7 @@ public:
             for (const Entry& e : entries_) {
                 if (e.unit_id != u.catalog_id) continue;
                 if (!abils_.ready(world, ci, e.slot)) continue;
+                if (!button_allows(ci, e)) continue;
                 if (!e.calldown_unit.empty()) {
                     int stock = 0;
                     for (const sim::Unit& s : units)
@@ -272,6 +275,14 @@ public:
             }
         }
         return casts;
+    }
+
+    static void resume_after_transient(sim::World& world, std::uint32_t caster_id, const std::vector<sim::Order>& resume) {
+        if (resume.empty()) return;
+        std::vector<sim::Order>& now = world.unit(caster_id).orders;
+        if (now.size() != 1 || now.front().type != sim::OrderType::Cast) return;
+        for (const sim::Order& o : resume)
+            if (o.type != sim::OrderType::Cast) now.push_back(o);
     }
 
     bool cast_now(sim::World& world, std::uint32_t caster_id, const std::string& abil_id,
@@ -315,15 +326,21 @@ public:
         if (pooled && world.charge_pool_count(c.player, link, start, int32_t(ch.count_max), ticks(ch.time_start),
                                               ticks(ch.time_use)) < use)
             return false;
+        static const bool kTransientOld = std::getenv("OMC_CAST_TRANSIENT_OLD") != nullptr;
+        std::vector<sim::Order> resume;
+        if (!kTransientOld && !queued && ability_flag(abil_id, "Transient")) resume = c.orders;
         if (!sim::AbilitySystem::cost_at_order()) {
             sim::CastCost pay = order_cost(world, caster_id, e->slot, abil_id);
             if (pooled) {
                 pay.charge = world.cast_charge_spec(link, start, int32_t(ch.count_max), ticks(ch.time_start), ticks(ch.time_use));
                 pay.charge_use = use;
             }
-            return abils_.try_cast(world, caster_id, e->slot, target_id, queued, &pay);
+            if (!abils_.try_cast(world, caster_id, e->slot, target_id, queued, &pay)) return false;
+            resume_after_transient(world, caster_id, resume);
+            return true;
         }
         if (!abils_.try_cast(world, caster_id, e->slot, target_id, queued)) return false;
+        resume_after_transient(world, caster_id, resume);
         refold_cooldown(world, caster_id, e->slot, abil_id);
         if (pooled)
             world.charge_pool_take(c.player, link, start, int32_t(ch.count_max), ticks(ch.time_start), ticks(ch.time_use), use);

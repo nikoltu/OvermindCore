@@ -205,6 +205,11 @@ const HudAuthoredRects* hud_authored_rects(casc::Storage& store, float aspect) {
         pane_style_of("InfoLabel", r->style_unit_info);
         style_of("CountLabel", r->style_group_count);
         style_of("IndexLabel", r->style_group_index);
+        {
+            const HudAuthoredRects::R b0 = find_rect(solved, "ControlGroupButton0", cw, ch);
+            const HudAuthoredRects::R cl = find_rect(solved, "CountLabel", cw, ch, "ControlGroupButton0");
+            if (b0.ok() && cl.ok()) r->group_count_box = {cl.x0 - b0.x0, cl.y0 - b0.y0, cl.x1 - b0.x0, cl.y1 - b0.y0};
+        }
         r->vital_shield = find_rect(solved, "ShieldLabel", cw, ch);
         r->vital_life = find_rect(solved, "LifeLabel", cw, ch);
         r->vital_energy = find_rect(solved, "EnergyLabel", cw, ch);
@@ -248,6 +253,7 @@ const HudAuthoredRects* hud_authored_rects(casc::Storage& store, float aspect) {
         }
         r->command = find_rect(solved, "CommandPanel", cw, ch);
         r->info = find_rect(solved, "InfoPanel", cw, ch);
+        r->unit_pane = find_rect(solved, "InfoPaneUnit", cw, ch);
         r->wireframe = find_rect(solved, "UnitWireframe", cw, ch);
         {
             int found = 0;
@@ -403,6 +409,92 @@ bool hud_console_color(casc::Storage& store, int race, const std::string& name, 
     const ui::LayoutSet* set = layout_namespace(store, kCoreLayoutRoot, scope);
     if (!set) return false;
     return parse_console_color(set->resolve("###" + name), rgb);
+}
+
+const CommandTooltipBox::Item* CommandTooltipBox::find(const std::string& name) const {
+    for (const Item& i : items)
+        if (i.name == name) return &i;
+    return nullptr;
+}
+
+namespace {
+
+const ui::Frame* command_tooltip_template(casc::Storage& store) {
+    static std::map<const casc::Storage*, std::unique_ptr<ui::Frame>> cache;
+    auto it = cache.find(&store);
+    if (it != cache.end()) return it->second.get();
+    auto& slot = cache[&store];
+    const ui::LayoutSet* set = layout_namespace(store);
+    if (!set) return nullptr;
+    const ui::Frame* t = set->find_template("CommandButton/CommandTooltipTemplate");
+    if (!t) return nullptr;
+    try {
+        slot = std::make_unique<ui::Frame>(set->instantiate(*t));
+    } catch (const std::exception&) {
+        slot.reset();
+    }
+    return slot.get();
+}
+
+float frame_num(const ui::Frame& f, const char* tag, float fallback) {
+    const core::XmlNode* n = f.prop(tag);
+    if (!n) return fallback;
+    const std::string v = n->attr_or("val", "");
+    return v.empty() ? fallback : float(std::atof(v.c_str()));
+}
+
+}
+
+std::string command_tooltip_style(casc::Storage& store, const std::string& frame) {
+    const ui::Frame* t = command_tooltip_template(store);
+    if (!t) return {};
+    const ui::Frame* f = t->find(frame);
+    if (!f) return {};
+    const core::XmlNode* n = f->prop("Style");
+    return n ? n->attr_or("val", "") : std::string();
+}
+
+CommandTooltipBox command_tooltip_box(casc::Storage& store, const std::vector<CommandTooltipFrameSize>& shown) {
+    CommandTooltipBox out;
+    const ui::Frame* t = command_tooltip_template(store);
+    if (!t) return out;
+    ui::Frame root = *t;
+    auto sized = [&](const std::string& name) -> const CommandTooltipFrameSize* {
+        for (const CommandTooltipFrameSize& s : shown)
+            if (s.name == name) return &s;
+        return nullptr;
+    };
+    for (ui::Frame& c : root.children)
+        if (const CommandTooltipFrameSize* s = sized(c.name)) {
+            if (s->w > 0) c.props.push_back(core::XmlNode{"Width", {{"val", std::to_string(s->w)}}, {}, {}});
+            if (s->h > 0) c.props.push_back(core::XmlNode{"Height", {{"val", std::to_string(s->h)}}, {}, {}});
+        }
+    const float w0 = frame_num(root, "Width", 0.0f), h0 = frame_num(root, "Height", 0.0f);
+    const float wmin = frame_num(root, "MinWidth", w0), wmax = frame_num(root, "MaxWidth", w0);
+    if (!(w0 > 0) || !(h0 > 0)) return out;
+    const ui::FrameCollapsed collapsed = [&](const ui::Frame& f) { return sized(f.name) == nullptr; };
+    std::vector<ui::SolvedFrame> solved;
+    try {
+        solved = ui::solve_layout(root, ui::Rect{0, 0, w0, h0}, ui::TextResolver{}, collapsed);
+    } catch (const std::exception&) {
+        return out;
+    }
+    for (const ui::SolvedFrame& sf : solved) {
+        if (sf.depth != 1 || !sized(sf.name)) continue;
+        CommandTooltipBox::Item it;
+        it.name = sf.name;
+        it.rect = {sf.rect.x, sf.rect.y, sf.rect.x + sf.rect.w, sf.rect.y + sf.rect.h};
+        it.texture = sf.texture;
+        if (const ui::Frame* f = root.find(sf.name))
+            if (const core::XmlNode* n = f->prop("Style")) it.style = n->attr_or("val", "");
+        out.items.push_back(std::move(it));
+    }
+    const CommandTooltipBox::Item* anchor = out.find("AnchorFrame");
+    if (!anchor) return out;
+    out.w = std::min(std::max(anchor->rect.x1, wmin), std::max(wmin, wmax));
+    out.h = anchor->rect.y1;
+    out.ok = out.h > 0;
+    return out;
 }
 
 }

@@ -153,7 +153,9 @@ void MeleeGame::refresh_hud_buttons(std::uint32_t view_w, std::uint32_t view_h) 
         const double bx = 395.0 - 9.0 - 42.0;
         add(HudButtonId::MinimapPing, rect(bx, 1200.0 - 229.0 - 42.0, 42.0, 42.0), "UI/PingTip", "MinimapPing");
         add(HudButtonId::MinimapTerrain, rect(bx, 1200.0 - 178.0 - 42.0, 42.0, 42.0), "UI/ToggleTerrainTip", "MinimapTerrain");
-        add(HudButtonId::MinimapColor, rect(bx, 1200.0 - 127.0 - 42.0, 42.0, 42.0), "UI/ColorByPlayerTip", "MinimapColors");
+        add(HudButtonId::MinimapColor, rect(bx, 1200.0 - 127.0 - 42.0, 42.0, 42.0),
+            hud_ui_.minimap.alliance_colors ? "UI/ColorByAllianceTip" : "UI/ColorByPlayerTip", "MinimapColors", true,
+            hud_ui_.minimap.alliance_colors);
         add(HudButtonId::Alliance, rect(canvas_w - 5.0 - 36.0, 5.0, 36.0, 36.0), "UI/Tooltip/AllianceButton", "", true,
             hud_ui_.topbar.alliance_open);
         const double bx0 = canvas_w - 241.0, by0 = 1200.0 - 267.0 - 56.0 + 9.0;

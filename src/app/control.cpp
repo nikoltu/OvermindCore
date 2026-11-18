@@ -536,10 +536,16 @@ uint32_t Control::pick_target(const sim::World& world, const ScreenPoint& p) con
 
     uint32_t best = kNoTarget;
     Fixed best_d2;
+    static const bool kHostileOld = std::getenv("OMC_PICK_HOSTILE_OLD") != nullptr;
     for (const sim::Unit& u : world.units()) {
         if (!u.alive || u.player == player_ || u.resource_left > 0) continue;
         if ((u.loaded && world.cargo_hidden()) || u.hidden) continue;
         if (u.is_gas && u.player < 0 && world.gas_harvest_ordered()) continue;
+        if (!kHostileOld) {
+            if (player_ >= 0 && u.player >= 0 && world.are_allied(u.player, player_)) continue;
+            if ((u.cloaked_effective() || u.burrowed) && player_ >= 0 && !world.revealed_to(player_, u.id)) continue;
+            if (pick_seen_ && !pick_seen_(u)) continue;
+        }
         Fixed r = std::max(u.radius, pick_radius_);
         Fixed dx = u.x - gx, dy = u.y - gy;
         Fixed d2 = dx * dx + dy * dy;
@@ -718,11 +724,13 @@ Command Control::issue_command(sim::World& world,
     }
 
     if (cmd.kind == CommandKind::AttackMove || cmd.kind == CommandKind::Move) {
-        for (const FormationTarget& t : formation_targets(world, selection, cmd.x, cmd.y)) {
+        const std::vector<FormationTarget> slots = formation_targets(world, selection, cmd.x, cmd.y);
+        for (const FormationTarget& t : slots) {
             Order order;
             order.type = cmd.kind == CommandKind::AttackMove ? OrderType::AttackMove : OrderType::Move;
             order.tx = t.x;
             order.ty = t.y;
+            order.lone = slots.size() == 1;
             world.issue(t.id, order, queued);
         }
         return cmd;

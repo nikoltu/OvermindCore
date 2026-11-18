@@ -875,6 +875,20 @@ void SceneRenderer::upload_creep_image(uint32_t w, uint32_t h, const std::vector
     }
 }
 
+void SceneRenderer::bind_cloak_tile(int idx) {
+    if (idx < 0 || std::size_t(idx) >= textures_.size() || idx == cloak_tile_idx_ || global_set_ == VK_NULL_HANDLE) return;
+    if (cloak_tile_idx_ >= 0) vkQueueWaitIdle(queue_);
+    VkDescriptorImageInfo ii{sampler_.get(), textures_[std::size_t(idx)].view.get(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkWriteDescriptorSet w = vk_init<VkWriteDescriptorSet>(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET);
+    w.dstSet = global_set_;
+    w.dstBinding = 7;
+    w.descriptorCount = 1;
+    w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    w.pImageInfo = &ii;
+    vkUpdateDescriptorSets(dev_, 1, &w, 0, nullptr);
+    cloak_tile_idx_ = idx;
+}
+
 float SceneRenderer::fog_alpha_at(float x, float y) const {
     if (!fog_in_scene()) return 0.0f;
     if (!fog_present_ || fog_cpu_w_ == 0 || fog_cpu_h_ == 0 || fog_world_w_ <= 0.0f || fog_world_h_ <= 0.0f ||
@@ -1382,7 +1396,7 @@ static void material_anim(const formats::Model& m, int mi, int seq, float time_m
             static const bool kEmisSquareOld = std::getenv("OMC_EMIS_SQUARE_OLD") != nullptr;
             if (kEmisSquareOld && !L.raw_record.empty() && L.word44 == 0) out[2] *= std::max(out[2] + a.midtone_offset, 0.0f);
             static const bool kTeamClampOld = std::getenv("OMC_EMIS_TEAM_CLAMP_AFTER_MULT") != nullptr;
-            if (kTeamClampOld || mat.emis_op != 4 || kNoEmisSelect)
+            if ((kTeamClampOld || mat.emis_op != 4 || kNoEmisSelect) && !formats::unshaded_add_emis2_const(mat))
                 out[2] *= mat.emis_mult;
             static const bool kBrightStatic = std::getenv("OMC_EMIS_BRIGHTNESS_STATIC") != nullptr;
             if (!L.raw_record.empty()) {
@@ -1535,6 +1549,26 @@ SceneRenderer::Mesh& SceneRenderer::ensure_mesh(const formats::Model& m, std::ui
             (&mesh.lmax.x)[a] = std::max((&mesh.lmax.x)[a], c);
         }
     if (mesh.lmin.x > mesh.lmax.x) { mesh.lmin = {0, 0, 0}; mesh.lmax = {0, 0, 0}; }
+    mesh.draw_box.assign(mesh.draws.size(), {Vec3{0, 0, 0}, Vec3{0, 0, 0}});
+    mesh.draw_box_static.assign(mesh.draws.size(), 0);
+    for (size_t d = 0; d < mesh.draws.size(); ++d) {
+        Vec3 bmn{1e30f, 1e30f, 1e30f}, bmx{-1e30f, -1e30f, -1e30f};
+        bool fixed = true;
+        const std::size_t first = mesh.draws[d].first_index, end = first + mesh.draws[d].index_count;
+        for (std::size_t k = first; k < end && k < tri.size() && fixed; ++k) {
+            if (tri[k] >= verts.size()) { fixed = false; break; }
+            const Vertex& v = verts[tri[k]];
+            if (v.weight[0] + v.weight[1] + v.weight[2] + v.weight[3] > 0.001f) { fixed = false; break; }
+            for (int a = 0; a < 3; ++a) {
+                (&bmn.x)[a] = std::min((&bmn.x)[a], v.pos[a]);
+                (&bmx.x)[a] = std::max((&bmx.x)[a], v.pos[a]);
+            }
+        }
+        if (fixed && bmn.x <= bmx.x && end <= tri.size()) {
+            mesh.draw_box[d] = {bmn, bmx};
+            mesh.draw_box_static[d] = 1;
+        }
+    }
     mesh.draw_tex.resize(mesh.draws.size());
     struct BatchScope {
         SceneRenderer& r;
@@ -2158,7 +2192,11 @@ SceneRenderer::SceneRenderer(VkPhysicalDevice pd, VkDevice dev, VkQueue queue,
     check(vkCreateDescriptorSetLayout(dev_, &boneli, nullptr, &rawBoneLayout), "vkCreateDescriptorSetLayout(bone)");
     boneLayout_ = Unique<VkDescriptorSetLayout>(rawBoneLayout, [dev](VkDescriptorSetLayout l) { vkDestroyDescriptorSetLayout(dev, l, nullptr); });
 
-    VkDescriptorSetLayoutBinding gb[7]{};
+    VkDescriptorSetLayoutBinding gb[8]{};
+    gb[7].binding = 7;
+    gb[7].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    gb[7].descriptorCount = 1;
+    gb[7].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
     gb[6].binding = 6;
     gb[6].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
     gb[6].descriptorCount = 1;
@@ -2189,7 +2227,7 @@ SceneRenderer::SceneRenderer(VkPhysicalDevice pd, VkDevice dev, VkQueue queue,
     gb[5].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
     VkDescriptorSetLayoutCreateInfo gli{};
     gli.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-    gli.bindingCount = 7;
+    gli.bindingCount = 8;
     gli.pBindings = gb;
     VkDescriptorSetLayout rawGlobalLayout = VK_NULL_HANDLE;
     check(vkCreateDescriptorSetLayout(dev_, &gli, nullptr, &rawGlobalLayout), "vkCreateDescriptorSetLayout(global)");
@@ -2238,7 +2276,7 @@ SceneRenderer::SceneRenderer(VkPhysicalDevice pd, VkDevice dev, VkQueue queue,
     globalsBuf_ = make_buffer(pd_, dev_, sizeof(GlobalsUBO), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, &zero);
 
     VkDescriptorPoolSize gpsizes[3] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1},
-                                       {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 5},
+                                       {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 6},
                                        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1}};
     VkDescriptorPoolCreateInfo gdpi{};
     gdpi.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
@@ -2316,6 +2354,7 @@ SceneRenderer::SceneRenderer(VkPhysicalDevice pd, VkDevice dev, VkQueue queue,
     partPool_ = Unique<VkDescriptorPool>(rawPartPool, [dev](VkDescriptorPool p) { vkDestroyDescriptorPool(dev, p, nullptr); });
 
     kDefaultWhite = upload_texture(1, 1, {255, 255, 255, 255});
+    bind_cloak_tile(kDefaultWhite);
     kDefaultNormal = upload_texture(1, 1, {128, 128, 255, 255});
     kDefaultEmissive = upload_texture(1, 1, {0, 0, 0, 255});
     kDefaultSpecular = upload_texture(1, 1, {0, 0, 0, 255});
@@ -2747,15 +2786,17 @@ SceneRenderer::SceneRenderer(VkPhysicalDevice pd, VkDevice dev, VkQueue queue,
         pstages[1].module = pfs_.get();
         pstages[1].pName = "main";
         VkVertexInputBindingDescription pvib{0, sizeof(ParticleVertex), VK_VERTEX_INPUT_RATE_VERTEX};
-        VkVertexInputAttributeDescription pvia[4] = {{0, 0, VK_FORMAT_R32G32B32_SFLOAT, 0},
+        VkVertexInputAttributeDescription pvia[6] = {{0, 0, VK_FORMAT_R32G32B32_SFLOAT, 0},
                                                      {1, 0, VK_FORMAT_R32G32_SFLOAT, 12},
                                                      {2, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 20},
-                                                     {3, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 36}};
+                                                     {3, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 36},
+                                                     {4, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 52},
+                                                     {5, 0, VK_FORMAT_R32G32_SFLOAT, 68}};
         VkPipelineVertexInputStateCreateInfo pvin{};
         pvin.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
         pvin.vertexBindingDescriptionCount = 1;
         pvin.pVertexBindingDescriptions = &pvib;
-        pvin.vertexAttributeDescriptionCount = 4;
+        pvin.vertexAttributeDescriptionCount = 6;
         pvin.pVertexAttributeDescriptions = pvia;
         VkPipelineColorBlendAttachmentState pcba{};
         pcba.blendEnable = VK_TRUE;
@@ -3208,6 +3249,11 @@ void SceneRenderer::record(VkCommandBuffer cmd, const std::vector<const SceneIns
                            const Camera& cam, const std::vector<ParticleVertex>& pverts,
                            const std::vector<ParticleGroup>& pgroups) {
     OMC_PROF_SCOPE("SceneRenderer::record");
+    for (const SceneInstance* si : live)
+        if (si->fx.kind == FxKind::Cloak && si->fx_model && si->fx_material >= 0 && (si->fx.cloak_m[3] > 0.5f || si->fx.cloak_env[3] > 0.5f)) {
+            bind_cloak_tile(resolve_texture(*si->fx_model, si->fx_material, "AlphaMask", kDefaultWhite));
+            break;
+        }
     if (tun_.live_quality) sync_live_quality();
     const bool env_alpha_mask_no_invert = OMC_ENV_ONCE("OMC_ALPHA_MASK_NO_INVERT") != nullptr;
     const char* const env_specm_trace = OMC_ENV_ONCE("OMC_SPECM_TRACE");
@@ -3524,7 +3570,7 @@ void SceneRenderer::record(VkCommandBuffer cmd, const std::vector<const SceneIns
                         const std::uint32_t sel = (L.word44 >= 2 && L.word44 <= 5) ? L.word44 - 1 : (L.word44 == 1 ? 5u : 0u);
                         e2[0] = mul;
                         e2[1] = add;
-                        e2[2] = br * em.emis_mult;
+                        e2[2] = (L.const_colour && formats::unshaded_add_emis2_const(em)) ? 0.0f : br * em.emis_mult;
                         e2[3] = float(em.emis2_op + 16u * sel + (L.word40 == 1 ? 256u : 0u));
                         has_e2 = true;
                         static const bool kE2FresOld = std::getenv("OMC_EMIS2_FRESNEL_OLD") != nullptr;
@@ -3547,6 +3593,7 @@ void SceneRenderer::record(VkCommandBuffer cmd, const std::vector<const SceneIns
                 }
             }
             float euvo[2] = {0.0f, 0.0f};
+            float euva = 0.0f;
             bool has_eu = false;
             static const bool kEmisUvAnim = std::getenv("OMC_NO_EMIS_UV_ANIM") == nullptr;
             if (kEmisUvAnim && inst.seq >= 0) {
@@ -3557,6 +3604,8 @@ void SceneRenderer::record(VkCommandBuffer cmd, const std::vector<const SceneIns
                         animated_layer_field(*inst.model, std::uint32_t(inst.seq), L.anim.uv_offset_interp, L.anim.uv_offset_flags, L.anim.uv_offset_id, inst.time_ms, 2,
                                              L.anim.uv_offset, euvo, &inst.global_layers);
                         has_eu = euvo[0] != 0.0f || euvo[1] != 0.0f;
+                        euva = emissive_uv_spin(*inst.model, emi, inst.seq, inst.time_ms, &inst.global_layers);
+                        if (euva != 0.0f) has_eu = true;
                         break;
                     }
             }
@@ -3591,7 +3640,7 @@ void SceneRenderer::record(VkCommandBuffer cmd, const std::vector<const SceneIns
                 f.mask2_lv[2] = mx[10];
                 f.mask2_lv[3] = mx[11];
             }
-            if (has_eu) { f.emis_uv[0] = euvo[0]; f.emis_uv[1] = euvo[1]; }
+            if (has_eu) { f.emis_uv[0] = euvo[0]; f.emis_uv[1] = euvo[1]; f.emis_uv[3] = euva; }
             if (has_fb) {
                 f.mask2_lv[2] = fb_code;
                 f.mask2_lv[3] = std::max(fb_frame, 0.0f);
@@ -3875,6 +3924,7 @@ void SceneRenderer::record(VkCommandBuffer cmd, const std::vector<const SceneIns
                                             {sampler_.get(), textures_[m2].view.get(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
                                             {sampler_.get(), depthCopy_.view.get(), VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL},
                                             {sampler_.get(), textures_[et].view.get(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}};
+            if (pgroups[g].displace) dii[0] = {fogSampler_.get(), sceneCopy_.view.get(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
             VkWriteDescriptorSet w[5]{};
             for (uint32_t b = 0; b < 5; ++b) {
                 w[b].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
@@ -3891,6 +3941,8 @@ void SceneRenderer::record(VkCommandBuffer cmd, const std::vector<const SceneIns
     bool need_depth = water_depth;
     if (draw_particles && kSoftParticles)
         for (const ParticleGroup& pg : pgroups) need_depth = need_depth || pg.depth_blend > 0.0f;
+    if (draw_particles)
+        for (const ParticleGroup& pg : pgroups) need_copy = need_copy || pg.displace;
 
     VkClearValue sclear;
     sclear.depthStencil = {1.0f, 0};
@@ -3915,17 +3967,62 @@ void SceneRenderer::record(VkCommandBuffer cmd, const std::vector<const SceneIns
     VkPipeline bound_shadow = shadowPipeline_.get();
     const bool gpu_shadow_groups = gpu_.on();
     int gpu_shadow_group = -1;
+    static const bool kShadowCullOld = std::getenv("OMC_SHADOW_CULL_OLD") != nullptr;
+    auto outside_light_box = [&](size_t li) -> bool {
+        if (kShadowCullOld || li >= inst_aabb_.size()) return false;
+        const Vec3 mn = inst_aabb_[li][0], mx = inst_aabb_[li][1];
+        if (!(mn.x <= mx.x && mn.y <= mx.y && mn.z <= mx.z)) return false;
+        const float* m = lightVP.m.data();
+        int out[4] = {0, 0, 0, 0};
+        for (int c = 0; c < 8; ++c) {
+            const Vec3 p{(c & 1) ? mx.x : mn.x, (c & 2) ? mx.y : mn.y, (c & 4) ? mx.z : mn.z};
+            const float cx = m[0] * p.x + m[4] * p.y + m[8] * p.z + m[12];
+            const float cy = m[1] * p.x + m[5] * p.y + m[9] * p.z + m[13];
+            const float cw = m[3] * p.x + m[7] * p.y + m[11] * p.z + m[15];
+            if (!(cw > 0.0f)) return false;
+            const float lim = cw * 1.001f + 1e-3f;
+            if (cx < -lim) ++out[0];
+            if (cx > lim) ++out[1];
+            if (cy < -lim) ++out[2];
+            if (cy > lim) ++out[3];
+        }
+        return out[0] == 8 || out[1] == 8 || out[2] == 8 || out[3] == 8;
+    };
+    auto draw_outside_light_box = [&](const Mat4& lw, const std::array<Vec3, 2>& box) -> bool {
+        const Vec3 mn = box[0], mx = box[1];
+        const float* m = lw.m.data();
+        int out[4] = {0, 0, 0, 0};
+        for (int c = 0; c < 8; ++c) {
+            const Vec3 p{(c & 1) ? mx.x : mn.x, (c & 2) ? mx.y : mn.y, (c & 4) ? mx.z : mn.z};
+            const float cx = m[0] * p.x + m[4] * p.y + m[8] * p.z + m[12];
+            const float cy = m[1] * p.x + m[5] * p.y + m[9] * p.z + m[13];
+            const float cw = m[3] * p.x + m[7] * p.y + m[11] * p.z + m[15];
+            if (!(cw > 0.0f)) return false;
+            const float lim = cw * 1.001f + 1e-3f;
+            if (cx < -lim) ++out[0];
+            if (cx > lim) ++out[1];
+            if (cy < -lim) ++out[2];
+            if (cy > lim) ++out[3];
+        }
+        return out[0] == 8 || out[1] == 8 || out[2] == 8 || out[3] == 8;
+    };
+    shadow_culled_ = 0;
     for (size_t i = 0; i < live.size() && shadow_q != ShadowQuality::Off; ++i) {
         const SceneInstance& inst = *live[i];
         if (gpu_shadow_groups && int(inst.pass_group) != gpu_shadow_group) {
             if (gpu_shadow_group >= 0) gpu_.mark(cmd, shadow_group_label(std::uint8_t(gpu_shadow_group)));
             gpu_shadow_group = int(inst.pass_group);
         }
+        if (outside_light_box(i)) {
+            ++shadow_culled_;
+            continue;
+        }
         if (shadow_q == ShadowQuality::Units &&
             (inst.pass_group == std::uint8_t(PassGroup::Terrain) || inst.pass_group == std::uint8_t(PassGroup::Doodads) ||
              inst.pass_group == std::uint8_t(PassGroup::Foliage)))
             continue;
         if (inst.model->vertex_count == 0 && !inst.model->has_splat_payload()) continue;
+        if (inst.emit_end_ms >= 0.0f) continue;
         if (inst.team[3] >= 1.5f || inst.fx.kind == FxKind::Cloak || inst.fx.kind == FxKind::Water || inst.fx.kind == FxKind::Creep) continue;
         std::size_t caster_first = 0, caster_end = std::size_t(-1);
         if (tun_.gamma_space && tun_.rig.present && inst.model->has_splat_payload() && !env_ground_casts) {
@@ -3961,8 +4058,14 @@ void SceneRenderer::record(VkCommandBuffer cmd, const std::vector<const SceneIns
         vkCmdBindVertexBuffers(cmd, 0, 1, &vb, &off);
         vkCmdBindIndexBuffer(cmd, mesh.ibuf.buf.get(), 0, VK_INDEX_TYPE_UINT32);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout_.get(), 1, 1, &bone_set[i], 0, nullptr);
+        const Mat4 light_world = lightVP * inst.world;
         for (size_t d = 0; d < mesh.draws.size(); ++d) {
             if (d < caster_first || d >= caster_end) continue;
+            if (!kShadowCullOld && d < mesh.draw_box_static.size() && mesh.draw_box_static[d] &&
+                draw_outside_light_box(light_world, mesh.draw_box[d])) {
+                ++shadow_culled_;
+                continue;
+            }
             float maskpc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
             const int dmi = mesh.draws[d].material;
             const bool masked =
@@ -4076,6 +4179,7 @@ void SceneRenderer::record(VkCommandBuffer cmd, const std::vector<const SceneIns
         if (outside_frustum(i)) { ++lit_culled_; continue; }
         ++lit_drawn_;
         if (inst.model->vertex_count == 0 && !inst.model->has_splat_payload()) continue;
+        if (inst.emit_end_ms >= 0.0f) continue;
         if (inst.model->has_splat_payload() && ensure_splat(*inst.model)) {
             splat_draws.push_back(i);
             continue;
@@ -4548,6 +4652,18 @@ void SceneRenderer::record(VkCommandBuffer cmd, const std::vector<const SceneIns
             static const bool kBlendSaturates = std::getenv("OMC_PARTICLE_HDR_BLEND") == nullptr;
             pmvp[27] = (kBlendSaturates && !pgroups[g].glow && pgroups[g].blend <= formats::kBlendAlphaBlend) ? 1.0f : 0.0f;
             for (int k = 0; k < 4; ++k) pmvp[28 + k] = pgroups[g].emis[k];
+            if (pgroups[g].displace) {
+                pmvp[17] = 0.0f;
+                pmvp[18] = pgroups[g].mask_mul;
+                pmvp[19] = float(width_);
+                pmvp[20] = pgroups[g].mask2_tex >= 0 ? 1.0f : 0.0f;
+                pmvp[21] = float(height_);
+                pmvp[22] = 0.0f;
+                pmvp[23] = 4.0f;
+                pmvp[24] = 0.0f;
+                pmvp[27] = 0.0f;
+                for (int k = 0; k < 4; ++k) pmvp[28 + k] = 0.0f;
+            }
             vkCmdPushConstants(cmd, partPipeLayout_.get(), VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 128, pmvp);
             vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, partPipeLayout_.get(), 0, 1, &part_set[g], 0, nullptr);
             vkCmdDraw(cmd, pgroups[g].count, 1, pgroups[g].first, 0);
@@ -4781,8 +4897,12 @@ void build_particles(SceneRenderer& sr, const std::vector<const SceneInstance*>&
             plap.lap("par.particles");
             ++emitter_uid;
             if (pe.lifetime <= 0.0f) continue;
+            static const bool kParRealTimeOld = std::getenv("OMC_PAR_REAL_TIME_OLD") != nullptr;
+            const float prate = (!kParRealTimeOld && inst.clip_rate > 0.0f && (pe.flags & formats::kParScaleTimeByParent) == 0) ? inst.clip_rate : 1.0f;
+            const float ptsec = tsec / prate;
             if (material_hidden(m, formats::particle_material(m, pe))) continue;
-            if (!formats::fx_material_drawable(m, pe.material_ref_index)) continue;
+            const int pdm = formats::fx_displace_material(m, pe.material_ref_index);
+            if (pdm < 0 && !formats::fx_material_drawable(m, pe.material_ref_index)) continue;
             int ptex = sr.default_white();
             float pbright = 1.0f;
             uint32_t pblend = formats::kBlendAlphaAdd;
@@ -4790,6 +4910,15 @@ void build_particles(SceneRenderer& sr, const std::vector<const SceneInstance*>&
             float pdepth = 0.0f;
             float pmask2_mul = 1.0f, pmask2_add = 0.0f;
             float pmask_mul = 1.0f, pmask_add = 0.0f;
+            float ptile[6] = {1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
+            static const bool kTileOld = OMC_ENV_ONCE("OMC_PAR_UV_TILING_OLD") != nullptr;
+            auto take_tile = [&](const formats::M3Layer& L, float* out) {
+                if (kTileOld) return;
+                const float tu = L.anim.uv_tiling[0], tv = L.anim.uv_tiling[1];
+                if (!(tu > 0.0f) || !(tv > 0.0f) || !std::isfinite(tu) || !std::isfinite(tv)) return;
+                out[0] = tu;
+                out[1] = tv;
+            };
             int pemis = 0;
             bool pflip_uv = true;
             bool pglow = false;
@@ -4801,6 +4930,8 @@ void build_particles(SceneRenderer& sr, const std::vector<const SceneInstance*>&
                 ptex = sr.resolve_texture(m, pm, "Diffuse", -1);
                 if (ptex < 0) { ptex = sr.resolve_texture(m, pm, "Emissive", -1); used = "Emissive"; }
                 if (ptex < 0) { ptex = sr.resolve_texture(m, pm, "Emissive2", sr.default_white()); used = "Emissive2"; }
+                for (const formats::M3Layer& L : m.materials[size_t(pm)].layers)
+                    if (L.usage == used) { take_tile(L, ptile); break; }
                 static const bool kBrightStaticOld = std::getenv("OMC_PAR_BRIGHT_STATIC_OLD") != nullptr;
                 auto layer_bright = [&](const formats::M3Layer& L) {
                     float v = L.anim.bright_mult;
@@ -4912,6 +5043,7 @@ void build_particles(SceneRenderer& sr, const std::vector<const SceneInstance*>&
                             pmask_code = code;
                             pmask_mul = ML->anim.bright_mult;
                             pmask_add = ML->anim.midtone_offset;
+                            take_tile(*ML, ptile + 2);
                         }
                     }
                     for (const formats::M3Layer& L2 : pmat.layers) {
@@ -4922,10 +5054,38 @@ void build_particles(SceneRenderer& sr, const std::vector<const SceneInstance*>&
                             pmask2_code = L2.word44 == 2 ? 1 : int(L2.word44) - 1;
                             pmask2_mul = L2.anim.bright_mult;
                             pmask2_add = L2.anim.midtone_offset;
+                            take_tile(L2, ptile + 4);
                         }
                         break;
                     }
                 }
+            }
+            bool pdisp = false;
+            if (pdm >= 0) {
+                const formats::M3Material& dmat = m.materials[std::size_t(pdm)];
+                float ds = dmat.displace;
+                if (inst.seq >= 0)
+                    animated_layer_field(m, pseq, dmat.displace_interp, dmat.displace_flags, dmat.displace_id, ptime, 1, &dmat.displace, &ds, glayers(inst));
+                static const float kParDisplaceScale = std::getenv("OMC_DISPLACE_SCALE") ? float(std::atof(std::getenv("OMC_DISPLACE_SCALE"))) : 0.05f;
+                pdisp = true;
+                ptex = -1;
+                pbright = 1.0f;
+                pblend = formats::kBlendAlphaBlend;
+                pmask = sr.resolve_texture(m, pdm, "Normal", -1);
+                pmask_code = 0;
+                pmask_mul = std::clamp(ds, 0.0f, 50.0f) * kParDisplaceScale;
+                pmask_add = 0.0f;
+                pmask2 = sr.resolve_texture(m, pdm, "AlphaMask", -1);
+                pmask2_code = 0;
+                pmask2_mul = 1.0f;
+                pmask2_add = 0.0f;
+                pfog = 0;
+                pdepth = 0.0f;
+                pemis = 0;
+                pglow = false;
+                pmask_alone = false;
+                plit = false;
+                if (pmask < 0) continue;
             }
             Mat4 mb = pe.bone < bw.size() ? bw[pe.bone] : inst.world;
             Vec3 origin{mb.m[12], mb.m[13], mb.m[14]};
@@ -4956,6 +5116,16 @@ void build_particles(SceneRenderer& sr, const std::vector<const SceneInstance*>&
             rate_ref.init[0] = pe.emission_rate;
             const float live_rate =
                 animated_scalar(m, pseq, rate_ref, inst.time_ms, pe.emission_rate, glayers(inst));
+            static const bool kAreaOld = std::getenv("OMC_PAR_AREA_CUTOUT_OLD") != nullptr;
+            float live_radius = pe.area_radius;
+            if (!kAreaOld && pe.area_radius_flags != 0) {
+                formats::M3AnimRef area_ref;
+                area_ref.interp = pe.area_radius_interp;
+                area_ref.anim_flags = pe.area_radius_flags;
+                area_ref.anim_id = pe.area_radius_id;
+                area_ref.init[0] = pe.area_radius;
+                live_radius = std::max(0.0f, animated_scalar(m, pseq, area_ref, inst.time_ms, pe.area_radius, glayers(inst)));
+            }
             int n = formats::particle_count_at_rate(pe, live_rate);
             static const bool kBurstCount = std::getenv("OMC_PAR_BURST_COUNT") != nullptr;
             if (kBurstCount && pe.rate_anim_flags && inst.seq >= 0 && std::size_t(inst.seq) < m.sequences.size() &&
@@ -5029,7 +5199,10 @@ void build_particles(SceneRenderer& sr, const std::vector<const SceneInstance*>&
             }
             bool burst_mode = false;
             float burst_t = 0.0f;
-            if (pe.burst_flags && inst.seq >= 0 && live_rate <= 0.0f && rate_max <= 0.0f && clip_len_ms > 0.0f) {
+            int n_main = n;
+            static const bool kBurstWithRateOld = std::getenv("OMC_PAR_BURST_WITH_RATE_OLD") != nullptr;
+            const bool rate_on = live_rate > 0.0f || rate_max > 0.0f;
+            if (pe.burst_flags && inst.seq >= 0 && (!rate_on || !kBurstWithRateOld) && clip_len_ms > 0.0f) {
                 formats::M3AnimRef bref;
                 bref.interp = pe.burst_interp;
                 bref.anim_flags = pe.burst_flags;
@@ -5043,9 +5216,24 @@ void build_particles(SceneRenderer& sr, const std::vector<const SceneInstance*>&
                     peak = std::max(peak, v);
                 }
                 if (first >= 0.0f && peak >= 0.5f) {
-                    burst_mode = true;
                     burst_t = first;
-                    n = std::min(int(peak + 0.5f), formats::particle_cap(pe));
+                    const int nb = std::min(int(peak + 0.5f), formats::particle_cap(pe));
+                    if (rate_on) {
+                        n_main = n;
+                        n = n_main + nb;
+                    } else {
+                        burst_mode = true;
+                        n = nb;
+                        n_main = 0;
+                    }
+                }
+            }
+            if (!burst_mode && live_rate <= 0.0f && rate_max <= 0.0f && !inst.global_layers.empty()) {
+                const LayerBurst lb = layer_burst(m, pe, inst.global_layers, life_max * 1000.0f);
+                if (lb.fire) {
+                    burst_mode = true;
+                    burst_t = inst.time_ms - lb.age_ms;
+                    n = lb.count;
                 }
             }
             plap.lap("par.material");
@@ -5063,15 +5251,16 @@ void build_particles(SceneRenderer& sr, const std::vector<const SceneInstance*>&
                 t2 = t2_now;
                 origin = origin_now;
                 float birth_at = -1.0f;
-                if (history && !burst_mode) {
+                const bool is_burst = burst_mode || i >= n_main;
+                if (history && !is_burst) {
                     float lb = pe.lifetime;
                     if (kParRange && pe.rand_life2 && pe.lifetime2 > 0.0f) {
                         float ua, ub, uc;
                         particle_rng(emitter_uid ^ 0x9e3779b9u, i, ua, ub, uc);
                         lb += (pe.lifetime2 - pe.lifetime) * ua;
                     }
-                    const float age_b = std::fmod(tsec + u1 * lb, lb);
-                    float birth_ms = inst.time_ms - age_b * 1000.0f;
+                    const float age_b = std::fmod(ptsec + u1 * lb, lb);
+                    float birth_ms = inst.time_ms - age_b * 1000.0f * prate;
                     if (birth_ms < 0.0f) {
                         if (one_shot) continue;
                         if (clip_len_ms > 0.0f) birth_ms = std::fmod(birth_ms, clip_len_ms) + clip_len_ms;
@@ -5091,7 +5280,27 @@ void build_particles(SceneRenderer& sr, const std::vector<const SceneInstance*>&
                     if (bp == birth_pose.end()) {
                         static const bool kBirthUncached = std::getenv("OMC_PAR_BIRTH_POSE_UNCACHED") != nullptr;
                         const float tq = (float(q) + 0.5f) * 33.333f;
-                        if (kBirthUncached) {
+                        static const bool kBirthGlobalOld = std::getenv("OMC_PAR_BIRTH_GLOBAL_OLD") != nullptr;
+                        const ClipLayers* now_layers = kBirthGlobalOld ? nullptr : glayers(inst);
+                        if (now_layers) {
+                            float age = ptime - tq;
+                            if (age < 0.0f && clip_len_ms > 0.0f) age += clip_len_ms;
+                            if (age < 0.0f) age = 0.0f;
+                            ClipLayers then = *now_layers;
+                            for (ClipLayer& L : then) {
+                                const float len = L.seq < m.sequences.size() ? float(m.sequences[L.seq].length_ms()) : 0.0f;
+                                float t = L.time_ms - age;
+                                if (len > 0.0f) {
+                                    t = std::fmod(t, len);
+                                    if (t < 0.0f) t += len;
+                                } else if (t < 0.0f) {
+                                    t = 0.0f;
+                                }
+                                L.time_ms = t;
+                            }
+                            bp = birth_pose.emplace(q, instance_bones_world(inst, pose_world(m, pseq, tq, -1, 0.0f, &then))).first;
+                            par_count.poses_birth += 1;
+                        } else if (kBirthUncached) {
                             bp = birth_pose.emplace(q, instance_bones_world(inst, pose_world(m, pseq, tq))).first;
                             par_count.poses_birth += 1;
                         } else {
@@ -5117,12 +5326,24 @@ void build_particles(SceneRenderer& sr, const std::vector<const SceneInstance*>&
                     if (pe.rand_speed2) p_speed += (pe.emission_speed2 - pe.emission_speed) * ub;
                 }
                 float phase = u1 * p_life;
-                float age = std::fmod(tsec + phase, p_life);
+                float age = std::fmod(ptsec + phase, p_life);
                 if (age < 0.0f) age += p_life;
-                if (burst_mode) {
-                    age = (inst.time_ms - burst_t) * 0.001f;
+                if (is_burst) {
+                    age = (inst.time_ms - burst_t) * 0.001f / prate;
                     if (age < 0.0f || age >= p_life) continue;
+                    static const bool kPrewarmBurstOld = std::getenv("OMC_PAR_PREWARM_BURST_OLD") != nullptr;
+                    if (!kPrewarmBurstOld && (pe.flags & formats::kParSimulateOnInit) != 0 && inst.alive_ms >= 0.0f) {
+                        const float born_alive_ms = inst.alive_ms - (inst.time_ms - burst_t) / std::max(inst.clip_rate, 1e-3f);
+                        const float prewarm_ms = std::max(pe.lifetime, pe.lifetime2) * 1000.0f;
+                        if (born_alive_ms < prewarm_ms) continue;
+                    }
                 }
+                if (inst.emit_end_ms >= 0.0f) {
+                    const float born = burst_mode ? burst_t : birth_at >= 0.0f ? birth_at : inst.time_ms - age * 1000.0f;
+                    if (born > inst.emit_end_ms) continue;
+                }
+                static const bool kBornAfterOld = std::getenv("OMC_PAR_BORN_AFTER_OLD") != nullptr;
+                if (!kBornAfterOld && !is_burst && inst.alive_ms >= 0.0f && (pe.flags & formats::kParSimulateOnInit) == 0 && age * 1000.0f > inst.alive_ms) continue;
                 float life01 = age / p_life;
                 if (inst.trail_id && pe.trailing) origin = sr.trail_origin(trail_key, inst.trail_time_s, age, origin_now);
                 if (inst.path_ended_s > 0.0f && (!pe.trailing_flag || age < inst.path_ended_s)) continue;
@@ -5167,7 +5388,10 @@ void build_particles(SceneRenderer& sr, const std::vector<const SceneInstance*>&
                     static float plane_sx = 0.0f, plane_sy = 0.0f;
                     static const bool plane_frame = kPlaneFrame && std::sscanf(kPlaneFrame, "%f,%f", &plane_sx, &plane_sy) == 2;
                     Vec3 e1 = t1, e2 = t2;
-                    switch (pe.shape) {
+                    float area_off[3];
+                    if (!kAreaOld && pe.shape >= 2 && pe.shape <= 5 && formats::particle_area_offset(pe, live_radius, u4, u5, u6, area_off)) {
+                        off = {area_off[0], area_off[1], area_off[2]};
+                    } else switch (pe.shape) {
                         case 1: {
                             static const float kPlane = std::getenv("OMC_PARTICLE_PLANE_SCALE") ? float(std::atof(std::getenv("OMC_PARTICLE_PLANE_SCALE"))) : 0.5f;
                             off = {pe.area_size[0] * kPlane * (2.0f * u5 - 1.0f), pe.area_size[1] * kPlane * (2.0f * u6 - 1.0f), 0.0f};
@@ -5335,6 +5559,9 @@ void build_particles(SceneRenderer& sr, const std::vector<const SceneInstance*>&
                     q[k].color[1] = rgb[1];
                     q[k].color[2] = rgb[2];
                     q[k].color[3] = fade;
+                    q[k].dtile[0] = flip_cells > 1 ? 1.0f : ptile[0];
+                    q[k].dtile[1] = flip_cells > 1 ? 1.0f : ptile[1];
+                    for (int j = 0; j < 4; ++j) q[k].tile[j] = ptile[2 + j];
                 }
                 static const bool kType1Square = std::getenv("OMC_PAR_TYPE1_SQUARE") != nullptr;
                 static const char* kFlatMat = std::getenv("OMC_PAR_FLAT_MAT");
@@ -5363,7 +5590,30 @@ void build_particles(SceneRenderer& sr, const std::vector<const SceneInstance*>&
                     const Vec3 view = normalize(sub(c, cam.eye));
                     Vec3 a{0, 0, 0}, b{0, 0, 0}, mid = c;
                     bool ok = false;
-                    if (pe.ptype == 1) {
+                    static const bool kTailSpeedOld = std::getenv("OMC_PAR_TAIL_SPEED_OLD") != nullptr;
+                    if (pe.ptype == 1 && !kTailSpeedOld) {
+                        const float kd = pe.slowdown;
+                        const float vmag = kd > 1e-4f ? p_speed * std::exp(-kd * age) : p_speed;
+                        const Vec3 dn0 = normalize(dir);
+                        const Vec3 vel{dn0.x * vmag, dn0.y * vmag, dn0.z * vmag + pe.z_accel * age};
+                        const float speed_now = std::sqrt(dot(vel, vel));
+                        const Vec3 dn = speed_now > 1e-6f ? Vec3{vel.x / speed_now, vel.y / speed_now, vel.z / speed_now} : dn0;
+                        const Vec3 sd0 = cross(view, dn);
+                        if (dot(sd0, sd0) > 1e-10f) {
+                            const Vec3 sd = normalize(sd0);
+                            const float k = pe.length_width;
+                            const float hw = size * 0.5f;
+                            float len = size * k;
+                            if ((pe.flags & formats::kParClampTailParts) != 0) {
+                                const Vec3 flown = sub(c, spawn);
+                                len = std::min(len, std::sqrt(dot(flown, flown)));
+                            }
+                            const float hl = 0.5f * len;
+                            a = {dn.x * hl, dn.y * hl, dn.z * hl};
+                            b = {sd.x * hw, sd.y * hw, sd.z * hw};
+                            ok = true;
+                        }
+                    } else if (pe.ptype == 1) {
                         const Vec3 dn = normalize(dir);
                         const Vec3 along = sub(dn, Vec3{view.x * dot(dn, view), view.y * dot(dn, view), view.z * dot(dn, view)});
                         if (dot(along, along) > 1e-8f) {
@@ -5388,9 +5638,21 @@ void build_particles(SceneRenderer& sr, const std::vector<const SceneInstance*>&
                         }
                     } else {
                         const Vec3 ref = std::fabs(dir.z) < 0.9f ? Vec3{0, 0, 1} : Vec3{1, 0, 0};
-                        const Vec3 e1 = normalize(cross(dir, ref)), e2 = cross(dir, e1);
-                        a = {e1.x * size, e1.y * size, e1.z * size};
-                        b = {e2.x * size, e2.y * size, e2.z * size};
+                        Vec3 e1 = normalize(cross(dir, ref)), e2 = cross(dir, e1);
+                        static const bool kOrientedSizeOld = std::getenv("OMC_PAR_ORIENTED_SIZE_OLD") != nullptr;
+                        float es = size;
+                        if (!kOrientedSizeOld) {
+                            const float bsx = std::sqrt(mb.m[0] * mb.m[0] + mb.m[1] * mb.m[1] + mb.m[2] * mb.m[2]);
+                            const float bsy = std::sqrt(mb.m[4] * mb.m[4] + mb.m[5] * mb.m[5] + mb.m[6] * mb.m[6]);
+                            const float bs = 0.5f * (bsx + bsy);
+                            es = 0.5f * size * ((iscale > 1e-6f && bs > 1e-6f) ? bs / iscale : 1.0f);
+                            const Vec3 r1{e1.x * spin_c + e2.x * spin_s, e1.y * spin_c + e2.y * spin_s, e1.z * spin_c + e2.z * spin_s};
+                            const Vec3 r2{e2.x * spin_c - e1.x * spin_s, e2.y * spin_c - e1.y * spin_s, e2.z * spin_c - e1.z * spin_s};
+                            e1 = r1;
+                            e2 = r2;
+                        }
+                        a = {e1.x * es, e1.y * es, e1.z * es};
+                        b = {e2.x * es, e2.y * es, e2.z * es};
                         ok = true;
                     }
                     if (ok)
@@ -5400,10 +5662,21 @@ void build_particles(SceneRenderer& sr, const std::vector<const SceneInstance*>&
                             q[k].pos[2] = mid.z + a.z * corner[k][0] + b.z * corner[k][1];
                         }
                 }
+                static const bool kTerrainFlatOld = std::getenv("OMC_PAR_TERRAIN_FLAT_OLD") != nullptr;
+                if (pe.ptype == 5 && !kTerrainFlatOld) {
+                    const float hs = 0.5f * size;
+                    for (int k = 0; k < 4; ++k) {
+                        const float cxr = corner[k][0] * spin_c - corner[k][1] * spin_s;
+                        const float cyr = corner[k][0] * spin_s + corner[k][1] * spin_c;
+                        q[k].pos[0] = c.x + cxr * hs;
+                        q[k].pos[1] = c.y + cyr * hs;
+                        q[k].pos[2] = c.z;
+                    }
+                }
                 PQuad pq;
                 pq.depth = dot(sub(c, cam.eye), fwd);
                 for (int k = 0; k < 4; ++k) pq.v[k] = q[k];
-                bytex[PKey{pblend, ptex, pmask, pmask_code, pmask_mul, pmask_add, pfog + (pglow ? 4 : 0) + (pmask_alone ? 8 : 0), pmask2, pmask2_code, pmask2_mul, pmask2_add, pdepth, pemis}].push_back(pq);
+                bytex[PKey{pblend, ptex, pmask, pmask_code, pmask_mul, pmask_add, pfog + (pglow ? 4 : 0) + (pmask_alone ? 8 : 0) + (pdisp ? 16 : 0), pmask2, pmask2_code, pmask2_mul, pmask2_add, pdepth, pemis}].push_back(pq);
             }
             if (as_trail && trail_pts.size() >= 2) {
                 std::sort(trail_pts.begin(), trail_pts.end(), [](const TrailPt& a, const TrailPt& b) { return a.age < b.age; });
@@ -5440,7 +5713,7 @@ void build_particles(SceneRenderer& sr, const std::vector<const SceneInstance*>&
                     PQuad pq;
                     pq.depth = dot(sub(p0.c, cam.eye), fwd);
                     for (int kk = 0; kk < 4; ++kk) pq.v[kk] = q[kk];
-                    bytex[PKey{pblend, ptex, pmask, pmask_code, pmask_mul, pmask_add, pfog + (pglow ? 4 : 0) + (pmask_alone ? 8 : 0), pmask2, pmask2_code, pmask2_mul, pmask2_add, pdepth, pemis}].push_back(pq);
+                    bytex[PKey{pblend, ptex, pmask, pmask_code, pmask_mul, pmask_add, pfog + (pglow ? 4 : 0) + (pmask_alone ? 8 : 0) + (pdisp ? 16 : 0), pmask2, pmask2_code, pmask2_mul, pmask2_add, pdepth, pemis}].push_back(pq);
                 }
             }
         }
@@ -5705,6 +5978,7 @@ void build_particles(SceneRenderer& sr, const std::vector<const SceneInstance*>&
         g.blend = blend;
         g.glow = (std::get<6>(kv.first) & 4) != 0;
         g.mask_alone = (std::get<6>(kv.first) & 8) != 0;
+        g.displace = (std::get<6>(kv.first) & 16) != 0;
         pgroups.push_back(g);
         const int fogged = std::get<6>(kv.first) & 3;
         const SceneRenderer::Tunables& tn = sr.tunables();

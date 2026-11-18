@@ -30,8 +30,24 @@ struct MissionNode {
     std::vector<std::string> unmodelled;
 };
 
+struct MissionInfo {
+    MissionId id;
+    std::string map_name;
+    std::string map_path;
+    std::string title;
+    std::string subtitle;
+    std::string summary;
+    std::string loading_image;
+    std::string defeat_image;
+    std::string report_image;
+    bool mission = false;
+};
+
 struct CampaignFlow {
     std::string name;
+    std::string root;
+    std::vector<MissionInfo> missions;
+    const MissionInfo* mission(const MissionId& id) const;
     std::string title_stem;
     std::vector<MissionNode> nodes;
     std::map<MissionId, std::size_t> index;
@@ -55,6 +71,10 @@ struct CampaignFlow {
 };
 
 CampaignFlow derive_flow(const std::string& name, const std::vector<std::string>& scripts);
+
+std::vector<MissionInfo> mission_records(const std::vector<std::string>& scripts);
+
+bool mission_catalog_old();
 
 std::vector<CampaignFlow> load_campaign_flow(const casc::Storage& store);
 

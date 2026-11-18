@@ -143,7 +143,8 @@ inline int text_tracked(std::vector<std::uint8_t>& b, std::uint32_t w, std::uint
             const render::GlyphBitmap& gl = font->glyph(s[k], H);
             for (int gy = 0; gy < gl.height; ++gy)
                 for (int gx = 0; gx < gl.width; ++gx) {
-                    std::uint8_t cov = cov_lut.v[gl.coverage[std::size_t(gy) * gl.width + gx]];
+                    const std::uint8_t raw = gl.coverage[std::size_t(gy) * gl.width + gx];
+                    std::uint8_t cov = gl.linear ? raw : cov_lut.v[raw];
                     if (!cov) continue;
                     int dx = pen + gl.bearing_x + gx;
                     int dy = baseline - gl.bearing_y + gy;
@@ -331,7 +332,7 @@ inline void box_a_c(std::vector<std::uint8_t>& b, std::uint32_t w, std::uint32_t
     fill_a_c(b, w, h, x1 - t, y0 + t, x1, y1 - t, r, g, bl, a);
 }
 
-enum class Fit { Contain, Cover };
+enum class Fit { Contain, Cover, Fill };
 struct BlitRect {
     int x0 = 0, y0 = 0, x1 = 0, y1 = 0;
 };
@@ -345,6 +346,10 @@ inline BlitRect blit_fit(std::vector<std::uint8_t>& b, std::uint32_t w, std::uin
     double k = fit == Fit::Contain ? (kx < ky ? kx : ky) : (kx > ky ? kx : ky);
     if (max_scale > 0.0f && k > double(max_scale)) k = double(max_scale);
     int dw = int(std::lround(double(sw) * k)), dh = int(std::lround(double(sh) * k));
+    if (fit == Fit::Fill) {
+        dw = rw;
+        dh = rh;
+    }
     if (dw < 1) dw = 1;
     if (dh < 1) dh = 1;
     const int bx0 = x0 + (rw - dw) / 2, by0 = y0 + (rh - dh) / 2;

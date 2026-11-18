@@ -47,6 +47,17 @@ static bool site_seals_pocket(const sim::World& w, const Unit& proto, Fixed x, F
     for (int gy = wy0; gy < wy0 + H; ++gy)
         for (int gx = wx0; gx < wx0 + W; ++gx)
             if (!nav.in_bounds(gx, gy) || nav.is_blocked_cell(gx, gy)) at(gx, gy) = 1;
+    static const bool kPendingOld = std::getenv("OMC_AI_SEAL_PENDING_OLD") != nullptr;
+    if (!kPendingOld)
+        w.for_each_pending_build([&](const Unit& pp, Fixed px, Fixed py) {
+            if (pp.footprint_offsets.empty() || pp.flying) return;
+            int pcx = 0, pcy = 0;
+            nav.to_cell(px, py, pcx, pcy);
+            for (const auto& [dx, dy] : pp.footprint_offsets) {
+                const int gx = pcx + int(dx), gy = pcy + int(dy);
+                if (gx >= wx0 && gy >= wy0 && gx < wx0 + W && gy < wy0 + H) at(gx, gy) = 1;
+            }
+        });
     for (const auto& [cx, cy] : fp)
         if (cx >= wx0 && cy >= wy0 && cx < wx0 + W && cy < wy0 + H && at(cx, cy) == 0) at(cx, cy) = 2;
     std::vector<std::pair<int, int>> ring;
@@ -92,6 +103,10 @@ static bool site_seals_pocket(const sim::World& w, const Unit& proto, Fixed x, F
         if (!flood(rx, ry, false, next++)) return true;
     }
     return false;
+}
+
+bool MeleeAI::site_seals_pocket(const sim::World& w, const Unit& proto, Fixed x, Fixed y) {
+    return ::omc::ai::site_seals_pocket(w, proto, x, y);
 }
 
 MeleeAI::MeleeAI(int player, MeleeConfig cfg)

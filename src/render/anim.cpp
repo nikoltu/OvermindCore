@@ -246,6 +246,16 @@ int select_sequence(const formats::Model& m, const std::vector<std::string>& tok
         std::vector<std::string> t = tokenize(m.sequences[i].name);
         if (!has_all(t, tokens)) continue;
         int extra = int(t.size()) - int(tokens.size());
+        static const bool kNumberPickOld = std::getenv("OMC_ANIM_NUMBER_PICK_OLD") != nullptr;
+        if (!kNumberPickOld) {
+            int named = 0, numbered = 0;
+            for (const std::string& tok : t) {
+                if (std::find(tokens.begin(), tokens.end(), tok) != tokens.end()) continue;
+                if (tok.find_first_not_of("0123456789") == std::string::npos) numbered = 1;
+                else ++named;
+            }
+            extra = 2 * named + numbered;
+        }
         if (best_extra < 0 || extra < best_extra) { best_extra = extra; cands.clear(); }
         if (extra == best_extra) cands.push_back(int(i));
     }
@@ -439,6 +449,50 @@ void animated_layer_field(const formats::Model& model, uint32_t seq, uint16_t in
     float v[4] = {0, 0, 0, 0};
     if (!sample(*tr, time_ms, interp, comps, v)) return;
     for (int c = 0; c < comps; ++c) out[c] = v[c];
+}
+
+float emissive_uv_spin(const formats::Model& model, int material, int seq, float time_ms, const ClipLayers* global) {
+    static const bool kOld = std::getenv("OMC_EMIS_UV_SPIN_OLD") != nullptr;
+    if (kOld || seq < 0 || material < 0 || std::size_t(material) >= model.materials.size()) return 0.0f;
+    for (const formats::M3Layer& L : model.materials[std::size_t(material)].layers) {
+        if (L.usage != "Emissive") continue;
+        if (L.anim.uv_angle_flags == 0) return 0.0f;
+        float ang[3] = {L.anim.uv_angle[0], L.anim.uv_angle[1], L.anim.uv_angle[2]};
+        animated_layer_field(model, std::uint32_t(seq), L.anim.uv_angle_interp, L.anim.uv_angle_flags, L.anim.uv_angle_id, time_ms, 3, L.anim.uv_angle, ang,
+                             global);
+        return std::isfinite(ang[2]) ? ang[2] : 0.0f;
+    }
+    return 0.0f;
+}
+
+LayerBurst layer_burst(const formats::Model& model, const formats::M3Particle& p, const ClipLayers& layers, float life_ms) {
+    LayerBurst out;
+    static const bool kOld = std::getenv("OMC_PAR_LAYER_BURST_OLD") != nullptr;
+    if (kOld || !p.burst_flags) return out;
+    formats::M3AnimRef ref;
+    ref.interp = p.burst_interp;
+    ref.anim_flags = p.burst_flags;
+    ref.anim_id = p.burst_id;
+    for (const ClipLayer& L : layers) {
+        if (L.seq >= model.sequences.size()) continue;
+        const float len = float(model.sequences[L.seq].length_ms());
+        if (len <= 0.0f) continue;
+        float peak = 0.0f, first = -1.0f;
+        constexpr int kSteps = 64;
+        for (int k = 0; k <= kSteps; ++k) {
+            const float tb = len * float(k) / float(kSteps);
+            const float v = animated_scalar(model, L.seq, ref, tb, 0.0f);
+            if (v >= 0.5f && first < 0.0f) first = tb;
+            peak = std::max(peak, v);
+        }
+        if (first < 0.0f || peak < 0.5f || L.time_ms < first || L.time_ms - first >= life_ms) continue;
+        out.fire = true;
+        out.age_ms = L.time_ms - first;
+        out.count = std::min(int(peak + 0.5f), formats::particle_cap(p));
+        out.seq = L.seq;
+        return out;
+    }
+    return out;
 }
 
 float animated_scalar(const formats::Model& model, uint32_t seq, const formats::M3AnimRef& ref,

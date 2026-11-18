@@ -407,7 +407,8 @@ std::vector<std::string> Catalog::switch_effects(const std::string& effect_id) c
     for (const core::XmlNode& n : resolved("CEffect", effect_id))
         if (n.name == "CaseArray")
             if (const std::string* e = n.attr("Effect"); e && !e->empty()) out.push_back(*e);
-    if (auto d = scalar("CEffect", effect_id, "DefaultEffect"); d && !d->empty())
+    static const bool kCaseDefaultOld = std::getenv("OMC_SWITCH_CASE_DEFAULT_OLD") != nullptr;
+    if (auto d = scalar("CEffect", effect_id, kCaseDefaultOld ? "DefaultEffect" : "CaseDefault"); d && !d->empty())
         out.push_back(*d);
     return out;
 }
@@ -803,7 +804,11 @@ Catalog::DamageResponse Catalog::behavior_damage_response(const std::string& beh
         if (auto v = field(n, "ClampMaximum")) r.clamp_max = *v;
         if (auto v = field(n, "ClampMinimum")) r.clamp_min = *v;
         if (auto v = field(n, "Minimum")) r.minimum = *v;
-        if (auto v = field(n, "ModifyMinimumDamage")) r.minimum = *v;
+        if (auto v = field(n, "ModifyMinimumDamage")) {
+            static const bool kOld = std::getenv("OMC_RESP_MINIMUM_OLD") != nullptr;
+            if (kOld) r.minimum = *v;
+            else r.modify_minimum_damage = *v != 0.0;
+        }
         if (auto v = field(n, "ModifyAmount")) r.modify_amount = *v;
         if (const std::string* h = n.attr("Handled"); h && !h->empty()) r.handled = *h;
         if (auto v = field(n, "Fatal")) r.fatal = *v != 0.0;
@@ -1046,6 +1051,11 @@ std::optional<Catalog::InterceptorMagSpec> Catalog::interceptor_magazine_of(
     else if (const Entry* me = find("CAbil", mag))
         if (auto d = tag_default_scalar(me->tag, "Leash"); d && !d->empty()) s.leash = std::strtod(d->c_str(), nullptr);
     s.build_time = build_time;
+    for (const std::string& wl : array_links("CUnit", unit_id, "WeaponArray"))
+        if (!wl.empty()) {
+            s.launch_range = scalar_num("CWeapon", wl, "Range").value_or(0);
+            break;
+        }
     s.ability = mag;
     s.command = slot;
     auto flag_of = [&](const auto& ns, const std::string& name, bool& on) {
@@ -1063,7 +1073,11 @@ std::optional<Catalog::InterceptorMagSpec> Catalog::interceptor_magazine_of(
         if (info.name != "InfoArray" || info.attr_or("index", "") != slot) continue;
         flag_of(info.children, "AutoBuild", s.auto_build);
         flag_of(info.children, "AutoBuildOn", s.auto_build_on);
+        flag_of(info.children, "External", s.external);
     }
+    for (const XmlNode& n : nodes)
+        if (n.name == "ExternalAngle")
+            if (const std::string* v = n.attr("value"); v && !v->empty()) s.external_angles.push_back(std::strtod(v->c_str(), nullptr));
     if (const auto row = ability_info_row(mag, slot); row && (row->minerals > 0 || row->gas > 0)) {
         s.minerals = row->minerals;
         s.gas = row->gas;
@@ -1141,6 +1155,7 @@ std::optional<Catalog::NovaLaunchSpec> Catalog::nova_launch_of(const std::string
         s.radius = ar->second;
         s.shield_bonus = shield_bonus;
         s.duration = dur;
+        s.expire = *expire;
         return s;
     }
     return std::nullopt;
@@ -1337,6 +1352,20 @@ std::optional<double> Catalog::missile_speed(const std::string& weapon_id) const
     const std::string eff = weapon_effect_id(weapon_id);
     if (eff.empty()) return std::nullopt;
     if (auto v = effect_missile_speed(eff)) return v;
+    static const bool kSwitchOld = std::getenv("OMC_MISSILE_SWITCH_OLD") != nullptr;
+    if (!kSwitchOld) {
+        const Entry* se = find("CEffect", eff);
+        if (se && se->tag == "CEffectSwitch") {
+            std::string pick;
+            for (const core::XmlNode& n : resolved("CEffect", eff))
+                if (n.name == "CaseDefault")
+                    if (const std::string* v = n.attr("value"); v && !v->empty()) pick = *v;
+            const Entry* pe2 = pick.empty() ? nullptr : find("CEffect", pick);
+            if (pe2 && pe2->tag == "CEffectSet")
+                for (const std::string& c : array_links("CEffect", pick, "EffectArray"))
+                    if (auto v = effect_missile_speed(c)) return v;
+        }
+    }
     static const bool no_burst = [] { const char* e = std::getenv("OMC_NO_BURST_MISSILE"); return e && e[0] == '1'; }();
     if (no_burst) return std::nullopt;
     const Entry* pe = find("CEffect", eff);
@@ -1418,6 +1447,56 @@ std::vector<Catalog::MissileMover> Catalog::effect_missile_movers(const std::str
 }
 
 std::optional<std::string> Catalog::weapon_missile_model_id(const std::string& weapon_id) const {
+    return weapon_missile_model_id(weapon_id, nullptr);
+}
+
+std::optional<Catalog::MissileAnim> Catalog::weapon_missile_anim(const std::string& weapon_id) const {
+    std::string actor;
+    if (!weapon_missile_model_id(weapon_id, &actor) || actor.empty()) return std::nullopt;
+    auto split = [](const std::string& in, char sep) {
+        std::vector<std::string> out;
+        std::size_t at = 0;
+        while (at <= in.size()) {
+            const std::size_t e = in.find(sep, at);
+            const std::string w = in.substr(at, e == std::string::npos ? std::string::npos : e - at);
+            if (!w.empty()) out.push_back(w);
+            if (e == std::string::npos) break;
+            at = e + 1;
+        }
+        return out;
+    };
+    MissileAnim out;
+    bool have_creation = false;
+    for (const core::XmlNode& n : resolved("CActorMissile", actor)) {
+        if (n.name != "On") continue;
+        const std::string terms = n.attr_or("Terms", "");
+        const std::vector<std::string> words = split(n.attr_or("Send", ""), ' ');
+        if (words.empty()) continue;
+        if (terms == "ActorCreation" && !have_creation) {
+            std::string flags;
+            std::vector<std::string> props;
+            if (words[0].size() > 1 && words[0][0] == '$') {
+                props.push_back(words[0].substr(1));
+                if (words.size() > 1) flags = words[1];
+            } else if (words[0] == "AnimPlay" && words.size() >= 3) {
+                props = split(words[2], ',');
+                if (words.size() > 3) flags = words[3];
+            }
+            if (!props.empty()) {
+                out.props = props;
+                out.forever = flags.find("PlayForever") != std::string::npos;
+                have_creation = true;
+            }
+        } else if (terms.rfind("UnitBirth", 0) == 0 && words[0] == "AnimBracketStart" && words.size() >= 3 && out.opening.empty()) {
+            out.opening = split(words[2], ',');
+            if (words.size() >= 4 && words[3] != "IGNORE") out.content = split(words[3], ',');
+        }
+    }
+    if (out.props.empty() && out.opening.empty() && out.content.empty()) return std::nullopt;
+    return out;
+}
+
+std::optional<std::string> Catalog::weapon_missile_model_id(const std::string& weapon_id, std::string* actor_out) const {
     const std::string eff = weapon_effect_id(weapon_id);
     if (eff.empty()) return std::nullopt;
     const Entry* ee = find("CEffect", eff);
@@ -1440,7 +1519,10 @@ std::optional<std::string> Catalog::weapon_missile_model_id(const std::string& w
         const std::string tok = "##unitName##";
         for (std::size_t at = id.find(tok); at != std::string::npos; at = id.find(tok, at))
             id.replace(at, tok.size(), actor_unit_name(*missile, "CActorMissile"));
-        if (auto path = scalar("CModel", id, "Model"); path && !path->empty()) return id;
+        if (auto path = scalar("CModel", id, "Model"); path && !path->empty()) {
+            if (actor_out) *actor_out = *missile;
+            return id;
+        }
     }
     static const bool kAmmoOld = std::getenv("OMC_EFFECT_MISSILE_OLD") != nullptr;
     const std::string ammo = kAmmoOld ? std::string() : scalar("CEffect", eff, "AmmoUnit").value_or("");
@@ -1452,7 +1534,10 @@ std::optional<std::string> Catalog::weapon_missile_model_id(const std::string& w
             std::string id = *model;
             const std::string tok = "##unitName##";
             for (std::size_t at = id.find(tok); at != std::string::npos; at = id.find(tok, at)) id.replace(at, tok.size(), ammo);
-            if (auto path = scalar("CModel", id, "Model"); path && !path->empty()) return id;
+            if (auto path = scalar("CModel", id, "Model"); path && !path->empty()) {
+                if (actor_out) *actor_out = act;
+                return id;
+            }
         }
     return std::nullopt;
 }
@@ -1478,14 +1563,19 @@ static std::vector<std::string> effect_leaves(const Catalog& cat, const std::str
     return out;
 }
 
-std::optional<std::string> Catalog::weapon_impact_model_id(const std::string& weapon_id) const {
-    if (weapon_id.empty()) return std::nullopt;
-    const std::string eff = weapon_effect_id(weapon_id);
+static void replace_id_token(std::string& s, const std::string& act) {
+    const std::string tok = "##id##";
+    for (std::size_t at = s.find(tok); at != std::string::npos; at = s.find(tok, at)) s.replace(at, tok.size(), act);
+}
+
+static std::string impact_action_of(const Catalog& cat, const std::string& weapon_id, const std::function<bool(const std::string&)>& accept) {
+    if (weapon_id.empty()) return std::string();
+    const std::string eff = cat.weapon_effect_id(weapon_id);
     static const bool kLeafOld = std::getenv("OMC_IMPACT_LEAF_OLD") != nullptr;
-    const std::vector<std::string> leaves = kLeafOld ? std::vector<std::string>{} : effect_leaves(*this, eff);
-    for (const std::string& act : ids("CActorAction")) {
+    const std::vector<std::string> leaves = kLeafOld ? std::vector<std::string>{} : effect_leaves(cat, eff);
+    for (const std::string& act : cat.ids("CActorAction")) {
         std::string attack, launch;
-        for (const Entry* e = find("CActorAction", act); e; e = e->parent.empty() ? nullptr : find("CActorAction", e->parent)) {
+        for (const Catalog::Entry* e = cat.find("CActorAction", act); e; e = e->parent.empty() ? nullptr : cat.find("CActorAction", e->parent)) {
             if (const std::string* v = e->attr("effectAttack"); v && attack.empty()) attack = *v;
             if (const std::string* v = e->attr("effectLaunch"); v && launch.empty()) launch = *v;
         }
@@ -1493,17 +1583,54 @@ std::optional<std::string> Catalog::weapon_impact_model_id(const std::string& we
         const bool by_attack = !attack.empty() && (attack == weapon_id || attack == eff || std::find(leaves.begin(), leaves.end(), attack) != leaves.end());
         const bool by_missile = !kAttackOnly && !launch.empty() && launch == eff;
         if (!by_attack && !by_missile) continue;
+        if (accept(act)) return act;
+    }
+    return std::string();
+}
+
+std::optional<std::string> Catalog::weapon_impact_model_id(const std::string& weapon_id) const {
+    std::string found;
+    impact_action_of(*this, weapon_id, [&](const std::string& act) {
         std::string model;
         for (const XmlNode& n : resolved("CActorAction", act))
             if (n.name == "ImpactMap" && n.attr_or("index", "") == "None")
                 if (const std::string* m = n.attr("Model")) model = *m;
-        if (model.empty()) continue;
-        const std::string tok = "##id##";
-        for (std::size_t at = model.find(tok); at != std::string::npos; at = model.find(tok, at))
-            model.replace(at, tok.size(), act);
-        if (auto path = scalar("CModel", model, "Model"); path && !path->empty()) return model;
-    }
-    return std::nullopt;
+        if (model.empty()) return false;
+        replace_id_token(model, act);
+        if (auto path = scalar("CModel", model, "Model"); !path || path->empty()) return false;
+        found = model;
+        return true;
+    });
+    if (found.empty()) return std::nullopt;
+    return found;
+}
+
+std::optional<std::string> Catalog::weapon_impact_reaction_id(const std::string& weapon_id, const std::string& surface) const {
+    std::string found;
+    impact_action_of(*this, weapon_id, [&](const std::string& act) {
+        std::string none_reaction, pick;
+        bool picked = false;
+        for (const XmlNode& n : resolved("CActorAction", act)) {
+            if (n.name != "ImpactMap") continue;
+            const std::string idx = n.attr_or("index", "");
+            const std::string* r = n.attr("ModelReaction");
+            if (!r) continue;
+            if (idx == "None") {
+                none_reaction = *r;
+            } else if (!surface.empty() && idx == surface && *r != "IGNORE") {
+                pick = *r;
+                picked = true;
+            }
+        }
+        std::string reaction = picked ? pick : none_reaction;
+        if (reaction.empty() || reaction == "IGNORE") return false;
+        replace_id_token(reaction, act);
+        if (auto path = scalar("CModel", reaction, "Model"); !path || path->empty()) return false;
+        found = reaction;
+        return true;
+    });
+    if (found.empty()) return std::nullopt;
+    return found;
 }
 
 std::optional<std::string> Catalog::weapon_launch_model_id(const std::string& weapon_id) const {
@@ -2410,13 +2537,17 @@ std::optional<Catalog::SpawnBehavior> Catalog::spawn_behavior(const std::string&
         if (info.name != "InfoArray") continue;
         const std::string* idxa = info.attr("index");
         const int slot = idxa ? std::atoi(idxa->c_str()) : autopos++;
-        if (slot != 0) continue;
         auto field = [&](const char* key) -> const std::string* {
             if (const std::string* a = info.attr(key)) return a;
             for (const XmlNode& c : info.children)
                 if (c.name == key) if (const std::string* v = c.attr("value")) return v;
             return nullptr;
         };
+        if (slot == 1) {
+            if (const std::string* d = field("Delay"); d && field("Effect")) sb.release_period = std::atof(d->c_str());
+            continue;
+        }
+        if (slot != 0) continue;
         if (const std::string* u = field("Unit"); u && !u->empty()) { sb.unit = *u; any = true; }
         if (const std::string* m = field("MaxCount")) { sb.max_count = std::atoi(m->c_str()); any = true; }
         if (const std::string* d = field("Delay")) { sb.period = std::atof(d->c_str()); any = true; }
@@ -2554,6 +2685,12 @@ std::vector<Catalog::ActorRule> Catalog::actor_rules(const std::string& actor_id
     const std::string unit_name = actor_unit_name(actor_id, family);
     std::vector<NodeSlot> on_slots = resolve_node_slots(family, actor_id, "On");
     static const bool kMacros = std::getenv("OMC_NO_ACTOR_MACROS") == nullptr;
+    static const bool kEntryTokens = std::getenv("OMC_ACTOR_ENTRY_TOKENS_OLD") == nullptr;
+    const auto expand = [&](const std::string& in) {
+        std::string x = expand_actor_tokens(in, unit_name, actor_id);
+        if (kEntryTokens && x.find("##") != std::string::npos) x = expand_entry_tokens(family, actor_id, std::move(x));
+        return x;
+    };
     if (kMacros && with_macros) {
         std::vector<std::string> mids;
         for (const NodeSlot& ms : resolve_node_slots(family, actor_id, "Macros")) {
@@ -2581,9 +2718,9 @@ std::vector<Catalog::ActorRule> Catalog::actor_rules(const std::string& actor_id
         if (!terms && !send) continue;
 
         ActorRule r;
-        if (target) r.target = expand_actor_tokens(*target, unit_name, actor_id);
+        if (target) r.target = expand(*target);
         if (terms) {
-            const std::string terms_x = expand_actor_tokens(*terms, unit_name, actor_id);
+            const std::string terms_x = expand(*terms);
             const std::vector<std::string> clauses = on_split(terms_x, ';');
             for (std::size_t c = 0; c < clauses.size(); ++c) {
                 const std::string clause = on_trim(clauses[c]);
@@ -2607,7 +2744,7 @@ std::vector<Catalog::ActorRule> Catalog::actor_rules(const std::string& actor_id
         }
         if (send) {
             std::size_t i = 0;
-            const std::string v = expand_actor_tokens(*send, unit_name, actor_id);
+            const std::string v = expand(*send);
             while (i < v.size()) {
                 while (i < v.size() && (v[i] == ' ' || v[i] == '\t')) ++i;
                 const std::size_t start = i;

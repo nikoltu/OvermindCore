@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <ctime>
 #include <memory>
 #include <string>
@@ -193,9 +194,8 @@ void MissionScript::bind_data() {
     });
     vm.bind("VisRevealerUpdate", [](NativeCall&) { return Value{}; });
 
-    // The native is named after the game publisher; the name is built from two literals so the source carries no
-    // trademark (lint_clean). It answers true: the campaign maps are first-party maps.
-    vm.bind(std::string("GameMapIs") + "Bliz" + "zard", [](NativeCall&) { return Value::of_bool(true); });
+    vm.bind("GameMapIsBlizzard", [this](NativeCall&) { return Value::of_bool(map_from_install_); });
+
     vm.bind("Color", [](NativeCall& c) { return Value::of_handle(pack_color(c.f(0), c.f(1), c.f(2), 0)); });
     vm.bind("ColorWithAlpha", [](NativeCall& c) {
         return Value::of_handle(pack_color(c.f(0), c.f(1), c.f(2), c.f(3)));
@@ -309,13 +309,91 @@ void MissionScript::bind_data() {
         const script::PlayerGroupObj* g = rt_.vm().as<script::PlayerGroupObj>(pg);
         return g ? g->players : std::vector<int>{};
     };
-    vm.bind("UISetFrameVisible", [this, players_of](NativeCall& c) {
-        for (int p : players_of(c.i(0))) ui_frames_[std::int64_t(p) * 1000 + c.i(1)] = c.b(2);
+    auto victory_frame = [this]() -> std::int64_t {
+        const script::Value* v = rt_.vm().global("c_syncFrameTypeVictoryPanel");
+        return v && v->i > 0 ? v->i : 12;
+    };
+    vm.bind("UISetFrameVisible", [this, players_of, victory_frame](NativeCall& c) {
+        const std::vector<int> ps = players_of(c.i(0));
+        const char* old = std::getenv("OMC_VICTORY_PANEL_OLD");
+        for (int p : ps) ui_frames_[std::int64_t(p) * 1000 + c.i(1)] = c.b(2);
+        if (c.b(2) && !ps.empty() && c.i(1) == victory_frame() && !(old && *old && *old != '0')) {
+            victory_panel_.shown = true;
+            if (game_over_player_ < 0) {
+                game_over_player_ = ps.front() == 0 && ps.size() > 1 ? ps[1] : ps.front();
+                const script::Value* win = rt_.vm().global("c_gameOverVictory");
+                game_over_type_ = int(win ? win->i : 1);
+                rt_.log("game_over", "victory panel p" + std::to_string(game_over_player_));
+            }
+        }
         return Value{};
     });
-    vm.bind("UIFrameVisible", [this](NativeCall& c) {
+    auto panel_text = [this](const char* native, const char* key) {
+        rt_.vm().bind(native, [this, key](NativeCall& c) {
+            victory_panel_.text[key] = c.s(0);
+            return Value{};
+        });
+    };
+    {
+        const char* e = std::getenv("OMC_CAMPAIGN_TRANSITION_OLD");
+        if (!(e && *e && *e != '0')) {
+            rt_.vm().bind("GameSetNextMap", [this](NativeCall& c) {
+                transition_.next_map = c.s(0);
+                rt_.log("transition", "next map " + transition_.next_map);
+                return Value{};
+            });
+            rt_.vm().bind("UISetNextLoadingScreen", [this](NativeCall& c) {
+                transition_.loading_image = c.s(0);
+                transition_.loading_title = c.s(1);
+                transition_.loading_subtitle = c.s(2);
+                transition_.loading_body = c.s(3);
+                transition_.loading_help = c.s(4);
+                return Value{};
+            });
+        }
+    }
+    panel_text("VictoryPanelSetVictoryText", "VictoryText");
+    panel_text("VictoryPanelSetMissionTitle", "MissionTitle");
+    panel_text("VictoryPanelSetMissionText", "MissionText");
+    panel_text("VictoryPanelSetMissionTimeTitle", "MissionTimeTitle");
+    panel_text("VictoryPanelSetMissionTimeText", "MissionTimeText");
+    panel_text("VictoryPanelSetRewardTitle", "RewardTitle");
+    panel_text("VictoryPanelSetRewardText", "RewardText");
+    panel_text("VictoryPanelSetAchievementsTitle", "AchievementsTitle");
+    panel_text("VictoryPanelSetStatisticsTitle", "StatisticsTitle");
+    panel_text("VictoryPanelSetCustomStatisticText", "CustomStatisticText");
+    panel_text("VictoryPanelSetCustomStatisticValue", "CustomStatisticValue");
+    panel_text("VictoryPanelSetPlanetModelLink", "PlanetModel");
+    panel_text("VictoryPanelSetBackgroundFilePath", "Background");
+    panel_text("VictoryPanelSetSummaryBackgroundFilePath", "SummaryBackground");
+    vm.bind("VictoryPanelSetRewardCredits", [this](NativeCall& c) {
+        victory_panel_.credits = int(c.i(0));
+        victory_panel_.text["RewardCredits"] = std::to_string(c.i(0));
+        return Value{};
+    });
+    vm.bind("VictoryPanelAddCustomStatisticLine", [this](NativeCall& c) {
+        victory_panel_.stats.emplace_back(c.s(0), c.s(1));
+        return Value{};
+    });
+    vm.bind("VictoryPanelClearCustomStatisticTable", [this](NativeCall&) {
+        victory_panel_.stats.clear();
+        return Value{};
+    });
+    vm.bind("VictoryPanelAddTrackedStatistic", [this](NativeCall& c) {
+        victory_panel_.tracked.push_back(c.s(0));
+        return Value{};
+    });
+    vm.bind("VictoryPanelAddAchievement", [this](NativeCall& c) {
+        victory_panel_.achievements.push_back(c.s(0));
+        return Value{};
+    });
+    vm.bind("UIFrameVisible", [this, victory_frame](NativeCall& c) {
         auto it = ui_frames_.find(c.i(0) * 1000 + c.i(1));
-        return Value::of_bool(it == ui_frames_.end() || it->second);
+        if (it == ui_frames_.end()) {
+            const char* old = std::getenv("OMC_VICTORY_PANEL_OLD");
+            return Value::of_bool(!(c.i(1) == victory_frame() && !(old && *old && *old != '0')));
+        }
+        return Value::of_bool(it->second);
     });
     vm.bind("PlayerType", [this](NativeCall& c) {
         const std::int64_t p = c.i(0);
@@ -331,6 +409,7 @@ void MissionScript::bind_data() {
     });
     vm.bind("PlayerSetAlliance", [this](NativeCall& c) {
         alliances_[(c.i(0) * 64 + c.i(1)) * 64 + c.i(2)] = c.b(3);
+        sync_stance(c.i(0), c.i(2));
         return Value{};
     });
     vm.bind("PlayerGetAlliance", [this](NativeCall& c) {
@@ -385,6 +464,7 @@ void MissionScript::bind_data() {
     vm.bind("UnitSetState", [this](NativeCall& c) {
         sim::Unit* u = unit(c.i(0));
         if (!u) return Value{};
+        if (c.i(1) == 9 && !std::getenv("OMC_CINEMATIC_OLD")) u->script_paused = c.b(2);
         if (c.i(1) == 10) {
             u->hidden = c.b(2);
             if (u->hidden) hidden_.insert(c.i(0));
@@ -398,6 +478,7 @@ void MissionScript::bind_data() {
         switch (c.i(1)) {
             case 0: return Value::of_bool(u->burrowed);
             case 1: return Value::of_bool(u->cloaked_effective());
+            case 9: return Value::of_bool(u->script_paused);
             case 10: return Value::of_bool(u->hidden);
             case 14: return Value::of_bool(u->loaded);
             case 22: return Value::of_bool(!u->alive);

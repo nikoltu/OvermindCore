@@ -8,6 +8,7 @@ layout(set = 0, binding = 4) uniform sampler2D emissiveTex;
 layout(location = 0) in vec2 vUV;
 layout(location = 1) in vec4 vColor;
 layout(location = 2) in vec4 vFog;
+layout(location = 3) in vec4 vMaskUV;
 layout(location = 0) out vec4 outColor;
 vec3 to_gamma(vec3 c) {
     vec3 lo = c * 12.92;
@@ -16,6 +17,15 @@ vec3 to_gamma(vec3 c) {
 }
 float view_z(float d) { return pc.soft.y * pc.soft.z / (pc.soft.z - d * (pc.soft.z - pc.soft.y)); }
 void main() {
+    if (pc.mask2.w > 3.5 && pc.mask2.w < 4.5) {
+        const vec2 suv = gl_FragCoord.xy / max(vec2(pc.flags.w, pc.mask2.y), vec2(1.0));
+        const vec3 nt = texture(alphaMask, vUV).xyz * 2.0 - 1.0;
+        const float a = (pc.mask2.x > 0.5 ? texture(alphaMask2, vUV).a : 1.0) * clamp(vColor.a, 0.0, 1.0);
+        const vec2 ps = vec2(length(vec3(pc.mvp[0][0], pc.mvp[1][0], pc.mvp[2][0])), length(vec3(pc.mvp[0][1], pc.mvp[1][1], pc.mvp[2][1])));
+        const vec2 off = 0.5 * nt.xy * (pc.flags.z * a) * ps * gl_FragCoord.w;
+        outColor = vec4(texture(diffuse, clamp(suv + off, vec2(0.0), vec2(1.0))).rgb, a);
+        return;
+    }
     vec4 t = texture(diffuse, vUV);
     const float eGain = floor(pc.emis.w / 10.0);
     float eLow = pc.emis.w - 10.0 * eGain;
@@ -25,12 +35,12 @@ void main() {
     if (pc.flags.x > 0.5) t.rgb = to_gamma(t.rgb);
     float cover = 1.0;
     if (pc.flags.y > 0.5) {
-        const vec4 m = texture(alphaMask, vUV);
+        const vec4 m = texture(alphaMask, vMaskUV.xy);
         const float ch = pc.flags.y < 1.5 ? m.a : (pc.flags.y < 2.5 ? m.r : (pc.flags.y < 3.5 ? m.g : m.b));
         cover = clamp(ch * pc.flags.z + pc.flags.w, 0.0, 1.0);
     }
     if (pc.mask2.x > 0.5) {
-        const vec4 m = texture(alphaMask2, vUV);
+        const vec4 m = texture(alphaMask2, vMaskUV.zw);
         const float ch = pc.mask2.x < 1.5 ? m.a : (pc.mask2.x < 2.5 ? m.r : (pc.mask2.x < 3.5 ? m.g : m.b));
         cover *= clamp(ch * pc.mask2.y + pc.mask2.z, 0.0, 1.0);
     }

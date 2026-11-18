@@ -15,11 +15,209 @@ namespace {
 const char* race_word(Race r) { return r == Race::Protoss ? "Protoss" : (r == Race::Zerg ? "Zerg" : "Terran"); }
 }
 
-bool screen_score(Ui&, ShellCtx&) { return false; }
+bool screen_score(Ui& ui, ShellCtx& ctx) { return !score_glue_old() && screen_score_glue(ui, ctx); }
+
+namespace {
+const char* objective_word(int state) { return state == 2 ? "Completed" : state == 3 ? "Failed" : "Open"; }
+
+theme::Rgb objective_ink(int state) {
+    return state == 2 ? theme::Rgb{96, 220, 96} : state == 3 ? theme::Rgb{230, 72, 60} : theme::Rgb{200, 200, 200};
+}
+
+bool mission_result_layout(Ui& ui, ShellCtx& ctx, const ShellCtx::ResultView& v, RetailGlue& rg, const RetailGlue::Scene& sc) {
+    const campaign::MissionInfo& m = *v.mission;
+    chrome(ui, ctx, "", kChromeBare, "");
+    ui.fill(ui.view(), theme::Rgb{0, 0, 0});
+    const long long secs = ctx.ticks_per_second() > 0 ? v.ticks / ctx.ticks_per_second() : 0;
+    char clock[32];
+    std::snprintf(clock, sizeof clock, "%lld:%02lld", secs / 60, secs % 60);
+    const std::string outcome = v.victory ? "VICTORY" : "DEFEAT";
+    const MissionPanelRows* sp = v.victory && v.panel && v.panel->shown ? v.panel : nullptr;
+    auto said = [sp](const char* key) -> const std::string* {
+        if (!sp) return nullptr;
+        auto it = sp->text.find(key);
+        return it == sp->text.end() ? nullptr : &it->second;
+    };
+    std::string pic = v.victory ? (m.report_image.empty() ? m.loading_image : m.report_image) : (m.defeat_image.empty() ? m.loading_image : m.defeat_image);
+    if (const std::string* bg = said("Background"))
+        if (!bg->empty()) {
+            std::string rel = *bg;
+            std::replace(rel.begin(), rel.end(), '\\', '/');
+            std::vector<std::string> roots;
+            for (const std::string* known : {&m.report_image, &m.loading_image, &m.defeat_image}) {
+                const std::size_t a = known->find(".sc2assets/");
+                if (a != std::string::npos) roots.push_back(known->substr(0, a + 11));
+            }
+            roots.push_back("mods/liberty.sc2mod/base.sc2assets/");
+            roots.push_back("mods/core.sc2mod/base.sc2assets/");
+            roots.push_back("");
+            for (const std::string& root : roots)
+                if (ctx.data_image(root + rel)) {
+                    pic = root + rel;
+                    break;
+                }
+        }
+    std::map<std::string, std::string> text = {{"VictoryTextLabel", outcome},
+                                               {"TitleLabel", ""},
+                                                     {"MissionTextLabel", m.title},
+                                                     {"TimeTextLabel", clock},
+                                                     {"AchievementHeadingLabel", "Objectives"},
+                                                     {"RewardTitleLabel", ""},
+                                                     {"RewardTextLabel", ""}};
+    if (!v.victory) text["MissionTitleLabel"] = "MISSION FAILED:";
+    const std::pair<const char*, const char*> from_script[] = {{"VictoryText", "VictoryTextLabel"},     {"MissionTitle", "MissionTitleLabel"},
+                                                               {"MissionText", "MissionTextLabel"},     {"MissionTimeTitle", "TimeTitleLabel"},
+                                                               {"MissionTimeText", "TimeTextLabel"},    {"StatisticsTitle", "SummaryHeadingLabel"},
+                                                               {"RewardTitle", "RewardTitleLabel"},     {"RewardCredits", "RewardTextLabel"}};
+    for (const auto& fs : from_script)
+        if (const std::string* s = said(fs.first)) text[fs.second] = *s;
+    std::vector<std::string> skip = {"RestartPanel", "AchievementFrame0", "AchievementFrame1", "AchievementFrame2", "PlayAgainButton", "BlackMaskImage",
+                                     "BackgroundPortrait"};
+    for (const auto& t : text) skip.push_back(t.first);
+    const float k = sc.scale();
+    const int pad = int(20.0f * k);
+    Rect close{0, 0, 0, 0};
+    if (const int ci = rg.find(sc, "CloseButton", "MainPanel"); ci >= 0) close = frame_rect(rg.hit_rect(sc, ci));
+    if (close.empty()) close = ui.at((layout::kCanvasW - 800.0f) / 2.0f, 1080.0f, 800.0f, 80.0f);
+    Opts r;
+    r.trigger = "Return to campaign";
+    r.hint = "Back to the campaign missions.";
+    Ui::BareLook bl;
+    const bool leave = ui.bare_button("result/return", close, "Return to campaign", r, &bl);
+    std::map<std::string, ui::FrameLook> looks;
+    {
+        ui::FrameLook lk;
+        lk.hover = bl.hover;
+        lk.pressed = bl.pressed;
+        lk.disabled = !bl.enabled;
+        looks["CloseButton"] = lk;
+    }
+    paint_campaign_scene(ui, rg, sc, skip, looks);
+    ui.focus_outline(close, bl.focused);
+    if (const int bi = rg.find(sc, "MissionImageBorderImage", "MainPanel"); bi >= 0) {
+        const Rect ir = frame_rect(rg.px_rect(sc, bi)).inset(pad);
+        ui.picture(ir, ctx.data_image(pic), draw::Fit::Cover);
+        ui.publish_region("result/mission_image", ir, pic);
+        paint_campaign_scene(ui, rg, sc, {}, {}, bi);
+    }
+    campaign_labels(ui, rg, sc, text);
+    if (const int i = rg.find(sc, "VictoryTextLabel"); i >= 0) ui.publish_region("result/mission_outcome", frame_rect(rg.px_rect(sc, i)), outcome);
+    if (const int i = rg.find(sc, "AchievementBackgroundImage", "MainPanel"); i >= 0)
+        ui.publish_region("result/objective_box", frame_rect(rg.px_rect(sc, i)));
+    if (const int i = rg.find(sc, "MissionTextLabel"); i >= 0) ui.publish_region("result/mission_title", frame_rect(rg.px_rect(sc, i)), m.title);
+    if (const int si = rg.find(sc, "StatisticListBox"); si >= 0) {
+        const Rect lr = frame_rect(rg.px_rect(sc, si));
+        const int row = int(40.0f * k), gap = int(7.0f * k);
+        if (sp) {
+            const int label_w = int(400.0f * k), value_x = lr.x0 + label_w + int(20.0f * k);
+            int y = lr.y0, idx = 0;
+            for (const auto& st : sp->stats) {
+                if (y + row > lr.y1) break;
+                if (!st.first.empty() || !st.second.empty()) {
+                    retail_text(ui, rg, Rect{lr.x0, y, lr.x0 + label_w, y + row}, st.first, "VictoryPanelStatisticText", false);
+                    retail_text(ui, rg, Rect{value_x, y, lr.x1 - int(50.0f * k), y + row}, st.second, "VictoryPanelStatisticValue", false);
+                    ui.publish_region("result/statistic" + std::to_string(idx++), Rect{lr.x0, y, lr.x1, y + row}, st.first + "=" + st.second);
+                }
+                y += row + gap;
+            }
+        } else {
+            retail_text(ui, rg, Rect{lr.x0, lr.y0, lr.x0 + lr.w() * 2 / 3, lr.y0 + row}, "Mission time", "VictoryPanelStatisticText", false);
+            retail_text(ui, rg, Rect{lr.x0 + lr.w() * 2 / 3, lr.y0, lr.x1, lr.y0 + row}, clock, "VictoryPanelStatisticValue", false);
+        }
+    }
+    if (const int hi = rg.find(sc, "AchievementHeadingLabel", "MainPanel"); hi >= 0) {
+        const int ii = rg.find(sc, "AchievementInnerBackgroundImage", "MainPanel");
+        const Rect hr = frame_rect(rg.px_rect(sc, hi));
+        const Rect box = ii >= 0 ? frame_rect(rg.px_rect(sc, ii)) : Rect{hr.x0, hr.y1, hr.x1, hr.y1 + int(300.0f * k)};
+        const int row = int(40.0f * k);
+        int y = hr.y1 + int(15.0f * k);
+        int idx = 0;
+        const Align left = Align::Left, right = Align::Right;
+        if (v.objectives)
+            for (const MissionObjectiveRow& o : *v.objectives) {
+                if (y + row > box.y1) break;
+                const Rect name{box.x0 + pad, y, box.x1 - pad - int(180.0f * k), y + row};
+                const Rect state{name.x1, y, box.x1 - pad, y + row};
+                const theme::Rgb ink = objective_ink(o.state);
+                retail_text(ui, rg, name, (o.primary ? "" : "Bonus: ") + o.name, "VictoryPanelStatisticText", false, nullptr, &left);
+                retail_text(ui, rg, state, objective_word(o.state), "VictoryPanelStatisticText", false, &ink, &right);
+                ui.publish_region("result/objective" + std::to_string(idx++), Rect{name.x0, y, state.x1, y + row},
+                                  std::string(objective_word(o.state)) + ":" + o.name);
+                y += row;
+            }
+    }
+    if (leave || ui.enter_pending() || ui.escape_pending()) {
+        ui.use_escape();
+        ctx.leave_mission("Return to campaign");
+    }
+    toasts(ui, ctx);
+    return true;
+}
+
+bool mission_result(Ui& ui, ShellCtx& ctx, const ShellCtx::ResultView& v) {
+    const campaign::MissionInfo& m = *v.mission;
+    if (!campaign_layout_old())
+        if (RetailGlue* rg = ctx.retail()) {
+            const RetailGlue::SkinScope terran(*rg, "Terr");
+            if (const RetailGlue::Scene* sc = rg->scene("VictoryPanel/VictoryPanelTemplate", ui.view_w(), ui.view_h(), {"VictoryPanelTemplate", "MainPanel"}))
+                return mission_result_layout(ui, ctx, v, *rg, *sc);
+        }
+    chrome(ui, ctx, "", kChromeBare, "ESC Campaign");
+    const Rect vr = ui.at(L::kDisplay);
+    ui.text(vr, v.victory ? "VICTORY" : "DEFEAT", v2::kDisplay, v.victory ? v2::kTextHi : v2::kTextMuted, Align::Centre);
+    ui.publish_region("result/mission_outcome", vr, v.victory ? "VICTORY" : "DEFEAT");
+    const int rule_w = ui.px(480.0f);
+    ui.fill(Rect{(vr.x0 + vr.x1 - rule_w) / 2, vr.y1 + ui.px(4.0f), (vr.x0 + vr.x1 + rule_w) / 2, vr.y1 + ui.px(8.0f)}, v.victory ? v2::kAccent : v2::kLine3);
+    const Rect title = ui.at(L::kMap);
+    ui.text(title, m.title + "  -  " + plain_text(m.subtitle), v2::kBody, v2::kTextMuted, Align::Centre);
+    ui.publish_region("result/mission_title", title, m.title);
+
+    const Rect left = ui.at(64.0f, 264.0f, 1180.0f, 672.0f);
+    ui.panel(left);
+    const std::string& pic = v.victory ? (m.report_image.empty() ? m.loading_image : m.report_image) : (m.defeat_image.empty() ? m.loading_image : m.defeat_image);
+    const Rect img = left.inset(ui.px(24.0f));
+    ui.image(img, ctx.data_image(pic), draw::Fit::Contain, "No image");
+    ui.publish_region("result/mission_image", img, pic);
+
+    const Rect right = ui.at(1276.0f, 264.0f, 793.0f, 672.0f);
+    ui.panel(right, "Objectives");
+    const int pad = ui.px(24.0f), lh = ui.px(32.0f);
+    int y = right.y0 + ui.px(72.0f);
+    if (!v.objectives || v.objectives->empty())
+        ui.text(Rect{right.x0 + pad, y, right.x1 - pad, y + lh}, "No objective was posted.", v2::kBody, v2::kTextMuted);
+    else
+        for (const MissionObjectiveRow& o : *v.objectives) {
+            if (y + lh > right.y1 - pad) break;
+            const std::string mark = o.state == 2 ? "[x] " : o.state == 3 ? "[-] " : "[ ] ";
+            y += text_block(ui, Rect{right.x0 + pad, y, right.x1 - pad, right.y1 - pad}, mark + (o.primary ? "" : "Bonus: ") + o.name, v2::kBody, v2::kTextBody, lh) +
+                 ui.px(8.0f);
+        }
+    {
+        const long long s = ctx.ticks_per_second() > 0 ? v.ticks / ctx.ticks_per_second() : 0;
+        char clock[48];
+        std::snprintf(clock, sizeof clock, "Mission time %lld:%02lld", s / 60, s % 60);
+        ui.text(Rect{right.x0 + pad, right.y1 - pad - lh, right.x1 - pad, right.y1 - pad}, clock, v2::kSmall, v2::kTextMuted);
+    }
+
+    Opts r;
+    r.trigger = "Return to campaign";
+    r.hint = "Back to the campaign missions.";
+    if (ui.button("result/return", ui.at((layout::kCanvasW - 800.0f) / 2.0f, L::kMainMenu.y, 800.0f, L::kMainMenu.h), "Return to campaign", ButtonKind::Primary, r) ||
+        ui.escape_pending()) {
+        ui.use_escape();
+        ctx.leave_mission("Return to campaign");
+    }
+    toasts(ui, ctx);
+    return true;
+}
+}
 
 bool screen_result(Ui& ui, ShellCtx& ctx) {
     const ShellCtx::ResultView v = ctx.result();
     if (!v.decided) return false;
+    if (v.mission) return mission_result(ui, ctx, v);
+    if (!result_dialog_old() && ctx.result_over_match() && screen_result_dialog(ui, ctx)) return true;
+    if (!score_glue_old() && screen_score_glue(ui, ctx)) return true;
     chrome(ui, ctx, "", kChromeBare, "ENTER Play again   ESC Main menu");
     ui.fluid_centred(L::kPlayAgain.x, L::kMainMenu.x + L::kMainMenu.w);
 

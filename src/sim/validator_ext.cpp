@@ -1,5 +1,6 @@
 #include "omc/sim/world.hpp"
 
+#include <algorithm>
 #include <cstdlib>
 
 namespace omc::sim {
@@ -69,6 +70,14 @@ bool World::point_visible_to(int32_t player, Fixed x, Fixed y) const {
     return false;
 }
 
+int World::cliff_level_at(Fixed x, Fixed y) const {
+    if (placement_.configured()) return int(placement_.level_at(x, y));
+    if (!nav_.configured() || !nav_.has_levels()) return -1;
+    int cx = 0, cy = 0;
+    nav_.to_cell(x, y, cx, cy);
+    return int(nav_.level_cell(cx, cy));
+}
+
 bool World::validator_passes_ext(const std::vector<ValidatorOp>& ops, const ValidatorOp& v, const EffectContext& ctx,
                                  bool no_unit_passes) const {
     auto source_point = [&](Fixed& x, Fixed& y) {
@@ -97,24 +106,21 @@ bool World::validator_passes_ext(const std::vector<ValidatorOp>& ops, const Vali
         if (ctx.origin >= 0) return ctx.origin;
         return ctx.source < units_.size() ? units_[ctx.source].player : -1;
     };
-    auto cliff_level = [&](Fixed x, Fixed y) -> int {
-        if (placement_.configured()) return int(placement_.level_at(x, y));
-        int cx = 0, cy = 0;
-        nav_.to_cell(x, y, cx, cy);
-        return int(nav_.level_cell(cx, cy));
-    };
+    auto cliff_level = [&](Fixed x, Fixed y) -> int { return cliff_level_at(x, y); };
 
     switch (v.kind) {
         case ValidatorOp::CliffLevel: {
-            if (!placement_.configured() && !(nav_.configured() && nav_.has_levels())) return true;
+            static const bool kFlatOld = std::getenv("OMC_CLIFF_FLAT_OLD") != nullptr;
+            const bool levels = placement_.configured() || (nav_.configured() && nav_.has_levels());
+            if (!levels && kFlatOld) return true;
             Fixed ax, ay;
             where(v.loc_which, ax, ay);
-            const int a = cliff_level(ax, ay);
+            const int a = levels ? cliff_level(ax, ay) : 0;
             int b = v.value.floor();
             if (v.other_which != 0xFF) {
                 Fixed bx, by;
                 where(v.other_which, bx, by);
-                b = cliff_level(bx, by);
+                b = levels ? cliff_level(bx, by) : 0;
             }
             return cmp_fixed(v.cmp, Fixed::from_int(a), Fixed::from_int(b));
         }
@@ -201,21 +207,34 @@ bool World::validator_passes_ext(const std::vector<ValidatorOp>& ops, const Vali
             const bool firing = u.windup_timer.raw() > 0 || u.backswing_timer.raw() > 0;
             return firing == v.find;
         }
+        case ValidatorOp::UnitTracked: {
+            const std::uint32_t tracked = v.on_caster ? ctx.target : ctx.source;
+            bool found = false;
+            for (const auto& e : u.tracked_units)
+                if (e.first == v.behavior && e.second == tracked) found = true;
+            return found == v.find;
+        }
         case ValidatorOp::InWeaponRange: {
             const std::uint32_t other = v.on_caster ? ctx.target : ctx.source;
-            if (other >= units_.size()) return no_unit_passes;
-            const Unit& t = units_[other];
             Fixed range = u.wpn_range;
             if (u.wpn2_range > range) range = u.wpn2_range;
+            if (other >= units_.size()) {
+                if (!(ctx.virtual_unit && v.on_caster)) return no_unit_passes;
+                const Fixed dx = ctx.tx - u.x, dy = ctx.ty - u.y;
+                const Fixed reach = range + u.radius;
+                return dx * dx + dy * dy <= reach * reach;
+            }
+            const Unit& t = units_[other];
             const Fixed dx = t.x - u.x, dy = t.y - u.y;
             const Fixed reach = range + u.radius + t.radius;
             return dx * dx + dy * dy <= reach * reach;
         }
+        case ValidatorOp::NoMarker:
+            return ctx.marker == 0 || std::find(u.markers.begin(), u.markers.end(), ctx.marker) == u.markers.end();
         default: break;
     }
     return true;
 }
-
 
 void World::update_toggled_creep() {
     static const bool kCreepOld = std::getenv("OMC_OVERLORD_CREEP_OLD") != nullptr;

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -16,6 +17,7 @@
 #include "omc/sim/nav.hpp"
 #include "omc/sim/rng.hpp"
 #include "omc/sim/scan_sweep.hpp"
+#include "omc/sim/spatial_grid.hpp"
 #include "omc/sim/terrain_map.hpp"
 #include "omc/sim/weapon.hpp"
 
@@ -36,6 +38,9 @@ enum class CmdError : uint16_t {
     CantBuildOnThat,
     MustBuildRefineryFirst,
     CantBuildTooCloseToCreepSource,
+    TargetIsTooClose,
+    NotEnoughEnergy,
+    Cooldown,
 };
 
 inline const char* cmd_error_key(CmdError e) {
@@ -51,6 +56,9 @@ inline const char* cmd_error_key(CmdError e) {
         case CmdError::CantBuildOnThat: return "e_cmdCantBuildOnThat";
         case CmdError::MustBuildRefineryFirst: return "e_cmdMustBuildRefineryFirst";
         case CmdError::CantBuildTooCloseToCreepSource: return "e_cmdCantBuildTooCloseToCreepSource";
+        case CmdError::NotEnoughEnergy: return "e_cmdNotEnoughEnergy";
+        case CmdError::Cooldown: return "e_cmdCooldown";
+        case CmdError::TargetIsTooClose:
         case CmdError::None: break;
     }
     return "";
@@ -70,6 +78,7 @@ enum class OrderType {
     Unload,
     Load,
     Repair,
+    Deferred,
 };
 
 enum class BuildVerb : uint8_t { Committed, Warp, Morph };
@@ -108,6 +117,10 @@ enum class EffectKind {
     ModifyPlayer,
     RandomPointInCircle,
     ModifyTurret,
+    AddTrackedUnit,
+    EnumMagazine,
+    ReleaseMagazine,
+    ModifyUnitFlags,
 };
 
 inline constexpr std::uint16_t kCastBehaviorKind = 0xCA5;
@@ -132,6 +145,13 @@ inline std::uint8_t death_code_of(const std::string& name) {
         if (name == kDeathKindNames[i]) return i;
     return 0;
 }
+inline int race_code_of(const std::string& race) {
+    if (race == "Terr") return 0;
+    if (race == "Prot") return 1;
+    if (race == "Zerg") return 2;
+    if (race == "Neut") return 3;
+    return -1;
+}
 inline const char* death_name_of(std::uint8_t code) {
     return code < sizeof(kDeathKindNames) / sizeof(kDeathKindNames[0]) ? kDeathKindNames[code] : "Normal";
 }
@@ -141,13 +161,13 @@ struct AbilityDef {
     Fixed amount;
     Fixed duration;
     Fixed range;
+    Fixed place_radius{};
+    bool reveal_detect = false;
     Fixed energy_fraction{};
     Fixed energy_change{}, energy_change_frac{};
     Fixed move_speed_mult = Fixed::from_int(1);
     Fixed attack_speed_mult = Fixed::from_int(1);
     bool beh_root = false;
-    // After the leading kind / amount / duration / range fields, so positional AbilityDef{...} keeps its meaning.
-    bool reveal_detect = false;
     bool beh_stun = false;
     bool beh_suppress_attack = false;
     bool beh_invulnerable = false;
@@ -169,6 +189,7 @@ struct AbilityDef {
     bool beh_suppress_passenger = false;
     Fixed beh_life_armor{}, beh_shield_armor{};
     bool beh_lift = false;
+    bool fx_hold = false;
     bool beh_control_transfer = false;
     Fixed beh_dmg_per_tick{};
     Fixed beh_rate_mult{Fixed::from_int(1)};
@@ -197,6 +218,8 @@ struct AbilityDef {
     std::uint32_t phase_cancel_tag = 0;
     EffectRef root = kNoEffect;
     Fixed prep_time{};
+    Fixed cast_intro{}, cast_outro{}, cast_finish{};
+    bool transient = false;
     Fixed range_slop{Fixed::from_int(1)};
     std::uint8_t uninterruptible = 0;
     EffectRef cancel_effect_prep = kNoEffect;
@@ -229,7 +252,7 @@ struct ValidatorOp {
     enum Kind : std::uint8_t { And, Or, Vital, Filters, UnitType, NoBehavior, OrderQueue, CompareRange, BehaviorCount, PlayerRequirement,
                                Compare, Mover, ConstFalse, Pathable, EnumArea, OrderCount, BehaviorState, CliffLevel,
                                LocVision, LocPlacement, LocType, LocPower, Speed, OrderTargetRange, WeaponFiring,
-                               InWeaponRange } kind = And;
+                               InWeaponRange, UnitTracked, NoMarker } kind = And;
     bool on_source = false;
     Fixed area_radius;
     std::int32_t area_count = 1;
@@ -258,9 +281,10 @@ struct ValidatorOp {
     bool want_fly = false;
     std::uint32_t frame_tag = 0;
     bool exc_dead = false, exc_stunned = false, exc_hidden = false, exc_warping = false;
-    bool req_cloaked = false, req_buried = false, req_visible = false;
+    bool req_cloaked = false, req_buried = false, req_visible = false, req_constructing = false;
     std::uint8_t loc_which = 0, other_which = 0xFF;
     bool player_target = false;
+    std::uint8_t order_target_which = 0;
     std::uint16_t point_kid = 0xFFFF, unit_kid = 0xFFFF;
 };
 
@@ -304,11 +328,13 @@ struct EffectNode {
     std::int32_t beh_max_stack_caster = 0;
     bool beh_refresh_stack = false;
     bool beh_lift = false;
+    bool fx_hold = false;
     bool beh_control_transfer = false;
     Fixed beh_dmg_per_tick, beh_dmg_period;
     Fixed beh_rate_mult{Fixed::from_int(1)};
     Fixed beh_resp_amount{};
     std::uint8_t beh_resp_kinds = 15;
+    Fixed beh_resp_min{}, beh_resp_clamp_min{}, beh_resp_clamp_max{};
     bool persist_allies = false;
     std::uint8_t persist_affiliation = 0;
     bool persist_excludes_structure = false;
@@ -319,6 +345,10 @@ struct EffectNode {
     Fixed area_ring_frac[3] = {Fixed(), Fixed(), Fixed()};
     std::uint8_t area_ring_count = 0;
     std::uint8_t area_affiliation = 0;
+    bool area_same_cliff = false;
+    std::int32_t track_max = 0;
+    bool track_replace_oldest = false;
+    bool mag_on_caster = false;
     bool damage_kill = false;
     std::uint8_t death_code = 0;
     std::string calldown_unit;
@@ -348,6 +378,7 @@ struct EffectNode {
     bool destroy_at_source = false, destroy_own_only = false;
     std::uint8_t cancel_kind = 0;
     bool issue_queued = false;
+    bool issue_preempt = false;
     bool cancel_active = true, cancel_queued = false;
     bool transfer_from_caster = false, transfer_to_caster = false, transfer_copy = false;
     std::uint32_t transfer_from_frame = 0;
@@ -365,6 +396,10 @@ struct EffectNode {
     Fixed circle_radius{};
     bool circle_edge = false;
     EffectRef missile_interrupt = kNoEffect;
+    EffectRef missile_launch = kNoEffect;
+    EffectRef missile_launch_fx = kNoEffect;
+    bool missile_carry_source = false;
+    bool issue_keep_target = false;
     bool area_at_holder = false;
     bool beh_self_caster = false;
     bool beh_update_disabled = false;
@@ -387,6 +422,8 @@ struct EffectNode {
     EffectRef death_resp = kNoEffect;
     std::uint16_t death_resp_off = 0;
     bool beh_off_constructing = false;
+    bool beh_innate_full = false;
+    bool beh_cloak = false;
     std::vector<std::uint16_t> periodic_validator_roots;
     bool beh_permanent = false;
     std::vector<ValidatorOp> beh_remove_ops;
@@ -404,18 +441,21 @@ struct EffectNode {
     std::int16_t issue_order = -1;
     bool teleport_to_source = false;
     bool teleport_to_cast_point = false;
+    Fixed teleport_range{};
     Fixed teleport_delay{};
     Fixed dmg_frac_cur_life, dmg_frac_cur_shields, dmg_frac_cur_energy;
     bool area_at_source = false;
     bool kill_source = false;
     std::uint32_t search_req_attr = 0, search_exc_attr = 0;
     std::uint8_t search_req_plane = 0, search_exc_plane = 0;
+    std::uint8_t search_visible = 0;
     bool persist_follow_target = false;
     Fixed salvage_mineral_frac, salvage_gas_frac;
     Fixed beh_food, beh_life_max;
     bool spawn_exact = false;
     Fixed spawn_off_x{}, spawn_off_y{};
     bool missile_never_instant = false;
+    bool missile_drop = false;
     std::uint32_t missile_tag = 0;
     std::uint32_t fx_tag = 0;
     std::uint32_t fx_beh_tag = 0;
@@ -429,6 +469,18 @@ struct EffectNode {
     Fixed missile_start_speed{};
     std::vector<EffectRef> periodic_seq{};
     std::vector<Fixed> period_seq{};
+    std::vector<std::pair<Fixed, Fixed>> persist_offsets{};
+    std::vector<std::uint32_t> search_include_frames{};
+    bool spawn_transient = false;
+    bool adds_marker = false;
+    bool dmg_weapon_amount = false;
+    std::uint8_t mod_owner = 0;
+    bool mod_mimic = false;
+    std::int32_t copy_orders = 0;
+    bool spawn_owner_target = false;
+    bool spawn_face_source = false;
+    bool spawn_select_caster = false, spawn_select_groups = false;
+    bool kill_holder = false;
 };
 
 struct EffectFrame {
@@ -455,6 +507,9 @@ struct EffectContext {
     int32_t recall_index = -1;
     Fixed cast_x, cast_y;
     bool has_cast_point = false;
+    std::uint32_t missile = 0;
+    std::uint32_t marker = 0;
+    bool virtual_unit = false;
 };
 
 struct CastCost {
@@ -477,11 +532,15 @@ struct Order {
     uint32_t ability = kNoAbility;
     Fixed px{}, py{};
     bool exact_arrival = false;
+    bool lone = false;
     bool contact = false;
     bool walk_in = false;
     bool evict = false;
     bool pay_due = false;
+    bool approach_braked = false;
     CastCost pay{};
+    std::uint8_t phase = 0;
+    Fixed phase_left{};
 };
 
 struct BehaviorInstance {
@@ -523,6 +582,7 @@ struct BehaviorInstance {
     Fixed dmg_per_tick;
     Fixed resp_amount;
     std::uint8_t resp_kinds = 15;
+    Fixed resp_min, resp_clamp_min, resp_clamp_max;
     Fixed dmg_period;
     Fixed dmg_timer;
     std::uint32_t wpn_bonus_attr = 0;
@@ -553,10 +613,16 @@ struct BehaviorInstance {
     bool resp_fatal = false;
     EffectFrame rv_frames[2];
     bool innate = false;
+    bool innate_full = false;
+    bool cloak = false;
     EffectRef fx_death = kNoEffect;
     std::uint16_t death_off = 0;
     bool off_constructing = false;
 };
+
+inline bool behavior_live(const BehaviorInstance& b) {
+    return (b.permanent || b.timer.raw() > 0) && !(b.innate_full && b.disabled);
+}
 
 struct PersistentInstance {
     Fixed x, y;
@@ -583,12 +649,14 @@ struct PersistentInstance {
     Fixed expire_delay;
     bool expire_done = false;
     std::uint32_t source = kNoTarget, target = kNoTarget;
+    std::uint32_t missile = 0;
     bool channeled = false;
     std::vector<ValidatorOp> pval;
     std::vector<std::uint16_t> pval_roots;
     EffectFrame frames[2];
     std::vector<EffectRef> periodic_seq{};
     std::vector<Fixed> period_seq{};
+    std::uint32_t marker = 0;
 };
 
 struct PendingEffect {
@@ -599,6 +667,10 @@ struct PendingEffect {
     bool home = false;
     std::uint32_t missile_tag = 0;
     Fixed lx, ly, flight;
+    std::uint32_t id = 0;
+    int born = 0;
+    bool hold = false;
+    std::uint32_t carry = kNoTarget;
 };
 
 struct HealerInstance {
@@ -672,6 +744,8 @@ struct Unit {
     int32_t type_id = 0;
     std::string catalog_id;
     std::string wpn_id, wpn2_id;
+    std::string burrow_catalog_id;
+    std::vector<std::uint32_t> markers;
     bool commandable = true;
     Fixed x, y;
     Fixed hp, hp_max, shields, armor;
@@ -712,6 +786,7 @@ struct Unit {
     Fixed death_reveal_radius{Fixed::from_int(2)};
     Fixed minimap_radius{Fixed::from_double(0.5)};
     Fixed vision_height;
+    Fixed fly_height;
     int32_t vision_player = -1;
     Fixed speed_mult_creep = Fixed::from_int(1);
     bool can_jump = false;
@@ -733,6 +808,7 @@ struct Unit {
     bool creep_starts_grown = false;
     std::vector<std::pair<int16_t, int16_t>> footprint_offsets;
     Fixed footprint_cut;
+    std::vector<uint32_t> footprint_cuts4;
     bool requires_creep = false;
     std::vector<std::pair<int16_t, int16_t>> creep_check_offsets;
     std::vector<std::pair<int16_t, int16_t>> near_resources_offsets;
@@ -863,10 +939,13 @@ struct Unit {
     Fixed lift_lock{}, lift_rise_delay{}, lift_rise{}, lift_t{};
     uint32_t morph_finish_beh = 0;
     int32_t morph_proto = -1;
+    bool morph_keep_orders = false;
     Fixed burrow_timer{}, burrow_flag_in{}, burrow_total{};
     bool burrow_to = false;
     Fixed depot_timer{}, depot_flag_in{};
     bool depot_to = false;
+    bool depot_queued = false, depot_queued_to = false;
+    Fixed depot_queued_flag{}, depot_queued_total{};
 
     Fixed salvage_timer;
     Fixed salvage_total;
@@ -981,6 +1060,7 @@ struct Unit {
     Fixed energy, energy_max, energy_regen;
 
     std::vector<BehaviorInstance> behaviors;
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> tracked_units;
 
     bool cloaked = false;
     bool detector = false;
@@ -995,13 +1075,19 @@ struct Unit {
     bool cloak_field_self = true;
     bool cloak_suppressed() const {
         for (const BehaviorInstance& b : behaviors)
-            if (b.suppress_cloak && (b.permanent || b.timer.raw() > 0)) return true;
+            if (b.suppress_cloak && behavior_live(b)) return true;
         return false;
     }
-    bool cloaked_effective() const { return (cloaked || field_cloaked) && !cloak_suppressed(); }
+    bool behavior_cloaked() const {
+        for (const BehaviorInstance& b : behaviors)
+            if (b.cloak && behavior_live(b)) return true;
+        return false;
+    }
+    bool cloaked_effective() const { return (cloaked || field_cloaked || behavior_cloaked()) && !cloak_suppressed(); }
 
     bool loaded = false;
     bool hidden = false;
+    bool script_paused = false;
     bool burrowed = false;
     bool can_burrow_move = false;
     Order last_target_order{};
@@ -1018,6 +1104,9 @@ struct Unit {
         int splash_line_count = 0;
         Fixed splash_line_first, splash_line_step, splash_line_radius;
         bool splash_line_from_source = false;
+        std::string id;
+        EffectRef side_fx = kNoEffect;
+        bool whole_tree = false;
     };
     bool has_burrowed_wpn = false;
     bool burrowed_wpn_on = false;
@@ -1109,6 +1198,7 @@ struct Unit {
     std::uint8_t splash_planes = 1 | 2;
     bool splash_excludes_structure = false;
     bool splash_offset_by_radius = false;
+    bool splash_same_cliff = false;
 
     int splash_line_count = 0;
     Fixed splash_line_first, splash_line_step, splash_line_radius;
@@ -1133,6 +1223,7 @@ struct Unit {
         std::uint8_t splash_planes = 1 | 2;
         bool splash_excludes_structure = false;
         bool splash_offset_by_radius = false;
+        bool splash_same_cliff = false;
         int splash_line_count = 0;
         Fixed splash_line_first, splash_line_step, splash_line_radius;
         bool splash_line_from_source = false;
@@ -1157,6 +1248,7 @@ struct Unit {
         a.splash_planes = splash_planes;
         a.splash_excludes_structure = splash_excludes_structure;
         a.splash_offset_by_radius = splash_offset_by_radius;
+        a.splash_same_cliff = splash_same_cliff;
         a.splash_line_count = splash_line_count;
         a.splash_line_first = splash_line_first;
         a.splash_line_step = splash_line_step;
@@ -1184,6 +1276,7 @@ struct Unit {
         splash_planes = a.splash_planes;
         splash_excludes_structure = a.splash_excludes_structure;
         splash_offset_by_radius = a.splash_offset_by_radius;
+        splash_same_cliff = a.splash_same_cliff;
         splash_line_count = a.splash_line_count;
         splash_line_first = a.splash_line_first;
         splash_line_step = a.splash_line_step;
@@ -1213,11 +1306,13 @@ struct Unit {
     Fixed lateral_accel;
     Fixed cur_speed;
     bool moving_now = false;
-    bool stop_slide = false;  // stopped while moving: slides on along its facing until braked
+    bool stop_slide = false;
     bool from_rest = false;
     bool moved_this_tick = false;
     Fixed stall_gx, stall_gy, stall_dist;
     std::uint16_t stall_ticks = 0;
+    Fixed lone_best;
+    std::uint16_t lone_ticks = 0;
     Fixed chain_best;
     std::uint16_t chain_ticks = 0;
     bool path_partial = false;
@@ -1239,6 +1334,8 @@ struct Unit {
     Fixed cast_prep;
     int32_t cast_prep_ability = -1;
     Fixed facing;
+    int32_t mimic_player = -1;
+    std::int8_t race_code = -1;
     Fixed guard_x{}, guard_y{};
     bool guarding = false;
     bool guard_set = false;
@@ -1360,6 +1457,22 @@ public:
         Fixed amount;
         bool on_shields = false;
     };
+    struct TapOrder {
+        std::uint32_t id = 0;
+        Order order;
+    };
+    void set_event_tap(bool on) { event_tap_ = on; }
+    bool event_tap() const { return event_tap_; }
+    std::vector<TapOrder> take_tap_orders() {
+        std::vector<TapOrder> out;
+        out.swap(tap_orders_);
+        return out;
+    }
+    std::vector<HitEvent> take_tap_hits() {
+        std::vector<HitEvent> out;
+        out.swap(tap_hits_);
+        return out;
+    }
     std::vector<HitEvent> take_hit_events() {
         std::vector<HitEvent> out;
         out.swap(hit_log_);
@@ -1401,6 +1514,7 @@ public:
             u.facing_random = false;
         }
         if (unit_refold_) unit_refold_(u);
+        if (!shield_delay_any_drop() && u.shield_since_hit.raw() == 0) u.shield_since_hit = u.shield_regen_delay;
         if (u.time_life.raw() > 0 && u.time_life_max.raw() <= 0) u.time_life_max = u.time_life;
         if (u.prevent_defeat) defeat_rule_authored_ = true;
         last_progress_tick_ = tick_;
@@ -1432,6 +1546,9 @@ public:
                 c.gas = a.gas;
                 c.auto_build = a.auto_build && a.auto_build_on;
                 c.show_status = a.show_status;
+                static const bool kLaunchRangeOld = std::getenv("OMC_CARRIER_RANGE_OLD") != nullptr;
+                if (!kLaunchRangeOld && u.wpn_range.raw() <= 0 && a.launch_range.raw() > 0) u.wpn_range = a.launch_range;
+                c.ext_angles = a.ext_angles;
                 carriers_.push_back(std::move(c));
             }
         }
@@ -1448,6 +1565,7 @@ public:
                     ? creep_.add_source(u.x, u.y, u.creep_radius, period, mit->second, start)
                     : creep_.add_source(u.x, u.y, u.creep_radius, period, {}, start);
         }
+        grid_add(units_.back());
         return u.id;
     }
 
@@ -1498,48 +1616,49 @@ public:
     }
     static Fixed behavior_armor(const Unit& u, bool shield) {
         Fixed a;
-        for (const BehaviorInstance& b : u.behaviors) a = a + (shield ? b.shield_armor_bonus : b.life_armor_bonus);
+        for (const BehaviorInstance& b : u.behaviors)
+            if (!(b.innate_full && b.disabled)) a = a + (shield ? b.shield_armor_bonus : b.life_armor_bonus);
         return a;
     }
     bool abils_disabled(const Unit& u) const {
         for (const BehaviorInstance& b : u.behaviors)
-            if (b.disable_abils && (b.permanent || b.timer.raw() > 0)) return true;
+            if (b.disable_abils && behavior_live(b)) return true;
         return false;
     }
     static bool not_drawn(const Unit& u) {
         for (const BehaviorInstance& b : u.behaviors)
-            if (b.no_draw && !b.disabled && (b.permanent || b.timer.raw() > 0)) return true;
+            if (b.no_draw && !b.disabled && behavior_live(b)) return true;
         return false;
     }
     static bool boarding_suppressed(const Unit& u) {
         for (const BehaviorInstance& b : u.behaviors)
-            if (b.suppress_passenger && (b.permanent || b.timer.raw() > 0)) return true;
+            if (b.suppress_passenger && behavior_live(b)) return true;
         return false;
     }
     static bool collision_suppressed(const Unit& u) {
         if (u.in_gas_structure) return true;
         if (u.loaded && default_cargo_hidden()) return true;
         for (const BehaviorInstance& b : u.behaviors)
-            if (b.suppress_collision && (b.permanent || b.timer.raw() > 0)) return true;
+            if (b.suppress_collision && behavior_live(b)) return true;
         return false;
     }
     static Fixed behavior_decel_mult(const Unit& u) {
         Fixed m = Fixed::from_int(1);
         for (const BehaviorInstance& b : u.behaviors)
-            if (b.permanent || b.timer.raw() > 0) m = m * b.decel_mult;
+            if (behavior_live(b)) m = m * b.decel_mult;
         return m;
     }
     static Fixed behavior_speed_bonus(const Unit& u, int which) {
         Fixed s;
         for (const BehaviorInstance& b : u.behaviors)
-            if (!b.disabled && (b.permanent || b.timer.raw() > 0))
+            if (!b.disabled && behavior_live(b))
                 s = s + (which == 0 ? b.speed_bonus : which == 1 ? b.accel_bonus : b.decel_bonus);
         return s;
     }
     static Fixed behavior_accel_mult(const Unit& u) {
         Fixed m = Fixed::from_int(1);
         for (const BehaviorInstance& b : u.behaviors)
-            if (b.permanent || b.timer.raw() > 0) m = m * b.accel_mult;
+            if (behavior_live(b)) m = m * b.accel_mult;
         return m;
     }
     struct BehaviorUpgradeMod {
@@ -1556,7 +1675,7 @@ public:
     static bool weapon_disabled(const Unit& u, std::uint32_t slot_tag) {
         if (slot_tag == 0) return false;
         for (const BehaviorInstance& b : u.behaviors) {
-            if (b.disabled_weapons.empty() || !(b.permanent || b.timer.raw() > 0)) continue;
+            if (b.disabled_weapons.empty() || !behavior_live(b)) continue;
             for (std::uint32_t t : b.disabled_weapons)
                 if (t == slot_tag) return true;
         }
@@ -1565,7 +1684,7 @@ public:
     static Fixed behavior_speed_cap(const Unit& u) {
         Fixed best = Fixed::from_int(-1);
         for (const BehaviorInstance& b : u.behaviors) {
-            if (b.speed_cap.raw() < 0 || !(b.permanent || b.timer.raw() > 0)) continue;
+            if (b.speed_cap.raw() < 0 || !behavior_live(b)) continue;
             if (best.raw() < 0 || b.speed_cap < best) best = b.speed_cap;
         }
         return best;
@@ -1573,44 +1692,44 @@ public:
     Fixed weapon_range_bonus(const Unit& u) const {
         Fixed a;
         for (const BehaviorInstance& b : u.behaviors)
-            if (b.permanent || b.timer.raw() > 0) a = a + b.weapon_range;
+            if (behavior_live(b)) a = a + b.weapon_range;
         return a;
     }
     Fixed ranged_range_bonus(const Unit& u) const {
         Fixed a;
         for (const BehaviorInstance& b : u.behaviors)
-            if ((b.permanent || b.timer.raw() > 0) && !b.disabled) a = a + b.ranged_range;
+            if (behavior_live(b) && !b.disabled) a = a + b.ranged_range;
         return a;
     }
     static bool detection_suppressed(const Unit& u) {
         for (const BehaviorInstance& b : u.behaviors)
-            if (b.no_detect && (b.permanent || b.timer.raw() > 0)) return true;
+            if (b.no_detect && behavior_live(b)) return true;
         return false;
     }
     bool production_disabled(const Unit& u) const {
         for (const BehaviorInstance& b : u.behaviors)
-            if (b.disable_production && (b.permanent || b.timer.raw() > 0)) return true;
+            if (b.disable_production && behavior_live(b)) return true;
         return false;
     }
     bool spawner_disabled(const Unit& u) const {
         for (const BehaviorInstance& b : u.behaviors)
-            if (b.disable_spawner && (b.permanent || b.timer.raw() > 0)) return true;
+            if (b.disable_spawner && behavior_live(b)) return true;
         return false;
     }
     bool morph_disabled(const Unit& u) const {
         for (const BehaviorInstance& b : u.behaviors)
-            if (b.disable_morph && (b.permanent || b.timer.raw() > 0)) return true;
+            if (b.disable_morph && behavior_live(b)) return true;
         return false;
     }
     bool transport_disabled(const Unit& u) const {
         for (const BehaviorInstance& b : u.behaviors)
-            if (b.disable_transport && (b.permanent || b.timer.raw() > 0)) return true;
+            if (b.disable_transport && behavior_live(b)) return true;
         return false;
     }
     bool abil_link_disabled(const Unit& u, std::uint32_t abil_tag) const {
         if (abil_tag == 0) return false;
         for (const BehaviorInstance& b : u.behaviors) {
-            if (b.disabled_abils.empty() || !(b.permanent || b.timer.raw() > 0)) continue;
+            if (b.disabled_abils.empty() || !behavior_live(b)) continue;
             for (std::uint32_t t : b.disabled_abils)
                 if (t == abil_tag) return true;
         }
@@ -1637,17 +1756,17 @@ public:
     }
     bool summoned(const Unit& u) const {
         for (const BehaviorInstance& b : u.behaviors)
-            if (b.summoned && (b.permanent || b.timer.raw() > 0)) return true;
+            if (b.summoned && behavior_live(b)) return true;
         return false;
     }
     bool benign(const Unit& u) const {
         for (const BehaviorInstance& b : u.behaviors)
-            if (b.benign && (b.permanent || b.timer.raw() > 0)) return true;
+            if (b.benign && behavior_live(b)) return true;
         return false;
     }
     bool passive(const Unit& u) const {
         for (const BehaviorInstance& b : u.behaviors)
-            if (b.passive && (b.permanent || b.timer.raw() > 0)) return true;
+            if (b.passive && behavior_live(b)) return true;
         return false;
     }
     bool is_invulnerable(const Unit& u) const {
@@ -1738,7 +1857,13 @@ public:
             return false;
         if (!in_step_ && uncommandable(units_[id])) return false;
         if (!in_step_ && o.type == OrderType::Cast && abils_disabled(units_[id])) return false;
+        if (!in_step_ && player_order && o.type == OrderType::Attack && o.target < units_.size() && units_[o.target].alive &&
+            !attack_refuse_old() && attack_too_close(units_[id], units_[o.target])) {
+            refuse(units_[id].player, CmdError::TargetIsTooClose);
+            return false;
+        }
         if (order_sink_ && !in_step_) order_sink_->on_order(tick_, id, o, queued);
+        if (event_tap_ && !in_step_ && tap_orders_.size() < 4096) tap_orders_.push_back({id, o});
         if (!in_step_ && player_order && is_building_now(id)) {
             if (o.type == OrderType::Idle) {
                 detach_builder(id);
@@ -1760,13 +1885,27 @@ public:
         }
         if (!queued && player_order && o.type == OrderType::Move && !backswing_origin_old())
             u.backswing_timer = Fixed();
+        static const bool kTransientOld = std::getenv("OMC_CAST_TRANSIENT_OLD") != nullptr;
+        if (!kTransientOld && o.type == OrderType::Cast && o.ability < abilities_.size() && abilities_[o.ability].transient &&
+            !u.orders.empty() && u.cast_prep.raw() <= 0) {
+            const Order& cur = u.orders.front();
+            if (!(cur.type == OrderType::Cast && cur.phase != 0)) {
+                u.orders.insert(u.orders.begin(), o);
+                if (player_order) u.ever_ordered = true;
+                return true;
+            }
+        }
         const bool prep_protected =
-            !queued && player_order && u.cast_prep.raw() > 0 && cast_prep_uninterruptible(u);
+            !queued && player_order &&
+            ((u.cast_prep.raw() > 0 && cast_prep_uninterruptible(u)) || cast_phase_uninterruptible(u));
         if (!queued && player_order && u.cast_prep.raw() > 0 && !cast_prep_uninterruptible(u))
             cancel_cast_prep(u);
         if (!queued && !prep_protected) u.orders.clear();
+        if (!queued && !prep_protected && o.type == OrderType::HoldPosition && !hold_glide_old())
+            u.stop_slide = u.cur_speed.raw() > 0;
         u.orders.push_back(o);
         if (player_order) u.ever_ordered = true;
+        if (player_order && !in_step_ && !leash_order_old()) u.guard_set = false;
         return true;
     }
     void stop(uint32_t id) {
@@ -1779,8 +1918,16 @@ public:
         cancel_windup(units_[id]);
         units_[id].stop_slide = units_[id].cur_speed.raw() > 0;
         units_[id].orders.clear();
+        if (!in_step_ && !leash_order_old()) {
+            units_[id].guard_set = false;
+            units_[id].guarding = false;
+        }
     }
 
+    static bool hold_glide_old() {
+        static const bool kOld = std::getenv("OMC_HOLD_GLIDE_OLD") != nullptr;
+        return kOld;
+    }
     static bool build_order_queue_old() {
         static const bool kOld = std::getenv("OMC_BUILD_ORDER_QUEUE_OLD") != nullptr;
         return kOld;
@@ -1805,11 +1952,37 @@ public:
         return kOld;
     }
 
+    static bool lone_arrival_old() {
+        static const bool kOld = std::getenv("OMC_LONE_ARRIVAL_OLD") != nullptr;
+        return kOld;
+    }
+    static bool lone_patrol_old() {
+        static const bool kOld = std::getenv("OMC_LONE_PATROL_OLD") != nullptr;
+        return kOld;
+    }
+
+    static bool leash_order_old() {
+        static const bool kOld = std::getenv("OMC_LEASH_ORDER_OLD") != nullptr;
+        return kOld;
+    }
+
+    static bool attack_refuse_old() {
+        static const bool kOld = std::getenv("OMC_MIN_RANGE_FOOTPRINT_OLD") != nullptr;
+        return kOld;
+    }
+
     bool cast_prep_uninterruptible(const Unit& u) const {
         if (u.cast_prep.raw() <= 0) return false;
         const int32_t slot = u.cast_prep_ability;
         if (slot < 0 || std::size_t(slot) >= abilities_.size()) return false;
         return (abilities_[std::size_t(slot)].uninterruptible & 1u) != 0;
+    }
+    bool cast_phase_uninterruptible(const Unit& u) const {
+        if (u.orders.empty()) return false;
+        const Order& f = u.orders.front();
+        if (f.type != OrderType::Cast || f.phase == 0 || f.ability >= abilities_.size()) return false;
+        const std::uint8_t bit = f.phase == 3 ? 8u : 2u;
+        return (abilities_[f.ability].uninterruptible & bit) != 0;
     }
     bool is_channelling(uint32_t id) const;
     bool cancel_channel(uint32_t id);
@@ -1930,6 +2103,8 @@ public:
     void step_landing(Fixed dt);
     void step_projectiles(Fixed dt);
     void step_effect_missiles(Fixed dt);
+    void carry_missile_to(uint32_t id, Fixed x, Fixed y);
+    bool weapon_tree_ready(const Unit& u, uint32_t target, std::uint8_t slot) const;
     void step_point_defense(Fixed dt);
     void queue_projectile(std::uint32_t attacker, Fixed px, Fixed py, std::uint32_t target, Fixed speed,
                           Fixed dmg, std::uint32_t battr, Fixed bamt, Fixed ar = Fixed::from_int(1),
@@ -1973,6 +2148,8 @@ public:
         effects_.push_back(std::move(n));
         return EffectRef(effects_.size()) - 1;
     }
+    std::size_t effect_count() const { return effects_.size(); }
+    const EffectNode& effect_node(EffectRef r) const { return effects_[std::size_t(r)]; }
     void set_weapon_executor(bool on) {
         weapon_executor_ = on;
         if (!on) return;
@@ -2054,6 +2231,17 @@ public:
     static bool is_neutral(int32_t p) { return p < 0; }
     int32_t team_of(int32_t p) const;
     bool are_allied(int32_t a, int32_t b) const;
+    enum class Stance : int8_t { Default = 0, Ally = 1, Passive = 2, Enemy = 3 };
+    void set_stance(int32_t a, int32_t b, Stance st) {
+        if (a < 0 || b < 0 || a >= 16 || b >= 16) return;
+        stance_[std::size_t(a) * 16 + std::size_t(b)] = st;
+        stance_any_ = true;
+    }
+    Stance stance(int32_t a, int32_t b) const {
+        if (!stance_any_ || a < 0 || b < 0 || a >= 16 || b >= 16) return Stance::Default;
+        return stance_[std::size_t(a) * 16 + std::size_t(b)];
+    }
+    bool passive_toward(int32_t self, int32_t other) const { return stance(self, other) == Stance::Passive; }
 
     bool queue_train(uint32_t producer, const Unit& proto, int32_t mineral_cost,
                      int32_t gas_cost, Fixed build_time, int32_t count = 1);
@@ -2189,6 +2377,19 @@ public:
     void set_tech_requirement(std::string unit_id, std::vector<std::string> prereqs);
     using OrderMorph = std::function<bool(uint32_t unit, const std::string& morph_abil)>;
     void set_order_morph(OrderMorph f) { order_morph_ = std::move(f); }
+    uint32_t intern_deferred(const std::string& cmd) {
+        for (std::size_t i = 0; i < deferred_cmds_.size(); ++i)
+            if (deferred_cmds_[i] == cmd) return uint32_t(i);
+        deferred_cmds_.push_back(cmd);
+        return uint32_t(deferred_cmds_.size() - 1);
+    }
+    std::vector<std::pair<uint32_t, std::string>> take_deferred() {
+        std::vector<std::pair<uint32_t, std::string>> out;
+        for (const auto& f : deferred_fired_)
+            if (f.second < deferred_cmds_.size()) out.emplace_back(f.first, deferred_cmds_[f.second]);
+        deferred_fired_.clear();
+        return out;
+    }
     int order_morph_failures() const { return order_morph_failures_; }
     using TrainGate = std::function<bool(uint32_t producer, const std::string& unit_id, bool at_site)>;
     void set_train_gate(TrainGate gate) { train_gate_ = std::move(gate); }
@@ -2204,6 +2405,8 @@ public:
     void set_innate_behaviors(std::unordered_map<std::string, std::vector<EffectRef>> m) { innate_behaviors_ = std::move(m); }
     const std::unordered_map<std::string, std::vector<EffectRef>>& innate_behaviors() const { return innate_behaviors_; }
     void apply_innate_behaviors(Unit& u);
+    BehaviorInstance behavior_from_node(const EffectNode& n, const EffectContext& ctx) const;
+    int cliff_level_at(Fixed x, Fixed y) const;
     void set_weapon_side_fx(std::unordered_map<std::string, EffectRef> m) { weapon_side_fx_ = std::move(m); }
     void mark_whole_weapon_tree(EffectRef r) { whole_weapon_trees_.push_back(r); }
     bool whole_weapon_tree(EffectRef r) const {
@@ -2216,6 +2419,17 @@ public:
         u.wpn2_side_fx = b == weapon_side_fx_.end() ? kNoEffect : b->second;
         u.wpn_whole_tree = whole_weapon_tree(u.wpn_side_fx);
         u.wpn2_whole_tree = whole_weapon_tree(u.wpn2_side_fx);
+        if (!u.burrowed_wpn.id.empty()) {
+            const auto bw = weapon_side_fx_.find(u.burrowed_wpn.id);
+            EffectRef bfx = bw == weapon_side_fx_.end() ? kNoEffect : bw->second;
+            bool bwhole = whole_weapon_tree(bfx);
+            if (u.burrowed_wpn_on) {
+                std::swap(u.wpn_side_fx, bfx);
+                std::swap(u.wpn_whole_tree, bwhole);
+            }
+            u.burrowed_wpn.side_fx = bfx;
+            u.burrowed_wpn.whole_tree = bwhole;
+        }
         const auto c = strike_index_.find(u.wpn_id);
         u.wpn_strikes = c == strike_index_.end() ? std::int16_t(-1) : c->second;
         const auto d = strike_index_.find(u.wpn2_id);
@@ -2344,6 +2558,10 @@ public:
                             BuildVerb verb = BuildVerb::Committed);
     size_t worker_build_count() const { return worker_builds_.size(); }
 
+    template <class F>
+    void for_each_pending_build(F&& f) const {
+        for (const auto& wb : worker_builds_) f(wb.proto, wb.x, wb.y);
+    }
     bool worker_committed(uint32_t id) const {
         if (id < units_.size() && units_[id].construct_target != kNoTarget) return true;
         for (const WorkerBuild& wb : worker_builds_)
@@ -2537,6 +2755,7 @@ public:
         const uint32_t take = free_addon_at_slot(id, x, y);
         u.x = x;
         u.y = y;
+        grid_touch(u);
         u.flying = false;
         register_footprint_block(id);
         evict_from_site(units_[id], kNoTarget);
@@ -2557,6 +2776,11 @@ public:
         Unit& u = units_[id];
         if (!u.alive || u.lowered) return false;
         u.lowered = true;
+        for (Destructible& d : destructibles_) {
+            if (d.id != id || d.cleared) continue;
+            for (const auto& c : d.cells) release_nav_cell(c.first, c.second);
+            d.cleared = true;
+        }
         return true;
     }
     bool raise(uint32_t id) {
@@ -2834,6 +3058,9 @@ public:
     bool is_burrowing(uint32_t id) const { return id < units_.size() && units_[id].burrow_timer.raw() > 0; }
     bool begin_depot_morph(uint32_t id, bool down, Fixed flag_at, Fixed total);
     bool is_depot_morphing(uint32_t id) const { return id < units_.size() && units_[id].depot_timer.raw() > 0; }
+    bool depot_shown_lowered(const Unit& u) const { return u.depot_timer.raw() > 0 ? u.depot_to : u.lowered; }
+    bool cancel_depot_morph(uint32_t id);
+    bool queue_depot_morph(uint32_t id, bool down, Fixed flag_at, Fixed total);
     bool cancel_morph(uint32_t id);
     std::string morph_target_id(uint32_t id) const {
         if (id >= units_.size()) return std::string();
@@ -2893,6 +3120,8 @@ public:
     void register_spawner_type(const std::string& catalog_id, int32_t proto, int32_t cap, Fixed period, int32_t hard_cap = 0) {
         spawner_type_reg_[catalog_id] = SpawnerType{proto, cap, period, hard_cap};
     }
+    void set_inject_release(Fixed period) { inject_release_ = period; }
+    Fixed inject_release() const { return inject_release_; }
     void begin_spawner(uint32_t id, int32_t proto, int32_t cap, Fixed period, int32_t hard_cap = 0) {
         if (id >= units_.size() || proto < 0 || proto >= int32_t(spawn_protos_.size())) return;
         units_[id].spawner_proto = proto;
@@ -3090,6 +3319,7 @@ public:
             u.transport_id = kNoTarget;
             u.x = atx + Fixed::from_int(DX[n & 7]);
             u.y = aty + Fixed::from_int(DY[n & 7]);
+            grid_touch(u);
             ++n;
         }
         return n;
@@ -3126,6 +3356,7 @@ public:
             const bool under = !kSpotOld && ring == 0;
             u.x = units_[transport].x + (under ? Fixed() : Fixed::from_int(DX[ring & 7]));
             u.y = units_[transport].y + (under ? Fixed() : Fixed::from_int(DY[ring & 7]));
+            grid_touch(u);
             return u.id;
         }
         return kNoTarget;
@@ -3151,6 +3382,11 @@ public:
     uint64_t state_hash() const;
 
     const std::vector<Unit>& units() const { return units_; }
+    struct SelectionHandoff {
+        uint32_t from, to;
+        bool groups;
+    };
+    std::vector<SelectionHandoff> take_selection_handoffs() { return std::exchange(selection_handoffs_, {}); }
     int tick() const { return tick_; }
 
     int32_t charge_pool_count(int32_t player, const std::string& link, int32_t start, int32_t max, int start_ticks,
@@ -3189,9 +3425,14 @@ public:
     }
 
     void register_interceptor_arm(std::string catalog_id, int32_t proto_idx, int32_t count,
-                                  int32_t count_max, Fixed leash, Fixed build_time) {
-        interceptor_arm_reg_[std::move(catalog_id)] =
-            InterceptorArm{proto_idx, count, count_max, leash, build_time};
+                                  int32_t count_max, Fixed leash, Fixed build_time, Fixed launch_range = Fixed()) {
+        InterceptorArm a{proto_idx, count, count_max, leash, build_time};
+        a.launch_range = launch_range;
+        interceptor_arm_reg_[std::move(catalog_id)] = a;
+    }
+    void register_interceptor_external(const std::string& catalog_id, std::vector<Fixed> angles) {
+        auto it = interceptor_arm_reg_.find(catalog_id);
+        if (it != interceptor_arm_reg_.end()) it->second.ext_angles = std::move(angles);
     }
     void register_interceptor_hangar(const std::string& catalog_id, int32_t queue_size, int32_t minerals,
                                      int32_t gas, bool auto_build, bool auto_build_on, bool show_status) {
@@ -3252,6 +3493,12 @@ public:
     }
     bool launch_nova(uint32_t caster, Fixed tx, Fixed ty);
     void step_nova(Fixed dt);
+    struct NovaBody {
+        float x = 0.0f, y = 0.0f, tx = 0.0f, ty = 0.0f, age = 0.0f;
+        int32_t owner = -1;
+        uint32_t caster = kNoTarget;
+    };
+    std::vector<NovaBody> nova_bodies() const;
     int novas_active() const {
         int k = 0;
         for (const Nova& n : novas_)
@@ -3305,6 +3552,8 @@ public:
     void set_smart_structure_contact(bool on) { smart_structure_contact_ = on; }
     void set_smart_lowered_open(bool on) { smart_lowered_open_ = on; }
     Fixed footprint_gap(const Unit& t, Fixed x, Fixed y) const;
+    bool min_range_by_footprint(const Unit& t) const;
+    bool attack_too_close(const Unit& u, const Unit& t) const;
     void set_morph_vital_fraction(bool on) { morph_vital_fraction_ = on; }
     void set_cliff_leap(bool on) { cliff_leap_ = on; }
     bool cliff_leap() const { return cliff_leap_; }
@@ -3397,6 +3646,11 @@ public:
     bool separation() const { return separation_; }
 
     void set_fog_acquire(bool on) { fog_acquire_ = on; }
+    void set_spatial_grid(bool on) { grid_on_ = on; }
+    bool spatial_grid() const { return grid_on_; }
+    void set_spatial_grid_audit(bool on) { grid_audit_ = on; }
+    uint64_t spatial_grid_queries() const { return grid_queries_; }
+    uint64_t spatial_grid_stale() const { return grid_stale_; }
     bool fog_acquire() const { return fog_acquire_; }
     void set_target_sort(bool on) { target_sort_ = on; }
     bool target_sort() const { return target_sort_; }
@@ -3513,6 +3767,7 @@ public:
     bool wall_corner_ = std::getenv("OMC_WALL_CORNER_OLD") == nullptr;
     bool wall_fit_ = std::getenv("OMC_WALL_FIT_RADIUS_OLD") == nullptr;
     bool wall_gap_slack_ = std::getenv("OMC_WALL_GAP_SLACK_OLD") == nullptr;
+    bool wall_contour_ = std::getenv("OMC_WALL_CONTOUR_OLD") == nullptr;
     int crowd_chain_wait_ = std::getenv("OMC_CROWD_CHAIN_OLD") == nullptr ? 4 : 0;
     void mark_footprint_corners(const std::vector<std::pair<int, int>>& cells, Fixed cut) {
         if (cells.empty()) return;
@@ -3531,6 +3786,20 @@ public:
             if (y0 == y1) corners |= uint8_t(1u << (k ^ 2));
             if (x0 == x1 && y0 == y1) corners = 15;
             nav_.set_corner_cut(x, y, corners, cut);
+        }
+        if (cut <= Fixed::from_int(1)) return;
+        const int w = x1 - x0 + 1, h = y1 - y0 + 1;
+        for (int k = 0; k < 4; ++k) {
+            const int sx = (k & 1) ? -1 : 1, sy = (k & 2) ? -1 : 1;
+            const int cx0 = (k & 1) ? x1 : x0, cy0 = (k & 2) ? y1 : y0;
+            for (int j = 0; j < h; ++j)
+                for (int i = 0; i < w; ++i) {
+                    if (i + j == 0) continue;
+                    const Fixed c = cut - Fixed::from_int(i + j);
+                    if (c.raw() <= 0) continue;
+                    if (i * 2 >= w || j * 2 >= h) continue;
+                    nav_.set_corner_cut(cx0 + sx * i, cy0 + sy * j, uint8_t(1u << k), c);
+                }
         }
     }
     void register_destructible(uint32_t unit_id, int cx0, int cy0, int cx1, int cy1) {
@@ -3559,7 +3828,17 @@ public:
             for (const auto& [dx, dy] : u.footprint_offsets)
                 cells.emplace_back(ocx + int(dx), ocy + int(dy));
             register_destructible_cells(id, cells);
-            if (u.footprint_cut.raw() > 0 && !wall_corner_old()) mark_footprint_corners(destructibles_.back().cells, u.footprint_cut);
+            if (u.footprint_cut.raw() > 0 && !wall_corner_old()) {
+                mark_footprint_corners(destructibles_.back().cells, u.footprint_cut);
+            } else if (!wall_corner_old() && wall_contour_ && u.footprint_cuts4.size() == u.footprint_offsets.size()) {
+                const std::vector<std::pair<int, int>>& mine = destructibles_.back().cells;
+                for (std::size_t i = 0; i < cells.size(); ++i) {
+                    if (!u.footprint_cuts4[i] || std::find(mine.begin(), mine.end(), cells[i]) == mine.end()) continue;
+                    Fixed c4[4];
+                    for (int k = 0; k < 4; ++k) c4[k] = Fixed::from_raw(int32_t((u.footprint_cuts4[i] >> (8 * k)) & 255u) << 8);
+                    nav_.set_corner_cuts4(cells[i].first, cells[i].second, c4);
+                }
+            }
         } else if (u.radius.raw() > 0) {
             int cx0, cy0, cx1, cy1;
             nav_.to_cell(u.x - u.radius, u.y - u.radius, cx0, cy0);
@@ -3597,6 +3876,9 @@ private:
     std::uint8_t hit_kind_ = kDamageKindSpell;
     std::uint8_t firing_death_ = 0;
     std::vector<HitEvent> hit_log_;
+    bool event_tap_ = false;
+    std::vector<TapOrder> tap_orders_;
+    std::vector<HitEvent> tap_hits_;
     std::vector<ResourceEmptyEvent> resource_empty_log_;
     std::vector<LaunchEvent> launch_log_;
     struct ChargePool {
@@ -3666,12 +3948,14 @@ private:
         int32_t count_max = 0;
         Fixed leash;
         Fixed build_time;
+        std::vector<Fixed> ext_angles{};
         int32_t queue_size = 0;
         int32_t minerals = 0;
         int32_t gas = 0;
         bool auto_build = false;
         bool auto_build_on = false;
         bool show_status = false;
+        Fixed launch_range{};
     };
     struct Carrier {
         uint32_t carrier = kNoTarget;
@@ -3688,8 +3972,10 @@ private:
         int32_t gas = 0;
         bool auto_build = false;
         bool show_status = false;
+        std::vector<Fixed> ext_angles{};
     };
     void step_hangar(Carrier& c, Fixed dt);
+    void step_escorts(Carrier& c);
     std::unordered_map<std::string, InterceptorArm> interceptor_arm_reg_;
     struct SpawnerType { int32_t proto; int32_t cap; Fixed period; int32_t hard_cap; };
     std::unordered_map<std::string, SpawnerType> spawner_type_reg_;
@@ -3716,7 +4002,7 @@ private:
     struct Nova {
         Fixed x, y, tx, ty;
         Fixed speed, radius, damage, shield_bonus;
-        Fixed remaining;
+        Fixed remaining, duration;
         int32_t owner = -1;
         uint32_t caster = kNoTarget;
         bool active = false;
@@ -3760,6 +4046,32 @@ private:
 
     std::vector<Unit> units_;
     std::vector<uint32_t> scan_ids_;
+    static bool spatial_grid_default();
+    bool grid_on_ = spatial_grid_default();
+    bool grid_live_ = false;
+    bool grid_audit_ = false;
+    mutable uint64_t grid_queries_ = 0;
+    mutable uint64_t grid_stale_ = 0;
+    SpatialGrid grid_;
+    Fixed grid_max_radius_, grid_max_sight_, grid_max_detect_;
+    mutable std::vector<uint32_t> grid_cands_;
+    void grid_build();
+    void grid_bounds(const Unit& u) {
+        if (u.radius > grid_max_radius_) grid_max_radius_ = u.radius;
+        if (u.sight > grid_max_sight_) grid_max_sight_ = u.sight;
+        if (u.detect_range > grid_max_detect_) grid_max_detect_ = u.detect_range;
+    }
+    void grid_touch(const Unit& u) {
+        if (!grid_live_ || !grid_.contains(u.id)) return;
+        grid_.move(u.id, u.x, u.y);
+        grid_bounds(u);
+    }
+    void grid_add(const Unit& u) {
+        if (!grid_live_) return;
+        grid_.insert(u.id, u.x, u.y);
+        grid_bounds(u);
+    }
+    void grid_audit() const;
     std::vector<Player> players_;
     std::vector<Fixed> supply_ceiling_;
     std::vector<Pending> pending_;
@@ -3834,14 +4146,28 @@ private:
                           uint32_t gather_node = kNoTarget, depot = kNoTarget;
                           bool exact_point = false; EffectRef fx = kNoEffect; uint32_t fx_source = kNoTarget;
                           Fixed cast_x{}, cast_y{}; bool has_cast_point = false; EffectFrame frame0{}, frame1{};
-                          Fixed delay{}; };
+                          Fixed delay{}; bool face_source = false; Fixed facing{};
+                          uint32_t select_from = kNoTarget; bool select_groups = false; };
     std::vector<PendingSpawn> pending_spawns_;
     std::vector<PendingSpawn> delayed_spawns_;
+    Fixed inject_release_{};
+    bool inject_release_old_ = std::getenv("OMC_INJECT_RELEASE_OLD") != nullptr;
+    bool gas_arrive_old_ = std::getenv("OMC_GAS_ARRIVE_OLD") != nullptr;
+    std::vector<SelectionHandoff> selection_handoffs_;
     std::vector<Fixed> sep_budget_, sep_allowance_, sep_x0_, sep_y0_;
+    SpatialGrid sep_grid_;
+    std::vector<uint32_t> sep_cands_, sep_ids_;
+    std::vector<Fixed> sep_ax_, sep_ay_;
+    static bool sep_drifted(const Unit& m, Fixed qx, Fixed qy);
+    void sep_grid_fill(const std::vector<uint32_t>& ids, const std::vector<Fixed>& px, const std::vector<Fixed>& py,
+                       Fixed& max_r);
+    void sep_grid_near(const Unit& m, Fixed half, Fixed& qx, Fixed& qy, bool after, uint32_t last);
     std::vector<Fixed> sep_in_x_, sep_in_y_;
     bool sep_respects_nav_ = false;
     bool pull_with_radius_ = false;
     bool acquire_skips_neutral_ = false;
+    std::array<Stance, 256> stance_{};
+    bool stance_any_ = false;
     bool raise_evicts_ = false;
     bool exit_open_spot_ = false;
     bool spawn_open_spot_ = false;
@@ -3872,13 +4198,33 @@ private:
         bool has_point = false;
         std::uint32_t frame_tag = 0;
         bool holder_dead = false;
+        EffectFrame f0{}, f1{};
     };
     std::vector<BehaviorFx> behavior_fx_;
+    static bool shield_delay_any_drop() {
+        static const bool k = std::getenv("OMC_SHIELD_DELAY_ANY_DROP_OLD") != nullptr;
+        return k;
+    }
+    static void note_shield_hit(Unit& u, Fixed vitals_before) {
+        if (!shield_delay_any_drop() && u.shields_max.raw() > 0 && u.hp + u.shields < vitals_before) u.shield_since_hit = Fixed();
+    }
+    Fixed response_clamp(const Unit& u, Fixed eff, std::uint8_t kind) const {
+        for (const BehaviorInstance& b : u.behaviors) {
+            if (b.resp_clamp_min.raw() <= 0 && b.resp_clamp_max.raw() <= 0) continue;
+            if (!(b.resp_kinds & kind) || !(b.permanent || b.timer.raw() > 0) || (b.innate && !innate_enabled(u, b))) continue;
+            if (eff < b.resp_min) continue;
+            if (b.resp_clamp_max.raw() > 0 && eff > b.resp_clamp_max) eff = b.resp_clamp_max;
+            if (eff < b.resp_clamp_min) eff = b.resp_clamp_min;
+            return eff;
+        }
+        return eff;
+    }
     void on_unit_damaged(const Unit& u, Fixed vitals_before) {
         if (u.hp + u.shields >= vitals_before) return;
+        const Fixed lost = vitals_before - (u.hp + u.shields);
         for (const BehaviorInstance& b : u.behaviors)
             if (b.fx_resp_handled != kNoEffect && (b.permanent || b.timer.raw() > 0) && (!b.resp_fatal || u.hp.raw() <= 0) &&
-                (!b.innate || innate_enabled(u, b)))
+                (b.resp_min.raw() <= 0 || lost >= b.resp_min || u.hp.raw() <= 0) && (!b.innate || innate_enabled(u, b)))
                 behavior_fx_.push_back({b.fx_resp_handled, u.id, b.fx_caster, b.fx_origin, b.fx_px, b.fx_py, b.fx_has_point});
     }
     static void behavior_stats_end(Unit& u, BehaviorInstance& b) {
@@ -3891,7 +4237,8 @@ private:
     }
     void queue_behavior_final(const Unit& u, const BehaviorInstance& b) {
         if (b.fx_final != kNoEffect)
-            behavior_fx_.push_back({b.fx_final, u.id, b.fx_caster, b.fx_origin, b.fx_px, b.fx_py, b.fx_has_point, b.fx_frame_tag, !u.alive});
+            behavior_fx_.push_back(
+                {b.fx_final, u.id, b.fx_caster, b.fx_origin, b.fx_px, b.fx_py, b.fx_has_point, b.fx_frame_tag, !u.alive, b.rv_frames[0], b.rv_frames[1]});
     }
     CmdError last_error_ = CmdError::None;
     int32_t last_error_player_ = -1;
@@ -3902,6 +4249,7 @@ private:
     std::unordered_map<std::string, std::vector<EffectRef>> innate_behaviors_;
     std::unordered_map<std::string, EffectRef> weapon_side_fx_;
     std::vector<EffectRef> whole_weapon_trees_;
+    std::uint32_t marker_seq_ = 0;
     std::vector<std::vector<Fixed>> strike_tables_;
     std::unordered_map<std::string, std::int16_t> strike_index_;
     struct PendingStrike {
@@ -3932,6 +4280,8 @@ private:
     };
     std::vector<PendingHit> pending_hits_;
     std::vector<PendingEffect> pending_effects_;
+    std::uint32_t next_missile_id_ = 0;
+    bool missile_flying(std::uint32_t id) const;
     struct TurretAim {
         std::uint32_t unit = kNoTarget;
         std::uint32_t target = kNoTarget;
@@ -3941,6 +4291,7 @@ private:
     };
     std::vector<TurretAim> turret_aims_;
     void step_turret_aims();
+    bool turret_aim_pending(std::uint32_t unit) const;
     static bool regen_off(const Unit& u, bool BehaviorInstance::*flag);
     std::vector<VeterancyDef> vet_defs_;
     std::vector<AbilityDef> abilities_;
@@ -3988,6 +4339,8 @@ private:
     TerrainMap placement_;
     Rng rng_;
     OrderMorph order_morph_;
+    std::vector<std::string> deferred_cmds_;
+    std::vector<std::pair<uint32_t, uint32_t>> deferred_fired_;
     int order_morph_failures_ = 0;
     uint64_t seed_ = 1;
     int tick_ = 0;
@@ -4025,15 +4378,34 @@ private:
     bool fwm_ = false;
 
     uint32_t acquire_target(const Unit& u, Fixed max_range = Fixed()) const;
+    bool search_sees(std::uint8_t mode, int32_t player, const Unit& u) const {
+        if (mode == 0 || player < 0) return true;
+        bool vis = are_allied(u.player, player) ||
+                   (!((u.burrowed || u.cloaked_effective()) && !detected_by(player, u)) && visible_to(player, u));
+        return mode == 1 ? vis : !vis;
+    }
+    bool hidden_from(int32_t player, const Unit& target) const {
+        static const bool kHiddenOld = std::getenv("OMC_UNDETECTED_TARGET_OLD") != nullptr;
+        if (kHiddenOld || player < 0 || are_allied(player, target.player)) return false;
+        return (target.burrowed || target.cloaked_effective()) && !detected_by(player, target);
+    }
     bool detected_by(int32_t player, const Unit& target) const {
         if (scan_reveals(player, target.x, target.y, true)) return true;
         if (revealed_by_behavior(player, target)) return true;
-        for (const Unit& d : units_) {
-            if (!d.alive || d.detect_range.raw() <= 0 || !are_allied(d.player, player) || detection_suppressed(d)) continue;
-            if (power_disabled(d)) continue;
+        auto detects = [&](const Unit& d) {
+            if (!d.alive || d.detect_range.raw() <= 0 || !are_allied(d.player, player) || detection_suppressed(d)) return false;
+            if (power_disabled(d)) return false;
             const Fixed dx = d.x - target.x, dy = d.y - target.y;
-            if (dx * dx + dy * dy <= d.detect_range * d.detect_range) return true;
+            return dx * dx + dy * dy <= d.detect_range * d.detect_range;
+        };
+        if (grid_live_) {
+            if (grid_audit_) grid_audit();
+            const Fixed half = grid_max_detect_ + Fixed::from_int(1);
+            return grid_.any_in(target.x - half, target.y - half, target.x + half, target.y + half,
+                                [&](uint32_t id) { return detects(units_[id]); });
         }
+        for (const Unit& d : units_)
+            if (detects(d)) return true;
         return false;
     }
     Fixed move_step(Unit& u, Fixed dt, Fixed brake_dist = Fixed::from_raw(-1));
@@ -4051,6 +4423,7 @@ private:
     std::uint32_t free_patch_near(const Unit& u, const Unit& m) const;
     void unstick_bodies();
     void step_cast(Unit& u, Fixed dt);
+    void hold_cast_after(uint32_t id, uint32_t abil_ix, const AbilityDef& ab, std::uint8_t from);
     void execute_effect(EffectRef ref, const EffectContext& ctx, int depth = 0);
     static constexpr int kMaxEffectDepth = 32;
     static bool is_point_self(EffectKind k) {

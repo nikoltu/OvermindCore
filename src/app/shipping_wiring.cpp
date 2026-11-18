@@ -218,7 +218,7 @@ void apply_shipping_wiring(MeleeGame& game, const data::Catalog& cat,
     game.set_morph_transition_models(std::getenv("OMC_MORPH_NO_TRANSITION_MODEL") == nullptr);
     game.set_morph_upgrade_fold(std::getenv("OMC_MORPH_UPGRADES_IGNORED") == nullptr);
     game.set_timed_burrow(std::getenv("OMC_BURROW_INSTANT") == nullptr);
-    game.set_timed_depot(std::getenv("OMC_DEPOT_MORPH_TIMED") != nullptr);
+    game.set_timed_depot(std::getenv("OMC_DEPOT_MORPH_TIMED") != nullptr || std::getenv("OMC_DEPOT_MORPH_INSTANT_OLD") == nullptr);
     game.set_morph_lock_order(std::getenv("OMC_MORPH_LOCK_SIM_SECTIONS") == nullptr);
     game.set_morph_cocoon_models(std::getenv("OMC_MORPH_NO_COCOON_MODEL") == nullptr);
     game.set_morph_swap_at_data(std::getenv("OMC_MORPH_SWAP_AT_END") == nullptr);

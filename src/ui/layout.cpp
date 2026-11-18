@@ -1,5 +1,6 @@
 #include "omc/ui/layout.hpp"
 
+#include <cctype>
 #include <cstdlib>
 #include <stdexcept>
 #include <unordered_map>
@@ -86,11 +87,23 @@ const Frame* Layout::find(const std::string& name) const {
 }
 
 namespace {
+bool layout_parse_old() {
+    static const bool old = std::getenv("OMC_LAYOUT_PARSE_OLD") != nullptr;
+    return old;
+}
+
+std::string attr_any_case(const XmlNode& node, const char* lower, const char* upper) {
+    if (const std::string* v = node.attr(lower)) return *v;
+    if (!layout_parse_old())
+        if (const std::string* v = node.attr(upper)) return *v;
+    return std::string();
+}
+
 Frame build_frame(const XmlNode& node) {
     Frame f;
-    f.type = node.attr_or("type", "");
-    f.name = node.attr_or("name", "");
-    f.tmpl = node.attr_or("template", "");
+    f.type = attr_any_case(node, "type", "Type");
+    f.name = attr_any_case(node, "name", "Name");
+    f.tmpl = attr_any_case(node, "template", "Template");
     for (const XmlNode& c : node.children) {
         if (c.name == "Frame")
             f.children.push_back(build_frame(c));
@@ -147,6 +160,11 @@ std::vector<std::string> split_path(const std::string& s) {
 bool prop_overrides(const XmlNode& a, const XmlNode& b) {
     if (a.name != b.name) return false;
     if (a.name == "Anchor") return a.attr_or("side", "") == b.attr_or("side", "");
+    if (layout_parse_old()) return true;
+    if (a.name == "Texture" || a.name == "TextureType" || a.name == "TextureCoords" || a.name == "LayerColor" ||
+        a.name == "LayerAlpha" || a.name == "AlphaLayer")
+        return a.attr_or("layer", "0") == b.attr_or("layer", "0");
+    if (a.name == "Animation" || a.name == "StateGroup") return a.attr_or("name", "") == b.attr_or("name", "");
     return true;
 }
 
@@ -380,6 +398,7 @@ struct GlobalResolve {
     const TextResolver* text = nullptr;
     const FrameCollapsed* collapsed = nullptr;
     const StyleHeight* style_height = nullptr;
+    const TextWidth* text_width = nullptr;
 };
 
 bool declares_collapse(const Frame& f) {
@@ -411,10 +430,35 @@ bool relative_is_collapsed(const std::string& rel, const std::vector<const Frame
     return false;
 }
 
+bool edge_points_back(const Frame& target, const std::string& self_name, const std::string& pos, bool horiz) {
+    const char* lo = horiz ? "Left" : "Top";
+    const char* hi = horiz ? "Right" : "Bottom";
+    const XmlNode* a_lo = nullptr;
+    const XmlNode* a_hi = nullptr;
+    for (const XmlNode& p : target.props) {
+        if (p.name != "Anchor") continue;
+        const std::string s = p.attr_or("side", "");
+        if (s.empty()) return sibling_ref_name(normalise_rel(p.attr_or("relative", ""))) == self_name;
+        if (s == lo) a_lo = &p;
+        else if (s == hi) a_hi = &p;
+    }
+    std::vector<const XmlNode*> need;
+    if (pos == "Min") need.push_back(a_lo ? a_lo : a_hi);
+    else if (pos == "Max") need.push_back(a_hi ? a_hi : a_lo);
+    else {
+        need.push_back(a_lo);
+        need.push_back(a_hi);
+    }
+    for (const XmlNode* a : need)
+        if (a && sibling_ref_name(normalise_rel(a->attr_or("relative", ""))) == self_name) return true;
+    return false;
+}
+
 Rect anchor_target(const std::string& rel, const Rect& parent,
                    const std::unordered_map<std::string, Rect>& siblings,
                    const std::vector<const Rect*>& ancestors, const Frame& self,
-                   const std::vector<const Frame*>& ancestorsF, const GlobalResolve* g) {
+                   const std::vector<const Frame*>& ancestorsF, const GlobalResolve* g,
+                   const std::string* pos = nullptr, bool horiz = true) {
     if (int d = ancestor_depth(rel)) {
         if (ancestors.empty()) return parent;
         const std::size_t k = static_cast<std::size_t>(d);
@@ -424,7 +468,15 @@ Rect anchor_target(const std::string& rel, const Rect& parent,
     const std::string name = sibling_ref_name(rel);
     if (!name.empty()) {
         auto it = siblings.find(name);
-        return it != siblings.end() ? it->second : parent;
+        if (it != siblings.end()) return it->second;
+        if (layout_parse_old() || !g || !g->prev || ancestorsF.empty() || !pos) return parent;
+        for (const Frame& c : ancestorsF.back()->children) {
+            if (c.name != name) continue;
+            if (edge_points_back(c, self.name, *pos, horiz)) return parent;
+            auto ip = g->prev->find(&c);
+            return ip != g->prev->end() ? ip->second : parent;
+        }
+        return parent;
     }
     if (g) {
         if (const Frame* tgt = walk_ref(&self, ancestorsF, rel)) {
@@ -478,9 +530,16 @@ Rect solve_one(const Frame& f, const Rect& parent,
             }
             std::string pos = p.attr_or("pos", "Min");
             const std::string rel = normalise_rel(p.attr_or("relative", ""));
-            float off = relative_is_collapsed(rel, ancestorsF, g) ? 0.0f : attr_f(p, "offset", 0);
-            Rect base = anchor_target(rel, parent, siblings, ancestors, f, ancestorsF, g);
+            static const bool kPreserveOld = std::getenv("OMC_PRESERVE_ANCHOR_OFFSET_OLD") != nullptr;
+            bool preserve = false;
+            if (!kPreserveOld)
+                if (const XmlNode* pa = f.prop("PreserveAnchorOffset")) {
+                    const std::string v = pa->attr_or("val", "");
+                    preserve = v == "true" || v == "True" || v == "1";
+                }
+            float off = (!preserve && relative_is_collapsed(rel, ancestorsF, g)) ? 0.0f : attr_f(p, "offset", 0);
             bool horiz = (side == "Left" || side == "Right");
+            Rect base = anchor_target(rel, parent, siblings, ancestors, f, ancestorsF, g, &pos, horiz);
             float c = anchor_base(base, horiz, pos) + off;
             if (side == "Left") { L = c; haveL = true; }
             else if (side == "Right") { R = c; haveR = true; }
@@ -491,8 +550,18 @@ Rect solve_one(const Frame& f, const Rect& parent,
     if ((!haveW && !(haveL && haveR)) || (!haveH && !(haveT && haveB))) {
         std::string label = measurable_text(f, g ? g->text : nullptr);
         if (!label.empty()) {
-            if (!haveW && !(haveL && haveR)) { W = float(measure_text(label, 1)); haveW = W > 0; }
-            if (!haveH && !(haveT && haveB)) { H = float(kFontH); haveH = H > 0; }
+            const XmlNode* sp = f.prop("Style");
+            const std::string style = sp ? sp->attr_or("val", "") : std::string();
+            const bool real = g && g->text_width && *g->text_width;
+            if (!haveW && !(haveL && haveR)) {
+                W = real ? (*g->text_width)(label, style) : float(measure_text(label, 1));
+                haveW = W > 0;
+            }
+            if (!haveH && !(haveT && haveB)) {
+                const int sh = real && g->style_height && *g->style_height ? (*g->style_height)(style) : 0;
+                H = sh > 0 ? float(sh) : float(kFontH);
+                haveH = H > 0;
+            }
         }
     }
     if (!haveH && !(haveT && haveB) && g && g->style_height && *g->style_height) {
@@ -1010,6 +1079,159 @@ std::vector<SolvedFrame> solve_layout(const Frame& root, const Rect& canvas,
 }
 
 namespace {
+bool parse_rgb(const std::string& v, std::uint8_t& r, std::uint8_t& g, std::uint8_t& b) {
+    if (v.find(',') != std::string::npos) {
+        std::vector<int> vals;
+        std::string cur;
+        for (char c : v + ",") {
+            if (c == ',') {
+                if (cur.empty()) return false;
+                vals.push_back(std::atoi(cur.c_str()));
+                cur.clear();
+            } else if (c != ' ') {
+                cur += c;
+            }
+        }
+        if (vals.size() < 3) return false;
+        const std::size_t o = vals.size() >= 4 ? 1 : 0;
+        auto clamp = [](int x) { return std::uint8_t(x < 0 ? 0 : (x > 255 ? 255 : x)); };
+        r = clamp(vals[o]);
+        g = clamp(vals[o + 1]);
+        b = clamp(vals[o + 2]);
+        return true;
+    }
+    if (v.size() != 6 && v.size() != 8) return false;
+    for (char c : v)
+        if (!std::isxdigit(static_cast<unsigned char>(c))) return false;
+    const unsigned long x = std::stoul(v, nullptr, 16);
+    r = std::uint8_t((x >> 16) & 255u);
+    g = std::uint8_t((x >> 8) & 255u);
+    b = std::uint8_t(x & 255u);
+    return true;
+}
+
+bool val_false(const std::string& v) { return v == "false" || v == "False" || v == "FALSE" || v == "0"; }
+
+float fade_end(const XmlNode& ctl) {
+    float last = -1.0f, peak = -1.0f;
+    for (const XmlNode& k : ctl.children) {
+        if (k.name != "Key") continue;
+        const float v = attr_f(k, "value", 0.0f) / 255.0f;
+        last = v;
+        if (v > peak) peak = v;
+    }
+    if (ctl.attr_or("end", "") == "Loop") return peak * 0.5f;
+    return last;
+}
+
+void collect_paint_props(const Frame& f, std::vector<PaintProps>& out) {
+    out.push_back(paint_props_of(f));
+    for (const Frame& c : f.children) collect_paint_props(c, out);
+}
+}
+
+PaintProps paint_props_of(const Frame& f) {
+    PaintProps p;
+    std::string type_all;
+    bool have_layer[PaintProps::kLayers] = {false, false, false, false};
+    for (const XmlNode& n : f.props) {
+        const std::string val = n.attr_or("val", "");
+        if (n.name == "Texture" || n.name == "TextureType") {
+            const std::string* ls = n.attr("layer");
+            const int layer = ls ? std::atoi(ls->c_str()) : -1;
+            if (n.name == "Texture") {
+                const int l = layer < 0 ? 0 : layer;
+                if (l < PaintProps::kLayers && !have_layer[l]) {
+                    p.layer[l].texture = val;
+                    have_layer[l] = true;
+                }
+            } else if (layer < 0) {
+                type_all = val;
+            } else if (layer < PaintProps::kLayers) {
+                p.layer[layer].type = val;
+            }
+        } else if (n.name == "Tiled") {
+            p.tiled = val == "true" || val == "True" || val == "1";
+        } else if (n.name == "StateCount") {
+            p.state_count = std::max(1, std::atoi(val.c_str()));
+        } else if (n.name == "Color") {
+            p.has_color = parse_rgb(val, p.r, p.g, p.b);
+        } else if (n.name == "Alpha") {
+            p.alpha = float(std::atof(val.c_str())) / 255.0f;
+        } else if (n.name == "DisabledAlpha") {
+            p.disabled_alpha = float(std::atof(val.c_str())) / 255.0f;
+        } else if (n.name == "BlendMode") {
+            p.additive = val == "Add";
+        } else if (n.name == "Style") {
+            p.style = val;
+        } else if (n.name == "RenderPriority") {
+            p.priority = std::atoi(val.c_str());
+        } else if (n.name == "Visible") {
+            p.hidden = val_false(val);
+        } else if (n.name == "AlphaLayer") {
+            p.masked = p.masked || val == "true" || val == "True" || val == "1";
+        } else if (n.name == "Text") {
+            p.has_text = !val.empty();
+        } else if (n.name == "DisplayType") {
+            p.image_layer = val == "ImageLayer";
+        } else if (n.name == "Animation") {
+            bool on_hover = false, on_toggle = false;
+            for (const XmlNode& e : n.children) {
+                if (e.name != "Event") continue;
+                const std::string ev = e.attr_or("event", "");
+                const std::string act = e.attr_or("action", "");
+                if (act != "Play" && act != "DirectionForward" && act != "Reset") continue;
+                if (ev == "OnMouseEnter") on_hover = true;
+                if (ev == "Toggled") on_toggle = true;
+            }
+            if (!on_hover && !on_toggle) continue;
+            for (const XmlNode& c : n.children) {
+                if (c.name != "Controller") continue;
+                const std::string ct = c.attr_or("type", "");
+                if (ct == "Fade") {
+                    const float v = fade_end(c);
+                    if (v < 0.0f) continue;
+                    if (on_hover) p.hover_alpha = v;
+                    if (on_toggle) p.toggle_alpha = v;
+                } else if (ct == "Visibility" && on_toggle) {
+                    p.toggle_shows = true;
+                }
+            }
+        }
+    }
+    for (int l = 0; l < PaintProps::kLayers; ++l)
+        if (p.layer[l].type.empty()) p.layer[l].type = type_all;
+    return p;
+}
+
+std::vector<SolvedFrame> solve_layout(const Frame& root, const Rect& canvas, const SolveOptions& opts,
+                                      std::vector<PaintProps>* props) {
+    Frame tree = root;
+    apply_state_groups(tree, canvas.h > 0.0f ? canvas.w / canvas.h : 0.0f);
+    if (opts.data) bind_data_properties(tree, opts.data);
+    propagate_label_text(tree);
+    constexpr int kMaxPasses = 64;
+    std::unordered_map<const Frame*, Rect> prev;
+    std::vector<SolvedFrame> out;
+    for (int pass = 0; pass < kMaxPasses; ++pass) {
+        std::unordered_map<const Frame*, Rect> cur;
+        GlobalResolve g{pass == 0 ? nullptr : &prev, &cur, &opts.text, &opts.collapsed, &opts.style_height, &opts.text_width};
+        std::vector<SolvedFrame> next = solve_pass(tree, canvas, g);
+        const bool stable = pass > 0 && rects_equal(next, out);
+        out = std::move(next);
+        if (stable) break;
+        prev = std::move(cur);
+    }
+    if (props) {
+        props->clear();
+        props->reserve(out.size());
+        collect_paint_props(tree, *props);
+        if (props->size() != out.size()) props->resize(out.size());
+    }
+    return out;
+}
+
+namespace {
 void blit_scaled(std::vector<uint8_t>& img, uint32_t w, uint32_t h,
                  int x0, int y0, int x1, int y1,
                  const std::vector<uint8_t>& src, uint32_t srcW, uint32_t srcH) {
@@ -1226,8 +1448,14 @@ FontStyle StyleSet::resolve(const std::string& name) const {
             const bool off = !tok.empty() && tok[0] == '!';
             if (off) tok.erase(0, 1);
             if (tok == "Shadow") out.shadow = !off;
+            if (tok == "Glow") out.glow = !off;
+            if (tok == "Uppercase") out.uppercase = !off;
         }
     }
+    out.has_highlight = parse_rgb(get("highlightcolor"), out.hr, out.hg, out.hb);
+    out.has_disabled = parse_rgb(get("disabledcolor"), out.dr, out.dg, out.db);
+    out.has_glow = parse_rgb(get("glowcolor"), out.gr, out.gg, out.gb);
+    out.has_highlight_glow = parse_rgb(get("highlightglowcolor"), out.hgr, out.hgg, out.hgb);
     out.vjustify = get("vjustify");
     out.hjustify = get("hjustify");
     {

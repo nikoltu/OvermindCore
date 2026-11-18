@@ -1,8 +1,13 @@
 #include "omc/app/shell_screens.hpp"
 
+#include <algorithm>
+#include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
+#include <utility>
 
+#include "omc/app/shell_retail.hpp"
 #include "omc/core/client_identity.hpp"
 
 namespace omc::app::shell {
@@ -28,6 +33,84 @@ std::string stamp_text(const std::string& t) {
 
 }
 
+bool home_glue_old() {
+    static const bool old = std::getenv("OMC_HOME_GLUE_OLD") != nullptr;
+    return old;
+}
+
+namespace {
+
+Rect px_rect(const ui::Rect& r) {
+    return Rect{int(std::lround(r.x)), int(std::lround(r.y)), int(std::lround(r.x + r.w)), int(std::lround(r.y + r.h))};
+}
+
+struct HomeGlue {
+    Rect tile;
+    const RetailGlue::Scene* scene = nullptr;
+    int item = -1;
+    float dy_units = 0.0f;
+};
+
+HomeGlue home_glue_layout(Ui& ui, ShellCtx& ctx, RetailGlue& rg) {
+    const RetailGlue::Scene* s = rg.scene("ScreenHome/ScreenHome", ui.view_w(), ui.view_h(), {"LandingScreen", "HomeLogo"});
+    if (!s) return HomeGlue{};
+    const int land = rg.find(*s, "LandingScreen");
+    const int item = rg.find(*s, "Item0", "TileList");
+    const int logo = rg.find(*s, "HomeLogo");
+    if (land < 0 || item < 0) return HomeGlue{};
+    const float k = s->scale();
+    const int anchor = rg.find(*s, "HomePanelAnchor");
+    const float aspect = float(ui.view_w()) / float(std::max(1u, ui.view_h()));
+    int dy = 0;
+    if (anchor >= 0) {
+        const float top = rg.px_rect(*s, anchor).y + (aspect <= 1.28f ? 40.0f * k : 0.0f);
+        dy = int(std::lround(top - rg.px_rect(*s, land).y));
+    }
+    const auto moved = [dy](Rect r) { return Rect{r.x0, r.y0 + dy, r.x1, r.y1 + dy}; };
+    const Rect col = moved(px_rect(rg.px_rect(*s, land)));
+    const Rect tile = moved(px_rect(rg.px_rect(*s, item)));
+    const int foot = int(std::lround((RetailGlue::kRefH - 64.0f) * k));
+    const int gap = int(std::lround(10.0f * k)), inset = int(std::lround(8.0f * k));
+    const Rect widgets{col.x0 + inset, tile.y1 + gap, col.x1 - inset, foot};
+    const int right_w = int(std::lround(1040.0f * k));
+    const Rect right{int(ui.view_w()) - (col.x0 - 0) - right_w, tile.y0, int(ui.view_w()) - col.x0, tile.y0 + int(std::lround(632.0f * k * 1040.0f / 1109.0f))};
+    ui.remap({Ui::Remap{layout::R{L::kPlay.x, L::kPlay.y, L::kPlay.w, L::kPlay.h}, tile},
+              Ui::Remap{layout::R{64.0f, 430.0f, 800.0f, 660.0f}, widgets},
+              Ui::Remap{layout::R{960.0f, 256.0f, 1109.0f, 632.0f}, right}});
+    ui.publish_region("home/landing", col);
+    if (std::vector<std::uint8_t>* out = ui.canvas()) {
+        if (logo >= 0) {
+            ui::Rect lr = rg.px_rect(*s, logo);
+            lr.y += float(dy);
+            rg.paint_template_at("StandardBattlenetTemplates/HomeScreenLogo", lr, *out, ui.view_w(), ui.view_h(), std::string(), ui::FrameLook{});
+        }
+    }
+    (void)ctx;
+    return HomeGlue{tile, s, item, k > 0.0f ? float(dy) / k : 0.0f};
+}
+
+void paint_home_tile(Ui& ui, RetailGlue& rg, const HomeGlue& g, const std::vector<std::pair<std::string, std::string>>& texts, const ui::FrameLook& look) {
+    std::vector<std::uint8_t>* out = ui.canvas();
+    if (!out || !g.scene || g.item < 0) return;
+    RetailGlue::Scene s = *g.scene;
+    const int d = s.frames[std::size_t(g.item)].depth;
+    std::vector<bool> used(texts.size(), false);
+    for (std::size_t j = std::size_t(g.item); j < s.frames.size() && (j == std::size_t(g.item) || s.frames[j].depth > d); ++j) {
+        s.frames[j].rect.y += g.dy_units;
+        for (std::size_t q = 0; q < texts.size(); ++q)
+            if (!used[q] && s.frames[j].name == texts[q].first) {
+                s.frames[j].text = texts[q].second;
+                s.props[j].has_text = !texts[q].second.empty();
+                used[q] = true;
+                break;
+            }
+    }
+    rg.paint(s, *out, ui.view_w(), ui.view_h(), [look](const std::string&) { return look; },
+             [](const ui::SolvedFrame& f) { return f.type == "BlurFrame" || f.name == "BackgroundBlur" || f.name == "LowImage"; }, g.item);
+}
+
+}
+
 bool screen_home(Ui& ui, ShellCtx& ctx) {
     chrome(ui, ctx, "", kChromeHome | kChromePlate, "ENTER Play   ESC Quit");
     ui.fluid({FluidSpan{L::kPlay.x, L::kPlay.x + L::kPlay.w, 1.0f}});
@@ -40,7 +123,41 @@ bool screen_home(Ui& ui, ShellCtx& ctx) {
                                 ShellSettings::difficulty_name(ctx.settings.ai_difficulty()) + ")";
     const std::string speed = ShellSettings::speed_name(ctx.settings.game_speed());
 
-    {
+    RetailGlue* rg = home_glue_old() ? nullptr : ctx.retail();
+    const HomeGlue glue = rg ? home_glue_layout(ui, ctx, *rg) : HomeGlue{};
+    const Rect tile = glue.tile;
+    if (!tile.empty()) {
+        Opts o;
+        o.trigger = "PlayNowButton";
+        o.enabled = have_map;
+        o.hint = "Start a 1v1 against the A.I. with your last setup.";
+        o.why_disabled = "No maps found. Add a maps folder in the skirmish setup.";
+        Ui::BareLook bl;
+        bool go = ui.bare_button("PlayCard", tile, "PLAY", o, &bl);
+        if (!go && have_map && ui.enter_pending() && ui.state().modal.empty() && ui.state().open_dropdown.empty()) {
+            ui.use_enter();
+            go = true;
+        }
+        if (go) {
+            if (!ctx.start_match("PlayNowButton")) {
+                ctx.router.follow("PlayButton");
+                ctx.fx.toast(ctx.stored_map_label() + " is no longer available. Pick another map.", true);
+            }
+        }
+        {
+            ui::FrameLook look;
+            look.hover = bl.hover;
+            look.pressed = bl.pressed;
+            look.disabled = !have_map;
+            paint_home_tile(ui, *rg, glue,
+                            {{"TitleLabel", have_map ? map_name : std::string("No maps found")}, {"Label", "PLAY"}}, look);
+            const int line = ui.px(28.0f), mid = tile.y0 + tile.h() * 2 / 5;
+            ui.text(Rect{tile.x0 + ui.px(24.0f), mid - line, tile.x1 - ui.px(24.0f), mid}, have_map ? matchup : std::string("Add a maps folder in the skirmish setup."),
+                    v2::kBody, v2::kTextHi, Align::Centre);
+            if (have_map) ui.text(Rect{tile.x0 + ui.px(24.0f), mid, tile.x1 - ui.px(24.0f), mid + line}, speed, v2::kSmall, v2::kTextBody, Align::Centre);
+        }
+        ui.focus_outline(tile, bl.focused);
+    } else {
         Opts o;
         o.trigger = "PlayNowButton";
         o.enabled = have_map;

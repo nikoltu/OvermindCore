@@ -50,6 +50,8 @@ void EffectActorHost::bind(const data::Catalog* cat, ModelLookup models, SoundCu
     visuals_ = std::getenv("OMC_ACTOR_VISUALS_OLD") == nullptr;
     field_life_ = std::getenv("OMC_FIELD_LIFE_OLD") == nullptr;
     jump_look_ = std::getenv("OMC_JUMP_LOOK_OLD") == nullptr;
+    action_actors_ = std::getenv("OMC_ACTION_ACTOR_OLD") == nullptr;
+    validate_unit_ = std::getenv("OMC_ACTOR_VALIDATE_UNIT_OLD") == nullptr;
 }
 
 namespace {
@@ -183,8 +185,9 @@ const std::vector<render::ActorEventRule>& EffectActorHost::unit_rules(const std
     std::string family = "CActorUnit";
     if (jump_look_)
         if (!cat_->find("CActorUnit", actor) && cat_->find("CActorMissile", actor)) family = "CActorMissile";
+    static const bool kUnitSignalOld = std::getenv("OMC_ACTOR_UNIT_SIGNAL_OLD") != nullptr;
     for (render::ActorEventRule& r : rules_of(actor, family))
-        if (r.head == "Behavior" || r.head == "Effect") keep.push_back(std::move(r));
+        if (r.head == "Behavior" || r.head == "Effect" || (!kUnitSignalOld && r.head == "Signal")) keep.push_back(std::move(r));
     return unit_rules_.emplace(catalog_id, std::move(keep)).first->second;
 }
 
@@ -201,9 +204,17 @@ const std::string& EffectActorHost::channel_abil(const std::string& effect) {
         for (const std::string& ab : cat_->ids("CAbil")) {
             const std::string eff = cat_->scalar("CAbil", ab, "Effect").value_or("");
             if (eff.empty()) continue;
-            if (!cat_->actors_on("Abil", ab, "SourceChannelStart").empty() ||
-                !cat_->actors_on("Abil", ab, "SourceChannelStop").empty())
-                channel_abils_.emplace(eff, ab);
+            bool chan = !cat_->actors_on("Abil", ab, "SourceChannelStart").empty() ||
+                        !cat_->actors_on("Abil", ab, "SourceChannelStop").empty();
+            static const bool kChanStopOld = std::getenv("OMC_CHANNEL_STOP_RULE_OLD") != nullptr;
+            if (!chan && !kChanStopOld)
+                for (const data::Catalog::ActorSubscription& s : cat_->actors_on("Abil", ab, "SourceCastStart")) {
+                    if (s.family.empty()) continue;
+                    for (const data::Catalog::ActorRule& r : cat_->actor_rules(s.actor, s.family))
+                        if (r.head == "Abil" && r.subject == ab && (r.sub == "SourceChannelStop" || r.sub == "SourceChannelStart")) chan = true;
+                    if (chan) break;
+                }
+            if (chan) channel_abils_.emplace(eff, ab);
         }
     }
     auto it = channel_abils_.find(effect);
@@ -237,8 +248,22 @@ void EffectActorHost::raise_on_unit(const sim::World& w, const Edge& e, std::uin
     looks_[unit].bus.outbox.clear();
 }
 
+static bool fx_trace_match(const char* list, const std::string& actor) {
+    std::string item;
+    for (const char* c = list;; ++c) {
+        if (*c == ',' || *c == 0) {
+            if (!item.empty() && actor.find(item) != std::string::npos) return true;
+            item.clear();
+            if (*c == 0) return false;
+        } else {
+            item += *c;
+        }
+    }
+}
+
 void EffectActorHost::deliver(const sim::World& w, const Edge& e, std::uint32_t unit, const std::string& from_actor,
                               const std::string& from_cmodel, std::vector<render::ActorEventRule> sends) {
+    static const bool kUnitSignalOld = std::getenv("OMC_ACTOR_UNIT_SIGNAL_OLD") != nullptr;
     for (const render::ActorEventRule& r : sends) {
         if (r.verb == "ModelMaterialApply" || r.verb == "ModelMaterialApplyTo") {
             if (unit == sim::kNoTarget) continue;
@@ -271,6 +296,36 @@ void EffectActorHost::deliver(const sim::World& w, const Edge& e, std::uint32_t 
                 if (!live) create(w, e, r.args[0], fam, std::string());
             } else {
                 ++skipped_families_;
+            }
+        } else if (!kUnitSignalOld && r.verb == "Signal" && !r.args.empty() && r.target == "_Unit" && unit_ok(w, unit) &&
+                   signal_depth_ < 4) {
+            UnitLook& L = looks_[unit];
+            if (L.bus.event_rules.empty()) {
+                const std::string& cid = w.units()[unit].catalog_id;
+                if (cid.empty()) continue;
+                L.bus.host_owned = true;
+                L.bus.route_sends = 2;
+                L.bus.bind_event_rules(unit_rules(cid));
+            }
+            L.bus.raise("Signal", from_actor.empty() ? std::string("Self") : from_actor, r.args[0]);
+            if (const char* tr = std::getenv("OMC_FX_ACTOR_TRACE"); tr && fx_trace_match(tr, from_actor))
+                std::fprintf(stderr, "[fxactor] tick %d signal %s from %s to unit %u (%zu unit rules)\n", w.tick(), r.args[0].c_str(), from_actor.c_str(), unsigned(unit), L.bus.event_rules.size());
+            L.bus.pump(0.0f);
+            std::vector<render::ActorEventRule> out = std::move(L.bus.outbox);
+            L.bus.outbox.clear();
+            ++signal_depth_;
+            deliver(w, e, unit, std::string(), std::string(), std::move(out));
+            --signal_depth_;
+        } else if (!kUnitSignalOld && r.target.rfind("::actor.", 0) == 0 && r.target.size() > 8) {
+            const std::string name = r.target.substr(8);
+            if (const char* tr = std::getenv("OMC_FX_ACTOR_TRACE"); tr && fx_trace_match(tr, name))
+                std::fprintf(stderr, "[fxactor] tick %d send %s %s to %s on unit %u\n", w.tick(), r.verb.c_str(), r.args.empty() ? "" : r.args[0].c_str(), name.c_str(), unsigned(unit));
+            for (EffectActor& a : actors_) {
+                if (a.actor != name || a.unit != unit) continue;
+                if (r.verb == "Signal" && !r.args.empty())
+                    a.inst.raise("Signal", from_actor.empty() ? std::string("Self") : from_actor, r.args[0]);
+                else
+                    a.inst.send(r.verb, r.args);
             }
         } else if (!r.target.empty() && r.target[0] != '_' && r.target.rfind("::", 0) != 0) {
             for (EffectActor& a : actors_)
@@ -416,6 +471,8 @@ void EffectActorHost::create(const sim::World& w, const Edge& e, const std::stri
     a.site_op = field_attr(*cat_, family, actor, "HostSiteOps", "Ops");
     a.caster = e.caster;
     a.target = e.target;
+    a.tx = e.tx;
+    a.ty = e.ty;
     if (visuals_) {
         a.auto_scale = float(std::atof(cat_->scalar(family, actor, "AutoScaleFactor").value_or("0").c_str()));
         for (const core::XmlNode& n : cat_->resolved(family, actor))
@@ -430,6 +487,17 @@ void EffectActorHost::create(const sim::World& w, const Edge& e, const std::stri
     else if (e.on_unit != sim::kNoTarget) unit = e.on_unit;
     else if (host_subject) unit = e.target;
     if (!unit_ok(w, unit)) unit = sim::kNoTarget;
+    static const bool kCapOld = std::getenv("OMC_ACTOR_CAP_OLD") != nullptr;
+    if (!kCapOld) {
+        const std::string terms = cat_->scalar(family, actor, "Terms").value_or("");
+        if (terms.rfind("Cap ", 0) == 0) {
+            const int cap = std::atoi(terms.c_str() + 4);
+            std::size_t live = 0;
+            for (const EffectActor& o : actors_)
+                if (o.actor == actor && o.unit == unit) ++live;
+            if (cap > 0 && live >= std::size_t(cap)) return;
+        }
+    }
     a.unit = unit;
     if (unit != sim::kNoTarget && (site == "Caster" || site == "Source")) {
         a.x = e.src_x;
@@ -454,7 +522,18 @@ void EffectActorHost::create(const sim::World& w, const Edge& e, const std::stri
     a.inst.route_sends = visuals_ ? 1 : 0;
     a.inst.seed = std::uint64_t(created_total_ + 1);
     resolve_model(a, "");
-    a.inst.bind_event_rules(rules_of(actor, family));
+    {
+        std::vector<render::ActorEventRule> rules = rules_of(actor, family);
+        if (action_actors_ && family == "CActorAction") {
+            std::vector<render::ActorEventRule> kept;
+            for (render::ActorEventRule& r : rules) {
+                if (r.verb == "ActionDamage") a.damage_rules.push_back(r);
+                else kept.push_back(std::move(r));
+            }
+            rules = std::move(kept);
+        }
+        a.inst.bind_event_rules(std::move(rules));
+    }
     a.inst.child_rules = [this](const std::string& name) {
         std::vector<render::ActorEventRule> r = rules_of(name, "CActorSound");
         return r.empty() ? rules_of(name, "CActorModel") : r;
@@ -464,6 +543,7 @@ void EffectActorHost::create(const sim::World& w, const Edge& e, const std::stri
     ctx.emplace_back("PlayerHasReward", std::string());
     a.inst.raise("ActorCreation", std::string(), std::string(), ctx);
     a.inst.raise(e.head, e.subject, e.sub, ctx);
+    if (!a.damage_rules.empty()) action_damage(w, e, a);
     a.inst.pump(0.0f);
     if (!a.inst.bus_model_swap.empty() || a.inst.bus_scale_set) resolve_model(a, a.inst.bus_model_swap);
     for (const render::ActorChild& c : a.inst.children) cue_sound_actor(c.name);
@@ -472,6 +552,8 @@ void EffectActorHost::create(const sim::World& w, const Edge& e, const std::stri
     a.inst.outbox.clear();
     const std::string from = a.actor, from_model = a.cmodel;
     const std::uint32_t on = a.unit;
+    if (const char* tr = std::getenv("OMC_FX_ACTOR_TRACE"); tr && fx_trace_match(tr, a.actor))
+        std::fprintf(stderr, "[fxactor] tick %d create %s model %s on %s.%s unit %u seq %d\n", w.tick(), a.actor.c_str(), a.cmodel.c_str(), e.head.c_str(), e.subject.c_str(), unsigned(a.unit), a.inst.current_sequence());
     actors_.push_back(std::move(a));
     if (!sends.empty()) deliver(w, e, on, from, from_model, std::move(sends));
 }
@@ -498,6 +580,7 @@ void EffectActorHost::edge(const sim::World& w, const Edge& e) {
         std::vector<std::pair<std::string, std::string>> ctx;
         if (!at.empty()) ctx.emplace_back("At", at);
         a.inst.raise(e.head, e.subject, e.sub, std::move(ctx));
+        if (!a.damage_rules.empty()) action_damage(w, e, a);
     }
     if (visuals_) {
         if (e.head == "Effect") {
@@ -522,14 +605,29 @@ void EffectActorHost::edge(const sim::World& w, const Edge& e) {
         if (s.family.empty()) continue;
         std::string site;
         bool other = false;
+        bool rejected = false;
         for (const auto& f : s.filters) {
-            if (f.first == "At") site = f.second;
-            else other = true;
+            if (f.first == "At") {
+                site = f.second;
+                continue;
+            }
+            const bool negated = f.first == "!ValidateUnit";
+            if (validate_unit_ && (negated || f.first == "ValidateUnit")) {
+                const data::Catalog::Entry* ve = cat_->find("CValidator", f.second);
+                const std::uint32_t vu = unit_ok(w, e.on_unit) ? e.on_unit : e.target;
+                if (ve && ve->tag == "CValidatorUnitType" && unit_ok(w, vu)) {
+                    const bool pass = !cat_->unit_type_validator_rejects(f.second, w.units()[vu].catalog_id);
+                    if (pass == negated) rejected = true;
+                    continue;
+                }
+            }
+            other = true;
         }
         if (other) {
             ++skipped_filters_;
             continue;
         }
+        if (rejected) continue;
         if (site == "Target" && !unit_ok(w, e.target) && e.head == "Behavior") continue;
         if (s.family == "CActorSound") {
             cue_sound_actor(s.actor);
@@ -537,12 +635,67 @@ void EffectActorHost::edge(const sim::World& w, const Edge& e) {
         }
         if (s.family == "CActorDoodad") continue;
         const bool drawn_here = visuals_ && (s.family == "CActorModelMaterial" || s.family == "CActorSimple" || s.family == "CActorBeamSimple");
-        if (s.family != "CActorModel" && !drawn_here) {
+        const bool action = action_actors_ && s.family == "CActorAction";
+        if (s.family != "CActorModel" && !drawn_here && !action) {
             ++skipped_families_;
             continue;
         }
         create(w, e, s.actor, s.family, site);
     }
+}
+
+void EffectActorHost::action_damage(const sim::World& w, const Edge& e, const EffectActor& a) {
+    bool hit = false;
+    for (const render::ActorEventRule& r : a.damage_rules)
+        if (r.head == e.head && (r.subject.empty() || r.subject == e.subject) && (r.sub.empty() || r.sub == e.sub)) hit = true;
+    if (!hit) return;
+    ++action_damages_;
+    ActionReaction rx;
+    rx.actor = a.actor;
+    rx.unit = unit_ok(w, e.target) ? e.target : a.unit;
+    if (rx.unit != sim::kNoTarget && unit_ok(w, rx.unit)) {
+        const sim::Unit& u = w.units()[rx.unit];
+        rx.x = float(u.x.to_double());
+        rx.y = float(u.y.to_double());
+        rx.surface = u.shields.raw() > 0 ? std::string("Shield") : data::resolve_unit_squib_type(*cat_, u.catalog_id);
+    } else {
+        rx.unit = sim::kNoTarget;
+        rx.x = e.tx;
+        rx.y = e.ty;
+    }
+    const auto field = [](const core::XmlNode& n, const char* name) {
+        std::string v = n.attr_or(name, "");
+        for (const core::XmlNode& c : n.children)
+            if (c.name == name) v = c.attr_or("value", v);
+        return v;
+    };
+    std::string model, sound;
+    bool model_set = false, sound_set = false;
+    for (const std::string& idx : {rx.surface, std::string("None")}) {
+        if (idx.empty()) continue;
+        for (const core::XmlNode& n : cat_->resolved(a.family, a.actor)) {
+            if (n.name != "DamageMap" || n.attr_or("index", "") != idx) continue;
+            const std::string m = field(n, "ModelReaction"), s = field(n, "Sound");
+            if (!model_set && !m.empty()) model = m;
+            if (!sound_set && !s.empty()) sound = s;
+        }
+        model_set = model_set || !model.empty();
+        sound_set = sound_set || !sound.empty();
+    }
+    const auto expand = [&](std::string v) {
+        for (std::size_t p = v.find("##id##"); p != std::string::npos; p = v.find("##id##", p))
+            v.replace(p, 6, a.actor);
+        return v;
+    };
+    model = expand(model);
+    sound = expand(sound);
+    if (!model.empty() && models_ && models_(model)) rx.cmodel = model;
+    if (!sound.empty() && cat_->find("CSound", sound)) {
+        rx.sound = sound;
+        sounds_.push_back(sound);
+        if (sound_) sound_(sound);
+    }
+    if (reactions_.size() < 256) reactions_.push_back(std::move(rx));
 }
 
 void EffectActorHost::create_field_actor(const sim::World& w, const sim::ForceFieldInstance& ff, std::uint64_t key) {
@@ -784,6 +937,7 @@ void EffectActorHost::observe(const sim::World& w, float dt_ms, bool ticked) {
             a.age_ms += dt_ms;
             if (a.inst.self_destroyed) gone = true;
             if (a.orphan_ms >= 0.0f && (a.orphan_ms += dt_ms) > kOrphanMs) gone = true;
+            if (a.family == "CActorAction" && !a.model && a.age_ms > kOrphanMs) gone = true;
             if (a.dying) {
                 const int ds = a.inst.sequence_of(render::AnimState::Death);
                 const float len = (a.model && ds >= 0) ? float(a.model->sequences[std::size_t(ds)].length_ms()) : 0.0f;
@@ -792,6 +946,8 @@ void EffectActorHost::observe(const sim::World& w, float dt_ms, bool ticked) {
         }
         if (gone) {
             ++destroyed_total_;
+            if (const char* tr = std::getenv("OMC_FX_ACTOR_TRACE"); tr && fx_trace_match(tr, a.actor))
+                std::fprintf(stderr, "[fxactor] tick %d gone %s age %.0f ms seq %d clock %.0f\n", w.tick(), a.actor.c_str(), double(a.age_ms), a.seq, double(a.inst.clock));
             if (auto lit = looks_.find(a.unit); lit != looks_.end()) {
                 std::vector<UnitGlaze>& gl = lit->second.glazes;
                 const std::string& owner = a.actor;

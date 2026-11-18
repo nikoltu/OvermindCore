@@ -15,8 +15,9 @@ public:
     bool valid() const { return valid_; }
 
     int num_glyphs() const { return int(charstrings_.count()); }
+    double std_vw() const { return std_vw_; }
 
-    void glyph_contours(int gid, std::vector<Contour>& out) const;
+    void glyph_contours(int gid, std::vector<Contour>& out, std::vector<std::pair<float, float>>* hstems = nullptr) const;
 
 private:
     struct Index {
@@ -47,6 +48,7 @@ private:
     std::vector<int> fd_lbias_;
     std::vector<std::uint8_t> fdselect_;
 
+    double std_vw_ = 0.0;
     bool valid_ = false;
 };
 

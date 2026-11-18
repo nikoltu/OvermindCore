@@ -40,6 +40,7 @@ struct MissionScriptLoad {
     std::shared_ptr<ConversationStates> conversations;
     std::shared_ptr<SoundLengths> sounds;
     std::array<std::int32_t, 16> player_control{{-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}};
+    bool from_install = true;
     bool ok() const { return bundle.errors.empty() && compiled.ok(); }
 };
 
@@ -130,6 +131,8 @@ class MissionScript {
     int difficulty() const { return difficulty_; }
     void set_sound_length(std::function<double(const std::string& sound, int index)> f) { sound_length_ = std::move(f); }
     void set_bank_dir(std::string dir) { bank_dir_ = std::move(dir); }
+    void set_map_from_install(bool v) { map_from_install_ = v; }
+    bool map_from_install() const { return map_from_install_; }
     void attach(const MissionScriptLoad& ld);
     void set_conversations(std::shared_ptr<const ConversationStates> c) { conv_ = std::move(c); }
     int conversation_value(const std::string& key) const;
@@ -141,6 +144,15 @@ class MissionScript {
     std::size_t placed_not_created() const { return placed_not_created_; }
     void set_catalog(const data::Catalog* c) { cat_ = c; }
     void set_height_lookup(std::function<double(double, double)> f) { height_ = std::move(f); }
+    void set_player_offset(int offset) { player_offset_ = offset; }
+    int world_player(int script_player) const { return script_player - player_offset_; }
+    int script_player(int world_player) const { return world_player + player_offset_; }
+    struct CameraRequest {
+        double x = 0, y = 0;
+        std::uint64_t seq = 0;
+    };
+    const CameraRequest& camera_request() const { return camera_; }
+    int game_over_outcome() const;
 
     struct WorldStats {
         std::size_t units_from_data = 0;
@@ -177,11 +189,17 @@ class MissionScript {
     std::int64_t new_group(std::vector<std::int64_t> units);
     void scan_deaths();
     void scan_regions();
+    void scan_unit_events();
+    std::map<std::string, std::size_t> unit_event_fires_;
     std::vector<std::vector<std::int8_t>> region_state_;
     std::size_t region_fires_ = 0;
 
   public:
     std::size_t region_events_fired() const { return region_fires_; }
+    std::size_t unit_events_fired(const std::string& event) const {
+        auto it = unit_event_fires_.find(event);
+        return it == unit_event_fires_.end() ? 0 : it->second;
+    }
 
   private:
 
@@ -195,6 +213,11 @@ class MissionScript {
     std::int64_t last_created_ = 0;
     std::int64_t last_created_group_ = 0;
     std::int64_t last_cargo_ = 0;
+    int player_offset_ = 0;
+    CameraRequest camera_;
+    std::map<std::string, std::int64_t> const_cache_;
+    std::int64_t script_const(const std::string& name, std::int64_t fallback);
+    void sync_stance(std::int64_t a, std::int64_t b);
     std::int64_t last_cargo_group_ = 0;
     void bind_cargo();
     std::size_t deaths_seen_ = 0;
@@ -213,6 +236,7 @@ class MissionScript {
     int difficulty_ = 2;
     std::function<double(const std::string&, int)> sound_length_;
     std::string bank_dir_;
+    bool map_from_install_ = true;
     std::map<std::string, BankStore> banks_;
     std::int64_t last_bank_ = 0;
     struct Transmission {
@@ -241,6 +265,40 @@ class MissionScript {
         bool destroyed = false;
     };
     const std::vector<Objective>& objectives() const { return objectives_; }
+    struct VictoryPanel {
+        bool shown = false;
+        int credits = -1;
+        std::map<std::string, std::string> text;
+        std::vector<std::pair<std::string, std::string>> stats;
+        std::vector<std::string> tracked;
+        std::vector<std::string> achievements;
+    };
+    const VictoryPanel& victory_panel() const { return victory_panel_; }
+    struct Transition {
+        std::string next_map;
+        std::string loading_image;
+        std::string loading_title, loading_subtitle, loading_body, loading_help;
+    };
+    const Transition& transition() const { return transition_; }
+    struct Presentation {
+        bool cinematic = false;
+        int ui_mode = 2;
+        int ui_mode_from = 2;
+        std::int64_t mode_start = 0, mode_end = 0;
+        double fade_from = 0.0, fade_to = 0.0;
+        std::int64_t fade_start = 0, fade_end = 0;
+        double fade_r = 0.0, fade_g = 0.0, fade_b = 0.0;
+        bool world_visible = true;
+        bool cursor_visible = true;
+        double letterbox(std::int64_t tick) const;
+        double fade(std::int64_t tick) const;
+        bool console_shown(std::int64_t tick) const;
+    };
+    const Presentation& presentation() const { return presentation_; }
+    std::size_t units_paused() const;
+    void observe_selection(int script_player, const std::vector<std::int64_t>& handles);
+    const std::vector<std::int64_t>& selection(int script_player) const;
+    std::uint64_t selection_seq() const { return selection_seq_; }
 
   private:
     std::vector<Objective> objectives_;
@@ -292,6 +350,15 @@ class MissionScript {
     std::size_t waves_sent_ = 0;
     std::array<std::int32_t, 16> player_control_{{-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}};
     std::map<std::int64_t, bool> ui_frames_;
+    VictoryPanel victory_panel_;
+    Transition transition_;
+    Presentation presentation_;
+    std::map<int, std::vector<std::int64_t>> selections_;
+    std::uint64_t selection_seq_ = 0;
+    std::map<std::pair<std::uint32_t, int>, double> prop_seen_;
+    void bind_cinematic();
+    void scan_properties();
+    void fire_selected(int script_player, std::int64_t handle, bool state);
     std::map<std::int64_t, bool> alliances_;
     std::map<std::int64_t, bool> player_states_;
     std::map<std::pair<std::int64_t, std::int64_t>, std::int64_t> custom_values_;

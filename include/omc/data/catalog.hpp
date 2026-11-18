@@ -521,6 +521,8 @@ public:
         std::uint8_t req_bits = 0, exc_bits = 0;
         split(req, req_bits);
         split(exc, exc_bits);
+        static const bool kSelfOld = std::getenv("OMC_DISGUISE_OLD") != nullptr;
+        if (!kSelfOld && (exc_bits & 2) && !(req_bits & 1)) exc_bits = std::uint8_t(exc_bits | 1);
         std::uint8_t allowed = std::uint8_t((1 | 2 | 4 | 8 | 16) & ~exc_bits);
         if (req_bits) allowed = std::uint8_t(allowed & req_bits);
         return allowed;
@@ -556,6 +558,7 @@ public:
         std::uint8_t planes = 1 | 2;
         bool excludes_structure = false;
         bool offset_by_radius = false;
+        bool same_cliff = false;
     };
     SplashFilters weapon_splash_filters(const std::string& weapon_id) const {
         SplashFilters f;
@@ -565,7 +568,20 @@ public:
         f.planes = effect_search_planes(*did);
         f.excludes_structure = effect_search_excludes_structure(*did);
         f.offset_by_radius = effect_search_offset_by_radius(*did);
+        f.same_cliff = effect_search_same_cliff(*did);
         return f;
+    }
+
+    bool effect_search_same_cliff(const std::string& effect_id) const {
+        bool on = false;
+        auto scan = [&](const auto& nodes) {
+            for (const core::XmlNode& n : nodes)
+                if (n.name == "SearchFlags" && n.attr_or("index", "") == "SameCliff") on = n.attr_or("value", "1") != "0";
+        };
+        if (const Entry* e = find("CEffect", effect_id))
+            if (const auto* d = tag_default_indexed_nodes(e->tag)) scan(*d);
+        scan(resolved("CEffect", effect_id));
+        return on;
     }
 
     bool effect_search_offset_by_radius(const std::string& effect_id) const {
@@ -687,6 +703,7 @@ public:
         double clamp_min = 0.0;
         double minimum = 0.0;
         double modify_amount = 0.0;
+        bool modify_minimum_damage = false;
         bool excludes_spell = false;
         std::uint8_t kinds = 15;
         bool present = false;
@@ -833,6 +850,7 @@ public:
         int count_max = 0;
         double leash = 0;
         double build_time = 0;
+        double launch_range = 0;
         std::string ability;
         std::string command;
         std::string queue_ability;
@@ -844,6 +862,8 @@ public:
         bool auto_build_on = false;
         bool show_status = false;
         std::string activity;
+        bool external = false;
+        std::vector<double> external_angles{};
     };
     std::optional<InterceptorMagSpec> interceptor_magazine_of(const std::string& unit_id) const;
 
@@ -855,6 +875,7 @@ public:
         double damage = 0;
         double shield_bonus = 0;
         double duration = 0;
+        std::string expire;
     };
     std::optional<NovaLaunchSpec> nova_launch_of(const std::string& unit_id) const;
 
@@ -917,6 +938,7 @@ public:
         std::string unit;
         int max_count = 0;
         double period = 0;
+        double release_period = 0;
         int hard_cap = 0;
         std::vector<std::pair<double, double>> offsets;
         std::pair<double, double> center{0, 0};
@@ -1300,11 +1322,55 @@ public:
                     if (std::fabs(v.first - X) < 1e-6) along_y = std::max(along_y, double(sy) * v.second);
                 }
                 const double cx = double(sx) * X - along_x, cy = double(sy) * Y - along_y;
-                if (std::fabs(cx - cy) > 1e-6 || cx <= 1e-6 || cx > 0.5 + 1e-6) return 0;
+                static const bool kWideCutOld = std::getenv("OMC_WALL_WIDE_CUT_OLD") != nullptr;
+                const double cut_max = kWideCutOld ? 0.5 : 2.0;
+                if (std::fabs(cx - cy) > 1e-6 || cx <= 1e-6 || cx > cut_max + 1e-6) return 0;
                 if (cut >= 0 && std::fabs(cut - cx) > 1e-6) return 0;
                 cut = cx;
             }
         return cut > 0 ? cut : 0;
+    }
+
+    std::vector<std::uint32_t> footprint_corner_cuts4(const std::string& fp_id) const {
+        const auto rings = footprint_shape_rings(fp_id);
+        if (rings.size() != 1 || rings[0].size() < 3) return {};
+        const std::vector<std::pair<int, int>> cells = pathing_footprint_offsets(fp_id);
+        if (cells.empty()) return {};
+        int cminx = cells[0].first, cmaxx = cminx, cminy = cells[0].second, cmaxy = cminy;
+        for (const auto& c : cells) {
+            cminx = std::min(cminx, c.first);
+            cmaxx = std::max(cmaxx, c.first);
+            cminy = std::min(cminy, c.second);
+            cmaxy = std::max(cmaxy, c.second);
+        }
+        const double ox = -0.5 * double(cminx + cmaxx + 1), oy = -0.5 * double(cminy + cmaxy + 1);
+        std::vector<std::uint32_t> out;
+        out.reserve(cells.size());
+        bool any = false;
+        for (const auto& c : cells) {
+            std::uint32_t packed = 0;
+            for (int k = 0; k < 4; ++k) {
+                const bool right = (k & 1) != 0, top = (k & 2) != 0;
+                const double kx = double(c.first) + ox + (right ? 1.0 : 0.0), ky = double(c.second) + oy + (top ? 1.0 : 0.0);
+                const double sx = right ? -1.0 : 1.0, sy = top ? -1.0 : 1.0;
+                double d = 1e30;
+                for (const auto& v : rings[0]) d = std::min(d, sx * (v.first - kx) + sy * (v.second - ky));
+                if (d <= 1e-6) continue;
+                long q = std::lround(d * 16.0);
+                if (q > 255) q = 255;
+                if (q <= 0) continue;
+                packed |= std::uint32_t(q) << (8 * k);
+                any = true;
+            }
+            out.push_back(packed);
+        }
+        if (!any) return {};
+        return out;
+    }
+
+    std::vector<std::uint32_t> unit_footprint_corner_cuts4(const std::string& unit_id) const {
+        const std::optional<std::string> fp = scalar("CUnit", unit_id, "Footprint");
+        return fp ? footprint_corner_cuts4(*fp) : std::vector<std::uint32_t>{};
     }
 
     double unit_footprint_corner_cut(const std::string& unit_id) const {
@@ -1677,6 +1743,44 @@ public:
                 if (fx == 0.0f && fy == 0.0f) continue;
                 return std::make_pair(fx, fy);
             }
+        }
+        return std::nullopt;
+    }
+    struct HostAttach {
+        std::string site;
+        float offset[3] = {0.0f, 0.0f, 0.0f};
+    };
+    std::optional<HostAttach> actor_host_attach(const std::string& actor_id, const std::string& family = "CActorModel") const {
+        for (const core::XmlNode& n : resolved(family, actor_id)) {
+            if (n.name != "HostSiteOps") continue;
+            const std::string ops = n.attr_or("Ops", "");
+            HostAttach h;
+            bool attached = false;
+            std::size_t i = 0;
+            while (i < ops.size()) {
+                while (i < ops.size() && ops[i] == ' ') ++i;
+                std::size_t j = i;
+                while (j < ops.size() && ops[j] != ' ') ++j;
+                const std::string op = ops.substr(i, j - i);
+                i = j;
+                if (op.empty()) continue;
+                if (find("CActorSiteOpAttach", op)) {
+                    for (const core::XmlNode& q : resolved("CActorSiteOpAttach", op)) {
+                        if (q.name != "AttachQuery") continue;
+                        std::string m = q.attr_or("Methods", "");
+                        const std::size_t sp = m.find(' ');
+                        if (sp != std::string::npos) m.resize(sp);
+                        if (m.empty() || m.rfind("AM", 0) == 0) continue;
+                        h.site = m.rfind("Ref_", 0) == 0 ? m : "Ref_" + m;
+                        attached = true;
+                    }
+                } else if (find("CActorSiteOpLocalOffset", op)) {
+                    for (const core::XmlNode& q : resolved("CActorSiteOpLocalOffset", op))
+                        if (q.name == "LocalOffset")
+                            std::sscanf(q.attr_or("value", "").c_str(), "%f,%f,%f", &h.offset[0], &h.offset[1], &h.offset[2]);
+                }
+            }
+            if (attached) return h;
         }
         return std::nullopt;
     }
@@ -3571,7 +3675,16 @@ public:
     double weapon_turret_yaw_rate(const std::string& unit_id) const;
 
     std::optional<std::string> weapon_missile_model_id(const std::string& weapon_id) const;
+    std::optional<std::string> weapon_missile_model_id(const std::string& weapon_id, std::string* actor_out) const;
+    struct MissileAnim {
+        std::vector<std::string> props;
+        bool forever = false;
+        std::vector<std::string> opening;
+        std::vector<std::string> content;
+    };
+    std::optional<MissileAnim> weapon_missile_anim(const std::string& weapon_id) const;
     std::optional<std::string> weapon_impact_model_id(const std::string& weapon_id) const;
+    std::optional<std::string> weapon_impact_reaction_id(const std::string& weapon_id, const std::string& surface) const;
     std::optional<std::string> weapon_launch_model_id(const std::string& weapon_id) const;
 
     const std::vector<core::XmlNode>& singleton_fields(const std::string& family) const;
@@ -3902,6 +4015,31 @@ public:
         if (s.pre_segments < 1) s.pre_segments = 1;
         return s;
     }
+    struct OverrideColor {
+        bool set = false;
+        std::array<float, 3> diffuse = {0.0f, 0.0f, 0.0f};
+        std::array<float, 3> emissive = {0.0f, 0.0f, 0.0f};
+        std::array<float, 3> selected = {0.0f, 1.0f, 0.0f};
+    };
+    OverrideColor override_color(const std::string& index) const {
+        OverrideColor c;
+        for (const char* entry : {"Dflt", "CoreDflt"}) {
+            for (const core::XmlNode& n : resolved("CGameUI", entry)) {
+                if (n.name != "OverrideColors" || n.attr_or("index", "") != index) continue;
+                for (const core::XmlNode& v : n.children) {
+                    if (v.name != "Value") continue;
+                    float r = 0, g = 0, b = 0, a = 1;
+                    if (std::sscanf(v.attr_or("value", "").c_str(), "%f,%f,%f,%f", &r, &g, &b, &a) < 3) continue;
+                    const std::string k = v.attr_or("index", "");
+                    if (k == "Diffuse") { c.diffuse = {r, g, b}; c.set = true; }
+                    else if (k == "Emissive") c.emissive = {r, g, b};
+                    else if (k == "Selected") c.selected = {r, g, b};
+                }
+            }
+            if (c.set) break;
+        }
+        return c;
+    }
     struct MinimapColors {
         std::array<std::uint8_t, 3> resource = {126, 191, 241};
         std::array<std::uint8_t, 3> frustum = {255, 255, 255};
@@ -3968,6 +4106,8 @@ public:
         std::string behavior;
         std::array<float, 3> tint = {1.0f, 1.0f, 1.0f};
         float opacity = 1.0f;
+        float tint_blend_s = 0.0f;
+        float opacity_blend_s = 0.0f;
     };
     std::optional<HallucinationLook> hallucination_look() const {
         HallucinationLook look;
@@ -3995,12 +4135,14 @@ public:
                 if (terms.rfind("Signal.", 0) == 0 && terms.find("TintOn") != std::string::npos &&
                     n.attr_or("Target", "") == "_Unit") {
                     int r = 255, g = 255, b = 255;
-                    float op = 1.0f;
+                    float op = 1.0f, blend = 0.0f;
                     if (send.rfind("SetTintColor ", 0) == 0 && std::sscanf(send.c_str() + 13, "%d,%d,%d", &r, &g, &b) == 3) {
                         look.tint = {float(r) / 255.0f, float(g) / 255.0f, float(b) / 255.0f};
+                        if (std::sscanf(send.c_str() + 13, "%*d,%*d,%*d %f", &blend) == 1 && blend > 0.0f) look.tint_blend_s = blend;
                         tinter = true;
                     } else if (send.rfind("SetOpacity ", 0) == 0 && std::sscanf(send.c_str() + 11, "%f", &op) == 1) {
                         look.opacity = op;
+                        if (std::sscanf(send.c_str() + 11, "%*f %f", &blend) == 1 && blend > 0.0f) look.opacity_blend_s = blend;
                         tinter = true;
                     }
                 }

@@ -55,6 +55,12 @@ struct FontStyle {
     std::string vjustify, hjustify;
     bool has_color = false;
     std::uint8_t r = 255, g = 255, b = 255, a = 255;
+    bool has_highlight = false, has_disabled = false, has_glow = false, has_highlight_glow = false;
+    std::uint8_t hr = 255, hg = 255, hb = 255;
+    std::uint8_t dr = 255, dg = 255, db = 255;
+    std::uint8_t gr = 0, gg = 0, gb = 0;
+    std::uint8_t hgr = 0, hgg = 0, hgb = 0;
+    bool glow = false, uppercase = false;
     bool ok() const { return height > 0; }
 };
 
@@ -142,6 +148,47 @@ std::vector<SolvedFrame> solve_layout(const Frame& root, const Rect& canvas,
                                       const FrameCollapsed& collapsed,
                                       const DataResolver& data,
                                       const StyleHeight& style_height);
+
+using TextWidth = std::function<float(const std::string& text, const std::string& style_name)>;
+
+struct SolveOptions {
+    TextResolver text;
+    FrameCollapsed collapsed;
+    DataResolver data;
+    StyleHeight style_height;
+    TextWidth text_width;
+};
+
+struct PaintLayer {
+    std::string texture;
+    std::string type;
+};
+
+struct PaintProps {
+    static constexpr int kLayers = 4;
+    PaintLayer layer[kLayers];
+    bool tiled = false;
+    int state_count = 1;
+    bool has_color = false;
+    std::uint8_t r = 255, g = 255, b = 255;
+    float alpha = 1.0f;
+    float disabled_alpha = -1.0f;
+    bool additive = false;
+    std::string style;
+    int priority = -1;
+    bool hidden = false;
+    float hover_alpha = -1.0f;
+    float toggle_alpha = -1.0f;
+    bool toggle_shows = false;
+    bool image_layer = false;
+    bool has_text = false;
+    bool masked = false;
+};
+
+std::vector<SolvedFrame> solve_layout(const Frame& root, const Rect& canvas, const SolveOptions& opts,
+                                      std::vector<PaintProps>* props);
+
+PaintProps paint_props_of(const Frame& f);
 
 struct FrameState {
     std::string name;

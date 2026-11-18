@@ -151,8 +151,10 @@ struct OrderCueState {
         std::uint32_t worker = 0xFFFFFFFFu;
         float x = 0.0f, y = 0.0f;
         std::string unit_id;
+        bool seen = false;
     };
     std::vector<Placeholder> issued;
+    std::vector<Placeholder> ability_issued;
 
     std::unordered_map<std::string, std::array<Look, kKinds>> looks;
 

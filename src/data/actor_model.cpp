@@ -133,6 +133,14 @@ std::array<float, 3> resolve_unit_model_scale(const Catalog& cat, const std::str
     return resolve_model_scale(cat, (!am || am->empty() || am->find("##unitName##") != std::string::npos) ? unit : *am);
 }
 
+std::string resolve_unit_squib_type(const Catalog& cat, const std::string& unit_name) {
+    if (unit_name.empty()) return std::string();
+    const std::string unit = unit_actor_id(cat, unit_name);
+    std::optional<std::string> am = cat.scalar("CActorUnit", unit, "Model");
+    const std::string model_id = (!am || am->empty() || am->find("##unitName##") != std::string::npos) ? unit : *am;
+    return cat.scalar("CModel", model_id, "SquibTypeDefault").value_or(std::string());
+}
+
 std::array<float, 3> resolve_doodad_model_scale(const Catalog& cat, const std::string& doodad_type) {
     if (doodad_type.empty()) return {1.0f, 1.0f, 1.0f};
     std::optional<std::string> am = cat.scalar("CActorDoodad", doodad_type, "Model");

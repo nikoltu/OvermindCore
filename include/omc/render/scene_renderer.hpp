@@ -37,6 +37,8 @@ public:
         float uv[2];
         float color[4];
         float fog[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float tile[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+        float dtile[2] = {1.0f, 1.0f};
     };
     struct ParticleGroup {
         int tex;
@@ -53,6 +55,7 @@ public:
         int emis_tex = -1;
         bool mask_alone = false;
         float depth_blend = 0.0f;
+        bool displace = false;
     };
 
     struct Tunables {
@@ -127,6 +130,7 @@ public:
     void resize(uint32_t w, uint32_t h);
     uint32_t lit_drawn() const { return lit_drawn_; }
     uint32_t lit_culled() const { return lit_culled_; }
+    uint32_t shadow_culled() const { return shadow_culled_; }
     static void apply_environment(Tunables& tun, const data::EnvLight& env);
     const Tunables& tunables() const { return tun_; }
 
@@ -185,6 +189,8 @@ private:
         std::vector<std::uint8_t> draw_specluma;
         std::vector<std::array<float, 3>> draw_tri;
         std::vector<std::uint16_t> draw_uvsrc;
+        std::vector<std::array<Vec3, 2>> draw_box;
+        std::vector<std::uint8_t> draw_box_static;
         bool any_uvsrc = false;
     };
 
@@ -208,6 +214,7 @@ private:
     uint32_t width_, height_;
     std::vector<std::array<Vec3, 2>> inst_aabb_;
     uint32_t lit_drawn_ = 0, lit_culled_ = 0;
+    uint32_t shadow_culled_ = 0;
     void create_targets();
     VkFormat ldr_format_;
     const casc::Storage* storage_;
@@ -255,6 +262,8 @@ private:
     Image creepImg_;
     std::vector<uint8_t> creep_last_;
     uint32_t creep_w_ = 0, creep_h_ = 0;
+    int cloak_tile_idx_ = -1;
+    void bind_cloak_tile(int idx);
     void upload_creep_image(uint32_t w, uint32_t h, const std::vector<uint8_t>& r8);
     Unique<VkDescriptorSetLayout> texLayout_;
     Unique<VkDescriptorSetLayout> boneLayout_;

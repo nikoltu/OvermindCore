@@ -14,6 +14,7 @@ struct Defender {
     Fixed dmg_fraction = Fixed::from_int(1);
     Fixed dmg_clamp_max = Fixed();
     Fixed dmg_minimum = Fixed();
+    Fixed resp_min = Fixed(), resp_clamp_min = Fixed(), resp_clamp_max = Fixed();
     Fixed shield_armor = Fixed();
     uint32_t attributes = 0;
     Fixed barrier = Fixed();
@@ -37,6 +38,10 @@ inline void apply_hit(const Weapon& w, Defender& d) {
     eff = eff * d.dmg_fraction;
     if (d.dmg_clamp_max.raw() > 0 && eff > d.dmg_clamp_max) eff = d.dmg_clamp_max;
     if (eff < d.dmg_minimum) eff = d.dmg_minimum;
+    if ((d.resp_clamp_min.raw() > 0 || d.resp_clamp_max.raw() > 0) && eff >= d.resp_min) {
+        if (d.resp_clamp_max.raw() > 0 && eff > d.resp_clamp_max) eff = d.resp_clamp_max;
+        if (eff < d.resp_clamp_min) eff = d.resp_clamp_min;
+    }
     if (eff < min_damage()) eff = min_damage();
     if (d.barrier.raw() > 0) {
         if (eff <= d.barrier) {

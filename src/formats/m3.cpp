@@ -441,6 +441,19 @@ void M3::decode_materials(Model& m) const {
     uint32_t matm_idx = find_tag("MATM");
     uint32_t mat_idx = find_tag("MAT_");
     uint32_t layr_idx = find_tag("LAYR");
+    if (const uint32_t ci = find_tag("CREP"); ci != UINT32_MAX) {
+        const M3Section* cs = section_by_index(ci);
+        constexpr size_t kCrepBytes = 28;
+        if (cs && section_bytes(ci).size() >= size_t(cs->count) * kCrepBytes)
+            for (uint32_t k = 0; k < cs->count; ++k) {
+                const size_t b = cs->offset + size_t(k) * kCrepBytes;
+                if (b + kCrepBytes > data.size()) break;
+                M3CreepMaterial c;
+                c.name = read_char(read_ref(b));
+                c.flags = rd32(&data[b + 12]);
+                m.creep_materials.push_back(std::move(c));
+            }
+    }
     if (mat_idx == UINT32_MAX) return;
 
     M3Ref matm_ref = find_ref_to(matm_idx);
@@ -585,6 +598,7 @@ void M3::decode_materials(Model& m) const {
                 m.materials.push_back(std::move(dm));
             }
     }
+    m.displacement_materials = dis_material;
 
     auto composite_first_standard = [&](uint32_t cmp_index) -> int {
         const uint32_t ci = find_tag("CMP_");
@@ -1067,6 +1081,53 @@ int particle_cap(const formats::M3Particle& p) {
     return 64;
 }
 
+bool particle_area_offset(const formats::M3Particle& p, float radius, float u4, float u5, float u6, float out[3]) {
+    out[0] = out[1] = out[2] = 0.0f;
+    static const bool kCutoutOld = std::getenv("OMC_PAR_AREA_CUTOUT_OLD") != nullptr;
+    const bool cut = !kCutoutOld && p.has_flags && (p.flags & formats::kParCutoutEmissionArea) != 0;
+    const float az = u4 * 6.2831853f;
+    switch (p.shape) {
+        case 2: {
+            const float c = cut ? std::min(std::max(0.0f, p.cutout_radius), radius) : 0.0f;
+            const float r3 = c * c * c + u5 * (radius * radius * radius - c * c * c);
+            const float r = std::cbrt(std::max(0.0f, r3));
+            const float cz = 2.0f * u6 - 1.0f, sz = std::sqrt(std::max(0.0f, 1.0f - cz * cz));
+            out[0] = r * sz * std::cos(az);
+            out[1] = r * sz * std::sin(az);
+            out[2] = r * cz;
+            return true;
+        }
+        case 3: {
+            out[0] = p.area_size[0] * (2.0f * u5 - 1.0f);
+            out[1] = p.area_size[1] * (2.0f * u6 - 1.0f);
+            out[2] = p.area_size[2] * (2.0f * u4 - 1.0f);
+            if (cut) {
+                float worst = 0.0f;
+                for (int k = 0; k < 3; ++k) {
+                    const float c = std::min(std::max(0.0f, p.cutout_size[k]), p.area_size[k]);
+                    if (c <= 0.0f) { worst = 2.0f; break; }
+                    worst = std::max(worst, std::fabs(out[k]) / c);
+                }
+                if (worst < 1.0f) {
+                    const float s = worst > 1e-6f ? 1.0f / worst : 0.0f;
+                    for (int k = 0; k < 3; ++k) out[k] = s > 0.0f ? out[k] * s : p.cutout_size[k];
+                }
+            }
+            return true;
+        }
+        case 4:
+        case 5: {
+            const float c = cut ? std::min(std::max(0.0f, p.cutout_radius), radius) : 0.0f;
+            const float r = std::sqrt(std::max(0.0f, c * c + u5 * (radius * radius - c * c)));
+            out[0] = r * std::cos(az);
+            out[1] = r * std::sin(az);
+            out[2] = p.shape == 4 ? p.area_size[2] * (2.0f * u6 - 1.0f) : 0.0f;
+            return true;
+        }
+        default: return false;
+    }
+}
+
 int particle_count_at_rate(const formats::M3Particle& p, float rate) {
     if (rate > 0.0f) {
         long r = std::lround(double(rate) * double(p.lifetime));
@@ -1450,6 +1511,13 @@ std::vector<M3Particle> M3::decode_particles() const {
                         if (std::isfinite(lw) && lw > 0.0f && lw < 1000.0f) p.length_width = lw;
                     }
                 }
+                static const bool kNoFlipTypeOld = std::getenv("OMC_PAR_NOFLIP_TYPE_OLD") != nullptr;
+                if (!kNoFlipTypeOld && cols == 0 && rows == 0 && f.flip + 52 <= rec && base + f.flip + 52 <= data.size()) {
+                    const uint32_t ty = rd32(&data[base + f.flip + 44]);
+                    const float lw = rd_f32(&data[base + f.flip + 48]);
+                    if (ty <= 12) p.ptype = ty;
+                    if (std::isnormal(lw) && lw > 0.0f && lw < 1000.0f) p.length_width = lw;
+                }
             }
             if (f.flags && f.flags + 4 <= rec && base + f.flags + 4 <= data.size()) {
                 p.flags = rd32(&data[base + f.flags]);
@@ -1477,6 +1545,11 @@ std::vector<M3Particle> M3::decode_particles() const {
                 if (in(f.cutout_size, 12))
                     for (uint32_t k = 0; k < 3; ++k) p.cutout_size[k] = fin(rd_f32(&data[base + f.cutout_size + 4 * k]));
                 if (in(f.cutout_radius, 4)) p.cutout_radius = fin(rd_f32(&data[base + f.cutout_radius]));
+                if (f.area_radius >= 8 && in(f.area_radius - 8, 8)) {
+                    p.area_radius_interp = rd16(&data[base + f.area_radius - 8]);
+                    p.area_radius_flags = rd16(&data[base + f.area_radius - 6]);
+                    p.area_radius_id = rd32(&data[base + f.area_radius - 4]);
+                }
                 if (s.version >= 17) {
                     p.rand_mass2 = (p.additional_flags & 0x4u) != 0;
                     p.trailing_flag = (p.additional_flags & 0x8u) != 0;

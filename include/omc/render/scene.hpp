@@ -45,6 +45,15 @@ struct InstanceFX {
     float fres_em[4] = {0, 0, 0, 0};
     float cloak[4] = {0, 0, 0, 0};
     float fres_e2[4] = {0, 0, 0, 0};
+    float cloak_e[4] = {0, 0, 0, 0};
+    float cloak_m[4] = {0, 0, 0, 0};
+    float cloak_uv[4] = {1, 1, 0, 0};
+    float cloak_b[4] = {0, 0, 0, 0};
+    float cloak_buv[4] = {1, 1, 0, 0};
+    float cloak_a[4] = {0, 0, 0, 0};
+    float cloak_auv[4] = {1, 1, 0, 0};
+    float cloak_env[4] = {0, 0, 0, 0};
+    float cloak_env_f[4] = {0, 0, 0, 0};
     float uv_src = 0.0f;
     bool is_default() const {
         return kind == FxKind::None && uv_angle == 0.0f && uv_tiling[0] == 1.0f && uv_tiling[1] == 1.0f &&
@@ -72,6 +81,15 @@ struct FxRecord {
     float emis_uv[4];
     float cloak[4];
     float fres_e2[4];
+    float cloak_e[4];
+    float cloak_m[4];
+    float cloak_uv[4];
+    float cloak_b[4];
+    float cloak_buv[4];
+    float cloak_a[4];
+    float cloak_auv[4];
+    float cloak_env[4];
+    float cloak_env_f[4];
 };
 inline FxRecord fx_record_of(const InstanceFX& f) {
     FxRecord r{};
@@ -85,7 +103,8 @@ inline FxRecord fx_record_of(const InstanceFX& f) {
     for (int k = 0; k < 4; ++k) { r.mask_x[k] = f.mask_x[k]; r.mask2_x[k] = f.mask2_x[k]; r.mask2_lv[k] = f.mask2_lv[k]; }
     for (int k = 0; k < 4; ++k) { r.fres_d[k] = f.fres_d[k]; r.fres_m[k] = f.fres_m[k]; r.fres_m2[k] = f.fres_m2[k]; }
     for (int k = 0; k < 4; ++k) { r.fres_s[k] = f.fres_s[k]; r.fres_e[k] = f.fres_e[k]; r.fres_em[k] = f.fres_em[k]; }
-    for (int k = 0; k < 4; ++k) { r.mask_o[k] = f.mask_o[k]; r.emis2[k] = f.emis2[k]; r.emis2_t[k] = f.emis2_t[k]; r.emis_uv[k] = f.emis_uv[k]; r.cloak[k] = f.cloak[k]; r.fres_e2[k] = f.fres_e2[k]; }
+    for (int k = 0; k < 4; ++k) { r.mask_o[k] = f.mask_o[k]; r.emis2[k] = f.emis2[k]; r.emis2_t[k] = f.emis2_t[k]; r.emis_uv[k] = f.emis_uv[k]; r.cloak[k] = f.cloak[k]; r.fres_e2[k] = f.fres_e2[k]; r.cloak_e[k] = f.cloak_e[k]; r.cloak_m[k] = f.cloak_m[k]; r.cloak_uv[k] = f.cloak_uv[k]; }
+    for (int k = 0; k < 4; ++k) { r.cloak_b[k] = f.cloak_b[k]; r.cloak_buv[k] = f.cloak_buv[k]; r.cloak_a[k] = f.cloak_a[k]; r.cloak_auv[k] = f.cloak_auv[k]; r.cloak_env[k] = f.cloak_env[k]; r.cloak_env_f[k] = f.cloak_env_f[k]; }
     r.uv[0] = f.uv_tiling[0];
     r.uv[1] = f.uv_tiling[1];
     return r;
@@ -95,11 +114,15 @@ enum class PassGroup : std::uint8_t { Other = 0, Terrain, Units, Effects, Foliag
 
 struct SceneInstance {
     const formats::Model* model = nullptr;
+    const formats::Model* fx_model = nullptr;
+    int fx_material = -1;
     Mat4 world = Mat4::identity();
     std::array<float, 4> team = {0, 0, 0, -1};
     std::array<float, 4> team_emissive = {0, 0, 0, -1};
     int seq = -1;
     float time_ms = 0.0f;
+    float alive_ms = -1.0f;
+    float clip_rate = 1.0f;
     std::uint64_t mesh_version = 0;
     float opacity = 1.0f;
     std::array<float, 3> tint = {1.0f, 1.0f, 1.0f};
@@ -120,6 +143,7 @@ struct SceneInstance {
     Vec3 path_from{0, 0, 0};
     float path_speed = 0.0f;
     float path_ended_s = 0.0f;
+    float emit_end_ms = -1.0f;
     std::uint8_t pass_group = 0;
 };
 

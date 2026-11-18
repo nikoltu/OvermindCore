@@ -17,6 +17,7 @@ struct GlyphBitmap {
     int bearing_x = 0;
     int bearing_y = 0;
     int advance = 0;
+    bool linear = false;
     std::vector<std::uint8_t> coverage;
 };
 
@@ -43,7 +44,10 @@ public:
 
 private:
     struct Point { float x, y; bool on; };
-    struct Outline { std::vector<std::vector<Point>> contours; };
+    struct Outline {
+        std::vector<std::vector<Point>> contours;
+        std::vector<std::pair<float, float>> hstems;
+    };
 
     bool valid_ = false;
     int units_per_em_ = 0;

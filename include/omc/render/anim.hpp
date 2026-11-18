@@ -60,8 +60,17 @@ void animated_layer_field(const formats::Model& model, uint32_t seq, uint16_t in
                           const ClipLayers* global = nullptr);
 float animated_scalar(const formats::Model& model, uint32_t seq, const formats::M3AnimRef& ref,
                       float time_ms, float fallback, const ClipLayers* global = nullptr);
+float emissive_uv_spin(const formats::Model& model, int material, int seq, float time_ms, const ClipLayers* global = nullptr);
 
 bool attachment_transform(const formats::Model& model, const std::string& name,
                           uint32_t seq, float time_ms, Mat4& out);
+
+struct LayerBurst {
+    bool fire = false;
+    float age_ms = 0.0f;
+    int count = 0;
+    uint32_t seq = 0;
+};
+LayerBurst layer_burst(const formats::Model& model, const formats::M3Particle& p, const ClipLayers& layers, float life_ms);
 
 }

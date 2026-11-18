@@ -1,6 +1,8 @@
 #pragma once
 
 #include <cstdint>
+#include <cstdlib>
+#include <utility>
 #include <vector>
 
 #include "omc/sim/world.hpp"
@@ -65,6 +67,11 @@ private:
 inline bool set_burrowed(World& world, std::uint32_t id, bool burrow) {
     if (id >= world.units().size()) return false;
     Unit& u = world.unit(id);
+    static const bool kSpineOld = std::getenv("OMC_LURKER_SPINE_OLD") != nullptr;
+    if (!kSpineOld && u.has_burrowed_wpn && u.burrowed_wpn_on != burrow) {
+        std::swap(u.wpn_side_fx, u.burrowed_wpn.side_fx);
+        std::swap(u.wpn_whole_tree, u.burrowed_wpn.whole_tree);
+    }
     if (burrow && u.has_burrowed_wpn && !u.burrowed_wpn_on) {
         u.swap_burrow_weapon();
         u.can_burrow_attack = true;

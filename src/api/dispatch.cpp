@@ -87,6 +87,7 @@ SC2APIProtocol::ActionResult apply_action(app::MeleeGame* game, int joined_sim_s
 
     for (const std::uint64_t tag : c.unit_tags()) {
         sim::Order per_unit = order;
+        per_unit.lone = c.unit_tags_size() == 1;
         if (type == sim::OrderType::Patrol) {
             const sim::Unit& u = world.unit(std::uint32_t(tag));
             per_unit.px = u.x;

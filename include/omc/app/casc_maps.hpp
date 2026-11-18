@@ -76,6 +76,23 @@ inline std::vector<CascMap> discover_casc_maps(const casc::Storage& store) {
     return out;
 }
 
+inline std::vector<CascMap> discover_folder_maps(const casc::Storage& store) {
+    std::vector<CascMap> out;
+    if (!store.has_mndx()) return out;
+    std::unordered_set<std::string> seen;
+    for (const auto& entry : store.mndx().enumerate()) {
+        const std::string& p = entry.first;
+        if (!detail::ends_with_ci(p, ".sc2map/mapinfo")) continue;
+        const std::string dir = p.substr(0, p.size() - 8);
+        const std::string low = detail::lower(dir);
+        if (low.find(".sc2campaign/") == std::string::npos) continue;
+        if (!seen.insert(low).second) continue;
+        out.push_back(CascMap{dir, detail::map_stem(dir), CascMap::Kind::Campaign});
+    }
+    std::sort(out.begin(), out.end(), [](const CascMap& a, const CascMap& b) { return a.path < b.path; });
+    return out;
+}
+
 inline bool fill_map_facts(std::vector<std::uint8_t> bytes, CascMap& map) {
     if (bytes.size() < 32) return false;
     try {

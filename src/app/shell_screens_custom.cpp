@@ -53,6 +53,7 @@ void set_teams_mode(ShellCtx& ctx, int mode) {
 
 bool screen_custom(Ui& ui, ShellCtx& ctx) {
     chrome(ui, ctx, "CUSTOM GAME", kChromeBack | kChromePlate, "ENTER Start   ESC Back");
+    lobby_glue_layout(ui, ctx);
     ui.fluid({FluidSpan{L::kMapListViewport.x, L::kMapListViewport.x + L::kMapListViewport.w, 48.0f / 213.0f},
               FluidSpan{L::kRaceTerranZergProtoss.x, L::kRaceTerranZergProtoss.x + L::kRaceTerranZergProtoss.w, 165.0f / 213.0f}});
     map_picker(ui, ctx, "custom");

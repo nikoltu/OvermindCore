@@ -159,6 +159,8 @@ bool CffFont::parse(const std::uint8_t* data, std::size_t n, std::uint32_t cff_o
         std::size_t poff = std::size_t(std::max(0.0, pv->second[1]));
         if (poff >= bn || poff + psz > bn) return;
         auto priv = parse_dict(d, bn, poff, poff + psz);
+        auto vw = priv.find(11);
+        if (std_vw_ <= 0.0 && vw != priv.end() && !vw->second.empty()) std_vw_ = vw->second[0];
         auto sr = priv.find(19);
         if (sr == priv.end() || sr->second.empty()) return;
         std::size_t so = poff + std::size_t(std::max(0.0, sr->second[0]));
@@ -224,6 +226,8 @@ struct CffFont::Interp {
     Contour cur;
     double x = 0, y = 0;
     int n_stems = 0;
+    std::vector<std::pair<float, float>>* hstems = nullptr;
+    double hint_y = 0;
     bool have_width = false;
     bool ended = false;
     const Index* lsubrs = nullptr;
@@ -276,7 +280,23 @@ void CffFont::run_charstring(Interp& st, std::size_t begin, std::size_t end, int
         }
 
         switch (b0) {
-            case 1: case 3: case 18: case 23: {
+            case 1: case 18: {
+                std::size_t k = 0;
+                if (!st.have_width && (stk.size() & 1)) {
+                    st.have_width = true;
+                    k = 1;
+                }
+                st.n_stems += int(stk.size() / 2);
+                if (st.hstems)
+                    for (; k + 1 < stk.size(); k += 2) {
+                        const double a = st.hint_y + stk[k], b = a + stk[k + 1];
+                        st.hint_y = b;
+                        st.hstems->push_back({float(a), float(b)});
+                    }
+                stk.clear();
+                break;
+            }
+            case 3: case 23: {
                 if (!st.have_width && (stk.size() & 1)) st.have_width = true;
                 st.n_stems += int(stk.size() / 2);
                 stk.clear();
@@ -497,12 +517,13 @@ void CffFont::run_charstring(Interp& st, std::size_t begin, std::size_t end, int
     }
 }
 
-void CffFont::glyph_contours(int gid, std::vector<Contour>& out) const {
+void CffFont::glyph_contours(int gid, std::vector<Contour>& out, std::vector<std::pair<float, float>>* hstems) const {
     if (!valid_ || gid < 0 || std::size_t(gid) >= charstrings_.count()) return;
     auto sp = charstrings_.span(std::size_t(gid));
     if (sp.second <= sp.first) return;
     Interp st;
     st.out = &out;
+    st.hstems = hstems;
     int bias = 0;
     st.lsubrs = &local_subrs(gid, bias);
     st.lbias = bias;

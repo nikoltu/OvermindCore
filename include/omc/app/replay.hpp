@@ -47,6 +47,11 @@ struct OrderLog {
             if (player_controllers[p] != (p == 0 ? 0 : 1)) return true;
         return false;
     }
+    bool needs_v7_cost() const {
+        for (const TimedOrder& t : orders)
+            if (t.order.pay_due) return true;
+        return false;
+    }
 };
 
 struct ReplayTrace {
@@ -137,7 +142,8 @@ private:
 };
 
 inline constexpr char kOrderLogMagic[8] = {'S', 'C', '2', 'R', 'L', 'O', 'G', '\0'};
-inline constexpr uint32_t kOrderLogVersion = 6;
+inline constexpr uint32_t kOrderLogVersion = 7;
+inline constexpr uint32_t kOrderLogVersionNoCost = 6;
 inline constexpr uint32_t kOrderLogVersionTeamless = 5;
 
 void write_order_log(const OrderLog& log, std::vector<uint8_t>& out);

@@ -44,4 +44,14 @@ void ControlGroups::prune(const sim::World& w) {
     }
 }
 
+void ControlGroups::replace(uint32_t from, uint32_t to) {
+    for (std::vector<uint32_t>& ids : slots_) {
+        auto it = std::find(ids.begin(), ids.end(), from);
+        if (it == ids.end()) continue;
+        ids.erase(it);
+        ids.push_back(to);
+        normalise(ids);
+    }
+}
+
 }

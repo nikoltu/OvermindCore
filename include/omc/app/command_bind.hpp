@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdlib>
 #include <string>
 #include <vector>
 
@@ -48,6 +49,8 @@ struct MeleeCommandContext {
     int depot_lower_slot = -1;
     int depot_raise_slot = -1;
     std::string depot_lower_icon, depot_raise_icon;
+    std::string depot_lower_name, depot_raise_name, depot_lower_hotkey, depot_raise_hotkey;
+    bool literal_names_old = false;
     bool transport_unload_selected = false;
     bool worker_gas_selected = false;
     bool can_afford_refinery = true;
@@ -112,8 +115,9 @@ inline CommandCard build_melee_command_card(const MeleeCommandContext& ctx) {
         e.slot = ctx.univ_merge.slot >= 0 ? ctx.univ_merge.slot : 0;
         e.icon = ctx.univ_merge.icon.empty() ? std::string("btn-ability-protoss-archonwarp")
                                              : ctx.univ_merge.icon;
-        e.name = "Merge into Archon";
-        e.hotkey = "R";
+        static const bool kMergeKeyOld = std::getenv("OMC_MERGE_KEY_OLD") != nullptr;
+        e.name = kMergeKeyOld || ctx.literal_names_old || ctx.univ_merge.name.empty() ? std::string("Merge into Archon") : ctx.univ_merge.name;
+        e.hotkey = kMergeKeyOld || ctx.univ_merge.hotkey.empty() ? std::string("R") : ctx.univ_merge.hotkey;
         e.ability = kMeleeAbilMergeArchon;
         e.requirement_met = true;
         entries.push_back(e);
@@ -124,7 +128,7 @@ inline CommandCard build_melee_command_card(const MeleeCommandContext& ctx) {
         e.slot = ctx.univ_burrow.slot >= 0 ? ctx.univ_burrow.slot : 0;
         e.icon = ctx.univ_burrow.icon.empty() ? std::string("btn-ability-zerg-burrow")
                                               : ctx.univ_burrow.icon;
-        e.name = "Burrow";
+        e.name = !ctx.literal_names_old && !ctx.univ_burrow.name.empty() ? ctx.univ_burrow.name : std::string("Burrow");
         e.hotkey = ctx.univ_burrow.hotkey.empty() || ctx.opener_keys_old ? std::string("R") : ctx.univ_burrow.hotkey;
         e.ability = kMeleeAbilBurrow;
         e.requirement_met = ctx.burrow_requirement_met;
@@ -135,7 +139,7 @@ inline CommandCard build_melee_command_card(const MeleeCommandContext& ctx) {
         e.slot = ctx.univ_unburrow.slot >= 0 ? ctx.univ_unburrow.slot : 1;
         e.icon = ctx.univ_unburrow.icon.empty() ? std::string("btn-ability-zerg-burrowup")
                                                 : ctx.univ_unburrow.icon;
-        e.name = "Unburrow";
+        e.name = !ctx.literal_names_old && !ctx.univ_unburrow.name.empty() ? ctx.univ_unburrow.name : std::string("Unburrow");
         e.hotkey = ctx.univ_unburrow.hotkey.empty() || ctx.opener_keys_old ? std::string("R") : ctx.univ_unburrow.hotkey;
         e.ability = kMeleeAbilUnburrow;
         e.requirement_met = true;
@@ -167,8 +171,8 @@ inline CommandCard build_melee_command_card(const MeleeCommandContext& ctx) {
         CardEntry e;
         e.slot = ctx.depot_lower_slot >= 0 ? ctx.depot_lower_slot : 2;
         e.icon = ctx.depot_lower_icon.empty() ? std::string("btn-ability-terran-supplydepotlower") : ctx.depot_lower_icon;
-        e.name = "Lower Supply Depot";
-        e.hotkey = "R";
+        e.name = !ctx.literal_names_old && !ctx.depot_lower_name.empty() ? ctx.depot_lower_name : std::string("Lower Supply Depot");
+        e.hotkey = !ctx.literal_names_old && !ctx.depot_lower_hotkey.empty() ? ctx.depot_lower_hotkey : std::string("R");
         e.ability = kMeleeAbilLowerDepot;
         e.requirement_met = true;
         entries.push_back(e);
@@ -177,8 +181,8 @@ inline CommandCard build_melee_command_card(const MeleeCommandContext& ctx) {
         CardEntry e;
         e.slot = ctx.depot_raise_slot >= 0 ? ctx.depot_raise_slot : 2;
         e.icon = ctx.depot_raise_icon.empty() ? std::string("btn-ability-terran-supplydepotraise") : ctx.depot_raise_icon;
-        e.name = "Raise Supply Depot";
-        e.hotkey = "R";
+        e.name = !ctx.literal_names_old && !ctx.depot_raise_name.empty() ? ctx.depot_raise_name : std::string("Raise Supply Depot");
+        e.hotkey = !ctx.literal_names_old && !ctx.depot_raise_hotkey.empty() ? ctx.depot_raise_hotkey : std::string("R");
         e.ability = kMeleeAbilRaiseDepot;
         e.requirement_met = true;
         entries.push_back(e);
@@ -188,7 +192,7 @@ inline CommandCard build_melee_command_card(const MeleeCommandContext& ctx) {
         CardEntry e;
         e.slot = ctx.univ_unload.slot >= 0 ? ctx.univ_unload.slot : 0;
         e.icon = ctx.univ_unload.icon.empty() ? std::string("btn-command-unloadall") : ctx.univ_unload.icon;
-        e.name = "Unload All";
+        e.name = !ctx.literal_names_old && !ctx.univ_unload.name.empty() ? ctx.univ_unload.name : std::string("Unload All");
         e.hotkey = "D";
         e.ability = kMeleeAbilUnloadAll;
         e.requirement_met = true;

@@ -1,3 +1,5 @@
+#include <ctime>
+#include <filesystem>
 #include <algorithm>
 #include <cctype>
 #include <chrono>
@@ -20,6 +22,7 @@
 #include "omc/app/install.hpp"
 #include "omc/app/replay_orders.hpp"
 #include "omc/app/melee_models.hpp"
+#include "omc/app/mission_overlay.hpp"
 #include "omc/app/platform.hpp"
 #include "omc/core/client_identity.hpp"
 #include "omc/core/version.hpp"
@@ -68,6 +71,7 @@ const char kLicenceNotice[] =
     "Everything else in this binary was written for this project.\n";
 
 app::InstallInfo resolve_install() {
+    app::set_campaign_bank_root(std::filesystem::path(platform::config_path()).parent_path().string());
     std::string root = platform::get_config("install_root");
     app::InstallInfo info = root.empty() ? app::InstallInfo{} : app::probe_install(root);
     while (!info.valid) {
@@ -531,6 +535,15 @@ int main(int argc, char** argv) {
         }
     }
 
+    if (!std::getenv("OMC_MISSION_MATCH_OLD"))
+        for (const app::CascMap& cm : app::discover_folder_maps(store)) {
+            platform::MapEntry e;
+            e.path = cm.path;
+            e.casc = true;
+            e.folder = true;
+            e.name = "Campaign: " + cm.name;
+            casc_entries.push_back(std::move(e));
+        }
     auto with_casc = [&](std::vector<platform::MapEntry> folder) {
         folder.insert(folder.end(), casc_entries.begin(), casc_entries.end());
         return folder;
@@ -538,6 +551,7 @@ int main(int argc, char** argv) {
     std::string maps_dir = platform::get_config("maps_dir");
     fe.set_double_click_ms(platform::double_click_ms());
     fe.set_clipboard_callback(platform::clipboard_text);
+    fe.set_wall_clock([] { return std::time(nullptr); });
     fe.set_open_folder_callback(platform::open_folder);
     fe.set_about(kLicenceNotice, platform::config_path());
     fe.set_maps(with_casc(!maps_dir.empty() ? platform::list_maps(maps_dir)

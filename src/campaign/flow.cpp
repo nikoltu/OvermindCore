@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdlib>
 #include <exception>
 #include <utility>
 
@@ -409,6 +410,114 @@ std::vector<MissionId> arc_terminals(Scripts& sc) {
 
 }
 
+namespace {
+
+std::string assigned_string(const std::vector<std::string>& scripts, const std::string& lhs) {
+    const std::string needle = lhs + " = \"";
+    for (const std::string& t : scripts) {
+        const std::size_t p = t.find(needle);
+        if (p == std::string::npos) continue;
+        std::string v;
+        for (std::size_t i = p + needle.size(); i < t.size() && t[i] != '"'; ++i) {
+            if (t[i] == '\\' && i + 1 < t.size()) ++i;
+            v.push_back(t[i]);
+        }
+        return v;
+    }
+    return {};
+}
+
+std::string arg_value(const Expr& e, const std::vector<std::string>& scripts) {
+    if (e.k == 's') return e.s;
+    if (e.k == 'c' && e.s == "StringExternal" && e.kids.size() == 1 && e.kids[0].k == 's') return "@" + e.kids[0].s;
+    if (e.k == 'v' && e.s != "null") return assigned_string(scripts, e.s);
+    return {};
+}
+
+std::vector<std::string> param_names(const std::string& text, std::size_t open) {
+    std::vector<std::string> out;
+    const std::size_t close = match_close(text, open, '(', ')');
+    if (close == std::string::npos) return out;
+    std::string cur;
+    for (std::size_t i = open + 1; i <= close; ++i) {
+        const char c = text[i];
+        if (c == ',' || i == close) {
+            const std::size_t e = cur.find_last_not_of(" \t\r\n");
+            const std::size_t b = e == std::string::npos ? e : cur.find_last_of(" \t\r\n", e);
+            const std::size_t s = b == std::string::npos ? 0 : b + 1;
+            out.push_back(e == std::string::npos ? std::string() : cur.substr(s, e - s + 1));
+            cur.clear();
+        } else {
+            cur.push_back(c);
+        }
+    }
+    return out;
+}
+
+}
+
+std::vector<MissionInfo> mission_records(const std::vector<std::string>& scripts) {
+    std::vector<MissionInfo> out;
+    const std::string fn = "_InitializeMapDataSingle";
+    std::vector<std::string> params;
+    for (const std::string& t : scripts) {
+        const std::size_t p = t.find(fn + " (");
+        if (p == std::string::npos) continue;
+        params = param_names(t, t.find('(', p));
+        break;
+    }
+    if (params.empty()) return out;
+    auto slot = [&](const char* name) {
+        for (std::size_t i = 0; i < params.size(); ++i)
+            if (params[i] == name) return int(i);
+        return -1;
+    };
+    const int s_map = slot("lp_map"), s_type = slot("lp_type"), s_sub = slot("lp_subtitle"), s_load = slot("lp_loadingScreenImage"),
+              s_defeat = slot("lp_backDefeatLoadingScreenImage"), s_sum = slot("lp_summary"), s_loc = slot("lp_location"),
+              s_report = slot("lp_battleReportImage");
+    if (s_map < 0) return out;
+    Scripts sc(scripts);
+    for (const std::string& t : scripts) {
+        std::size_t pos = 0;
+        const std::string call = fn + "(";
+        while ((pos = t.find(call, pos)) != std::string::npos) {
+            const std::size_t open = pos + call.size() - 1;
+            std::size_t close = 0;
+            const std::vector<Expr> a = call_args(t, open, &close);
+            pos = open + 1;
+            if (close == std::string::npos) break;
+            if (a.size() != params.size()) continue;
+            MissionInfo m;
+            m.id = sc.mission(a[0]);
+            if (m.id.empty()) continue;
+            auto val = [&](int s) { return s >= 0 ? arg_value(a[std::size_t(s)], scripts) : std::string(); };
+            m.map_name = val(s_map);
+            m.mission = s_type >= 0 && a[std::size_t(s_type)].k == 'v' && a[std::size_t(s_type)].s.size() > 8 &&
+                        a[std::size_t(s_type)].s.compare(a[std::size_t(s_type)].s.size() - 8, 8, "_Mission") == 0;
+            m.subtitle = val(s_sub);
+            m.summary = val(s_sum);
+            m.loading_image = val(s_load);
+            if (m.loading_image.empty() && s_loc >= 0 && a[std::size_t(s_loc)].k == 'v')
+                m.loading_image = assigned_string(scripts, "PlanetImage[(" + a[std::size_t(s_loc)].s + ")]");
+            m.defeat_image = val(s_defeat);
+            m.report_image = val(s_report);
+            out.push_back(std::move(m));
+        }
+    }
+    return out;
+}
+
+bool mission_catalog_old() {
+    const char* e = std::getenv("OMC_CAMPAIGN_MENU_OLD");
+    return e && *e && *e != '0';
+}
+
+const MissionInfo* CampaignFlow::mission(const MissionId& id) const {
+    for (const MissionInfo& m : missions)
+        if (m.id == id) return &m;
+    return nullptr;
+}
+
 CampaignFlow derive_flow(const std::string& name, const std::vector<std::string>& scripts) {
     CampaignFlow flow;
     flow.name = name;
@@ -479,8 +588,23 @@ std::vector<CampaignFlow> load_campaign_flow(const casc::Storage& store) {
     const std::string list_tail = lower(data + list);
     std::set<std::string> packages;
     std::map<std::string, std::string> roots;
+    const bool catalog = !mission_catalog_old();
+    std::map<std::string, std::string> map_folders;
+    std::map<std::string, std::vector<std::string>> textures;
     for (const auto& entry : store.mndx().enumerate()) {
         const std::string l = lower(entry.first);
+        if (catalog) {
+            static const std::string kInfo = ".sc2map/mapinfo";
+            if (ends_with(l, kInfo)) {
+                const std::string dir = entry.first.substr(0, entry.first.size() - 8);
+                const std::size_t sl = l.rfind('/', l.size() - kInfo.size());
+                const std::string stem = l.substr(sl == std::string::npos ? 0 : sl + 1, l.size() - kInfo.size() - (sl == std::string::npos ? 0 : sl + 1));
+                if (l.find(ext + "/") != std::string::npos && !map_folders.count(stem)) map_folders[stem] = dir;
+            }
+            static const std::string kAssets = ".sc2assets/";
+            const std::size_t a = l.find(kAssets);
+            if (a != std::string::npos && ends_with(l, ".dds")) textures[l.substr(a + kAssets.size())].push_back(entry.first);
+        }
         const std::size_t e = l.find(ext + "/");
         if (e == std::string::npos) continue;
         const std::size_t slash = l.rfind('/', e);
@@ -511,6 +635,50 @@ std::vector<CampaignFlow> load_campaign_flow(const casc::Storage& store) {
         if (f.nodes.empty()) continue;
         for (const std::string& p : packages)
             if (p != stem && stem.compare(0, p.size(), p) == 0 && p.size() > f.title_stem.size()) f.title_stem = p;
+        f.root = root;
+        if (catalog) {
+            f.missions = mission_records(scripts);
+            data::StringTable text;
+            try {
+                text.load(store.read_by_name(root + "/" + app::install_ids::kLocalePackage + "/LocalizedData/GameStrings.txt"));
+            } catch (const std::exception&) {
+            }
+            const std::string family = f.title_stem.empty() ? stem : f.title_stem;
+            auto image = [&](const std::string& v) -> std::string {
+                if (v.find('.') == std::string::npos) return {};
+                std::string rel = lower(v);
+                for (char& c : rel)
+                    if (c == '\\') c = '/';
+                auto it = textures.find(rel);
+                if (it == textures.end()) return {};
+                for (const std::string& path : it->second)
+                    if (lower(path).find(family) != std::string::npos) return path;
+                return it->second.front();
+            };
+            auto words = [&](const std::string& v) -> std::string {
+                if (v.empty() || v[0] != '@') return v;
+                const std::string* hit = text.find(v.substr(1));
+                return hit ? *hit : std::string();
+            };
+            for (MissionInfo& m : f.missions) {
+                auto mf = map_folders.find(lower(m.map_name));
+                if (mf != map_folders.end()) {
+                    m.map_path = mf->second;
+                    try {
+                        data::StringTable ms;
+                        ms.load(store.read_by_name(m.map_path + "/" + app::install_ids::kLocalePackage + "/LocalizedData/GameStrings.txt"));
+                        if (const std::string* n = ms.find("DocInfo/Name")) m.title = *n;
+                    } catch (const std::exception&) {
+                    }
+                }
+                if (m.title.empty()) m.title = m.map_name;
+                m.subtitle = words(m.subtitle);
+                m.summary = words(m.summary);
+                m.loading_image = image(m.loading_image);
+                m.defeat_image = image(m.defeat_image);
+                m.report_image = image(m.report_image);
+            }
+        }
         out.push_back(std::move(f));
     }
     return out;

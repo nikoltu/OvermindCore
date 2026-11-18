@@ -69,6 +69,7 @@ const FlowEdge kEdges[] = {
     {S::InGame,            "win/lose condition met",                          S::GameResult,     K::Replace, false, false},
     {S::GameResult,        "Continue",                                        S::Score,          K::Replace, false, false},
     {S::GameResult,        "Leave",                                           S::GlueRoot,       K::Pop,     false, true},
+    {S::GameResult,        "Return to campaign",                              S::Campaign,       K::Replace, true,  false},
     {S::Score,             "Save Replay",                                     S::SaveReplay,     K::Push,    false, false},
     {S::Score,             "Continue / Done",                                 S::GlueRoot,       K::Pop,     false, true},
     {S::ReplayBrowse,      "Watch replay",                                    S::Loading,        K::Replace, false, false},
@@ -231,8 +232,30 @@ const ControlAlias kAliases[] = {
     {S::PauseMenu, "ExitButton", "Exit (quit app)"},
 };
 
+const ScreenId kNavScreens[] = {S::GlueRoot, S::Campaign, S::Custom, S::Lobby, S::Options, S::ReplayBrowse,
+                                S::Credits, S::Profile, S::Portraits, S::Widgets, S::Lan};
+
+struct NavTarget {
+    const char* trigger;
+    ScreenId to;
+};
+
+const NavTarget kNavTargets[] = {
+    {"nav/HomeButton", S::GlueRoot},     {"nav/CampaignButton", S::Campaign}, {"nav/MultiplayerButton", S::Lobby},
+    {"nav/CustomButton", S::Custom},     {"nav/CollectionButton", S::Profile}, {"nav/ReplayButton", S::ReplayBrowse},
+};
+
 const std::vector<FlowEdge>& edges() {
-    static const std::vector<FlowEdge> v(std::begin(kEdges), std::end(kEdges));
+    static const std::vector<FlowEdge> v = [] {
+        std::vector<FlowEdge> out(std::begin(kEdges), std::end(kEdges));
+        for (ScreenId from : kNavScreens) {
+            for (const NavTarget& t : kNavTargets) out.push_back({from, t.trigger, t.to, K::Pop, true, false});
+            bool menu = false;
+            for (const FlowEdge& e : out) menu = menu || (e.from == from && std::string(e.trigger) == "menu/Options");
+            if (!menu && from != S::Options) out.push_back({from, "menu/Options", S::Options, K::Push, true, false});
+        }
+        return out;
+    }();
     return v;
 }
 

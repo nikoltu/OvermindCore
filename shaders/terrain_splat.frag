@@ -165,6 +165,8 @@ void main() {
     const float kLodBias = 0.0;
 #endif
     float lw[8];
+    vec4 nrm[8];
+    bool nrmHave[8];
     float lwMax = 0.0;
 #if TQ == 2
     const bool heightBlend = false;
@@ -176,10 +178,15 @@ void main() {
     lw[0] = wLo.r; lw[1] = wLo.g; lw[2] = wLo.b; lw[3] = wLo.a;
     lw[4] = wHi.r; lw[5] = wHi.g; lw[6] = wHi.b; lw[7] = wHi.a;
     for (int L = 0; L < 8; ++L) {
-        if (heightBlend && lw[L] > 0.0 && g.terrainHeight[L].z > 0.5)
-            lw[L] *= max(texture(layerNormal, vec3(vUV, float(L)), kLodBias).a * g.terrainHeight[L].x + g.terrainHeight[L].y, 0.0);
+        nrmHave[L] = false;
+        if (heightBlend && lw[L] > 0.0 && g.terrainHeight[L].z > 0.5) {
+            nrm[L] = texture(layerNormal, vec3(vUV, float(L)), kLodBias);
+            nrmHave[L] = true;
+            lw[L] *= max(nrm[L].a * g.terrainHeight[L].x + g.terrainHeight[L].y, 0.0);
+        }
         lwMax = max(lwMax, lw[L]);
     }
+    const bool nrmReuse = g.terrainColorize2.w == 0.0;
     if (heightBlend)
         for (int L = 0; L < 8; ++L) lw[L] *= 1.0 - clamp(lwMax - lw[L], 0.0, 1.0);
 #if TQ != 0
@@ -212,7 +219,8 @@ void main() {
         acc += w * (g.keySpec.w > 0.5 ? to_gamma(ld.rgb) : ld.rgb);
         sacc += w * ld.a;
 #if TQ != 2
-        nacc += w * (texture(layerNormal, vec3(vUV, float(L)), kLodBias + g.terrainColorize2.w).xyz * 2.0 - 1.0);
+        const vec3 ln = (nrmReuse && nrmHave[L]) ? nrm[L].xyz : texture(layerNormal, vec3(vUV, float(L)), kLodBias + g.terrainColorize2.w).xyz;
+        nacc += w * (ln * 2.0 - 1.0);
 #endif
         wsum += w;
     }

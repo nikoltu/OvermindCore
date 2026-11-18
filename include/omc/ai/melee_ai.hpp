@@ -119,6 +119,7 @@ public:
     void set_hall_builder(bool on) { hall_builder_ = on; }
     void set_worker_transfer(bool on) { worker_transfer_ = on; }
     void set_seal_guard(bool on) { seal_guard_ = on; }
+    static bool site_seals_pocket(const sim::World& w, const sim::Unit& proto, sim::Fixed x, sim::Fixed y);
     void set_site_phase(bool on) { site_phase_ = on; }
     int workers_transferred() const { return workers_transferred_; }
     bool hunting() const { return hunting_; }

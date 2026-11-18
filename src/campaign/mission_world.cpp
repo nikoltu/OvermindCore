@@ -185,7 +185,7 @@ void MissionScript::bind_world() {
                 u.x = x;
                 u.y = y;
             }
-            u.player = player;
+            u.player = world_player(player);
             u.alive = true;
             u.facing = sim::Fixed::from_double(facing * kPi / 180.0);
             const std::uint32_t id = world_.add_unit(u);
@@ -470,6 +470,17 @@ void MissionScript::bind_world() {
     vm.bind("ActorScopeSend", [send](NativeCall& c) { return send(c.s(1)); });
 
     vm.bind("EventUnitRegion", [](NativeCall& c) { return Value::of_handle(c.th.ev.region); });
+    vm.bind("EventUnitTarget", [](NativeCall& c) { return Value::of_handle(c.th.ev.target); });
+    vm.bind("EventUnitTargetUnit", [](NativeCall& c) { return Value::of_handle(c.th.ev.target); });
+    vm.bind("EventUnitOrder", [](NativeCall& c) { return Value::of_handle(c.th.ev.order); });
+    vm.bind("EventUnitDamageAmount", [](NativeCall& c) { return Value::of_fixed(c.th.ev.amount); });
+    vm.bind("EventUnitDamageAttempted", [](NativeCall& c) { return Value::of_fixed(c.th.ev.amount); });
+    vm.bind("EventUnitDamageSourceUnit", [](NativeCall& c) { return Value::of_handle(c.th.ev.other_unit); });
+    vm.bind("EventUnitDamageSourcePlayer", [](NativeCall& c) { return Value::of_int(c.th.ev.source_player); });
+    vm.bind("EventUnitTargetPoint", [this](NativeCall& c) {
+        const OrderObj* o = rt_.vm().as<OrderObj>(c.th.ev.order);
+        return Value::of_handle(rt_.make_point(o ? o->x : 0.0, o ? o->y : 0.0));
+    });
 
     bind_waves();
     bind_revealers();
@@ -560,7 +571,7 @@ void MissionScript::bind_waves() {
         w.tick = rt_.vm().now();
         auto usable = [this, player](std::uint32_t i) {
             const sim::Unit& u = world_.units()[i];
-            return u.alive && u.player == player && !u.hidden && !u.loaded && u.speed.raw() > 0 &&
+            return u.alive && script_player(u.player) == player && !u.hidden && !u.loaded && u.speed.raw() > 0 &&
                    !in_wave_.count(unit_handle(i));
         };
         for (std::int64_t h : setup.use_units)
@@ -593,13 +604,13 @@ void MissionScript::bind_waves() {
             }
         } else if (setup.target_kind == 3) {
             auto is_target = [&](int p) {
-                if (p <= 0 || p == player || world_.are_allied(p, player)) return false;
+                if (p <= 0 || p == player || world_.are_allied(world_player(p), world_player(player))) return false;
                 if (setup.target_players.empty()) return true;
                 return std::find(setup.target_players.begin(), setup.target_players.end(), p) != setup.target_players.end();
             };
             const sim::Unit* pick = nullptr;
             for (const sim::Unit& u : world_.units()) {
-                if (!u.alive || u.hidden || !is_target(u.player)) continue;
+                if (!u.alive || u.hidden || !is_target(script_player(u.player))) continue;
                 if (u.attributes & sim::kAttrStructure) {
                     pick = &u;
                     break;
@@ -655,7 +666,7 @@ void MissionScript::bind_revealers() {
                 for (int x = 0; x < w; ++x)
                     if (o->entire_map || o->region.contains(float(x) + 0.5f, float(y) + 0.5f))
                         cells[std::size_t(y) * std::size_t(w) + std::size_t(x)] = 1;
-            r.world_id = world_.add_script_revealer(r.player, w, h, std::move(cells));
+            r.world_id = world_.add_script_revealer(world_player(r.player), w, h, std::move(cells));
             ++wstats_.revealers_applied;
         }
         revealers_.push_back(r);

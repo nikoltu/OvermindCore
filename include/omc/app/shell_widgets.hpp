@@ -87,6 +87,17 @@ struct Faces {
     const render::OverlayFont* face[theme::kFaceCount] = {nullptr, nullptr, nullptr};
 };
 
+class Ui;
+
+class UiSkin {
+public:
+    virtual ~UiSkin() = default;
+    virtual bool background(Ui&) { return false; }
+    virtual bool panel(Ui&, Rect) { return false; }
+    virtual int button(Ui&, Rect, const std::string&  , ButtonKind, float  , bool  , bool  ) { return 0; }
+    virtual bool item(Ui&, Rect, bool  , float  ) { return false; }
+};
+
 class Ui {
 public:
     Ui(Pass pass, std::uint32_t view_w, std::uint32_t view_h, const render::InputState* in, std::vector<std::uint8_t>* out,
@@ -113,10 +124,25 @@ public:
     int fluid_columns(int columns, float pitch_pt, float span_pt) const;
     Rect at(float x, float y, float w, float h) const;
     Rect at(const layout::R& r) const { return at(r.x, r.y, r.w, r.h); }
+    struct Remap {
+        layout::R src;
+        Rect dst;
+        bool uniform = false;
+    };
+    void remap(std::vector<Remap> boxes) { remaps_ = std::move(boxes); }
+    const std::vector<Remap>& remaps() const { return remaps_; }
     Rect band(float y, float h) const;
     Rect view() const { return Rect{0, 0, int(w_), int(h_)}; }
 
     bool button(const std::string& id, Rect r, const std::string& label, ButtonKind kind = ButtonKind::Normal, const Opts& o = {});
+    bool hotspot(const std::string& id, Rect r, const std::string& label, const Opts& o = {});
+    struct BareLook {
+        float hover = 0.0f;
+        bool pressed = false, focused = false, enabled = true;
+    };
+    bool bare_button(const std::string& id, Rect r, const std::string& label, const Opts& o, BareLook* look);
+    void focus_outline(Rect r, bool focused);
+    std::vector<std::uint8_t>* canvas() const { return painting() ? out_ : nullptr; }
     bool segmented(const std::string& id, Rect r, const std::vector<std::string>& cells, int& value, const Opts& o = {});
     bool stepper(const std::string& id, Rect r, int& value, int lo, int hi, const std::string& text, const Opts& o = {});
     bool dropdown(const std::string& id, Rect r, const std::vector<std::string>& items, int& value, const Opts& o = {});
@@ -137,6 +163,11 @@ public:
     void banner(Rect r, State s, const std::string& word, const std::string& sentence);
     void image(Rect r, const IconAtlas::Icon* img, draw::Fit fit, const char* missing_text, float max_scale = 0.0f);
     void picture(Rect r, const IconAtlas::Icon* img, draw::Fit fit = draw::Fit::Contain, float max_scale = 0.0f);
+    void stretch(Rect r, const IconAtlas::Icon* img, std::uint8_t alpha = 255);
+    void nineslice(Rect r, const IconAtlas::Icon* img, std::uint8_t alpha = 255);
+    void border(Rect r, const IconAtlas::Icon* img, int corner_px, bool rotated_edges, std::uint8_t alpha = 255);
+    void face_text(Rect r, const std::string& s, const render::OverlayFont* face, int em, theme::Rgb c, Align a, bool shadow, int shadow_px = 1);
+    int face_text_width(const std::string& s, const render::OverlayFont* face, int em) const;
     Rect portrait(Rect frame, const IconAtlas::Icon* img, const theme::Rgb* team = nullptr);
     void progress(Rect r, float frac);
     void text(Rect r, const std::string& s, theme::Type role, theme::Rgb c, Align a = Align::Left);
@@ -144,6 +175,8 @@ public:
     void fill(Rect r, theme::Rgb c, std::uint8_t a = 255);
     void edge(Rect r, theme::Rgb c, float thick_pt = theme::v2::kLineW, std::uint8_t a = 255);
     void background(bool motion);
+    void set_skin(UiSkin* s) { skin_ = s; }
+    UiSkin* skin() const { return skin_; }
     void scrollbar(const std::string& list_id, Rect r);
     void publish_region(const std::string& id, Rect r, const std::string& label = {});
     bool show_badges = true;
@@ -159,6 +192,7 @@ public:
     bool enter_pending() const { return input() && keys_.enter && !enter_used_; }
     bool escape_pending() const { return input() && keys_.escape && !escape_used_; }
     void use_escape() { escape_used_ = true; }
+    void use_enter() { enter_used_ = true; }
     void finish();
 
 private:
@@ -187,11 +221,13 @@ private:
     ShellFx& fx_;
     UiState& st_;
     Faces faces_;
+    UiSkin* skin_ = nullptr;
     ShellKeys keys_;
     float map_x(float x) const;
     float scale_ = 1.0f;
     float shrink_ = 0.0f;
     std::vector<FluidSpan> spans_;
+    std::vector<Remap> remaps_;
     int ox_ = 0, oy_ = 0;
     double double_click_ms_ = 500.0;
     bool press_edge_ = false, release_edge_ = false;

@@ -49,6 +49,11 @@ struct EventContext {
     int player = -1;
     std::int64_t timer = 0;
     std::int64_t region = 0;
+    std::int64_t target = 0;
+    std::int64_t order = 0;
+    double amount = 0;
+    int source_player = -1;
+    int property = -1;
 };
 
 enum class ThreadState : std::uint8_t { Runnable, Waiting, Blocked, Done, Failed };

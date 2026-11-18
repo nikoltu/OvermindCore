@@ -11,6 +11,7 @@
 #include "omc/ai/build_orders.hpp"
 #include "omc/ai/hd_builds.hpp"
 #include "omc/app/map_melee_setup.hpp"
+#include "omc/app/map_world.hpp"
 #include "omc/app/morph_plan.hpp"
 #include "omc/app/melee_game.hpp"
 #include "omc/app/race.hpp"
@@ -506,6 +507,68 @@ inline MeleeSetup melee_setup_for_map(const formats::LoadedMap& map, const data:
     slots[0].race = r0;
     slots[1].race = r1;
     return melee_setup_for_map(map, cat, slots, worker_count, patches, start_seed, any_pair);
+}
+
+inline MeleeSetup mission_setup_for_map(const formats::LoadedMap& map, const data::Catalog& cat) {
+    using sim::Fixed;
+    MeleeSetup s;
+    s.no_melee_end = true;
+    int players = 1;
+    for (const auto& pu : map.objects.units)
+        if (pu.player > 0 && pu.player < 16 && placed_unit_spawns(pu)) players = std::max(players, pu.player);
+    const MeleeProtos pr = race_protos(cat, Race::Terran);
+    const int cx = int(map.width / 2), cy = int(map.height / 2);
+    for (int p = 1; p <= players; ++p) {
+        double sx = 0.0, sy = 0.0;
+        int n = 0;
+        for (const auto& pu : map.objects.units)
+            if (pu.player == p && placed_unit_spawns(pu)) { sx += pu.x; sy += pu.y; ++n; }
+        const int ax = n > 0 ? int(sx / n) : cx, ay = n > 0 ? int(sy / n) : cy;
+        MeleePlayerSetup ps = map_melee_player(pr, ax, ay, cx, cy, 0, 0);
+        ps.mineral_positions.clear();
+        ps.mineral_protos.clear();
+        ps.geyser_positions.clear();
+        ps.geyser_protos.clear();
+        ps.worker_count = 0;
+        ps.gas_worker_count = 0;
+        ps.start_extras.clear();
+        ps.no_town_hall = true;
+        ps.team = p - 1;
+        s.players.push_back(ps);
+    }
+    for (const auto& pu : map.objects.units) {
+        if (!placed_unit_spawns(pu)) continue;
+        const bool resource = formats::is_resource_type(pu.unit_type);
+        const bool gas = pu.unit_type.find("Geyser") != std::string::npos ||
+                         pu.unit_type.find("Vespene") != std::string::npos;
+        const int owner = pu.player > 0 && pu.player < 16 ? pu.player - 1 : -1;
+        sim::Unit n;
+        bool known = true;
+        try {
+            n = make_unit(cat, pu.unit_type, resource ? -1 : owner);
+        } catch (const std::exception&) {
+            known = false;
+            n = sim::Unit{};
+            n.catalog_id = pu.unit_type;
+            n.hp = n.hp_max = Fixed::from_int(1);
+        }
+        if (resource) {
+            n.is_gas = gas;
+            n.speed = Fixed();
+            if (n.resource_left <= 0) n.resource_left = gas ? 2250 : 1500;
+        }
+        n.x = Fixed::from_ratio(int(pu.x * 64.0f), 64);
+        n.y = Fixed::from_ratio(int(pu.y * 64.0f), 64);
+        n.player = resource ? -1 : owner;
+        n.alive = true;
+        n.hidden = pu.hidden && !placed_hidden_old();
+        s.neutral_facing.push_back(placed_facing(
+            known && (n.attributes & sim::kAttrStructure) != 0 && !n.flying, resource,
+            pu.rotation, known ? cat.unit_facing_radians(n.catalog_id) : kPlacedStructureFacing));
+        if (pu.variation >= 0) s.placed_variations.push_back({pu.unit_type, double(pu.x), double(pu.y), pu.variation});
+        s.neutrals.push_back(std::move(n));
+    }
+    return s;
 }
 
 }

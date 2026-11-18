@@ -29,6 +29,7 @@ struct EffectActor {
     bool from_field = false;
     bool dying = false;
     float x = 0.0f, y = 0.0f;
+    float tx = 0.0f, ty = 0.0f;
     float scale[3] = {1.0f, 1.0f, 1.0f};
     float base_scale[3] = {1.0f, 1.0f, 1.0f};
     int player = -1;
@@ -44,6 +45,7 @@ struct EffectActor {
     std::string field_on_behavior;
     std::string death_model;
     std::uint32_t caster = sim::kNoTarget, target = sim::kNoTarget;
+    std::vector<render::ActorEventRule> damage_rules;
     float auto_scale = 0.0f;
     float auto_ref = 0.5f;
     float anim_speed = 1.0f;
@@ -69,6 +71,15 @@ struct UnitGlaze {
     const formats::Model* model = nullptr;
     int seq = -1;
     float time_ms = 0.0f;
+};
+
+struct ActionReaction {
+    std::string actor;
+    std::string surface;
+    std::string cmodel;
+    std::string sound;
+    std::uint32_t unit = sim::kNoTarget;
+    float x = 0.0f, y = 0.0f;
 };
 
 struct UnitLook {
@@ -101,6 +112,8 @@ public:
     std::size_t destroyed_total() const { return destroyed_total_; }
     std::size_t skipped_filters() const { return skipped_filters_; }
     std::size_t skipped_families() const { return skipped_families_; }
+    std::size_t action_damages() const { return action_damages_; }
+    std::vector<ActionReaction> take_reactions() { return std::move(reactions_); }
 
 private:
     struct Edge {
@@ -131,6 +144,7 @@ private:
     std::string family_of(const std::string& actor) const;
     const std::string& channel_abil(const std::string& effect);
     void sync_glazes();
+    void action_damage(const sim::World& w, const Edge& e, const EffectActor& a);
 
     bool visuals_ = true;
     bool field_life_ = true;
@@ -145,6 +159,7 @@ private:
     std::unordered_map<std::string, std::string> jump_behaviors_;
     std::vector<float> last_xy_;
     UnitSend unit_send_;
+    int signal_depth_ = 0;
     std::unordered_map<std::uint32_t, UnitLook> looks_;
     std::unordered_map<std::string, std::vector<render::ActorEventRule>> unit_rules_;
     std::unordered_map<std::string, std::string> channel_abils_;
@@ -160,6 +175,10 @@ private:
     mutable std::unordered_map<std::string, std::string> unit_actor_;
     std::vector<std::string> sounds_;
     std::size_t created_total_ = 0, destroyed_total_ = 0, skipped_filters_ = 0, skipped_families_ = 0;
+    std::size_t action_damages_ = 0;
+    std::vector<ActionReaction> reactions_;
+    bool action_actors_ = true;
+    bool validate_unit_ = true;
 };
 
 }
