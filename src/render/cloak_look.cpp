@@ -9,6 +9,13 @@
 
 namespace omc::render {
 
+namespace {
+constexpr double kBurstAheadMs = 290.0;
+constexpr double kBurstSpeed = 0.6;
+constexpr double kBurstEmis = 3.0;
+constexpr double kBurstAdd = -0.1;
+}
+
 const char* cloak_view_name(CloakView v) {
     switch (v) {
         case CloakView::Ally: return "Ally";
@@ -269,6 +276,15 @@ CloakEnergy CloakModelLook::energy(int seq, float time_ms) const {
     e.tiling[1] = tiling[1];
     e.offset[0] = offset[0];
     e.offset[1] = offset[1];
+    e.emis = mt.emis_mult;
+    std::uint32_t fm = 0;
+    float fe = 0.0f, fb = 0.0f, fs = 0.0f;
+    if (formats::layer_fresnel(*em, fm, fe, fb, fs)) {
+        e.fresnel[0] = fe;
+        e.fresnel[1] = fb;
+        e.fresnel[2] = fs;
+        e.fresnel[3] = float(fm);
+    }
     e.on = e.rgb[0] + e.rgb[1] + e.rgb[2] > 0.0f;
     return e;
 }
@@ -295,6 +311,7 @@ CloakTransitions::Out CloakTransitions::update(std::uint32_t id, CloakView view,
         if (view != CloakView::None && lookup_) lookup_(CloakView::None, view, enter, e.loop);
         static const bool kBirthEnterOld = std::getenv("OMC_CLOAK_BIRTH_ENTER_OLD") != nullptr;
         if (!kBirthEnterOld && play_enter_ && first_sight && view == CloakView::Ally) e.enter = enter;
+        e.burst = !e.enter.empty() && view == CloakView::Ally;
         e.start_ms = now_ms;
         resolve(e);
     } else if (e.view != view) {
@@ -305,12 +322,14 @@ CloakTransitions::Out CloakTransitions::update(std::uint32_t id, CloakView view,
             lookup_(CloakView::None, view, skip, loop);
         }
         if (!play_enter_) enter.clear();
+        const bool from_none = e.view == CloakView::None;
         const int keep_loop = e.loop_seq;
         const double keep_start = e.start_ms;
         const float keep_enter = e.enter_seq >= 0 ? e.enter_ms : 0.0f;
         e.view = view;
         e.enter = enter;
         e.loop = loop;
+        e.burst = from_none && !enter.empty() && (view == CloakView::Ally || view == CloakView::Detected);
         e.start_ms = now_ms;
         resolve(e);
         if (e.enter_seq < 0 && e.loop_seq >= 0 && e.loop_seq == keep_loop && now_ms - keep_start >= keep_enter)
@@ -320,21 +339,31 @@ CloakTransitions::Out CloakTransitions::update(std::uint32_t id, CloakView view,
     e.frame = frame_;
     Out o;
     const double t = now_ms - e.start_ms;
-    if (e.enter_seq >= 0 && t < double(e.enter_ms)) {
+    static const bool kBurstOld = std::getenv("OMC_CLOAK_BURST_OLD") != nullptr;
+    const bool burst = !kBurstOld && e.enter_seq >= 0 && e.burst;
+    const double ahead = burst ? kBurstAheadMs : 0.0;
+    const double speed = burst ? kBurstSpeed : 1.0;
+    const double enter_real = burst ? double(e.enter_ms) / speed - ahead : double(e.enter_ms);
+    if (e.enter_seq >= 0 && t < enter_real) {
         o.cloak_fx = true;
         o.entering = true;
         o.seq = e.enter_seq;
-        o.time_ms = float(std::max(0.0, t));
+        o.time_ms = float(std::max(0.0, (t + ahead) * speed));
     } else if (view != CloakView::None) {
         o.cloak_fx = true;
         if (e.loop_seq >= 0) {
-            const double lt = t - (e.enter_seq >= 0 ? double(e.enter_ms) : 0.0);
+            const double lt = t - (e.enter_seq >= 0 ? enter_real : 0.0);
             o.seq = e.loop_seq;
             o.time_ms = e.loop_ms > 0.0f ? float(std::fmod(std::max(0.0, lt), double(e.loop_ms))) : 0.0f;
         }
     }
     e.entering = o.entering;
     if (o.cloak_fx && valid && o.seq >= 0) o.look = look_->sample(o.seq, o.time_ms);
+    if (burst && o.entering && o.look.energy.on) {
+        const double f = std::max(0.0, 1.0 - double(o.time_ms) / double(e.enter_ms));
+        o.look.energy.emis = float(double(o.look.energy.emis) * (1.0 + (kBurstEmis - 1.0) * f));
+        o.look.energy.add = float(double(o.look.energy.add) + kBurstAdd * f);
+    }
     return o;
 }
 

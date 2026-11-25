@@ -20,6 +20,8 @@ struct CloakEnergy {
     int channel = 0;
     float tiling[2] = {1.0f, 1.0f};
     float offset[2] = {0.0f, 0.0f};
+    float emis = 1.0f;
+    float fresnel[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 };
 
 struct CloakSection {
@@ -84,6 +86,7 @@ public:
         std::uint64_t frame = 0;
         bool seen = false;
         bool entering = false;
+        bool burst = false;
         int enter_seq = -1;
         int loop_seq = -1;
         double start_ms = 0.0;

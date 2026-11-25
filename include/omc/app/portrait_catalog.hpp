@@ -1,4 +1,5 @@
 #pragma once
+#include <map>
 #include <string>
 #include <vector>
 
@@ -44,6 +45,14 @@ public:
     static std::string unit_texture(const data::Catalog& cat, const std::string& portrait_model_id);
 
     const IconAtlas::Icon* image(const data::Catalog& cat, casc::Storage& store, const PortraitRef& ref, Race race);
+    struct Framing {
+        float cx = 0.5f, cy = 0.5f, side = 1.0f;
+    };
+    static bool framing_old();
+    static Framing framing_for(const std::string& key, std::uint32_t w, std::uint32_t h);
+    static IconAtlas::Icon crop_square(const IconAtlas::Icon& src, const Framing& f);
+    const IconAtlas::Icon* framed(const data::Catalog& cat, casc::Storage& store, const PortraitRef& ref, Race race, std::string* key = nullptr);
+    const IconAtlas::Icon* framed_texture(casc::Storage& store, const std::string& texture);
     const IconAtlas::Icon* ai_avatar(casc::Storage& store);
     const IconAtlas::Icon* race_mark(casc::Storage& store, LobbyRace race);
     const IconAtlas::Icon* texture(casc::Storage& store, const std::string& name);
@@ -62,7 +71,9 @@ private:
         char race = 'N';
     };
     void plan(const data::Catalog& cat);
+    const IconAtlas::Icon* resolve(const data::Catalog& cat, casc::Storage& store, const PortraitRef& ref, Race race, std::string* key);
     IconAtlas atlas_;
+    std::map<std::string, IconAtlas::Icon> framed_;
     data::StringTable hero_text_;
     std::vector<Entry> units_, heroes_;
     std::vector<Todo> todo_;

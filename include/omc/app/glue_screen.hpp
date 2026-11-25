@@ -20,6 +20,8 @@ public:
     struct HarvestOptions {
         std::size_t screen_docs = std::size_t(-1);
         std::vector<std::string> shown;
+        // Top-level frames the screen's script only opens on demand (a modal over the page): their controls are left out.
+        std::vector<std::string> hidden;
         ui::DataResolver data;
     };
     static std::optional<GlueScreen> harvest(casc::Storage& store,

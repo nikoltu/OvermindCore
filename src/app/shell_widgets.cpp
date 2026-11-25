@@ -283,6 +283,10 @@ Ui::Hit Ui::interact(const std::string& id, Rect r, const Opts& o, const std::st
             letter_used_ = true;
             h.activated = true;
             double_clicked_ = false;
+        } else if (!o.key.empty() && !key_used_ && std::find(in_->key_tokens.begin(), in_->key_tokens.end(), o.key) != in_->key_tokens.end()) {
+            key_used_ = true;
+            h.activated = true;
+            double_clicked_ = false;
         }
     }
     return h;
@@ -597,7 +601,11 @@ bool Ui::slider(const std::string& id, Rect r, float& value01, const std::string
             arrow_[0] = arrow_[1] = false;
         }
     }
-    if (painting()) {
+    if (painting() && o.bare) {
+        Look g;
+        g.focused = st_.keyboard_mode && st_.focus == id;
+        focus_ring(r, g);
+    } else if (painting()) {
         Look k = look(id, track_zone, o);
         k.pressed = o.enabled && st_.down && st_.pressed == id;
         const int cy = (r.y0 + r.y1) / 2, th = std::max(2, px(8.0f));
@@ -692,16 +700,29 @@ bool Ui::tabs(const std::string& id, Rect r, const std::vector<std::string>& nam
     return changed;
 }
 
+namespace {
+bool dropdown_overlap_old() {
+    static const bool old = std::getenv("OMC_DROPDOWN_OVERLAP_OLD") != nullptr;
+    return old;
+}
+}
+
 bool Ui::dropdown(const std::string& id, Rect r, const std::vector<std::string>& items, int& value, const Opts& o) {
     bool changed = false;
     const int n = int(items.size());
     const bool open = st_.open_dropdown == id;
     const std::string cur = value >= 0 && value < n ? items[std::size_t(value)] : std::string();
-    const Hit h = interact(id, r, o, cur, true, true);
-    const int row_h = px(56.0f), shown = std::min(n, 8);
+    const Hit h = interact(id, r, o, cur, true, open || st_.open_dropdown.empty() || dropdown_overlap_old());
+    const int shown = std::min(n, 8);
+    PulldownGeom pg;
+    if (!(skin_ && skin_->pulldown_geom(*this, pg)) || pg.item_h <= 0) {
+        pg = PulldownGeom{};
+        pg.item_h = px(56.0f);
+    }
+    const int list_h = pg.height(shown);
     int first = std::max(0, std::min(int(st_.scroll_px[id]), n - shown));
-    Rect lr{r.x0, r.y1, r.x1, r.y1 + row_h * shown};
-    if (lr.y1 > int(h_) && r.y0 - row_h * shown >= 0) lr = Rect{r.x0, r.y0 - row_h * shown, r.x1, r.y0};
+    Rect lr{r.x0, r.y1, r.x1, r.y1 + list_h};
+    if (lr.y1 > int(h_) && r.y0 - list_h >= 0) lr = Rect{r.x0, r.y0 - list_h, r.x1, r.y0};
     if (pass_ == Pass::Input && in_ && o.enabled && live()) {
         if (!open) {
             if (h.activated && st_.open_dropdown.empty()) {
@@ -726,7 +747,7 @@ bool Ui::dropdown(const std::string& id, Rect r, const std::vector<std::string>&
                 close = true;
             }
             for (int i = 0; i < shown && !close; ++i) {
-                const Rect row{lr.x0, lr.y0 + row_h * i, lr.x1, lr.y0 + row_h * (i + 1)};
+                const Rect row = pg.row(lr, i);
                 if (row.hit(in_->mouse_x, in_->mouse_y)) {
                     hot_now_ = id + "/" + items[std::size_t(first + i)];
                     if (in_->mouse_dx != 0.0f || in_->mouse_dy != 0.0f) st_.caret = std::size_t(first + i);
@@ -749,26 +770,32 @@ bool Ui::dropdown(const std::string& id, Rect r, const std::vector<std::string>&
     }
     if (pass_ != Pass::Input && open)
         for (int i = 0; i < shown; ++i)
-            publish(id + "/" + items[std::size_t(first + i)], Rect{lr.x0, lr.y0 + row_h * i, lr.x1, lr.y0 + row_h * (i + 1)}, o, items[std::size_t(first + i)]);
+            publish(id + "/" + items[std::size_t(first + i)], pg.row(lr, i), o, items[std::size_t(first + i)]);
     if (painting()) {
         const Look k = look(id, r, o);
-        Opts po = o;
-        po.hotkey = 0;
-        paint_button(r, "", ButtonKind::Normal, k, po, v2::kButton);
         const int pad = px(16.0f), caret_w = px(16.0f);
-        label_in(Rect{r.x0 + pad, r.y0, r.x1 - pad * 2 - caret_w, r.y1}, cur, v2::kBody, o.enabled ? mix(v2::kTextBody, v2::kTextHi, k.hover) : v2::kTextDisabled,
-                 Align::Left);
-        const int cx = r.x1 - pad - caret_w / 2, cy = (r.y0 + r.y1) / 2, step = std::max(1, px(2.0f));
-        const Rgb cc = o.enabled ? v2::kTextMuted : v2::kTextDisabled;
-        for (int i = 0; i < 4; ++i) fill(Rect{cx - (4 - i) * step, cy - 2 * step + i * step, cx + (4 - i) * step, cy - step + i * step}, cc);
+        pulldown_warn_ = o.warn;
+        const bool skinned = skin_ && skin_->pulldown(*this, r, cur, k.hover, k.enabled);
+        pulldown_warn_ = false;
+        if (!skinned) {
+            Opts po = o;
+            po.hotkey = 0;
+            paint_button(r, "", ButtonKind::Normal, k, po, v2::kButton);
+            label_in(Rect{r.x0 + pad, r.y0, r.x1 - pad * 2 - caret_w, r.y1}, cur, v2::kBody,
+                     o.enabled ? mix(v2::kTextBody, v2::kTextHi, k.hover) : v2::kTextDisabled, Align::Left);
+            const int cx = r.x1 - pad - caret_w / 2, cy = (r.y0 + r.y1) / 2, step = std::max(1, px(2.0f));
+            const Rgb cc = o.enabled ? v2::kTextMuted : v2::kTextDisabled;
+            for (int i = 0; i < 4; ++i) fill(Rect{cx - (4 - i) * step, cy - 2 * step + i * step, cx + (4 - i) * step, cy - step + i * step}, cc);
+        }
         if (open) {
             const int hi = int(st_.caret);
             std::vector<std::string> rows(items.begin() + first, items.begin() + first + shown);
             const int sel = value - first, hot = hi - first;
-            deferred_.push_back([this, lr, rows, row_h, sel, hot, pad]() {
+            deferred_.push_back([this, lr, rows, pg, sel, hot, pad]() {
+                if (skin_ && skin_->pulldown_menu(*this, lr, rows, pg, sel, hot)) return;
                 fill(lr, v2::kSurface2);
                 for (int i = 0; i < int(rows.size()); ++i) {
-                    const Rect row{lr.x0, lr.y0 + row_h * i, lr.x1, lr.y0 + row_h * (i + 1)};
+                    const Rect row = pg.row(lr, i);
                     if (i == sel) fill(row, v2::kSurfaceSel);
                     else if (i == hot) fill(row, v2::kSurface3);
                     label_in(Rect{row.x0 + pad, row.y0, row.x1 - pad, row.y1}, rows[std::size_t(i)], v2::kBody, i == sel || i == hot ? v2::kTextHi : v2::kTextBody,
@@ -992,7 +1019,7 @@ void Ui::background(bool motion) {
     }
 }
 
-bool Ui::modal_begin(const std::string& id, Rect r, const std::string& title) {
+bool Ui::modal_begin_bare(const std::string& id, Rect r, const std::string& title) {
     if (st_.modal != id) return false;
     if (pass_ == Pass::Input && keys_.escape && !escape_used_) {
         escape_used_ = true;
@@ -1000,6 +1027,12 @@ bool Ui::modal_begin(const std::string& id, Rect r, const std::string& title) {
         return false;
     }
     in_modal_ = true;
+    publish_region(id, r, title);
+    return true;
+}
+
+bool Ui::modal_begin(const std::string& id, Rect r, const std::string& title) {
+    if (!modal_begin_bare(id, r, title)) return false;
     if (painting()) {
         draw::fill_a_c(*out_, w_, h_, 0, 0, int(w_), int(h_), 0, 0, 0, v2::kAlphaScrim);
         fill(r, v2::kSurface1);
@@ -1007,7 +1040,6 @@ bool Ui::modal_begin(const std::string& id, Rect r, const std::string& title) {
         fill(Rect{r.x0, r.y0, r.x1, r.y0 + px(4.0f)}, v2::kAccent);
         label_in(Rect{r.x0 + px(24.0f), r.y0 + px(40.0f), r.x1 - px(24.0f), r.y0 + px(72.0f)}, title, v2::kH3, v2::kTextHi, Align::Centre);
     }
-    publish_region(id, r, title);
     return true;
 }
 

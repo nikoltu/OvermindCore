@@ -15,9 +15,17 @@ using sim::kNoTarget;
 using sim::Order;
 using sim::OrderType;
 
+bool select_hidden(const sim::World& world, const sim::Unit& u, int player) {
+    static const bool kOld = std::getenv("OMC_CLOAK_SELECT_OLD") != nullptr;
+    if (kOld) return u.player != player && (u.cloaked || u.burrowed) && !world.revealed_to(player, u.id);
+    return world.hidden_from(player, u);
+}
+
 namespace {
 
 constexpr float kSelectHeightPerRadius = 3.0f;
+
+bool hidden_from(const sim::World& world, const sim::Unit& u, int player) { return select_hidden(world, u, player); }
 
 bool invert4(const std::array<float, 16>& m, std::array<float, 16>& out) {
     std::array<float, 16> inv;
@@ -220,7 +228,7 @@ std::uint32_t Control::click_pick(const sim::World& world, const ScreenPoint& p,
     int best_rank = 0;
     for (const RayHit& h : ray_hits(world, p)) {
         const sim::Unit& u = world.units()[h.id];
-        if (u.player != player_ && (u.cloaked || u.burrowed) && !world.revealed_to(player_, u.id)) continue;
+        if (hidden_from(world, u, player_)) continue;
         int rank = 0;
         float t = h.t;
         if (rule == ClickRule::TightFirst) {
@@ -331,7 +339,7 @@ std::vector<uint32_t> Control::box_select_672(const sim::World& world, const Scr
         if (u.loaded && world.cargo_hidden()) continue;
         if (u.hidden) continue;
         const bool own = u.player == player_;
-        if (!own && (u.cloaked || u.burrowed) && !world.revealed_to(player_, u.id)) continue;
+        if (!own && hidden_from(world, u, player_)) continue;
         const float ux = float(u.x.to_double()), uy = float(u.y.to_double());
         const float fz = ground_z(ux, uy);
         float fx, fy;
@@ -407,6 +415,7 @@ std::vector<uint32_t> Control::box_select(const sim::World& world, const ScreenR
         if ((u.loaded && world.cargo_hidden()) || u.hidden) continue;
         const bool own = u.player == player_;
         if (!own && u.player < 0) continue;
+        if (!own && hidden_from(world, u, player_)) continue;
         const float ux = float(u.x.to_double()), uy = float(u.y.to_double());
         const float fz = ground_z(ux, uy);
         float fx, fy;
@@ -543,7 +552,7 @@ uint32_t Control::pick_target(const sim::World& world, const ScreenPoint& p) con
         if (u.is_gas && u.player < 0 && world.gas_harvest_ordered()) continue;
         if (!kHostileOld) {
             if (player_ >= 0 && u.player >= 0 && world.are_allied(u.player, player_)) continue;
-            if ((u.cloaked_effective() || u.burrowed) && player_ >= 0 && !world.revealed_to(player_, u.id)) continue;
+            if (player_ >= 0 && hidden_from(world, u, player_)) continue;
             if (pick_seen_ && !pick_seen_(u)) continue;
         }
         Fixed r = std::max(u.radius, pick_radius_);

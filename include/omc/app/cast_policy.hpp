@@ -1,9 +1,12 @@
 #pragma once
 
 #include <algorithm>
+#include <cstdio>
 #include <functional>
+#include <optional>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "omc/app/ability.hpp"
@@ -164,7 +167,7 @@ public:
         if (unit >= world.units().size()) return false;
         const sim::Unit& u = world.units()[unit];
         bool cur = autocast_on(unit, abil_id, cat_->ability_autocast(abil_id).on_by_default);
-        for (const Entry& e : autocast_entries(world, u.catalog_id))
+        for (const Entry& e : autocast_entries(world, autocast_key(u)))
             if (e.abil_id == abil_id) { cur = autocast_on(unit, e.abil_id, e.autocast_default_on); break; }
         autocast_toggle_[toggle_key(unit, abil_id)] = !cur;
         return !cur;
@@ -172,7 +175,7 @@ public:
     bool autocast_state(sim::World& world, std::uint32_t unit, const std::string& abil_id) {
         if (unit >= world.units().size()) return false;
         const sim::Unit& u = world.units()[unit];
-        for (const Entry& e : autocast_entries(world, u.catalog_id))
+        for (const Entry& e : autocast_entries(world, autocast_key(u)))
             if (e.abil_id == abil_id) return autocast_on(unit, e.abil_id, e.autocast_default_on);
         return autocast_on(unit, abil_id, cat_->ability_autocast(abil_id).on_by_default);
     }
@@ -196,12 +199,13 @@ public:
         return f > 1.0f ? 1.0f : f;
     }
 
-    int run_autocast(sim::World& world, int player) {
+    int run_autocast(sim::World& world, int player, bool phased = false) {
         int casts = 0;
         const auto& units = world.units();
         for (std::uint32_t ci = 0; ci < units.size(); ++ci) {
             const sim::Unit& u = units[ci];
             if (!u.alive || u.player != player || u.catalog_id.empty()) continue;
+            if (phased && !world.scan_due(ci, world.tick() - 1)) continue;
             if (u.loaded && !OMC_ENV_ONCE("OMC_AUTOCAST_LOADED_OLD")) continue;
             if (pending_cast(world, ci)) continue;
             for (const Entry& e : autocast_entries(world, burrow_form_id(*cat_, u))) {
@@ -235,6 +239,31 @@ public:
             }
         }
         return casts;
+    }
+
+    void prime_autocast(sim::World& world, int player, std::size_t& from) {
+        for (; from < world.units().size(); ++from) {
+            const sim::Unit& u = world.units()[from];
+            if (u.alive && u.player == player && !u.catalog_id.empty()) autocast_entries(world, autocast_key(u));
+        }
+    }
+
+    const std::string& autocast_key(const sim::Unit& u) const { return burrow_form_id(*cat_, u); }
+
+    bool autocast_due(const sim::World& world, std::uint32_t ci) const {
+        if (ci >= world.units().size()) return false;
+        const sim::Unit& u = world.units()[ci];
+        if (!u.alive || u.loaded || u.catalog_id.empty() || pending_cast(world, ci)) return false;
+        const auto it = autocast_cache_.find(autocast_key(u));
+        if (it == autocast_cache_.end()) return false;
+        for (const Entry& e : it->second) {
+            if (!autocast_on(ci, e.abil_id, e.autocast_default_on)) continue;
+            if (!abils_.ready(world, ci, e.slot) || !autocast_caster_ok(u, e)) continue;
+            const std::uint32_t tgt = e.support ? wounded_ally(world, u, e.engage_range, e.heal_vital, &e) : best_target(world, u, e);
+            if (tgt == sim::kNoTarget || !abils_.castable(world, ci, e.slot, e.instant_self ? ci : tgt)) continue;
+            if (button_allows(ci, e)) return true;
+        }
+        return false;
     }
 
     int run(sim::World& world, int player) {
@@ -328,7 +357,10 @@ public:
             return false;
         static const bool kTransientOld = std::getenv("OMC_CAST_TRANSIENT_OLD") != nullptr;
         std::vector<sim::Order> resume;
-        if (!kTransientOld && !queued && ability_flag(abil_id, "Transient")) resume = c.orders;
+        static const bool kPreferredOld = std::getenv("OMC_TRANSIENT_PREFERRED_OLD") != nullptr;
+        if (!kTransientOld && !queued &&
+            (ability_flag(abil_id, "Transient") || (!kPreferredOld && ability_flag(abil_id, "TransientPreferred"))))
+            resume = c.orders;
         if (!sim::AbilitySystem::cost_at_order()) {
             sim::CastCost pay = order_cost(world, caster_id, e->slot, abil_id);
             if (pooled) {
@@ -406,7 +438,25 @@ public:
 
     sim::AbilitySystem& system() { return abils_; }
 
+    const std::unordered_set<std::string>& reduced_abilities() const { return reduced_; }
+
 private:
+    static bool chain_report_old() {
+        static const bool v = std::getenv("OMC_CHAIN_GAP_REPORT_OLD") != nullptr;
+        return v;
+    }
+    void note_reduced(const std::string& abil, const std::optional<AbilityBuild>& b) {
+        if (chain_report_old() || reduced_.count(abil)) return;
+        const std::vector<std::string> gaps = b ? b->unbuilt : effect_tree_gaps(*cat_, abil);
+        if (gaps.empty()) return;
+        reduced_.insert(abil);
+        std::fprintf(stderr, "ability %s %s; unbuilt parts of its effect chain:", abil.c_str(),
+                     b ? "runs on the reduced flat build" : "has no build and cannot be cast");
+        for (const std::string& g : gaps) std::fprintf(stderr, " [%s]", g.c_str());
+        std::fputc('\n', stderr);
+    }
+    std::unordered_set<std::string> reduced_;
+
     struct Entry {
         std::string unit_id;
         int32_t slot = -1;
@@ -520,6 +570,7 @@ private:
             const auto ac = cat_->ability_autocast(abil);
             if (!ac.offered || ac.range <= 0.0) continue;
             auto b = make_ability(*cat_, abil);
+            note_reduced(abil, b);
             if (!b) continue;
             Entry e = book_entry(world, unit_id, *b);
             effect_abil_[abils_.effect_of(e.slot)] = abil;
@@ -588,6 +639,7 @@ private:
             if (!handed.empty() && cat_->find("CAbil", handed)) ensure_booked(world, caster_id, handed);
         }
         auto b = make_ability(*cat_, abil_id);
+        note_reduced(abil_id, b);
         if (!b) return nullptr;
         if ((b->def.kind == sim::EffectKind::CreateUnit || b->def.kind == sim::EffectKind::PhaseShift) &&
             !b->spawn_unit.empty() && b->def.spawn_proto < 0) {

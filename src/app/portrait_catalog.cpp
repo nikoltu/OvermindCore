@@ -1,6 +1,8 @@
 #include "omc/app/portrait_catalog.hpp"
 
 #include <algorithm>
+#include <cmath>
+#include <cstdlib>
 #include <map>
 
 #include "omc/casc/storage.hpp"
@@ -170,14 +172,95 @@ const IconAtlas::Icon* PortraitCatalog::texture(casc::Storage& store, const std:
     return ic.ok() ? &ic : nullptr;
 }
 
-const IconAtlas::Icon* PortraitCatalog::image(const data::Catalog& cat, casc::Storage& store, const PortraitRef& ref, Race race) {
+const IconAtlas::Icon* PortraitCatalog::resolve(const data::Catalog& cat, casc::Storage& store, const PortraitRef& ref, Race race, std::string* key) {
     if (ref.kind == PortraitRef::Kind::Unit) {
-        if (const IconAtlas::Icon* ic = texture(store, unit_texture(cat, ref.id))) return ic;
+        const std::string t = unit_texture(cat, ref.id);
+        if (const IconAtlas::Icon* ic = texture(store, t)) {
+            if (key) *key = lower(t);
+            return ic;
+        }
     } else if (ref.kind == PortraitRef::Kind::Hero) {
         for (const char* root : kHeroRoots)
-            if (const IconAtlas::Icon* ic = texture(store, std::string(root) + ref.id + ".dds")) return ic;
+            if (const IconAtlas::Icon* ic = texture(store, std::string(root) + ref.id + ".dds")) {
+                if (key) *key = lower(ref.id);
+                return ic;
+            }
     }
-    return texture(store, unit_texture(cat, unit_portrait_model(cat, worker_unit(race))));
+    const std::string t = unit_texture(cat, unit_portrait_model(cat, worker_unit(race)));
+    if (key) *key = lower(t);
+    return texture(store, t);
+}
+
+const IconAtlas::Icon* PortraitCatalog::image(const data::Catalog& cat, casc::Storage& store, const PortraitRef& ref, Race race) {
+    return resolve(cat, store, ref, race, nullptr);
+}
+
+bool PortraitCatalog::framing_old() {
+    static const bool old = std::getenv("OMC_PORTRAIT_FRAME_OLD") != nullptr;
+    return old;
+}
+
+namespace {
+
+struct FramingRow {
+    const char* key;
+    float cx, cy, side;
+};
+
+const FramingRow kFraming[] = {
+#include "portrait_framing.inc"
+    {nullptr, 0.0f, 0.0f, 0.0f},
+};
+
+}
+
+PortraitCatalog::Framing PortraitCatalog::framing_for(const std::string& key, std::uint32_t w, std::uint32_t h) {
+    for (const FramingRow* r = kFraming; r->key; ++r)
+        if (key == r->key) return Framing{r->cx, r->cy, r->side};
+    Framing f;
+    f.side = 1.0f;
+    f.cx = 0.5f;
+    f.cy = h > 0 ? std::min(0.5f, 0.5f * float(w) / float(h)) : 0.5f;
+    return f;
+}
+
+IconAtlas::Icon PortraitCatalog::crop_square(const IconAtlas::Icon& src, const Framing& f) {
+    IconAtlas::Icon out;
+    if (!src.ok()) return out;
+    const int m = int(std::min(src.w, src.h));
+    const int side = std::max(8, std::min(m, int(std::lround(f.side * float(m)))));
+    int x0 = int(std::lround(f.cx * float(src.w))) - side / 2;
+    int y0 = int(std::lround(f.cy * float(src.h))) - side / 2;
+    x0 = std::max(0, std::min(int(src.w) - side, x0));
+    y0 = std::max(0, std::min(int(src.h) - side, y0));
+    out.w = std::uint32_t(side);
+    out.h = std::uint32_t(side);
+    out.rgba.resize(std::size_t(side) * std::size_t(side) * 4);
+    for (int y = 0; y < side; ++y)
+        std::copy_n(src.rgba.begin() + (std::size_t(y0 + y) * src.w + std::size_t(x0)) * 4, std::size_t(side) * 4, out.rgba.begin() + std::size_t(y) * std::size_t(side) * 4);
+    return out;
+}
+
+const IconAtlas::Icon* PortraitCatalog::framed(const data::Catalog& cat, casc::Storage& store, const PortraitRef& ref, Race race, std::string* key_out) {
+    std::string key;
+    const IconAtlas::Icon* src = resolve(cat, store, ref, race, &key);
+    if (key_out) *key_out = key;
+    if (!src || framing_old()) return src;
+    auto it = framed_.find(key);
+    if (it == framed_.end()) it = framed_.emplace(key, crop_square(*src, framing_for(key, src->w, src->h))).first;
+    return it->second.ok() ? &it->second : src;
+}
+
+const IconAtlas::Icon* PortraitCatalog::framed_texture(casc::Storage& store, const std::string& texture_name) {
+    const IconAtlas::Icon* src = texture(store, texture_name);
+    if (!src || framing_old()) return src;
+    std::string key = lower(texture_name);
+    const std::size_t slash = key.find_last_of('/');
+    if (slash != std::string::npos) key = key.substr(slash + 1);
+    if (key.size() > 4 && key.compare(key.size() - 4, 4, ".dds") == 0) key.resize(key.size() - 4);
+    auto it = framed_.find(key);
+    if (it == framed_.end()) it = framed_.emplace(key, crop_square(*src, framing_for(key, src->w, src->h))).first;
+    return it->second.ok() ? &it->second : src;
 }
 
 const IconAtlas::Icon* PortraitCatalog::ai_avatar(casc::Storage& store) { return texture(store, "ai_avatar"); }

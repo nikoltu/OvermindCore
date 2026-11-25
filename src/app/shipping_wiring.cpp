@@ -134,6 +134,7 @@ void apply_shipping_wiring(MeleeGame& game, const data::Catalog& cat,
     game.world().set_closed_step_replan(std::getenv("OMC_CLOSED_STEP_REPLAN_OLD") == nullptr);
     game.world().set_wall_rules(std::getenv("OMC_WALL_CORNER_OLD") == nullptr, std::getenv("OMC_WALL_FIT_RADIUS_OLD") == nullptr);
     game.world().set_wall_gap_slack(std::getenv("OMC_WALL_GAP_SLACK_OLD") == nullptr);
+    game.world().set_wall_fit_tol(std::getenv("OMC_WALL_FIT_TOL_OLD") == nullptr);
     game.world().set_crowd_chain_wait(std::getenv("OMC_CROWD_CHAIN_OLD") == nullptr ? 4 : 0);
     game.world().set_gather_even(std::getenv("OMC_GATHER_EVEN_OLD") == nullptr);
     game.world().set_builder_orphan_cancel(std::getenv("OMC_BUILDER_ORPHAN_OLD") == nullptr);
@@ -143,10 +144,11 @@ void apply_shipping_wiring(MeleeGame& game, const data::Catalog& cat,
             game.world().apply_innate_behaviors(game.world().unit(std::uint32_t(i)));
     }
     if (std::getenv("OMC_STRIKE_SPACING_OLD") == nullptr) game.world().set_weapon_strikes(build_weapon_strikes(cat));
+    if (std::getenv("OMC_WEAPON_DELAY_OLD") == nullptr) game.world().set_weapon_delays(build_weapon_delays(cat));
     if (std::getenv("OMC_WEAPON_SIDE_FX_OLD") == nullptr) game.world().set_weapon_side_fx(build_weapon_side_effects(cat, game.world()));
     for (std::size_t i = 0; i < game.world().units().size(); ++i)
         game.world().assign_weapon_side_fx(game.world().unit(std::uint32_t(i)));
-    game.world().set_sep_push_rules(std::getenv("OMC_SEP_PUSH_RULES_ON") != nullptr);
+    game.world().set_sep_push_rules(std::getenv("OMC_SEP_PUSH_RULES_OLD") == nullptr);
 
     if (up && setup) {
         std::vector<MeleeResearchDriver::ProtoNames> names(setup->players.size());
@@ -177,6 +179,7 @@ void apply_shipping_wiring(MeleeGame& game, const data::Catalog& cat,
     game.world().set_projectile_travel(true);
     game.world().set_accelerating_movers(std::getenv("OMC_MOVERS_CONSTANT") == nullptr);
     game.world().set_turret_aim(std::getenv("OMC_TURRET_AIM_BODY") == nullptr);
+    game.world().set_scan_phase(std::getenv("OMC_SCAN_PHASE_OLD") == nullptr);
     game.world().set_exact_build_progress(std::getenv("OMC_BUILD_PROGRESS_TRUNCATED") == nullptr);
     game.world().set_gas_worker_inside(std::getenv("OMC_GAS_WORKER_OUTSIDE") == nullptr);
     game.world().set_gas_harvest_ordered(std::getenv("OMC_GAS_HARVEST_ANY") == nullptr);

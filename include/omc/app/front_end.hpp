@@ -11,6 +11,7 @@
 
 #include "omc/app/cliff_place.hpp"
 #include "omc/app/install.hpp"
+#include "omc/app/glue_backdrop.hpp"
 #include "omc/app/glue_screen.hpp"
 #include "omc/app/melee_game.hpp"
 #include "omc/app/menu.hpp"
@@ -32,6 +33,8 @@
 #include "omc/render/camera_control.hpp"
 #include "omc/render/font_ttf.hpp"
 #include "omc/campaign/flow.hpp"
+#include "omc/app/collection_data.hpp"
+#include "omc/app/profile_data.hpp"
 #include "omc/campaign/mission_script.hpp"
 
 namespace omc::casc {
@@ -51,6 +54,9 @@ struct ScoreRow {
     std::int32_t value[2] = {0, 0};
 };
 
+// Draws a map's terrain as a preview image (open ground green by height, blocked ground dark); false when there is no terrain or OMC_MINIMAP_TERRAIN_OLD is set.
+bool minimap_from_terrain(const formats::LoadedMap& m, std::uint32_t& out_w, std::uint32_t& out_h, std::vector<std::uint8_t>& rgba);
+
 class FrontEnd {
 public:
     FrontEnd(data::Catalog& cat, MeleeModels& models, casc::Storage& store);
@@ -67,12 +73,7 @@ public:
     void select_options_panel(int i);
     using ConfigGet = std::function<std::string(const std::string&)>;
     using ConfigSet = std::function<bool(const std::string&, const std::string&)>;
-    void set_config_io(ConfigGet get, ConfigSet set) {
-        config_get_ = get;
-        config_set_ = set;
-        settings_.set_io(std::move(get), std::move(set));
-        apply_performance_settings();
-    }
+    void set_config_io(ConfigGet get, ConfigSet set);
     ShellSettings& settings() { return settings_; }
     const ShellSettings& settings() const { return settings_; }
     const ShellFx& fx() const { return fx_; }
@@ -86,6 +87,10 @@ public:
     void set_clipboard_callback(std::function<std::string()> cb) { clipboard_cb_ = std::move(cb); }
     void set_wall_clock(std::function<std::time_t()> cb) { wall_clock_cb_ = std::move(cb); }
     std::time_t wall_time() const { return wall_clock_cb_ ? wall_clock_cb_() : std::time(nullptr); }
+    double glue_clock_ms() const { return glue_clock_ms_; }
+    // A screen may name the backdrop cutscene it wants for this frame; the router's screen template is used when empty.
+    void set_backdrop_cutscene(std::string path) { backdrop_cutscene_ = std::move(path); }
+    const std::string& backdrop_cutscene() const { return backdrop_cutscene_; }
     void set_open_folder_callback(std::function<bool(const std::string&)> cb) { open_folder_cb_ = std::move(cb); }
     void set_about(std::string notice, std::string config_file) {
         about_notice_ = std::move(notice);
@@ -133,6 +138,8 @@ public:
     void set_console_renderer(MeleeGame::ConsoleRenderer fn) { console_renderer_ = std::move(fn); }
     const data::EnvLight& map_environment() const { return current_env_; }
     void set_portrait_renderer(MeleeGame::PortraitRenderer fn) { portrait_renderer_ = std::move(fn); }
+    void set_backdrop_renderer(MeleeGame::PortraitRenderer fn) { backdrop_renderer_ = std::move(fn); }
+    void set_backdrop_scene_renderer(GlueBackdrop::SceneRenderer fn) { backdrop_scene_renderer_ = std::move(fn); }
 
     void set_texture_callback(std::function<void(formats::Model&, const formats::LoadedMap&)> cb) {
         texture_cb_ = std::move(cb);
@@ -455,13 +462,21 @@ private:
     std::vector<LobbySlot> custom_slots_;
     int custom_map_ = -1;
     ScreenId setup_screen_ = ScreenId::Lobby;
+    bool custom_lobby_open_ = false;
+    std::map<std::string, std::string> map_docs_;
     std::vector<LobbySlot>& edit_slots() { return router_.top() == ScreenId::Custom ? custom_slots_ : lobby_slots_; }
     const std::vector<LobbySlot>& edit_slots() const { return router_.top() == ScreenId::Custom ? custom_slots_ : lobby_slots_; }
     std::vector<std::string> campaign_titles_;
     bool campaigns_read_ = false;
     std::vector<campaign::CampaignFlow> camp_flows_;
     bool camp_flows_read_ = false;
+    CollectionCatalog coll_catalog_;
+    bool coll_loaded_ = false;
+    AchievementCatalog ach_catalog_;
+    bool ach_loaded_ = false;
     int camp_sel_ = 0;
+    int camp_view_ = 0;
+    int camp_hover_ = -1;
     std::string camp_pick_;
     int camp_difficulty_ = 2;
     campaign::CompletedSet camp_done_;
@@ -504,6 +519,13 @@ private:
     void ensure_overlay_font();
     std::unique_ptr<RetailGlue> retail_;
     std::unique_ptr<shell::UiSkin> glue_skin_;
+    MeleeGame::PortraitRenderer backdrop_renderer_;
+    double glue_clock_ms_ = 0.0;
+    std::string backdrop_cutscene_;
+    GlueBackdrop::SceneRenderer backdrop_scene_renderer_;
+    std::unique_ptr<GlueBackdrop> glue_backdrop_;
+    std::map<std::string, RetailGlue::Backdrop> screen_backdrops_;
+    RetailGlue::Backdrop glue_screen_backdrop(ScreenId id);
     std::map<std::string, std::string> map_names_;
 };
 

@@ -10,7 +10,7 @@ namespace v2 = theme::v2;
 namespace L = layout::s90_about;
 
 bool screen_about(Ui& ui, ShellCtx& ctx) {
-    chrome(ui, ctx, "ABOUT", kChromeBack | kChromePlate, "ESC Back");
+    chrome(ui, ctx, "ABOUT", menu_chrome_flags(true), "ESC Back");
     const Rect left = ui.at(L::kLicenceNotices);
     ui.panel(left, "Licences");
     const int pad = ui.px(24.0f), lh = ui.px(30.0f);

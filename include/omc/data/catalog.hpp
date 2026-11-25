@@ -174,6 +174,14 @@ public:
         return e ? int(e->decl_seen) : 0;
     }
 
+    const std::string* first_own_value(const std::string& family, const std::string& id, const std::string& field) const {
+        const Entry* e = find(family, id);
+        if (!e) return nullptr;
+        for (const core::XmlNode& n : e->own)
+            if (n.name == field) return n.attr("value");
+        return nullptr;
+    }
+
     static std::string family_of(const std::string& tag);
 
     const std::string* const_value(const std::string& id) const;
@@ -284,6 +292,7 @@ public:
         bool targets_allies = false;
     };
     AbilityAutocast ability_autocast(const std::string& abil_id) const;
+    bool ability_automatic(const std::string& abil_id) const;
     std::vector<std::string> morph_finish_autocast_off(const std::string& abil_id) const;
 
     std::map<std::string, int> weapon_attribute_bonus(const std::string& weapon_id) const;
@@ -409,6 +418,22 @@ public:
 
     std::vector<std::string> effect_set_children(const std::string& effect_id) const {
         return array_links("CEffect", effect_id, "EffectArray");
+    }
+
+    bool ability_transfers_selection(const std::string& abil_id) const {
+        std::vector<std::string> stack = array_links("CAbil", abil_id, "EffectArray");
+        std::vector<std::string> seen;
+        while (!stack.empty()) {
+            const std::string cur = std::move(stack.back());
+            stack.pop_back();
+            if (cur.empty() || std::find(seen.begin(), seen.end(), cur) != seen.end()) continue;
+            seen.push_back(cur);
+            if (effect_subclass(cur) == "ModifyUnit")
+                for (const core::XmlNode& n : resolved("CEffect", cur))
+                    if (n.name == "SelectTransferUnit") return true;
+            for (const std::string& c : effect_set_children(cur)) stack.push_back(c);
+        }
+        return false;
     }
 
     std::optional<double> effect_amount(const std::string& effect_id) const {
@@ -667,6 +692,7 @@ public:
         bool cloak = false;
         bool disable_abils = false;
         bool disable_production = false, disable_spawner = false;
+        bool disable_research = false;
         bool disable_morph = false, disable_transport = false;
         double weapon_range_bonus = 0.0;
         double ranged_weapon_range_bonus = 0.0;
@@ -851,6 +877,11 @@ public:
         double leash = 0;
         double build_time = 0;
         double launch_range = 0;
+        std::string launch_weapon;
+        std::vector<double> launch_periods{};
+        int launch_count = 0;
+        std::string launch_upgrade;
+        std::vector<double> launch_periods_up{};
         std::string ability;
         std::string command;
         std::string queue_ability;
@@ -866,6 +897,7 @@ public:
         std::vector<double> external_angles{};
     };
     std::optional<InterceptorMagSpec> interceptor_magazine_of(const std::string& unit_id) const;
+    std::vector<double> effect_launch_periods(const std::string& effect_id) const;
 
     struct NovaLaunchSpec {
         std::string ability;
@@ -929,6 +961,7 @@ public:
     struct BuildSpec {
         std::string unit;
         double energy = 0;
+        double time = 0;
     };
     std::optional<BuildSpec> build_spec(const std::string& abil_id) const;
 
@@ -1055,6 +1088,14 @@ public:
 
     double watchtower_capture_range() const {
         return scalar_num("CAbil", "TowerCapture", "Range").value_or(0.0);
+    }
+
+    bool watchtower_same_cliff() const {
+        bool on = false;
+        for (const core::XmlNode& n : resolved("CAbil", "TowerCapture"))
+            if ((n.name == "Flags" || n.name == "FlagArray") && n.attr_or("index", "") == "SameCliffLevel")
+                on = n.attr_or("value", "1") != "0";
+        return on;
     }
 
     double detector_range(const std::string& unit_id) const {
@@ -2223,6 +2264,41 @@ public:
                     return true;
         }
         return false;
+    }
+    struct AirLift {
+        double height = 0, up = 0, down = 0;
+    };
+    AirLift persistent_airlift(const std::string& root) const {
+        std::vector<std::string> starts;
+        if (auto s = scalar("CEffect", root, "InitialEffect"); s && !s->empty()) starts.push_back(*s);
+        for (const core::XmlNode& c : resolved("CEffect", root))
+            if (c.name == "PeriodicEffectArray") {
+                std::string v = c.attr_or("value", "");
+                if (v.empty()) v = c.attr_or("Link", "");
+                if (!v.empty()) starts.push_back(v);
+            }
+        for (const std::string& st : starts)
+            for (const std::string& eid : walk_effect_set(st)) {
+                const Entry* ee = find("CEffect", eid);
+                if (!ee || ee->tag != "CEffectApplyBehavior") continue;
+                const std::string beh = scalar("CEffect", eid, "Behavior").value_or("");
+                if (beh.empty() || !behavior_raises_air(beh)) continue;
+                AirLift r;
+                for (const core::XmlNode& m : resolved("CBehavior", beh)) {
+                    if (m.name != "Modification") continue;
+                    if (const std::string* h = m.attr("Height")) r.height = std::atof(h->c_str());
+                    for (const core::XmlNode& s : m.children) {
+                        if (s.name == "Height") r.height = std::atof(s.attr_or("value", "0").c_str());
+                        if (s.name != "HeightTime") continue;
+                        const std::string idx = s.attr_or("index", "");
+                        const double v = std::atof(s.attr_or("value", "0").c_str());
+                        if (idx == "Start") r.up = v;
+                        else if (idx == "Stop") r.down = v;
+                    }
+                }
+                if (r.height > 0) return r;
+            }
+        return AirLift{};
     }
     bool persistent_applies_airlift(const std::string& root) const {
         std::vector<std::string> starts;
@@ -3665,14 +3741,19 @@ public:
 
     std::optional<double> missile_speed(const std::string& weapon_id) const;
     std::optional<double> effect_missile_speed(const std::string& effect_id) const;
+    std::string weapon_missile_effect(const std::string& weapon_id) const;
     struct MissileMover {
         double range_lte = 0.0;
         double speed = 0.0;
         double accel = 0.0;
         double max_speed = 0.0;
+        double pre_time = 0.0;
+        bool phased = false;
+        double g_speed = 0.0, g_accel = 0.0, g_max = 0.0;
     };
     std::vector<MissileMover> effect_missile_movers(const std::string& effect_id, const char* field = "Movers") const;
     double weapon_turret_yaw_rate(const std::string& unit_id) const;
+    double weapon_turret_yaw_start(const std::string& unit_id) const;
 
     std::optional<std::string> weapon_missile_model_id(const std::string& weapon_id) const;
     std::optional<std::string> weapon_missile_model_id(const std::string& weapon_id, std::string* actor_out) const;
@@ -3684,6 +3765,7 @@ public:
     };
     std::optional<MissileAnim> weapon_missile_anim(const std::string& weapon_id) const;
     std::optional<std::string> weapon_impact_model_id(const std::string& weapon_id) const;
+    std::string weapon_impact_attach_methods(const std::string& weapon_id) const;
     std::optional<std::string> weapon_impact_reaction_id(const std::string& weapon_id, const std::string& surface) const;
     std::optional<std::string> weapon_launch_model_id(const std::string& weapon_id) const;
 

@@ -7,14 +7,22 @@
 #include <cstdlib>
 
 #include "omc/ai/difficulty.hpp"
+#include "omc/app/player_variables.hpp"
 #include "omc/app/ui_settings.hpp"
 
 namespace omc::app {
 
 std::string ShellSettings::get(const std::string& key) const {
-    if (get_) return get_(key);
-    auto it = mem_.find(key);
-    return it == mem_.end() ? std::string() : it->second;
+    std::string v;
+    if (get_) {
+        v = get_(key);
+    } else {
+        auto it = mem_.find(key);
+        if (it != mem_.end()) v = it->second;
+    }
+    if (!v.empty()) return v;
+    auto d = defaults_.find(key);
+    return d == defaults_.end() ? std::string() : d->second;
 }
 
 bool ShellSettings::set(const std::string& key, const std::string& value) {
@@ -61,15 +69,24 @@ const std::vector<const char*>& ShellSettings::unit_status_names() {
     return k;
 }
 
+// The player's own game settings give the first value when the client has none.
+static int unit_status_default() {
+    const std::string v = PlayerVariables::get("displayunitstatus");
+    const std::vector<const char*>& names = ShellSettings::unit_status_names();
+    for (std::size_t i = 0; i < names.size(); ++i)
+        if (PlayerVariables::iequals(v, names[i])) return int(i);
+    return 0;
+}
+
 render::UnitOverlay::StatusBarOptions::Mode ShellSettings::unit_status_mode() const {
     using M = render::UnitOverlay::StatusBarOptions::Mode;
-    const int i = std::max(0, std::min(4, get_int(kUnitStatusKey, 0)));
+    const int i = std::max(0, std::min(4, get_int(kUnitStatusKey, unit_status_default())));
     return M(i);
 }
 
 void ShellSettings::cycle_unit_status(int dir) {
     const int n = int(unit_status_names().size());
-    const int i = (std::max(0, std::min(n - 1, get_int(kUnitStatusKey, 0))) + dir + n) % n;
+    const int i = (std::max(0, std::min(n - 1, get_int(kUnitStatusKey, unit_status_default()))) + dir + n) % n;
     set(kUnitStatusKey, std::to_string(i));
 }
 
@@ -327,6 +344,55 @@ void ShellSettings::cycle_profile_race(int dir) {
 void ShellSettings::record_match(bool won) {
     set(kProfileMatchesKey, std::to_string(get_int(kProfileMatchesKey, 0) + 1));
     if (won) set(kProfileWinsKey, std::to_string(get_int(kProfileWinsKey, 0) + 1));
+}
+
+bool ShellSettings::achievement_earned(const std::string& id, long long* when) const {
+    const std::string v = get("ach." + id);
+    if (v.empty()) return false;
+    if (when) *when = std::atoll(v.c_str());
+    return true;
+}
+bool ShellSettings::earn_achievement(const std::string& id, long long when) {
+    if (id.empty() || achievement_earned(id)) return false;
+    if (!set("ach." + id, std::to_string(when))) return false;
+    set("ach.count", std::to_string(get_int("ach.count", 0) + 1));
+    return true;
+}
+int ShellSettings::achievements_earned() const { return get_int("ach.count", 0); }
+void ShellSettings::log_match(const MatchRecord& m) {
+    const auto clean = [](std::string s) {
+        for (char& c : s)
+            if (c == '|' || c == '\n' || c == '\r') c = ' ';
+        return s;
+    };
+    const int n = get_int("match.count", 0);
+    set("match." + std::to_string(n), std::to_string(m.when) + "|" + clean(m.type) + "|" + clean(m.result) + "|" + clean(m.map) + "|" + clean(m.players));
+    set("match.count", std::to_string(n + 1));
+    if (n >= 200) set("match." + std::to_string(n - 200), "-");
+}
+std::vector<MatchRecord> ShellSettings::match_log() const {
+    std::vector<MatchRecord> out;
+    const int n = get_int("match.count", 0);
+    for (int i = n - 1; i >= 0 && i >= n - 200; --i) {
+        const std::string v = get("match." + std::to_string(i));
+        std::vector<std::string> f;
+        std::size_t at = 0;
+        for (;;) {
+            const std::size_t bar = v.find('|', at);
+            f.push_back(v.substr(at, bar == std::string::npos ? std::string::npos : bar - at));
+            if (bar == std::string::npos) break;
+            at = bar + 1;
+        }
+        if (f.size() < 5) continue;
+        MatchRecord m;
+        m.when = std::atoll(f[0].c_str());
+        m.type = f[1];
+        m.result = f[2];
+        m.map = f[3];
+        m.players = f[4];
+        out.push_back(std::move(m));
+    }
+    return out;
 }
 
 bool ShellSettings::set_profile_race(LobbyRace r) { return set(kProfileRaceKey, std::to_string(int(r))); }

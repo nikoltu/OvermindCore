@@ -9,7 +9,7 @@
 
 <p align="center">
   <img alt="Status: alpha" src="https://img.shields.io/badge/status-alpha-orange">
-  <img alt="Version v0.1.169-alpha" src="https://img.shields.io/badge/version-v0.1.169--alpha-blue">
+  <img alt="Version v0.2.0-alpha" src="https://img.shields.io/badge/version-v0.2.0--alpha-blue">
   <img alt="Platform: Windows, Android in progress" src="https://img.shields.io/badge/platform-Windows%20%7C%20Android%20(in%20progress)-0078D6?logo=windows&logoColor=white">
   <img alt="Licence: GPL-3.0-or-later" src="https://img.shields.io/badge/licence-GPL--3.0--or--later-blue">
   <img alt="Code: C++17, Vulkan, GLSL" src="https://img.shields.io/badge/code-C%2B%2B17%20%7C%20Vulkan%20%7C%20GLSL-lightgrey">
@@ -94,7 +94,7 @@ Legend: **Working** - in the regular test runs · **In progress** - partly built
 **To play**
 
 - Windows 10 or 11, a Vulkan-capable GPU.
-- Your own installed copy of the game (the folder that contains `SC2Data`). Supported game build: 5.0.17.98310.
+- Your own installed copy of the game (the folder that contains `SC2Data`). Supported game build: 5.0.17.98745.
 
 **To build**
 
@@ -168,9 +168,9 @@ published here.
 <a id="status-and-roadmap"></a>
 <img src="assets/branding/strips/10-status-and-roadmap.png" width="100%" alt="Status and roadmap">
 
-- **0.1.x (now)** - melee against the AI on Windows, matched to the original step by step.
-- **0.2** - playable 1v1 against the AI with all races on Windows and a real Android tablet, full test suite green.
-- **Later** - campaigns, LAN games, Android maturity, then the 1.0 release of the full melee engine.
+- **0.2 (now)** - full melee and custom games against the AI with all races on Windows, with complete map drawing.
+- **0.3** - the first campaign missions.
+- **Later** - LAN games, Android, touch controls, then the 1.0 release of the full melee engine.
 
 <a id="credits"></a>
 <img src="assets/branding/strips/11-credits.png" width="100%" alt="Credits">

@@ -1,4 +1,5 @@
 #include "omc/app/shell_screens.hpp"
+#include "omc/app/shell_glue_skin.hpp"
 
 #include <algorithm>
 
@@ -196,8 +197,8 @@ bool map_picker(Ui& ui, ShellCtx& ctx, const std::string& key) {
 }
 
 bool screen_setup(Ui& ui, ShellCtx& ctx) {
-    chrome(ui, ctx, "SKIRMISH", kChromeBack | kChromePlate, "ENTER Start   ESC Back");
-    lobby_glue_layout(ui, ctx);
+    chrome(ui, ctx, "SKIRMISH", menu_chrome_flags(), "ENTER Start   ESC Back");
+    const bool glue_lobby = lobby_glue_layout(ui, ctx);
     ui.fluid({FluidSpan{L::kMapListViewport.x, L::kMapListViewport.x + L::kMapListViewport.w, 48.0f / 213.0f},
               FluidSpan{L::kRaceTerranZergProtoss.x, L::kRaceTerranZergProtoss.x + L::kRaceTerranZergProtoss.w, 165.0f / 213.0f}});
     const bool start_now = map_picker(ui, ctx, "setup");
@@ -282,7 +283,9 @@ bool screen_setup(Ui& ui, ShellCtx& ctx) {
         int sp = int(ctx.settings.game_speed());
         Opts o;
         o.hint = "How fast a match runs. Ladder melee runs at Faster.";
-        if (ui.segmented("setup/speed", ui.at(L::kSlowerSlowNormalFast), {"Slower", "Slow", "Normal", "Fast", "Faster"}, sp, o) &&
+        const std::vector<std::string> speeds = {"Slower", "Slow", "Normal", "Fast", "Faster"};
+        const bool pulldown = glue_lobby && !GlueSkin::pulldown_old();
+        if ((pulldown ? ui.dropdown("setup/speed", ui.at(L::kSlowerSlowNormalFast), speeds, sp, o) : ui.segmented("setup/speed", ui.at(L::kSlowerSlowNormalFast), speeds, sp, o)) &&
             !ctx.settings.set(ShellSettings::kGameSpeedKey, std::to_string(sp)))
             ctx.fx.toast("Setting could not be saved", true);
     }

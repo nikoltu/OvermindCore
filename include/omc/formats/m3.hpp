@@ -168,6 +168,10 @@ struct M3Particle {
     float cutout_radius = 0;
     uint16_t area_radius_interp = 0, area_radius_flags = 0;
     uint32_t area_radius_id = 0;
+    uint16_t speed_interp = 0, speed_flags = 0;
+    uint32_t speed_id = 0;
+    uint16_t speed2_interp = 0, speed2_flags = 0;
+    uint32_t speed2_id = 0;
 };
 
 enum M3ParticleFlag : uint32_t {
@@ -209,6 +213,9 @@ int particle_cap(const M3Particle& p);
 int particle_count_at_rate(const M3Particle& p, float rate);
 
 bool particle_area_offset(const M3Particle& p, float radius, float u4, float u5, float u6, float out[3]);
+
+float particle_speed_at(const M3Particle& p, float speed, float speed2, float u);
+float particle_travel(float speed, float slowdown, float age);
 
 struct Model;
 
@@ -367,6 +374,25 @@ inline bool material_is_alpha_blended(const M3Material& m) {
     return m.blend_mode == kBlendAlphaBlend && (material_alpha_mask(m) != nullptr || material_const_alpha_layer(m) != nullptr);
 }
 
+inline std::uint8_t material_axis_clamp(const M3Material& m) {
+    static const bool kOld = std::getenv("OMC_LAYER_AXIS_CLAMP_OLD") != nullptr;
+    if (kOld) return 0;
+    bool dif = false, emi = false;
+    std::uint8_t code = 0;
+    for (const M3Layer& L : m.layers) {
+        if (L.raw_record.empty() || L.image_path.empty()) continue;
+        const std::uint8_t c = std::uint8_t(((L.word36 & 0x4u) ? 0u : 1u) | ((L.word36 & 0x8u) ? 0u : 2u));
+        if (L.usage == "Diffuse" && !dif) {
+            dif = true;
+            code = std::uint8_t(code | c);
+        } else if (L.usage == "Emissive" && !emi) {
+            emi = true;
+            if (c != 3u) code = std::uint8_t(code | (c << 2));
+        }
+    }
+    return code;
+}
+
 struct M3MaterialRef {
     uint32_t type = 0;
     uint32_t index = 0;
@@ -476,6 +502,25 @@ struct M3Attachment {
     uint32_t bone = 0;
 };
 
+struct M3TurretPart {
+    int bone = -1;
+    float frame[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+    float yaw_min = 0.0f, yaw_max = 0.0f, pitch_min = 0.0f, pitch_max = 0.0f;
+    float pivot[3] = {0.0f, 0.0f, 0.0f};
+};
+
+struct M3TurretGroup {
+    std::string name;
+    std::vector<uint32_t> parts;
+};
+
+struct M3AttachVolume {
+    uint32_t bone = 0;
+    uint32_t type = 0;
+    float m[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    float size[3] = {0, 0, 0};
+};
+
 struct M3HitShape {
     uint32_t shape = 0;
     int bone = -1;
@@ -525,8 +570,11 @@ struct Model {
 
     std::vector<M3Attachment> attachments;
     std::vector<uint16_t> attachment_lookup;
+    std::vector<M3TurretPart> turret_parts;
+    std::vector<M3TurretGroup> turret_groups;
     std::vector<M3HitShape> hit_fuzzy;
     M3HitShape hit_tight;
+    std::vector<M3AttachVolume> attach_volumes;
     bool has_tight_hit = false;
 
     std::vector<M3Particle> particles;
@@ -555,6 +603,8 @@ struct Model {
     }
     bool cliff_skin_opaque = false;
     bool vertex_alpha_coverage = false;
+    bool unflagged_tracks = false;
+    bool projected = false;
     bool placement_tint = false;
     std::vector<std::uint8_t> vertex_shade;
     std::vector<std::uint8_t> vertex_ao;

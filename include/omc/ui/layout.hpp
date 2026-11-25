@@ -122,6 +122,7 @@ struct SolvedFrame {
     std::string texture;
     std::string visible;
     std::string accepts_mouse;
+    std::string shortcut;
 };
 
 int measure_text(const std::string& text, int scale = 1);
@@ -162,7 +163,26 @@ struct SolveOptions {
 struct PaintLayer {
     std::string texture;
     std::string type;
+    bool tiled = false;
+    bool alpha_mask = false;
+    float alpha = 1.0f;
+    float u_off = 0.0f;
 };
+
+enum class LoopKind { Fade, X, Y, LayerU };
+
+struct LoopKey {
+    float t = 0.0f, v = 0.0f;
+};
+
+struct LoopTrack {
+    LoopKind kind = LoopKind::Fade;
+    int layer = 0;
+    float base = 0.0f;
+    std::vector<LoopKey> keys;
+};
+
+float loop_value(const LoopTrack& track, double t_ms);
 
 struct PaintProps {
     static constexpr int kLayers = 4;
@@ -183,7 +203,14 @@ struct PaintProps {
     bool image_layer = false;
     bool has_text = false;
     bool masked = false;
+    std::vector<LoopTrack> loops;
+    int layer_count = 1;
 };
+
+bool layers_old();
+
+bool loop_anim_old();
+bool animate_loops(std::vector<SolvedFrame>& frames, std::vector<PaintProps>& props, double t_ms);
 
 std::vector<SolvedFrame> solve_layout(const Frame& root, const Rect& canvas, const SolveOptions& opts,
                                       std::vector<PaintProps>* props);

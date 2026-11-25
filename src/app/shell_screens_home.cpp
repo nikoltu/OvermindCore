@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <utility>
 
+#include "omc/app/shell_emblem.hpp"
 #include "omc/app/shell_retail.hpp"
 #include "omc/core/client_identity.hpp"
 
@@ -38,6 +39,26 @@ bool home_glue_old() {
     return old;
 }
 
+bool home_rows_old() {
+    static const bool old = std::getenv("OMC_HOME_ROWS_OLD") != nullptr;
+    return old;
+}
+
+bool home_news_old() {
+    static const bool old = std::getenv("OMC_HOME_NEWS_OLD") != nullptr;
+    return old;
+}
+
+bool home_party_old() {
+    static const bool old = std::getenv("OMC_HOME_PARTY_OLD") != nullptr;
+    return old;
+}
+
+bool home_chat_old() {
+    static const bool old = std::getenv("OMC_HOME_CHAT_OLD") != nullptr;
+    return old;
+}
+
 namespace {
 
 Rect px_rect(const ui::Rect& r) {
@@ -46,9 +67,9 @@ Rect px_rect(const ui::Rect& r) {
 
 struct HomeGlue {
     Rect tile;
+    Rect row[2];
     const RetailGlue::Scene* scene = nullptr;
     int item = -1;
-    float dy_units = 0.0f;
 };
 
 HomeGlue home_glue_layout(Ui& ui, ShellCtx& ctx, RetailGlue& rg) {
@@ -59,16 +80,8 @@ HomeGlue home_glue_layout(Ui& ui, ShellCtx& ctx, RetailGlue& rg) {
     const int logo = rg.find(*s, "HomeLogo");
     if (land < 0 || item < 0) return HomeGlue{};
     const float k = s->scale();
-    const int anchor = rg.find(*s, "HomePanelAnchor");
-    const float aspect = float(ui.view_w()) / float(std::max(1u, ui.view_h()));
-    int dy = 0;
-    if (anchor >= 0) {
-        const float top = rg.px_rect(*s, anchor).y + (aspect <= 1.28f ? 40.0f * k : 0.0f);
-        dy = int(std::lround(top - rg.px_rect(*s, land).y));
-    }
-    const auto moved = [dy](Rect r) { return Rect{r.x0, r.y0 + dy, r.x1, r.y1 + dy}; };
-    const Rect col = moved(px_rect(rg.px_rect(*s, land)));
-    const Rect tile = moved(px_rect(rg.px_rect(*s, item)));
+    const Rect col = px_rect(rg.px_rect(*s, land));
+    const Rect tile = px_rect(rg.px_rect(*s, item));
     const int foot = int(std::lround((RetailGlue::kRefH - 64.0f) * k));
     const int gap = int(std::lround(10.0f * k)), inset = int(std::lround(8.0f * k));
     const Rect widgets{col.x0 + inset, tile.y1 + gap, col.x1 - inset, foot};
@@ -77,16 +90,20 @@ HomeGlue home_glue_layout(Ui& ui, ShellCtx& ctx, RetailGlue& rg) {
     ui.remap({Ui::Remap{layout::R{L::kPlay.x, L::kPlay.y, L::kPlay.w, L::kPlay.h}, tile},
               Ui::Remap{layout::R{64.0f, 430.0f, 800.0f, 660.0f}, widgets},
               Ui::Remap{layout::R{960.0f, 256.0f, 1109.0f, 632.0f}, right}});
+    Rect rows[2];
+    if (!home_news_old()) {
+        const int rw = int(std::lround(500.0f * k)), rh = int(std::lround(77.0f * k));
+        const int top = tile.y0 + int(std::lround(9.5f * k)), pitch = int(std::lround(87.5f * k));
+        for (int i = 0; i < 2; ++i) rows[i] = Rect{tile.x0, top + pitch * i, tile.x0 + rw, top + pitch * i + rh};
+    }
     ui.publish_region("home/landing", col);
     if (std::vector<std::uint8_t>* out = ui.canvas()) {
-        if (logo >= 0) {
-            ui::Rect lr = rg.px_rect(*s, logo);
-            lr.y += float(dy);
-            rg.paint_template_at("StandardBattlenetTemplates/HomeScreenLogo", lr, *out, ui.view_w(), ui.view_h(), std::string(), ui::FrameLook{});
-        }
+        if (logo >= 0)
+            rg.paint_template_at("StandardBattlenetTemplates/HomeScreenLogo", rg.px_rect(*s, logo), *out, ui.view_w(), ui.view_h(), std::string(), ui::FrameLook{});
     }
     (void)ctx;
-    return HomeGlue{tile, s, item, k > 0.0f ? float(dy) / k : 0.0f};
+    HomeGlue g{tile, {rows[0], rows[1]}, s, item};
+    return g;
 }
 
 void paint_home_tile(Ui& ui, RetailGlue& rg, const HomeGlue& g, const std::vector<std::pair<std::string, std::string>>& texts, const ui::FrameLook& look) {
@@ -96,7 +113,6 @@ void paint_home_tile(Ui& ui, RetailGlue& rg, const HomeGlue& g, const std::vecto
     const int d = s.frames[std::size_t(g.item)].depth;
     std::vector<bool> used(texts.size(), false);
     for (std::size_t j = std::size_t(g.item); j < s.frames.size() && (j == std::size_t(g.item) || s.frames[j].depth > d); ++j) {
-        s.frames[j].rect.y += g.dy_units;
         for (std::size_t q = 0; q < texts.size(); ++q)
             if (!used[q] && s.frames[j].name == texts[q].first) {
                 s.frames[j].text = texts[q].second;
@@ -112,7 +128,8 @@ void paint_home_tile(Ui& ui, RetailGlue& rg, const HomeGlue& g, const std::vecto
 }
 
 bool screen_home(Ui& ui, ShellCtx& ctx) {
-    chrome(ui, ctx, "", kChromeHome | kChromePlate, "ENTER Play   ESC Quit");
+    const bool panel = glue_menu_panel(ui, ctx);
+    chrome(ui, ctx, "", kChromeHome | kChromePlate, panel ? "ENTER Play   ESC Menu" : "ENTER Play   ESC Quit");
     ui.fluid({FluidSpan{L::kPlay.x, L::kPlay.x + L::kPlay.w, 1.0f}});
 
     const std::vector<platform::MapEntry>& maps = ctx.maps();
@@ -126,7 +143,61 @@ bool screen_home(Ui& ui, ShellCtx& ctx) {
     RetailGlue* rg = home_glue_old() ? nullptr : ctx.retail();
     const HomeGlue glue = rg ? home_glue_layout(ui, ctx, *rg) : HomeGlue{};
     const Rect tile = glue.tile;
-    if (!tile.empty()) {
+    if (!tile.empty() && !home_news_old() && !glue.row[0].empty()) {
+        const float k = glue.scene ? glue.scene->scale() : 1.0f;
+        const std::string play_sub = have_map ? matchup + " - " + speed : std::string("No maps found. Add a maps folder.");
+        struct NewsRow {
+            const char* id;
+            const char* trigger;
+            const char* hint;
+            std::string title, sub;
+            bool enabled;
+            const IconAtlas::Icon* icon;
+        };
+        const NewsRow news[2] = {
+            {"PlayCard", "PlayNowButton", "Start a 1v1 against the A.I. with your last setup.", have_map ? "Play: " + map_name : std::string("Play"), play_sub,
+             have_map, have_map ? ctx.map_preview(map_index) : &shell_emblem(true)},
+            {"CampaignCard", "CampaignSoonButton", "The story missions.", "Campaign", "Pick a mission", true, &shell_emblem(true)},
+        };
+        for (int i = 0; i < 2; ++i) {
+            const NewsRow& n = news[i];
+            const Rect r = glue.row[i];
+            Opts o;
+            o.trigger = n.trigger;
+            o.enabled = n.enabled;
+            o.hint = n.hint;
+            o.why_disabled = "No maps found. Add a maps folder in the skirmish setup.";
+            Ui::BareLook bl;
+            bool go = ui.bare_button(n.id, r, n.title, o, &bl);
+            if (i == 0 && !go && have_map && ui.enter_pending() && ui.state().modal.empty() && ui.state().open_dropdown.empty()) {
+                ui.use_enter();
+                go = true;
+            }
+            if (go) {
+                if (i == 0) {
+                    if (!ctx.start_match("PlayNowButton")) {
+                        ctx.router.follow("PlayButton");
+                        ctx.fx.toast(ctx.stored_map_label() + " is no longer available. Pick another map.", true);
+                    }
+                } else {
+                    ctx.router.follow(n.trigger);
+                }
+            }
+            if (std::vector<std::uint8_t>* out = ui.canvas()) {
+                ui::FrameLook look;
+                look.hover = bl.hover;
+                look.pressed = bl.pressed;
+                rg->paint_template_at("CoopMutatorAdvertisementFrame/CoopMutatorAdvertisementFrameTemplate",
+                                      ui::Rect{float(r.x0), float(r.y0), float(r.w()), float(r.h())}, *out, ui.view_w(), ui.view_h(),
+                                      {{"DescriptionLabel", n.title}, {"DescriptionSubLabel", n.sub}}, look,
+                                      [](const ui::SolvedFrame& f) { return f.name == "IconImage"; });
+            }
+            const int side = int(std::lround(54.0f * k));
+            const int ix = r.x0 + int(std::lround(18.0f * k)), iy = r.y0 + (r.h() - side) / 2;
+            ui.picture(Rect{ix, iy, ix + side, iy + side}, n.icon);
+            ui.focus_outline(r, bl.focused);
+        }
+    } else if (!tile.empty()) {
         Opts o;
         o.trigger = "PlayNowButton";
         o.enabled = have_map;
@@ -180,6 +251,16 @@ bool screen_home(Ui& ui, ShellCtx& ctx) {
             ui.text(Rect{r.x0 + pad, r.y0 + ui.px(124.0f), text_x1, r.y0 + ui.px(150.0f)}, map_name + " - " + speed, v2::kSmall, v2::kTextBody);
             ui.image(tr, ctx.map_preview(map_index), draw::Fit::Contain, "", 2.0f);
         }
+    }
+
+    if (panel) {
+        if (!ctx.match_error().empty()) ui.banner(ui.at(L::kNoticeBanner), State::Err, "Refused", ctx.match_error());
+        if (ui.escape_pending() && ui.state().modal.empty()) {
+            ui.use_escape();
+            open_menu_panel(ui);
+        }
+        toasts(ui, ctx);
+        return true;
     }
 
     struct Row {

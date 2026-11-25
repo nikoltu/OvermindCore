@@ -36,6 +36,7 @@ enum class Align { Left, Centre, Right };
 
 struct Opts {
     char hotkey = 0;
+    std::string key;
     bool enabled = true;
     std::string why_disabled;
     std::string hint;
@@ -43,6 +44,8 @@ struct Opts {
     std::string tag;
     bool danger = false;
     int force = 0;
+    bool bare = false;
+    bool warn = false;
 };
 
 struct Control {
@@ -89,6 +92,14 @@ struct Faces {
 
 class Ui;
 
+struct PulldownGeom {
+    int item_h = 0, gap = 0, top = 0, left = 0, bottom = 0, right = 0;
+    std::string tpl;
+    int pitch() const { return item_h + gap; }
+    int height(int rows) const { return rows > 0 ? top + bottom + rows * item_h + (rows - 1) * gap : 0; }
+    Rect row(Rect list, int i) const { return Rect{list.x0 + left, list.y0 + top + pitch() * i, list.x1 - right, list.y0 + top + pitch() * i + item_h}; }
+};
+
 class UiSkin {
 public:
     virtual ~UiSkin() = default;
@@ -96,6 +107,9 @@ public:
     virtual bool panel(Ui&, Rect) { return false; }
     virtual int button(Ui&, Rect, const std::string&  , ButtonKind, float  , bool  , bool  ) { return 0; }
     virtual bool item(Ui&, Rect, bool  , float  ) { return false; }
+    virtual bool pulldown(Ui&, Rect, const std::string&, float, bool) { return false; }
+    virtual bool pulldown_geom(Ui&, PulldownGeom&) { return false; }
+    virtual bool pulldown_menu(Ui&, Rect, const std::vector<std::string>&, const PulldownGeom&, int, int) { return false; }
 };
 
 class Ui {
@@ -176,6 +190,9 @@ public:
     void edge(Rect r, theme::Rgb c, float thick_pt = theme::v2::kLineW, std::uint8_t a = 255);
     void background(bool motion);
     void set_skin(UiSkin* s) { skin_ = s; }
+    void set_pulldown_template(std::string t) { pulldown_tpl_ = std::move(t); }
+    const std::string& pulldown_template() const { return pulldown_tpl_; }
+    bool pulldown_warn() const { return pulldown_warn_; }
     UiSkin* skin() const { return skin_; }
     void scrollbar(const std::string& list_id, Rect r);
     void publish_region(const std::string& id, Rect r, const std::string& label = {});
@@ -185,6 +202,7 @@ public:
     void open_modal(const std::string& id) { st_.modal = id; st_.focus.clear(); }
     void close_modal() { st_.modal.clear(); st_.focus.clear(); }
     bool modal_begin(const std::string& id, Rect r, const std::string& title);
+    bool modal_begin_bare(const std::string& id, Rect r, const std::string& title = {});
     void modal_end();
 
     const std::string& hint() const { return st_.hint; }
@@ -222,6 +240,8 @@ private:
     UiState& st_;
     Faces faces_;
     UiSkin* skin_ = nullptr;
+    std::string pulldown_tpl_;
+    bool pulldown_warn_ = false;
     ShellKeys keys_;
     float map_x(float x) const;
     float scale_ = 1.0f;
@@ -232,7 +252,7 @@ private:
     double double_click_ms_ = 500.0;
     bool press_edge_ = false, release_edge_ = false;
     bool arrow_[4] = {false, false, false, false};
-    bool enter_used_ = false, escape_used_ = false, space_used_ = false, letter_used_ = false;
+    bool enter_used_ = false, escape_used_ = false, space_used_ = false, letter_used_ = false, key_used_ = false;
     bool double_clicked_ = false;
     bool swallow_ = false;
     bool commit_edit_ = false;

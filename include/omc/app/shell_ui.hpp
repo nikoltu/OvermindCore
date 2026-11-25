@@ -7,6 +7,7 @@
 
 #include "omc/app/game_clock.hpp"
 #include "omc/app/melee_game.hpp"
+#include "omc/app/profile_data.hpp"
 #include "omc/app/race.hpp"
 #include "omc/render/input.hpp"
 #include "omc/render/scene.hpp"
@@ -25,6 +26,7 @@ public:
 
     std::string get(const std::string& key) const;
     bool set(const std::string& key, const std::string& value);
+    void set_default(const std::string& key, const std::string& value) { defaults_[key] = value; }
     bool get_bool(const std::string& key, bool dflt) const;
     float get_float(const std::string& key, float dflt) const;
     int get_int(const std::string& key, int dflt) const;
@@ -74,6 +76,11 @@ public:
     LobbyRace profile_race() const;
     void cycle_profile_race(int dir);
     void record_match(bool won);
+    bool achievement_earned(const std::string& id, long long* when = nullptr) const;
+    bool earn_achievement(const std::string& id, long long when);
+    int achievements_earned() const;
+    void log_match(const MatchRecord& m);
+    std::vector<MatchRecord> match_log() const;
     bool set_profile_race(LobbyRace r);
 
     static constexpr char kLobbyMapKey[] = "lobby.map";
@@ -165,6 +172,7 @@ private:
     Get get_;
     Set set_;
     std::map<std::string, std::string> mem_;
+    std::map<std::string, std::string> defaults_;
 };
 
 struct ShellFx {

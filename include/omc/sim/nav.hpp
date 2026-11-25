@@ -131,12 +131,27 @@ public:
         return (!levels_.empty() && in_bounds(cx, cy)) ? levels_[idx(cx, cy)] : uint8_t(0);
     }
 
+    void set_jump_window(Fixed lo, Fixed hi, const std::vector<Fixed>* level_heights) {
+        jump_lo_ = lo;
+        jump_hi_ = hi;
+        level_h_ = level_heights;
+    }
+    bool jump_allowed(int fx, int fy, int tx, int ty) const {
+        if (!level_h_ || jump_hi_.raw() <= 0) return true;
+        const size_t a = level_cell(fx, fy), b = level_cell(tx, ty);
+        if (a == b || a >= level_h_->size() || b >= level_h_->size()) return true;
+        Fixed d = (*level_h_)[b] - (*level_h_)[a];
+        if (d.raw() < 0) d = Fixed() - d;
+        return d >= jump_lo_ && d <= jump_hi_;
+    }
+
     bool can_traverse(int fx, int fy, int tx, int ty, bool can_jump = false,
                       bool can_walk_cliffs = false) const {
         if (!has_levels()) return true;
         if (level_cell(fx, fy) == level_cell(tx, ty)) return true;
         if (is_ramp_cell(fx, fy) || is_ramp_cell(tx, ty)) return true;
-        return can_jump || can_walk_cliffs;
+        if (can_walk_cliffs) return true;
+        return can_jump && jump_allowed(fx, fy, tx, ty);
     }
 
     bool is_leap_edge(int fx, int fy, int tx, int ty, bool can_walk_cliffs = false) const {
@@ -441,6 +456,8 @@ private:
     std::vector<uint32_t> cuts4_;
     int cut_count_ = 0;
     Fixed gap_slack_;
+    Fixed jump_lo_, jump_hi_;
+    const std::vector<Fixed>* level_h_ = nullptr;
     int level_count_ = 0;
     int cliff_count_ = 0;
     int ff_count_ = 0;
@@ -634,6 +651,7 @@ inline void find_path(const NavGrid& g, int sx, int sy, int gx, int gy,
                 }
                 if (run < 1 || run > leap_cells) continue;
                 if (!g.in_bounds(lx, ly) || g.is_blocked_cell(lx, ly)) continue;
+                if (!g.jump_allowed(cx, cy, lx, ly)) continue;
                 if (!g.admits(lx, ly, radius) && index(lx, ly) != goal) continue;
                 const int li = index(lx, ly);
                 if (closed[size_t(li)]) continue;
@@ -654,6 +672,7 @@ inline void find_path(const NavGrid& g, int sx, int sy, int gx, int gy,
                 const int lx = cx + 2 * JX[k], ly = cy + 2 * JY[k];
                 if (!g.is_cliff_cell(wx, wy)) continue;
                 if (!g.in_bounds(lx, ly) || g.is_blocked_cell(lx, ly)) continue;
+                if (!g.jump_allowed(cx, cy, lx, ly)) continue;
                 const int li = index(lx, ly);
                 if (closed[size_t(li)]) continue;
                 const int32_t tentative = gscore[size_t(cur.idx)] + 20 + kNavJumpCost;

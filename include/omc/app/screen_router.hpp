@@ -35,6 +35,24 @@ enum class ScreenId {
     Starting,
     Widgets,
     Lan,
+    VersusTraining,
+    VersusTeams,
+    VersusTournaments,
+    CustomLobbies,
+    CustomArcade,
+    CustomCampaigns,
+    MapInfo,
+    Collection,
+    Coop,
+    CoopMissions,
+    Help,
+    Tutorial,
+    Friends,
+    Challenges,
+    Archives,
+    Achievements,
+    Ladders,
+    MatchHistory,
     Count,
 };
 
@@ -58,6 +76,8 @@ struct FlowEdge {
 const std::vector<FlowEdge>& screen_flow_edges();
 
 const std::vector<const char*>& screen_layouts(ScreenId id);
+
+std::string screen_root_template(ScreenId id);
 
 std::string trigger_for_control(ScreenId screen, const std::string& control);
 

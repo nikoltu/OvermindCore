@@ -67,6 +67,7 @@ std::string Catalog::family_of(const std::string& tag) {
     if (tag.rfind("CFootprint", 0) == 0) return "CFootprint";
     if (tag.rfind("CButton", 0) == 0) return "CButton";
     if (tag.rfind("CTurret", 0) == 0) return "CTurret";
+    if (tag.rfind("CTargetSort", 0) == 0) return "CTargetSort";
     if (tag.rfind("C", 0) == 0 &&
         std::find(unlisted_families_.begin(), unlisted_families_.end(), tag) ==
             unlisted_families_.end())
@@ -552,14 +553,22 @@ std::optional<Catalog::BehaviorBuff> Catalog::behavior_buff(const std::string& b
         if (n.name == "BuffFlags" && n.attr_or("index", "") == "RefreshStack") bb.refresh_stack = n.attr_or("value", "0") != "0";
     if (auto p =scalar_num("CBehavior", behavior_id, "Period")) bb.dmg_period = *p;
     static const bool kBlindBuffOld = std::getenv("OMC_BLIND_EFFECTS_OLD") != nullptr;
+    static const bool kZonesOld = std::getenv("OMC_ZONES_OLD") != nullptr;
+    auto own_id = [&](std::string v) {
+        if (kZonesOld) return v;
+        for (std::size_t at = v.find("##id##"); at != std::string::npos; at = v.find("##id##", at + behavior_id.size()))
+            v.replace(at, 6, behavior_id);
+        return v;
+    };
     if (auto pe = scalar("CBehavior", behavior_id, "PeriodicEffect"); pe && !pe->empty()) {
+        *pe = own_id(*pe);
         if (auto d = effect_damage_f(*pe)) { bb.dmg_per_tick = *d; any = true; }
         if (!kBlindBuffOld && bb.dmg_period > 0.0) any = true;
     }
-    bb.initial_effect = scalar("CBehavior", behavior_id, "InitialEffect").value_or("");
-    bb.periodic_effect = scalar("CBehavior", behavior_id, "PeriodicEffect").value_or("");
-    bb.expire_effect = scalar("CBehavior", behavior_id, "ExpireEffect").value_or("");
-    bb.final_effect = scalar("CBehavior", behavior_id, "FinalEffect").value_or("");
+    bb.initial_effect = own_id(scalar("CBehavior", behavior_id, "InitialEffect").value_or(""));
+    bb.periodic_effect = own_id(scalar("CBehavior", behavior_id, "PeriodicEffect").value_or(""));
+    bb.expire_effect = own_id(scalar("CBehavior", behavior_id, "ExpireEffect").value_or(""));
+    bb.final_effect = own_id(scalar("CBehavior", behavior_id, "FinalEffect").value_or(""));
     for (const core::XmlNode& n : resolved("CBehavior", behavior_id)) {
         if (n.name != "Modification") continue;
         any = true;
@@ -591,15 +600,21 @@ std::optional<Catalog::BehaviorBuff> Catalog::behavior_buff(const std::string& b
         if (const std::string* v = n.attr("MoveSpeedMaximum"); v && !v->empty())
             bb.move_speed_max = std::strtod(v->c_str(), nullptr);
         if (!std::getenv("OMC_SPEED_BONUS_OLD")) {
-            if (const std::string* v = n.attr("MoveSpeedBonus"); v && !v->empty()) bb.move_speed_bonus += std::strtod(v->c_str(), nullptr);
-            if (const std::string* v = n.attr("AccelerationBonus"); v && !v->empty()) bb.accel_bonus += std::strtod(v->c_str(), nullptr);
-            if (const std::string* v = n.attr("DecelerationBonus"); v && !v->empty()) bb.decel_bonus += std::strtod(v->c_str(), nullptr);
+            static const bool kBonusSumOld = std::getenv("OMC_BONUS_OVERRIDE_OLD") != nullptr;
+            auto put = [&](double& field, const std::string& text) {
+                const double v = std::strtod(text.c_str(), nullptr);
+                if (kBonusSumOld) field += v;
+                else field = v;
+            };
+            if (const std::string* v = n.attr("MoveSpeedBonus"); v && !v->empty()) put(bb.move_speed_bonus, *v);
+            if (const std::string* v = n.attr("AccelerationBonus"); v && !v->empty()) put(bb.accel_bonus, *v);
+            if (const std::string* v = n.attr("DecelerationBonus"); v && !v->empty()) put(bb.decel_bonus, *v);
             for (const core::XmlNode& g : n.children) {
                 const std::string v2 = g.attr_or("value", "");
                 if (v2.empty()) continue;
-                if (g.name == "MoveSpeedBonus") bb.move_speed_bonus += std::strtod(v2.c_str(), nullptr);
-                if (g.name == "AccelerationBonus") bb.accel_bonus += std::strtod(v2.c_str(), nullptr);
-                if (g.name == "DecelerationBonus") bb.decel_bonus += std::strtod(v2.c_str(), nullptr);
+                if (g.name == "MoveSpeedBonus") put(bb.move_speed_bonus, v2);
+                if (g.name == "AccelerationBonus") put(bb.accel_bonus, v2);
+                if (g.name == "DecelerationBonus") put(bb.decel_bonus, v2);
             }
         }
         for (const core::XmlNode& g : n.children)
@@ -682,6 +697,7 @@ std::optional<Catalog::BehaviorBuff> Catalog::behavior_buff(const std::string& b
                 if (idx == "CAbilAttack") bb.suppress_attack = true;
                 if (idx == "CAbilMove") bb.root = true;
                 if (idx == "CAbilTrain" || idx == "CAbilQueue" || idx == "CAbilWarpTrain") bb.disable_production = true;
+                if (idx == "CAbilResearch" && !std::getenv("OMC_CONTAMINATE_RESEARCH_OLD")) bb.disable_research = true;
                 if (idx == "CAbilMorph" || idx == "CAbilMorphPlacement") bb.disable_morph = true;
                 if (idx == "CAbilTransport") bb.disable_transport = true;
             } else if (g.name == "BehaviorLinkDisableArray" && g.attr_or("value", "") == "SpawnLarva") {
@@ -738,6 +754,18 @@ Catalog::AbilityAutocast Catalog::ability_autocast(const std::string& abil_id) c
             a.targets_allies = true;
     }
     return a;
+}
+
+bool Catalog::ability_automatic(const std::string& abil_id) const {
+    bool automatic = false;
+    for (const core::XmlNode& n : resolved("CAbil", abil_id)) {
+        if (n.name != "Flags") continue;
+        const std::string* idx = n.attr("index");
+        if (!idx || *idx != "Automatic") continue;
+        const std::string v = n.attr_or("value", "1");
+        automatic = !v.empty() && v != "0" && v != "false";
+    }
+    return automatic;
 }
 
 std::vector<std::string> Catalog::morph_finish_autocast_off(const std::string& abil_id) const {
@@ -1016,6 +1044,14 @@ std::optional<Catalog::AttackSpawnSpec> Catalog::attack_spawn_of(const std::stri
     return s;
 }
 
+std::vector<double> Catalog::effect_launch_periods(const std::string& effect_id) const {
+    std::vector<double> out;
+    if (effect_subclass(effect_id) != "CreatePersistent") return out;
+    for (const std::string& pp : array_links("CEffect", effect_id, "PeriodicPeriodArray"))
+        out.push_back(std::strtod(pp.c_str(), nullptr));
+    return out;
+}
+
 std::optional<Catalog::InterceptorMagSpec> Catalog::interceptor_magazine_of(
     const std::string& unit_id) const {
     std::string mag;
@@ -1054,6 +1090,23 @@ std::optional<Catalog::InterceptorMagSpec> Catalog::interceptor_magazine_of(
     for (const std::string& wl : array_links("CUnit", unit_id, "WeaponArray"))
         if (!wl.empty()) {
             s.launch_range = scalar_num("CWeapon", wl, "Range").value_or(0);
+            s.launch_weapon = wl;
+            if (auto le = scalar("CWeapon", wl, "Effect"); le && !le->empty()) {
+                s.launch_periods = effect_launch_periods(*le);
+                s.launch_count = int(scalar_num("CEffect", *le, "PeriodCount").value_or(0));
+            }
+            if (!s.launch_periods.empty()) {
+                const std::string ref = "Weapon," + wl + ",Effect";
+                for (const std::string& up : ids("CUpgrade"))
+                    for (const XmlNode& n : resolved("CUpgrade", up)) {
+                        if (n.name != "EffectArray") continue;
+                        const std::string* r = n.attr("Reference");
+                        const std::string* v = n.attr("Value");
+                        if (!r || !v || *r != ref || n.attr_or("Operation", "Set") != "Set") continue;
+                        s.launch_upgrade = up;
+                        s.launch_periods_up = effect_launch_periods(*v);
+                    }
+            }
             break;
         }
     s.ability = mag;
@@ -1366,6 +1419,30 @@ std::optional<double> Catalog::missile_speed(const std::string& weapon_id) const
                     if (auto v = effect_missile_speed(c)) return v;
         }
     }
+    static const bool kSetSwitchOld = std::getenv("OMC_MISSILE_SET_SWITCH_OLD") != nullptr;
+    if (!kSetSwitchOld) {
+        auto switch_speed = [&](const std::string& sw) -> std::optional<double> {
+            std::string dflt;
+            for (const core::XmlNode& n : resolved("CEffect", sw)) {
+                if (n.name == "CaseArray")
+                    if (const std::string* e = n.attr("Effect"); e && !e->empty())
+                        if (auto v = effect_missile_speed(*e)) return v;
+                if (n.name == "CaseDefault")
+                    if (const std::string* v = n.attr("value"); v && !v->empty()) dflt = *v;
+            }
+            if (!dflt.empty()) return effect_missile_speed(dflt);
+            return std::nullopt;
+        };
+        const Entry* se = find("CEffect", eff);
+        if (se && se->tag == "CEffectSwitch")
+            if (auto v = switch_speed(eff)) return v;
+        if (se && se->tag == "CEffectSet")
+            for (const std::string& c : array_links("CEffect", eff, "EffectArray")) {
+                const Entry* ce = find("CEffect", c);
+                if (ce && ce->tag == "CEffectSwitch")
+                    if (auto v = switch_speed(c)) return v;
+            }
+    }
     static const bool no_burst = [] { const char* e = std::getenv("OMC_NO_BURST_MISSILE"); return e && e[0] == '1'; }();
     if (no_burst) return std::nullopt;
     const Entry* pe = find("CEffect", eff);
@@ -1373,6 +1450,44 @@ std::optional<double> Catalog::missile_speed(const std::string& weapon_id) const
     for (const std::string& lm : array_links("CEffect", eff, "PeriodicEffectArray"))
         if (auto v = effect_missile_speed(lm)) return v;
     return std::nullopt;
+}
+
+std::string Catalog::weapon_missile_effect(const std::string& weapon_id) const {
+    const std::string eff = weapon_effect_id(weapon_id);
+    if (eff.empty()) return std::string();
+    if (effect_missile_speed(eff)) return eff;
+    const Entry* se = find("CEffect", eff);
+    if (se && se->tag == "CEffectSwitch") {
+        std::string pick;
+        for (const core::XmlNode& n : resolved("CEffect", eff))
+            if (n.name == "CaseDefault")
+                if (const std::string* v = n.attr("value"); v && !v->empty()) pick = *v;
+        const Entry* pe = pick.empty() ? nullptr : find("CEffect", pick);
+        if (pe && pe->tag == "CEffectSet")
+            for (const std::string& c : array_links("CEffect", pick, "EffectArray"))
+                if (effect_missile_speed(c)) return c;
+    }
+    auto switch_effect = [&](const std::string& sw) -> std::string {
+        std::string dflt;
+        for (const core::XmlNode& n : resolved("CEffect", sw)) {
+            if (n.name == "CaseArray")
+                if (const std::string* e = n.attr("Effect"); e && !e->empty() && effect_missile_speed(*e)) return *e;
+            if (n.name == "CaseDefault")
+                if (const std::string* v = n.attr("value"); v && !v->empty()) dflt = *v;
+        }
+        if (!dflt.empty() && effect_missile_speed(dflt)) return dflt;
+        return std::string();
+    };
+    if (se && se->tag == "CEffectSwitch") return switch_effect(eff);
+    if (se && se->tag == "CEffectSet")
+        for (const std::string& c : array_links("CEffect", eff, "EffectArray")) {
+            const Entry* ce = find("CEffect", c);
+            if (ce && ce->tag == "CEffectSwitch") {
+                const std::string r = switch_effect(c);
+                if (!r.empty()) return r;
+            }
+        }
+    return std::string();
 }
 
 std::optional<double> Catalog::effect_missile_speed(const std::string& eff) const {
@@ -1393,14 +1508,36 @@ double Catalog::weapon_turret_yaw_rate(const std::string& unit_id) const {
     return 0.0;
 }
 
+double Catalog::weapon_turret_yaw_start(const std::string& unit_id) const {
+    for (const std::string& w : array_links("CUnit", unit_id, "WeaponArray")) {
+        const std::string tid = weapon_turret(unit_id, w);
+        if (tid.empty()) continue;
+        if (const auto ts = turret(tid)) return ts->yaw_start;
+    }
+    return 0.0;
+}
+
 std::vector<Catalog::MissileMover> Catalog::effect_missile_movers(const std::string& eff, const char* field) const {
     std::vector<MissileMover> out;
     const Entry* ee = find("CEffect", eff);
+    static const bool kPhasesOld = std::getenv("OMC_MOVER_PHASES_OLD") != nullptr;
+    if (ee && ee->tag == "CEffectCreatePersistent" && !kPhasesOld && std::string(field ? field : "Movers") == "Movers") {
+        for (const std::string& lm : array_links("CEffect", eff, "PeriodicEffectArray"))
+            if (!lm.empty() && lm != eff) {
+                out = effect_missile_movers(lm);
+                if (!out.empty()) return out;
+            }
+        return out;
+    }
     if (!ee || ee->tag != "CEffectLaunchMissile") return out;
     auto kinematics = [&](const std::string& mover, double range_lte) {
-        MissileMover m;
-        m.range_lte = range_lte;
-        bool any = false;
+        struct Phase {
+            std::string driver;
+            std::string rotation;
+            double speed = 0.0, max_speed = 0.0, accel = 0.0, outro = 0.0, gravity = 0.0;
+            double vec_len = 0.0;
+        };
+        std::map<int, Phase> phases;
         int ordinal = 0;
         for (const core::XmlNode& n : resolved("CMover", mover)) {
             if (n.name != "MotionPhases") continue;
@@ -1409,18 +1546,81 @@ std::vector<Catalog::MissileMover> Catalog::effect_missile_movers(const std::str
                 try { phase = std::stoi(*ix); } catch (...) {}
                 --ordinal;
             }
-            if (phase != 0) continue;
-            for (const core::XmlNode& c : n.children) {
-                const std::string* v = c.attr("value");
-                if (!v || v->empty()) continue;
+            Phase& ph = phases[phase];
+            auto field_of = [&ph](const std::string& name, const std::string& v) {
+                if (v.empty()) return;
+                if (name == "Driver") { ph.driver = v; return; }
+                if (name == "ThrowRotationType") { ph.rotation = v; return; }
+                if (name == "ThrowVector") {
+                    double x = 0.0, y = 0.0, z = 0.0;
+                    if (std::sscanf(v.c_str(), "%lf,%lf,%lf", &x, &y, &z) >= 2) ph.vec_len = std::sqrt(x * x + y * y + z * z);
+                    return;
+                }
+                if (name == "Outro") {
+                    double lo = 0.0, hi = 0.0;
+                    if (std::sscanf(v.c_str(), "%lf,%lf", &lo, &hi) < 2) hi = lo;
+                    ph.outro = (lo + hi) / 2.0;
+                    return;
+                }
                 double d = 0.0;
-                try { d = std::stod(*v); } catch (...) { continue; }
-                if (c.name == "Speed") { m.speed = d; any = true; }
-                else if (c.name == "MaxSpeed") { m.max_speed = d; any = true; }
-                else if (c.name == "Acceleration") m.accel = d;
+                try { d = std::stod(v); } catch (...) { return; }
+                if (name == "Speed") ph.speed = d;
+                else if (name == "MaxSpeed") ph.max_speed = d;
+                else if (name == "Acceleration") ph.accel = d;
+                else if (name == "Gravity") ph.gravity = d;
+            };
+            if (!kPhasesOld)
+                for (const auto& [k, v] : n.attrs)
+                    if (k != "index") field_of(k, v);
+            for (const core::XmlNode& c : n.children)
+                if (const std::string* v = c.attr("value")) field_of(c.name, *v);
+        }
+        if (!kPhasesOld) {
+            std::string last, last_rot;
+            for (auto& [ix, ph] : phases) {
+                if (ph.driver.empty()) {
+                    ph.driver = last;
+                    if (ph.rotation.empty()) ph.rotation = last_rot;
+                }
+                last = ph.driver;
+                last_rot = ph.rotation;
             }
         }
-        if (any) out.push_back(m);
+        static const bool kThrowTimeOld = std::getenv("OMC_THROW_TIME_OLD") != nullptr;
+        int k = 0;
+        double pre = 0.0, from = 0.0, carried = 0.0;
+        if (!kPhasesOld && phases.size() > 1)
+            while (phases.count(k) && phases[k].driver == "Throw" && phases[k].outro > from && phases.count(k + 1)) {
+                const Phase& ph = phases[k];
+                const double v0 = std::max(carried, ph.speed);
+                const double a = ph.accel + ph.gravity;
+                const double dd = ph.outro - from;
+                if (v0 <= 0.0 && a <= 0.0) break;
+                const double len = (kThrowTimeOld || ph.vec_len <= 0.0) ? 1.0 : ph.vec_len;
+                const double vp = v0 * len, ap = a * len;
+                const double t = ap > 0.0 ? (std::sqrt(vp * vp + 2.0 * ap * dd) - vp) / ap : dd / vp;
+                if (!kThrowTimeOld || ph.rotation != "ThrowForward" || ph.gravity > 0.0) pre += t;
+                carried = v0 + a * t;
+                if (ph.gravity <= 0.0 && ph.max_speed > 0.0) carried = std::min(carried, ph.max_speed);
+                from = ph.outro;
+                ++k;
+            }
+        const auto p0 = phases.find(0);
+        if (p0 == phases.end() || (p0->second.speed <= 0.0 && p0->second.max_speed <= 0.0)) return;
+        MissileMover m;
+        m.range_lte = range_lte;
+        m.speed = p0->second.speed;
+        m.max_speed = p0->second.max_speed;
+        m.accel = p0->second.accel;
+        if (k > 0) {
+            const auto it = phases.find(k);
+            m.pre_time = pre;
+            m.phased = true;
+            m.g_speed = std::max(it->second.speed, carried);
+            m.g_accel = it->second.accel;
+            m.g_max = it->second.max_speed;
+        }
+        out.push_back(m);
     };
     const std::string fld = field ? field : "Movers";
     for (const core::XmlNode& n : resolved("CEffect", eff)) {
@@ -1602,6 +1802,26 @@ std::optional<std::string> Catalog::weapon_impact_model_id(const std::string& we
         return true;
     });
     if (found.empty()) return std::nullopt;
+    return found;
+}
+
+std::string Catalog::weapon_impact_attach_methods(const std::string& weapon_id) const {
+    std::string found;
+    impact_action_of(*this, weapon_id, [&](const std::string& act) {
+        std::string model;
+        for (const XmlNode& n : resolved("CActorAction", act))
+            if (n.name == "ImpactMap" && n.attr_or("index", "") == "None")
+                if (const std::string* m = n.attr("Model")) model = *m;
+        if (model.empty()) return false;
+        replace_id_token(model, act);
+        if (auto path = scalar("CModel", model, "Model"); !path || path->empty()) return false;
+        for (const XmlNode& n : resolved("CActorAction", act))
+            if (n.name == "ImpactAttachQuery")
+                if (const std::string* m = n.attr("Methods")) found = *m;
+        if (!found.empty() && found[0] == '$')
+            if (const std::string* v = const_value(found)) found = *v;
+        return true;
+    });
     return found;
 }
 
@@ -2108,7 +2328,8 @@ void Catalog::load_melee(const casc::Storage& store) {
                        "CursorData.xml",
                        "SoundtrackData.xml",
                        "TurretData.xml",
-                       "FoWData.xml"});
+                       "FoWData.xml",
+                       "TargetSortData.xml"});
     load_strings(store);
     load_hotkeys(store, {});
     load_assets(store);
@@ -2224,11 +2445,15 @@ void Catalog::load_campaign(const casc::Storage& store,
 }
 
 void Catalog::load_assets(const casc::Storage& store) {
+    static const bool kProductOld = std::getenv("OMC_ASSETS_PRODUCT_OLD") != nullptr;
     for (const char* mod : kMeleeMods) {
-        std::string name = std::string("mods/") + mod + ".sc2mod/base.sc2data/GameData/Assets.txt";
-        try {
-            assets_.load(store.read_by_name(name));
-        } catch (const std::exception&) {
+        for (const char* table : {"Assets.txt", "AssetsProduct.txt"}) {
+            if (kProductOld && std::string(table) != "Assets.txt") continue;
+            std::string name = std::string("mods/") + mod + ".sc2mod/base.sc2data/GameData/" + table;
+            try {
+                assets_.load(store.read_by_name(name));
+            } catch (const std::exception&) {
+            }
         }
     }
 }
@@ -2518,6 +2743,7 @@ std::optional<Catalog::BuildSpec> Catalog::build_spec(const std::string& abil_id
         BuildSpec spec;
         spec.unit = built;
         spec.energy = energy;
+        spec.time = std::atof(info.attr_or("Time", "0").c_str());
         return spec;
     }
     return std::nullopt;

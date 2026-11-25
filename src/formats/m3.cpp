@@ -29,6 +29,70 @@ float rd_f32(const uint8_t* p) {
     __builtin_memcpy(&f, &u, 4);
     return f;
 }
+
+void route_extra_uv_sets(Model& m, const std::vector<float>& uv2, const std::vector<float>& uv3) {
+    const std::size_t want = std::size_t(m.vertex_count) * 2;
+    const bool has2 = uv2.size() >= want, has3 = uv3.size() >= want;
+    if ((!has2 && !has3) || m.regions.empty() || m.region_material.size() != m.regions.size()) return;
+    const std::size_t nm = m.materials.size();
+    std::vector<std::uint8_t> uses(nm, 0);
+    for (std::size_t i = 0; i < nm; ++i)
+        for (const M3Layer& L : m.materials[i].layers) {
+            if (L.raw_record.empty()) continue;
+            if (L.word40 == 1) uses[i] |= 1;
+            if (L.word40 == 9) uses[i] |= 2;
+            if (L.word40 == 10) uses[i] |= 4;
+        }
+    std::vector<std::vector<std::size_t>> drawn(m.regions.size());
+    for (std::size_t ri = 0; ri < m.regions.size(); ++ri) {
+        const int pm = m.region_material[ri];
+        if (pm >= 0 && std::size_t(pm) < nm) drawn[ri].push_back(std::size_t(pm));
+        const int ci = ri < m.region_composite.size() ? m.region_composite[ri] : -1;
+        if (ci < 0 || std::size_t(ci) >= m.composites.size()) continue;
+        bool first = true;
+        for (const M3CompositeChild& ch : m.composites[std::size_t(ci)].children) {
+            if (!ch.resolved || ch.type != 1 || ch.index >= nm) continue;
+            if (first || ch.alpha > 0.0f) drawn[ri].push_back(ch.index);
+            first = false;
+        }
+    }
+    std::vector<int> slot(m.regions.size(), 0);
+    bool any = false;
+    for (std::size_t ri = 0; ri < m.regions.size(); ++ri) {
+        std::uint8_t u = 0;
+        for (std::size_t mi : drawn[ri]) u |= uses[mi];
+        if (u & 1) continue;
+        if ((u & 2) && has2) slot[ri] = 2;
+        else if ((u & 4) && !(u & 2) && has3) slot[ri] = 3;
+        if (slot[ri]) any = true;
+    }
+    if (!any) return;
+    if (m.uvs1.size() < want) m.uvs1.assign(want, 0.0f);
+    for (std::size_t ri = 0; ri < m.regions.size(); ++ri) {
+        if (!slot[ri]) continue;
+        const std::vector<float>& src = slot[ri] == 2 ? uv2 : uv3;
+        const M3Region& r = m.regions[ri];
+        for (std::uint32_t v = r.first_vertex; v < r.first_vertex + r.num_vertices && v < m.vertex_count; ++v) {
+            m.uvs1[std::size_t(v) * 2] = src[std::size_t(v) * 2];
+            m.uvs1[std::size_t(v) * 2 + 1] = src[std::size_t(v) * 2 + 1];
+        }
+    }
+    for (std::size_t mi = 0; mi < nm; ++mi) {
+        int need = (uses[mi] & 2) ? 2 : (uses[mi] & 4) ? 3 : 0;
+        if (!need || (uses[mi] & 1)) continue;
+        bool all = false;
+        for (std::size_t ri = 0; ri < m.regions.size(); ++ri)
+            for (std::size_t d : drawn[ri])
+                if (d == mi) {
+                    if (slot[ri] != need) need = 0;
+                    all = true;
+                }
+        if (!all || !need) continue;
+        const std::uint32_t from = need == 2 ? 9u : 10u;
+        for (M3Layer& L : m.materials[mi].layers)
+            if (!L.raw_record.empty() && L.word40 == from) L.word40 = 1;
+    }
+}
 }
 
 std::string m3_tag(uint32_t tag) {
@@ -226,6 +290,10 @@ Model M3::decode_model() const {
     bool has_uv = stride >= uv_off + 4;
     if (has_uv) m.uvs.reserve(size_t(m.vertex_count) * 2);
     const bool has_uv1 = has_uv && (m.vertex_flags & 0x40000u) != 0 && stride >= uv_off + 12;
+    static const bool kExtraUvOld = std::getenv("OMC_UV_SOURCE_EXTRA_OLD") != nullptr;
+    const bool has_uv2 = !kExtraUvOld && has_uv1 && (m.vertex_flags & 0x80000u) != 0 && stride >= uv_off + 16;
+    const bool has_uv3 = has_uv2 && (m.vertex_flags & 0x100000u) != 0 && stride >= uv_off + 20;
+    std::vector<float> uv2, uv3;
     float mn[3] = {1e30f, 1e30f, 1e30f}, mx[3] = {-1e30f, -1e30f, -1e30f};
     for (uint32_t i = 0; i < m.vertex_count; ++i) {
         const uint8_t* p = vbuf + size_t(i) * stride;
@@ -244,6 +312,14 @@ Model M3::decode_model() const {
         if (has_uv1) {
             m.uvs1.push_back(float(int16_t(rd16(p + uv_off + 4))) / 2048.0f);
             m.uvs1.push_back(float(int16_t(rd16(p + uv_off + 6))) / 2048.0f);
+        }
+        if (has_uv2) {
+            uv2.push_back(float(int16_t(rd16(p + uv_off + 8))) / 2048.0f);
+            uv2.push_back(float(int16_t(rd16(p + uv_off + 10))) / 2048.0f);
+        }
+        if (has_uv3) {
+            uv3.push_back(float(int16_t(rd16(p + uv_off + 12))) / 2048.0f);
+            uv3.push_back(float(int16_t(rd16(p + uv_off + 14))) / 2048.0f);
         }
         if (has_vertex_color && stride >= 28)
             for (int a = 0; a < 4; ++a) m.vertex_colors.push_back(p[24 + a]);
@@ -268,6 +344,14 @@ Model M3::decode_model() const {
                     m.uvs1[size_t(i) * 2] = tr(uv_off + 4);
                     m.uvs1[size_t(i) * 2 + 1] = tr(uv_off + 6);
                 }
+                if (has_uv2) {
+                    uv2[size_t(i) * 2] = tr(uv_off + 8);
+                    uv2[size_t(i) * 2 + 1] = tr(uv_off + 10);
+                }
+                if (has_uv3) {
+                    uv3[size_t(i) * 2] = tr(uv_off + 12);
+                    uv3[size_t(i) * 2 + 1] = tr(uv_off + 14);
+                }
             }
         }
     }
@@ -277,6 +361,7 @@ Model M3::decode_model() const {
             throw std::runtime_error("m3: implausible vertex positions");
 
     decode_materials(m);
+    route_extra_uv_sets(m, uv2, uv3);
     split_terrain_regions(m);
     decode_animation(m);
     return m;
@@ -572,6 +657,7 @@ void M3::decode_materials(Model& m) const {
                 if (layer_from(read_ref(block + k * 12), slots[k], layer)) mat.layers.push_back(std::move(layer));
             }
         }
+        if (mat.blend_mode >= 6 && material_alpha_mask(mat) && !OMC_ENV_ONCE("OMC_MASKED_BLEND_OLD")) mat.blend_mode = kBlendAlphaBlend;
         m.materials.push_back(std::move(mat));
     }
 
@@ -898,6 +984,39 @@ void M3::decode_animation(Model& m) const {
             }
     }
 
+    if (mo + 648 <= data.size()) {
+        const M3Ref pref = read_ref(mo + 624);
+        const M3Ref gref = read_ref(mo + 636);
+        const M3Section* ps = pref.count ? section_by_index(pref.index) : nullptr;
+        const M3Section* gs = gref.count ? section_by_index(gref.index) : nullptr;
+        if (ps && gs && m3_tag(ps->tag) == "PATU" && m3_tag(gs->tag) == "TRGD" && ps->count == pref.count &&
+            gs->count == gref.count) {
+            constexpr size_t kPart = 152, kGroup = 32;
+            for (uint32_t i = 0; i < ps->count; ++i) {
+                const size_t r = ps->offset + size_t(i) * kPart;
+                if (r + kPart > data.size()) break;
+                M3TurretPart tp;
+                for (int k = 0; k < 3; ++k)
+                    for (int c = 0; c < 3; ++c) tp.frame[k * 3 + c] = rd_f32(&data[r + size_t(k) * 16 + size_t(c) * 4]);
+                tp.bone = int(rd16(&data[r + 96]));
+                tp.yaw_min = rd_f32(&data[r + 104]);
+                tp.yaw_max = rd_f32(&data[r + 108]);
+                tp.pitch_min = rd_f32(&data[r + 120]);
+                tp.pitch_max = rd_f32(&data[r + 124]);
+                for (int c = 0; c < 3; ++c) tp.pivot[c] = rd_f32(&data[r + 140 + size_t(c) * 4]);
+                m.turret_parts.push_back(tp);
+            }
+            for (uint32_t i = 0; i < gs->count; ++i) {
+                const size_t r = gs->offset + size_t(i) * kGroup;
+                if (r + kGroup > data.size()) break;
+                M3TurretGroup tg;
+                tg.parts = read_u32_array(read_ref(r));
+                tg.name = read_char(read_ref(r + 12));
+                m.turret_groups.push_back(std::move(tg));
+            }
+        }
+    }
+
     uint32_t att_idx = find_tag("ATT_");
     if (att_idx != UINT32_MAX) {
         const M3Section* as = section_by_index(att_idx);
@@ -921,6 +1040,20 @@ void M3::decode_animation(Model& m) const {
                 }
                 break;
             }
+        }
+    }
+
+    if (uint32_t vol_idx = find_tag("ATVL"); vol_idx != UINT32_MAX) {
+        const M3Section* vs = section_by_index(vol_idx);
+        for (uint32_t i = 0; i < vs->count; ++i) {
+            const size_t r = vs->offset + size_t(i) * 116;
+            if (r + 116 > data.size()) break;
+            M3AttachVolume v;
+            v.bone = rd32(&data[r]);
+            v.type = rd32(&data[r + 8]);
+            std::memcpy(v.m, &data[r + 16], sizeof(v.m));
+            std::memcpy(v.size, &data[r + 104], sizeof(v.size));
+            m.attach_volumes.push_back(v);
         }
     }
 
@@ -1079,6 +1212,14 @@ ParFields par_fields(uint32_t v) {
 int particle_cap(const formats::M3Particle& p) {
     if (p.max_particles > 0) return int(std::min<uint32_t>(p.max_particles, 2048u));
     return 64;
+}
+
+float particle_speed_at(const formats::M3Particle& p, float speed, float speed2, float u) {
+    return p.rand_speed2 ? speed + (speed2 - speed) * u : speed;
+}
+
+float particle_travel(float speed, float slowdown, float age) {
+    return slowdown > 1e-4f ? speed * (1.0f - std::exp(-slowdown * age)) / slowdown : speed * age;
 }
 
 bool particle_area_offset(const formats::M3Particle& p, float radius, float u4, float u5, float u6, float out[3]) {
@@ -1549,6 +1690,16 @@ std::vector<M3Particle> M3::decode_particles() const {
                     p.area_radius_interp = rd16(&data[base + f.area_radius - 8]);
                     p.area_radius_flags = rd16(&data[base + f.area_radius - 6]);
                     p.area_radius_id = rd32(&data[base + f.area_radius - 4]);
+                }
+                if (f.speed_init >= 8 && in(f.speed_init - 8, 8)) {
+                    p.speed_interp = rd16(&data[base + f.speed_init - 8]);
+                    p.speed_flags = rd16(&data[base + f.speed_init - 6]);
+                    p.speed_id = rd32(&data[base + f.speed_init - 4]);
+                }
+                if (in(f.speed_init + 12, 8)) {
+                    p.speed2_interp = rd16(&data[base + f.speed_init + 12]);
+                    p.speed2_flags = rd16(&data[base + f.speed_init + 14]);
+                    p.speed2_id = rd32(&data[base + f.speed_init + 16]);
                 }
                 if (s.version >= 17) {
                     p.rand_mass2 = (p.additional_flags & 0x4u) != 0;

@@ -1,6 +1,11 @@
 #include "omc/app/shell_screens.hpp"
 
+#include <cctype>
 #include <algorithm>
+#include <cmath>
+#include <cstdlib>
+
+#include "omc/app/shell_retail.hpp"
 
 namespace omc::app::shell {
 
@@ -125,9 +130,36 @@ int text_block(Ui& ui, Rect r, const std::string& s, theme::Type role, theme::Rg
     return y - r.y0;
 }
 
+bool screen_campaign_list(Ui& ui, ShellCtx& ctx, bool framed);
+bool screen_campaign_hub(Ui& ui, ShellCtx& ctx);
+bool screen_campaign_page(Ui& ui, ShellCtx& ctx);
+
+bool campaign_hub_old() {
+    static const bool old = std::getenv("OMC_CAMPAIGN_HUB_OLD") != nullptr;
+    return old;
+}
+
 bool screen_campaign(Ui& ui, ShellCtx& ctx) {
     if (campaign::mission_catalog_old()) return screen_campaign_card(ui, ctx);
-    chrome(ui, ctx, "CAMPAIGN", kChromeBack | kChromePlate, "ESC Back");
+    if (campaign_hub_old() || !ctx.retail()) return screen_campaign_list(ui, ctx, false);
+    if (ctx.campaign_view() == 1) return screen_campaign_page(ui, ctx);
+    if (ctx.campaign_view() == 2) return screen_campaign_list(ui, ctx, true);
+    return screen_campaign_hub(ui, ctx);
+}
+
+bool screen_campaign_list(Ui& ui, ShellCtx& ctx, bool framed) {
+    if (framed) {
+        chrome(ui, ctx, "", kChromeFrame | kChromePlate);
+        if (ui.escape_pending() && ui.state().modal.empty()) {
+            ui.use_escape();
+            ctx.set_campaign_view(1);
+        }
+        Opts b;
+        b.hint = "Back to the campaign page.";
+        if (ui.button("campaign/list_back", ui.at(1700.0f, 96.0f, 360.0f, 56.0f), "Back", ButtonKind::Normal, b)) ctx.set_campaign_view(1);
+    } else {
+        chrome(ui, ctx, "CAMPAIGN", kChromeBack | kChromePlate, "ESC Back");
+    }
     const std::vector<campaign::CampaignFlow>& flows = ctx.campaign_flows();
     const std::vector<std::string>& titles = ctx.campaign_titles();
 
@@ -138,10 +170,16 @@ bool screen_campaign(Ui& ui, ShellCtx& ctx) {
                 v2::kBody, v2::kTextMuted);
     for (std::size_t i = 0; i < titles.size() && i < 8; ++i) {
         const Rect r{left.x0 + ui.px(16.0f), left.y0 + ui.px(64.0f + 64.0f * float(i)), left.x1 - ui.px(16.0f), left.y0 + ui.px(120.0f + 64.0f * float(i))};
-        const bool has = i < flows.size() && !playable(flows[i]).empty();
+        static const bool installed_old = std::getenv("OMC_CAMPAIGN_INSTALLED_OLD") != nullptr;
+        const bool present = installed_old || (i < flows.size() && flows[i].installed);
+        const bool has = present && i < flows.size() && !playable(flows[i]).empty();
         Opts o;
-        if (!has) o.tag = "SOON";
-        if (ui.item("campaign/pick" + std::to_string(i), r, int(i) == ctx.selected_campaign(), titles[i], o)) ctx.select_campaign(int(i));
+        if (!present) {
+            o.tag = "NOT AVAILABLE";
+            o.enabled = false;
+        } else if (!has)
+            o.tag = "SOON";
+        if (ui.item("campaign/pick" + std::to_string(i), r, int(i) == ctx.selected_campaign(), titles[i], o) && present) ctx.select_campaign(int(i));
         ui.publish_region("campaign/title" + std::to_string(i), r, titles[i]);
     }
 
@@ -194,6 +232,280 @@ bool screen_campaign(Ui& ui, ShellCtx& ctx) {
         o.hint = "Choose the difficulty and start this mission.";
         if (ui.button("campaign/play", play, "Play mission", ButtonKind::Primary, o) && o.enabled) ctx.router.follow("select mission");
     }
+    toasts(ui, ctx);
+    return true;
+}
+
+namespace {
+
+Rect px_of(const ui::Rect& r) {
+    return Rect{int(std::lround(r.x)), int(std::lround(r.y)), int(std::lround(r.x + r.w)), int(std::lround(r.y + r.h))};
+}
+
+std::string upper_text(std::string s) {
+    for (char& c : s) c = char(std::toupper(static_cast<unsigned char>(c)));
+    return s;
+}
+
+std::string text_key_of(const std::string& title) {
+    std::string out;
+    bool up = true;
+    for (char c : title) {
+        if (c == ' ') {
+            up = true;
+            continue;
+        }
+        out += up ? char(std::toupper(static_cast<unsigned char>(c))) : c;
+        up = false;
+    }
+    return out;
+}
+
+void subnav_row(Ui& ui, RetailGlue& rg) {
+    std::vector<std::uint8_t>* out = ui.canvas();
+    const float k = float(ui.view_h()) / RetailGlue::kRefH;
+    const int y0 = int(std::lround(72.0f * k)), y1 = int(std::lround(124.0f * k));
+    ui.publish_region("campaign/subnav", Rect{0, y0, int(ui.view_w()), y1});
+    if (!out) return;
+    ui::PaintTarget t;
+    t.rgba = out;
+    t.w = ui.view_w();
+    t.h = ui.view_h();
+    const ui::PaintImage bg = rg.image("@UI/Glues_Battlenet_SubNav_Bg");
+    if (bg.ok()) ui::blit_frame(t, 0, y0, int(ui.view_w() * 0.93f), y1, bg, ui::SliceKind::NineSlice, true, k, 255, 255, 255, 1.0f, false);
+    const std::string official = rg.text("@UI/ScreenCampaign/OfficialCampaignsButton");
+    const std::string custom = rg.text("@UI/ScreenCampaign/CustomCampaignNavButton");
+    const int cy = (y0 + y1) / 2 - int(std::lround(1.0f * k));
+    const int ox0 = int(std::lround(112.0f * k)), ox1 = int(std::lround(208.0f * k));
+    rg.draw_label(*out, ui.view_w(), ui.view_h(), ox0, cy - int(std::lround(14.0f * k)), ox1, cy + int(std::lround(14.0f * k)), official.empty() ? "OFFICIAL" : official,
+                  "BattlenetTopNav", k * 0.8f, ui::FrameLook{}, 1.0f);
+    const ui::PaintImage slab = rg.image("@UI/Glues_Battlenet_TopNav_BottomHighlightAnim");
+    ui.fill(Rect{ox0, y1 - std::max(1, int(std::lround(2.0f * k))), ox1, y1}, theme::Rgb{0, 160, 255});
+    (void)slab;
+    const int cx0 = int(std::lround(244.0f * k)), cx1 = int(std::lround(380.0f * k));
+    rg.draw_label(*out, ui.view_w(), ui.view_h(), cx0, cy - int(std::lround(14.0f * k)), cx1, cy + int(std::lround(14.0f * k)), custom.empty() ? "CUSTOM" : custom,
+                  "BattlenetTopNav", k * 0.8f, ui::FrameLook{}, 1.0f);
+}
+
+bool back_to_hub(Ui& ui, ShellCtx& ctx, RetailGlue& rg, const RetailGlue::Scene& page) {
+    const int back = rg.find(page, "BackButton");
+    if (back < 0) return false;
+    const ui::Rect r = rg.px_rect(page, back);
+    const float k = page.scale();
+    Rect hit{int(std::lround(r.x)), int(std::lround(r.y)), int(std::lround(r.x + 360.0f * k)), int(std::lround(r.y + r.h))};
+    Opts o;
+    o.hint = "Back to the campaign selection (Esc).";
+    Ui::BareLook bl;
+    const bool clicked = ui.bare_button("campaign/back", hit, "Back", o, &bl);
+    ui.focus_outline(hit, bl.focused);
+    if (std::vector<std::uint8_t>* out = ui.canvas()) {
+        ui::FrameLook lk;
+        lk.hover = bl.hover;
+        lk.pressed = bl.pressed;
+        rg.paint(page, *out, ui.view_w(), ui.view_h(), [lk](const std::string&) { return lk; }, [](const ui::SolvedFrame& f) { return f.name == "Label"; }, back);
+        std::string label = rg.text("@UI/CampaignPanel/BacktoCampaignSelection");
+        if (label.empty() || label[0] == '@') label = "BACK TO CAMPAIGN SELECTION";
+        rg.draw_label(*out, ui.view_w(), ui.view_h(), int(std::lround(r.x + 42.0f * k)), int(std::lround(r.y + 4.0f * k)), int(std::lround(r.x + 460.0f * k)),
+                      int(std::lround(r.y + r.h - 4.0f * k)), label, "Campaign_BackButton", k, lk, 1.0f);
+    }
+    (void)ctx;
+    return clicked;
+}
+
+}
+
+bool screen_campaign_hub(Ui& ui, ShellCtx& ctx) {
+    chrome(ui, ctx, "", kChromeFrame | kChromePlate);
+    RetailGlue* rg = ctx.retail();
+    const RetailGlue::Scene* s = rg ? rg->scene("ScreenSingle/ScreenSingle", ui.view_w(), ui.view_h()) : nullptr;
+    if (!s) return false;
+    subnav_row(ui, *rg);
+    const std::vector<std::string>& titles = ctx.campaign_titles();
+    const std::vector<campaign::CampaignFlow>& flows = ctx.campaign_flows();
+    static const char* const kSlots[4] = {"FloatingContainer_Liberty", "FloatingContainer_Swarm", "FloatingContainer_Void", "FloatingContainer_Nova"};
+    static const char* const kEpisode[4] = {"@UI/EpisodeNumberLiberty", "@UI/EpisodeNumberSwarm", "@UI/EpisodeNumberVoid", "@UI/MissionPackNova"};
+    const float k = s->scale();
+    int hovered = -1;
+    for (int i = 0; i < 4; ++i) {
+        const int box = rg->find(*s, kSlots[i]);
+        if (box < 0) continue;
+        const Rect br = px_of(rg->px_rect(*s, box));
+        const int cx = (br.x0 + br.x1) / 2;
+        // A column opens only when its campaign's data is in the install: the flow whose package matches the
+        // column's layout frame suffix, with the campaign and story packages and its mission maps.
+        static const bool installed_old = std::getenv("OMC_CAMPAIGN_INSTALLED_OLD") != nullptr;
+        int fi = i;
+        if (!installed_old) {
+            std::string want = kSlots[i];
+            want = want.substr(want.rfind('_') + 1);
+            for (char& c : want) c = char(std::tolower(static_cast<unsigned char>(c)));
+            fi = -1;
+            for (std::size_t j = 0; j < flows.size(); ++j)
+                if (flows[j].title_stem == want) fi = int(j);
+        }
+        const bool has = fi >= 0 && std::size_t(fi) < flows.size() && std::size_t(fi) < titles.size() && (installed_old || flows[std::size_t(fi)].installed);
+        static const bool pack_old = std::getenv("OMC_NOVA_PACK_OLD") != nullptr;
+        std::string pack_name, pack_status;
+        if (!has && i == 3 && !pack_old) pack_name = rg->text("@Bundle/ShortName/NovaCovertOpsBundle");
+        if (!has && (i == 3 ? !pack_old : !installed_old)) pack_status = "NOT AVAILABLE";
+        const Rect hit{cx - int(std::lround(175.0f * k)), int(std::lround(100.0f * k)), cx + int(std::lround(175.0f * k)), int(std::lround(1100.0f * k))};
+        if (!pack_status.empty())
+            ui.publish_region("campaign/hub/" + std::to_string(i) + "/status", Rect{cx - int(std::lround(175.0f * k)), int(std::lround(223.5f * k)), cx + int(std::lround(175.0f * k)), int(std::lround(251.5f * k))}, pack_status);
+        Opts o;
+        o.enabled = has;
+        o.hint = has ? "Open this campaign." : "This campaign is not in the game data.";
+        Ui::BareLook bl;
+        if (ui.bare_button("campaign/hub/" + std::to_string(i), hit, has ? titles[std::size_t(fi)] : (pack_name.empty() ? std::string("Not available") : pack_name), o, &bl) && has) {
+            ctx.select_campaign(fi);
+            ctx.set_campaign_view(1);
+        }
+        ui.focus_outline(hit, bl.focused);
+        if (bl.hover > 0.5f) hovered = i;
+        if (std::vector<std::uint8_t>* out = ui.canvas()) {
+            std::string title = has ? upper_text(titles[std::size_t(fi)]) : std::string();
+            const std::string keyed = rg->text(std::string("@UI/") + (i == 0 ? "WingsOfLiberty" : i == 1 ? "HeartOfTheSwarm" : i == 2 ? "LegacyOfTheVoid" : "NovaCovertOps"));
+            if (!keyed.empty() && keyed[0] != '@') title = keyed;
+            if (!has && title.empty()) title = i == 3 ? upper_text(rg->text("@UI/NovaCovertOps")) : std::string();
+            if (!has && i == 3 && !pack_name.empty() && (title.empty() || title[0] == '@')) title = upper_text(pack_name);
+            if (title.empty() || title[0] == '@') title = i == 3 ? "NOT AVAILABLE" : "CAMPAIGN";
+            std::string episode = rg->text(kEpisode[i]);
+            if (episode.empty() || episode[0] == '@') episode = i == 0 ? "EPISODE I" : i == 1 ? "EPISODE II" : i == 2 ? "EPISODE III" : "MISSION PACKS";
+            std::string progress;
+            if (has) {
+                const std::vector<campaign::MissionInfo>& ms = flows[std::size_t(fi)].missions;
+                int total = 0, done = 0;
+                for (const campaign::MissionInfo& m : ms)
+                    if (m.mission && !m.map_path.empty()) {
+                        ++total;
+                        done += ctx.mission_done(m.id) ? 1 : 0;
+                    }
+                progress = total > 0 ? "Missions: " + std::to_string(done) + " / " + std::to_string(total) : std::string("No playable mission yet");
+            } else {
+                progress = "Not in the game data";
+                if (!pack_status.empty()) progress = pack_status;
+            }
+            ui::FrameLook look;
+            look.hover = bl.hover;
+            rg->paint_template_at("CampaignSelectionPanel/CampaignFloatingContainerTemplate", ui::Rect{float(br.x0), float(br.y0), float(br.w()), float(br.h())}, *out,
+                                  ui.view_w(), ui.view_h(), {}, look,
+                                  [](const ui::SolvedFrame& f) {
+                                      return f.name == "PurchaseText" || f.name == "Title" || f.name == "ProgressText" || f.name == "EpisodeNumber";
+                                  });
+            const int half = int(std::lround(190.0f * k));
+            const auto line = [&](float centre_u, const std::string& text, const char* style) {
+                const int cy = int(std::lround(centre_u * k)), hh = int(std::lround(14.0f * k));
+                const std::string shown = rg->style(style).uppercase ? upper_text(text) : text;
+                const int tw = int(std::lround(rg->text_width(shown, style, k)));
+                const int x0 = std::max(cx - half, cx - tw / 2 - 2), x1 = std::min(cx + half, cx + tw / 2 + 4);
+                rg->draw_label(*out, ui.view_w(), ui.view_h(), x0, cy - hh, x1, cy + hh, text, style, k, look, 1.0f);
+            };
+            line(172.0f, episode, "Campaign_FloatingEpisode");
+            line(200.0f, title, "Campaign_FloatingTitle");
+            line(237.5f, progress, "Campaign_FloatingProgress");
+        }
+    }
+    ctx.set_campaign_hover(hovered);
+    if (ui.escape_pending() && ui.state().modal.empty()) {
+        ui.use_escape();
+        ctx.router.cancel();
+    }
+    toasts(ui, ctx);
+    return true;
+}
+
+bool screen_campaign_page(Ui& ui, ShellCtx& ctx) {
+    chrome(ui, ctx, "", kChromeFrame | kChromePlate);
+    RetailGlue* rg = ctx.retail();
+    const RetailGlue::Scene* page = rg ? rg->scene("ScreenSingle/ScreenSingle", ui.view_w(), ui.view_h(), {"CampaignPanel"}) : nullptr;
+    const std::vector<campaign::CampaignFlow>& flows = ctx.campaign_flows();
+    const int sel = ctx.selected_campaign();
+    if (!page || sel < 0 || std::size_t(sel) >= flows.size()) {
+        ctx.set_campaign_view(0);
+        return false;
+    }
+    subnav_row(ui, *rg);
+    const campaign::CampaignFlow& flow = flows[std::size_t(sel)];
+    const std::string title = std::size_t(sel) < ctx.campaign_titles().size() ? ctx.campaign_titles()[std::size_t(sel)] : std::string("Campaign");
+    const float k = page->scale();
+    const float hk = float(ui.view_h()) / 864.0f;
+
+    int total = 0, done = 0;
+    const campaign::MissionInfo* next = nullptr;
+    const campaign::MissionInfo* first = nullptr;
+    for (const campaign::MissionInfo& m : flow.missions) {
+        if (!m.mission || m.map_path.empty()) continue;
+        ++total;
+        if (!first) first = &m;
+        if (ctx.mission_done(m.id)) ++done;
+        else if (!next && ctx.mission_open(m.id)) next = &m;
+    }
+    const campaign::MissionInfo* shown = next ? next : first;
+    if (shown && (!ctx.picked_mission() || ctx.picked_mission()->id != shown->id)) ctx.pick_mission(shown->id);
+
+    if (back_to_hub(ui, ctx, *rg, *page) || (ui.escape_pending() && ui.state().modal.empty())) {
+        ui.use_escape();
+        ctx.set_campaign_view(0);
+        return true;
+    }
+
+    const auto at = [&](float px864) { return int(std::lround(px864 * hk)); };
+    const int left = at(327.0f);
+    const std::string heading = upper_text(title) + (total > 0 && done == total ? " COMPLETED!" : std::string());
+    std::string body = rg->text("@UI/" + text_key_of(title) + "Description");
+    if (body.empty() || body[0] == '@') body = shown ? shown->summary : std::string();
+    const Rect pr = px_of(rg->px_rect(*page, rg->find(*page, "MapPreviewIcon")));
+    const Rect panel = px_of(rg->px_rect(*page, rg->find(*page, "ContentBG")));
+    ui.publish_region("campaign/panel", panel);
+    ui.publish_region("campaign/preview", pr, shown ? shown->loading_image : std::string());
+    const int pw = at(195.0f), ph = at(130.0f);
+    const Rect pic{(pr.x0 + pr.x1 - pw) / 2, (pr.y0 + pr.y1 - ph) / 2, (pr.x0 + pr.x1 + pw) / 2, (pr.y0 + pr.y1 + ph) / 2};
+
+    if (std::vector<std::uint8_t>* out = ui.canvas()) {
+        const auto look = [](const std::string&) { return ui::FrameLook{}; };
+        for (const char* n : {"ContentBGBlur", "ContentBG"}) {
+            const int i = rg->find(*page, n);
+            if (i >= 0) rg->paint(*page, *out, ui.view_w(), ui.view_h(), look, nullptr, i);
+        }
+        ctx.campaign_hero_front(*out, ui.view_w(), ui.view_h());
+        for (const char* n : {"BorderTop", "BorderBottom"}) {
+            const int i = rg->find(*page, n);
+            if (i >= 0) rg->paint(*page, *out, ui.view_w(), ui.view_h(), look, nullptr, i);
+        }
+        if (const int i = rg->find(*page, "PulseImage", "Background"); i >= 0) rg->paint(*page, *out, ui.view_w(), ui.view_h(), look, nullptr, i);
+        const int tl = rg->find(*page, "CampaignTitleLabel");
+        if (tl >= 0) {
+            const Rect r = px_of(rg->px_rect(*page, tl));
+            rg->draw_label(*out, ui.view_w(), ui.view_h(), r.x0, r.y0, r.x0 + at(800.0f), r.y1, upper_text(title), "Campaign_Title", k, ui::FrameLook{}, 1.0f);
+        }
+    }
+    ui.image(pic, shown ? ctx.data_image(shown->loading_image) : nullptr, draw::Fit::Contain, "");
+    if (std::vector<std::uint8_t>* out = ui.canvas()) {
+        rg->draw_label(*out, ui.view_w(), ui.view_h(), left, at(326.0f), left + at(480.0f), at(344.0f), heading, "GlueLabel", k, ui::FrameLook{}, 1.0f);
+    }
+    text_block(ui, Rect{left, at(354.0f), left + at(490.0f), at(470.0f)}, body, v2::kSmall, v2::kTextBody, at(15.0f));
+    const std::string miss = "MISSIONS COMPLETED: " + std::to_string(done);
+    const std::string diff = std::string("DIFFICULTY: ") + upper_text(kLevels[std::max(0, std::min(3, ctx.campaign_difficulty() - 1))]);
+    ui.text(Rect{left, at(476.0f), left + at(300.0f), at(494.0f)}, miss, v2::kSmall, v2::kTextHi);
+    ui.text(Rect{left, at(504.0f), left + at(300.0f), at(522.0f)}, diff, v2::kSmall, v2::kTextHi);
+
+    Opts c;
+    c.trigger = "select mission";
+    c.enabled = next != nullptr;
+    c.why_disabled = "Every mission of this campaign is done. Pick one from the list.";
+    c.hint = "Choose the difficulty and start the next mission.";
+    const Rect cont{at(85.0f), at(559.0f), at(286.0f), at(601.0f)};
+    const std::string cont_label = rg->text("@UI/CampaignPanelContinue_Control");
+    if (ui.button("campaign/continue", cont, cont_label.empty() || cont_label[0] == '@' ? "CONTINUE" : cont_label, ButtonKind::Primary, c) && c.enabled)
+        ctx.router.follow("select mission");
+    Opts ch;
+    ch.enabled = false;
+    ch.why_disabled = "The challenges are not part of this client yet.";
+    ui.button("campaign/challenges", Rect{at(298.0f), at(559.0f), at(495.0f), at(601.0f)}, "CHALLENGES", ButtonKind::Normal, ch);
+    Opts more;
+    more.hint = "Pick any open mission from the list.";
+    int more_value = 0;
+    ui.dropdown("campaign/missions", Rect{at(508.0f), at(559.0f), at(708.0f), at(598.0f)}, {"MORE", "MISSION LIST"}, more_value, more);
+    if (more_value == 1) ctx.set_campaign_view(2);
     toasts(ui, ctx);
     return true;
 }

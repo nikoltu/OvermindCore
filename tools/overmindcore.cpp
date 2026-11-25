@@ -587,6 +587,10 @@ int main(int argc, char** argv) {
                 }
         return out;
     };
+    fe.set_backdrop_renderer(render_ss);
+    fe.set_backdrop_scene_renderer([](casc::Storage& st, const std::vector<app::CutsceneActorPose>& a, const render::Camera& c, std::uint32_t w, std::uint32_t h, const data::EnvLight* env) {
+        return app::render_cutscene(st, a, c, w, h, env);
+    });
     fe.set_portrait_renderer([&fe, render_ss](casc::Storage& st, const formats::Model& pm, float fov_rad, int cam_bone, float znear, float zfar, std::uint32_t w,
                                               std::uint32_t h, const data::EnvLight* env) {
         const char* mp = std::getenv("OMC_PORTRAIT_MAP_POST");

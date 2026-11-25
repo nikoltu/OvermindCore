@@ -29,6 +29,8 @@ bool has_all(const std::vector<std::string>& hay,
     return true;
 }
 
+}
+
 const formats::M3Track* find_track(const formats::Model& m, uint32_t seq,
                                    uint32_t anim_id) {
     if (seq >= m.stg.size()) return nullptr;
@@ -44,6 +46,8 @@ const formats::M3Track* find_track(const formats::Model& m, uint32_t seq,
     }
     return nullptr;
 }
+
+namespace {
 
 bool sample(const formats::M3Track& tr, float t, uint16_t interp, int comps,
             float* out) {
@@ -83,11 +87,11 @@ bool sample(const formats::M3Track& tr, float t, uint16_t interp, int comps,
 void field(const formats::Model& m, uint32_t seq, const formats::M3AnimRef& a,
            float t, int comps, float* out, const ClipLayers* global = nullptr) {
     for (int c = 0; c < comps; ++c) out[c] = a.init[c];
-    if (a.anim_flags == 0) return;
+    if (a.anim_flags == 0 && !m.unflagged_tracks) return;
     const formats::M3Track* tr = find_track(m, seq, a.anim_id);
     if (!tr && global)
         for (const ClipLayer& L : *global)
-            if ((tr = find_track(m, L.seq, a.anim_id)) != nullptr) {
+            if (L.weight <= 0.0f && (tr = find_track(m, L.seq, a.anim_id)) != nullptr) {
                 t = L.time_ms + (L.seq < m.sequences.size() ? float(m.sequences[L.seq].start_ms) : 0.0f);
                 break;
             }
@@ -117,12 +121,111 @@ bool region_visible(const formats::Model& m, int seq, float time_ms, std::size_t
     return V[0] >= 0.5f;
 }
 
+
+namespace {
+
+float wrap_pi(float a) {
+    const float two_pi = 6.2831853f;
+    while (a > 3.1415927f) a -= two_pi;
+    while (a < -3.1415927f) a += two_pi;
+    return a;
+}
+
+Mat4 axis_rotation(float x, float y, float z, float rad) {
+    const float c = std::cos(rad), s = std::sin(rad), t = 1.0f - c;
+    Mat4 r = Mat4::identity();
+    r.m[0] = t * x * x + c;
+    r.m[1] = t * x * y + s * z;
+    r.m[2] = t * x * z - s * y;
+    r.m[4] = t * x * y - s * z;
+    r.m[5] = t * y * y + c;
+    r.m[6] = t * y * z + s * x;
+    r.m[8] = t * x * z + s * y;
+    r.m[9] = t * y * z - s * x;
+    r.m[10] = t * z * z + c;
+    return r;
+}
+
+int bone_depth(const formats::Model& m, int b) {
+    int d = 0;
+    for (int g = 0; g < int(m.bones.size()) && b >= 0 && size_t(b) < m.bones.size(); ++g) {
+        b = m.bones[size_t(b)].parent;
+        if (b < 0) break;
+        ++d;
+    }
+    return d;
+}
+
+bool bone_under(const formats::Model& m, int child, int anc) {
+    for (int g = 0; g <= int(m.bones.size()) && child >= 0 && size_t(child) < m.bones.size(); ++g) {
+        if (child == anc) return true;
+        child = m.bones[size_t(child)].parent;
+    }
+    return false;
+}
+
+template <class Compose>
+void apply_look_aims(const formats::Model& m, const LookAims& look, int yaw_bone, float yaw_rad, std::vector<Mat4>& local,
+                     std::vector<Mat4>& world, const Compose& compose) {
+    for (const LookAim& la : look) {
+        if (la.weight <= 0.0f || la.group < 0 || size_t(la.group) >= m.turret_groups.size()) continue;
+        std::vector<const formats::M3TurretPart*> parts;
+        for (uint32_t pi : m.turret_groups[size_t(la.group)].parts)
+            if (pi < m.turret_parts.size() && m.turret_parts[pi].bone >= 0 && size_t(m.turret_parts[pi].bone) < local.size())
+                parts.push_back(&m.turret_parts[pi]);
+        std::stable_sort(parts.begin(), parts.end(), [&](const formats::M3TurretPart* a, const formats::M3TurretPart* b) {
+            return bone_depth(m, a->bone) < bone_depth(m, b->bone);
+        });
+        const float w = std::min(la.weight, 1.0f);
+        for (const formats::M3TurretPart* part : parts) {
+            const size_t b = size_t(part->bone);
+            const float ax = part->frame[0], ay = part->frame[1];
+            const auto target_in_bone = [&](float out[3]) {
+                const float* a = world[b].m.data();
+                const float d[3] = {la.target[0] - a[12], la.target[1] - a[13], la.target[2] - a[14]};
+                static const bool kPivotOld = std::getenv("OMC_LOOKAT_PIVOT_OLD") != nullptr;
+                for (int c = 0; c < 3; ++c) {
+                    const float* col = a + c * 4;
+                    const float n2 = col[0] * col[0] + col[1] * col[1] + col[2] * col[2];
+                    out[c] = n2 > 1e-12f ? (d[0] * col[0] + d[1] * col[1] + d[2] * col[2]) / n2 : 0.0f;
+                    if (!kPivotOld) out[c] -= part->pivot[c];
+                }
+            };
+            if (part->yaw_max > part->yaw_min) {
+                float d[3];
+                target_in_bone(d);
+                if (d[0] * d[0] + d[1] * d[1] > 1e-10f) {
+                    float dy = wrap_pi(std::atan2(d[1], d[0]) - std::atan2(ay, ax));
+                    dy = std::max(part->yaw_min, std::min(part->yaw_max, dy));
+                    float turn = w * dy;
+                    if (yaw_bone >= 0 && int(b) != yaw_bone && bone_under(m, yaw_bone, int(b))) turn = w * (dy - yaw_rad);
+                    local[b] = local[b] * rotation_z(turn);
+                    compose();
+                }
+            }
+            if (part->pitch_max > part->pitch_min) {
+                float d[3];
+                target_in_bone(d);
+                const float hz = std::sqrt(d[0] * d[0] + d[1] * d[1]);
+                if (hz > 1e-6f || std::fabs(d[2]) > 1e-6f) {
+                    float up = std::atan2(d[2], hz);
+                    up = std::max(part->pitch_min, std::min(part->pitch_max, up));
+                    local[b] = local[b] * axis_rotation(ay, -ax, 0.0f, w * up);
+                    compose();
+                }
+            }
+        }
+    }
+}
+
+}
+
 std::vector<Mat4> pose_world(const formats::Model& m, uint32_t seq, float time_ms) {
     return pose_world(m, seq, time_ms, -1, 0.0f);
 }
 
 std::vector<Mat4> pose_world(const formats::Model& m, uint32_t seq, float time_ms, int yaw_bone, float yaw_rad,
-                             const ClipLayers* global) {
+                             const ClipLayers* global, const LookAims* look) {
     size_t n = m.bones.size();
     std::vector<Mat4> world(n);
     if (n == 0) return world;
@@ -141,6 +244,34 @@ std::vector<Mat4> pose_world(const formats::Model& m, uint32_t seq, float time_m
         field(m, seq, bone.location, t, 3, T, global);
         field(m, seq, bone.rotation, t, 4, R, global);
         field(m, seq, bone.scale, t, 3, S, global);
+        if (global)
+            for (const ClipLayer& L : *global) {
+                if (L.weight <= 0.0f || L.seq >= m.sequences.size()) continue;
+                const float w = std::min(L.weight, 1.0f);
+                const float tl = L.time_ms + float(m.sequences[L.seq].start_ms);
+                const auto over = [&](const formats::M3AnimRef& a, int comps, float* v) {
+                    if (a.anim_flags == 0 && !m.unflagged_tracks) return;
+                    const formats::M3Track* tr = find_track(m, L.seq, a.anim_id);
+                    float o[4] = {v[0], v[1], v[2], comps == 4 ? v[3] : 0.0f};
+                    if (!tr || !sample(*tr, tl, a.interp, comps, o)) return;
+                    if (comps == 4) {
+                        const float s = v[0] * o[0] + v[1] * o[1] + v[2] * o[2] + v[3] * o[3] < 0.0f ? -1.0f : 1.0f;
+                        float len = 0.0f;
+                        for (int c = 0; c < 4; ++c) {
+                            v[c] = v[c] + w * (s * o[c] - v[c]);
+                            len += v[c] * v[c];
+                        }
+                        len = std::sqrt(len);
+                        if (len > 1e-8f)
+                            for (int c = 0; c < 4; ++c) v[c] /= len;
+                        return;
+                    }
+                    for (int c = 0; c < comps; ++c) v[c] = v[c] + w * (o[c] - v[c]);
+                };
+                over(bone.location, 3, T);
+                over(bone.rotation, 4, R);
+                over(bone.scale, 3, S);
+            }
         static const bool kBoneVis = std::getenv("OMC_NO_BONE_VISIBILITY") == nullptr;
         if (kBoneVisTrace && bone.visibility.anim_flags == 0) {
             static int told_static = 0;
@@ -161,25 +292,29 @@ std::vector<Mat4> pose_world(const formats::Model& m, uint32_t seq, float time_m
                    scaling(S[0], S[1], S[2]);
         if (int(b) == yaw_bone && yaw_rad != 0.0f) local[b] = local[b] * rotation_z(yaw_rad);
     }
-    std::vector<char> done(n, 0);
-    for (bool progress = true; progress;) {
-        progress = false;
-        for (size_t b = 0; b < n; ++b) {
-            if (done[b]) continue;
-            const int par = m.bones[b].parent;
-            if (par < 0 || size_t(par) >= n) {
-                world[b] = local[b];
-                done[b] = 1;
-                progress = true;
-            } else if (done[size_t(par)]) {
-                world[b] = world[size_t(par)] * local[b];
-                done[b] = 1;
-                progress = true;
+    const auto compose = [&]() {
+        std::vector<char> done(n, 0);
+        for (bool progress = true; progress;) {
+            progress = false;
+            for (size_t b = 0; b < n; ++b) {
+                if (done[b]) continue;
+                const int par = m.bones[b].parent;
+                if (par < 0 || size_t(par) >= n) {
+                    world[b] = local[b];
+                    done[b] = 1;
+                    progress = true;
+                } else if (done[size_t(par)]) {
+                    world[b] = world[size_t(par)] * local[b];
+                    done[b] = 1;
+                    progress = true;
+                }
             }
         }
-    }
-    for (size_t b = 0; b < n; ++b)
-        if (!done[b]) world[b] = local[b];
+        for (size_t b = 0; b < n; ++b)
+            if (!done[b]) world[b] = local[b];
+    };
+    compose();
+    if (look && !look->empty()) apply_look_aims(m, *look, yaw_bone, yaw_rad, local, world, compose);
     return world;
 }
 
@@ -230,8 +365,8 @@ std::vector<Mat4> pose(const formats::Model& m, uint32_t seq, float time_ms) {
 }
 
 std::vector<Mat4> pose(const formats::Model& m, uint32_t seq, float time_ms, int yaw_bone, float yaw_rad,
-                       const ClipLayers* global) {
-    std::vector<Mat4> world = pose_world(m, seq, time_ms, yaw_bone, yaw_rad, global);
+                       const ClipLayers* global, const LookAims* look) {
+    std::vector<Mat4> world = pose_world(m, seq, time_ms, yaw_bone, yaw_rad, global, look);
     size_t n = world.size();
     std::vector<Mat4> skin(n, Mat4::identity());
     for (size_t b = 0; b < n; ++b) skin[b] = world[b] * bind_matrix(m, b);
@@ -433,7 +568,7 @@ static const formats::M3Track* find_layered(const formats::Model& m, uint32_t se
     if (const formats::M3Track* tr = find_track(m, seq, anim_id)) return tr;
     if (global)
         for (const ClipLayer& L : *global)
-            if (const formats::M3Track* tr = find_track(m, L.seq, anim_id)) {
+            if (const formats::M3Track* tr = L.weight <= 0.0f ? find_track(m, L.seq, anim_id) : nullptr) {
                 t = L.time_ms;
                 return tr;
             }
@@ -474,7 +609,7 @@ LayerBurst layer_burst(const formats::Model& model, const formats::M3Particle& p
     ref.anim_flags = p.burst_flags;
     ref.anim_id = p.burst_id;
     for (const ClipLayer& L : layers) {
-        if (L.seq >= model.sequences.size()) continue;
+        if (L.seq >= model.sequences.size() || L.weight > 0.0f) continue;
         const float len = float(model.sequences[L.seq].length_ms());
         if (len <= 0.0f) continue;
         float peak = 0.0f, first = -1.0f;
@@ -503,6 +638,27 @@ float animated_scalar(const formats::Model& model, uint32_t seq, const formats::
     float v = 0.0f;
     if (!sample(*tr, time_ms, ref.interp, 1, &v)) return fallback;
     return v;
+}
+
+float particle_emission_speed(const formats::Model& model, uint32_t seq, const formats::M3Particle& p, float birth_ms, float u,
+                              const ClipLayers* global) {
+    static const bool kOld = std::getenv("OMC_PAR_SPEED_ANIM_OLD") != nullptr;
+    float s1 = p.emission_speed, s2 = p.emission_speed2;
+    if (!kOld) {
+        formats::M3AnimRef r1;
+        r1.interp = p.speed_interp;
+        r1.anim_flags = p.speed_flags;
+        r1.anim_id = p.speed_id;
+        r1.init[0] = s1;
+        formats::M3AnimRef r2;
+        r2.interp = p.speed2_interp;
+        r2.anim_flags = p.speed2_flags;
+        r2.anim_id = p.speed2_id;
+        r2.init[0] = s2;
+        s1 = animated_scalar(model, seq, r1, birth_ms, s1, global);
+        s2 = animated_scalar(model, seq, r2, birth_ms, s2, global);
+    }
+    return formats::particle_speed_at(p, s1, s2, u);
 }
 
 }

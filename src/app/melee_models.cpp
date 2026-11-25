@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <exception>
 #include <utility>
+#include <iterator>
 #include <vector>
 
 #include "omc/casc/storage.hpp"
@@ -157,10 +158,10 @@ void bind_story_textures(const casc::Storage& store, formats::Model& model) {
         }
 }
 
-void graft_required_anims(casc::Storage& store, const data::Catalog& cat, const std::string& model_id, formats::Model& model, bool story) {
+void graft_required_anims(casc::Storage& store, const data::Catalog& cat, const std::string& model_id, formats::Model& model, bool story, bool add_missing = false) {
     static const bool kOverride = std::getenv("OMC_REQUIRED_ANIMS_OVERRIDE") != nullptr;
     const bool had_own = !model.sequences.empty();
-    if ((had_own && !kOverride) || std::getenv("OMC_NO_REQUIRED_ANIMS") || !cat.find("CModel", model_id)) return;
+    if ((had_own && !kOverride && !add_missing) || std::getenv("OMC_NO_REQUIRED_ANIMS") || !cat.find("CModel", model_id)) return;
     for (const core::XmlNode& n : cat.resolved("CModel", model_id)) {
         if (n.name != "RequiredAnims") continue;
         const std::string* v = n.attr("value");
@@ -191,6 +192,7 @@ void graft_required_anims(casc::Storage& store, const data::Catalog& cat, const 
             if (had_own)
                 for (std::size_t j = 0; j < model.sequences.size(); ++j)
                     if (model.sequences[j].name == anims.sequences[i].name) { same = j; break; }
+            if (same < model.sequences.size() && add_missing && !kOverride) continue;
             if (same < model.sequences.size()) {
                 model.sequences[same] = anims.sequences[i];
                 model.stg[same] = std::move(g);
@@ -404,7 +406,7 @@ std::size_t MeleeModels::memory_bytes(std::size_t* count) const {
     auto model_bytes = [&](const formats::Model& m) {
         std::size_t b = vb(m.positions) + vb(m.uvs) + vb(m.uvs1) + vb(m.vertex_colors) + vb(m.indices) + vb(m.regions) +
                         vb(m.materials) + vb(m.inverse_bind) + vb(m.vertex_bone_weights) + vb(m.vertex_bone_indices) +
-                        vb(m.normals) + vb(m.tangents) + vb(m.normals_w) + vb(m.bones) + vb(m.sequences) + vb(m.attachments) +
+                        vb(m.normals) + vb(m.tangents) + vb(m.normals_w) + vb(m.bones) + vb(m.sequences) + vb(m.attachments) + vb(m.attach_volumes) +
                         vb(m.particles) + vb(m.splat_weights) + vb(m.vertex_shade) + vb(m.vertex_ao) + vb(m.splat_height);
         for (const formats::M3Material& mat : m.materials)
             for (const formats::M3Layer& l : mat.layers) b += l.inline_rgba.capacity() + l.raw_record.capacity();
@@ -528,11 +530,21 @@ const formats::Model* MeleeModels::carry_model(casc::Storage& store, const std::
     return slot.vertex_count > 0 ? &slot : nullptr;
 }
 
-const formats::Model* MeleeModels::death_model(casc::Storage& store, const std::string& actor_model_id) {
+const formats::Model* MeleeModels::death_model(casc::Storage& store, const std::string& actor_model_id, unsigned pick) {
     if (actor_model_id.empty()) return nullptr;
     static const bool kEmitterOnlyOld = std::getenv("OMC_DEATH_EMITTER_ONLY_OLD") != nullptr;
     auto usable = [](const formats::Model& m) { return m.vertex_count > 0 || (!kEmitterOnlyOld && !m.particles.empty()); };
-    if (auto it = deaths_.find(actor_model_id); it != deaths_.end())
+    static const bool kVariationOld = std::getenv("OMC_DEATH_VARIATION_OLD") != nullptr;
+    std::string slot_key = actor_model_id;
+    int variations = 0;
+    if (!kVariationOld) {
+        data::Catalog& vcat = catalog(store);
+        std::optional<std::string> vmid = vcat.scalar("CActorModel", actor_model_id, "Model");
+        if (!vmid) vmid = actor_model_id;
+        if (const auto vc = vcat.scalar("CModel", *vmid, "VariationCount")) variations = std::atoi(vc->c_str());
+        if (variations > 1) slot_key += "#v" + std::to_string(pick % unsigned(variations));
+    }
+    if (auto it = deaths_.find(slot_key); it != deaths_.end())
         return usable(it->second) ? &it->second : nullptr;
     formats::Model model;
     data::Catalog& cat = catalog(store);
@@ -546,10 +558,19 @@ const formats::Model* MeleeModels::death_model(casc::Storage& store, const std::
             if (c == '\\') c = '/';
         for (const char* root : kAssetRoots) {
             if (try_decode(store, std::string(root) + rel, model)) break;
+            if (variations > 1) {
+                const std::size_t dot = rel.rfind(".m3");
+                std::size_t di = dot == std::string::npos ? 0 : dot;
+                while (di > 0 && std::isdigit(static_cast<unsigned char>(rel[di - 1]))) --di;
+                const bool already_numbered = dot != std::string::npos && di != dot && di > 0 && rel[di - 1] == '_';
+                char nn[8];
+                std::snprintf(nn, sizeof nn, "_%02u", pick % unsigned(variations));
+                if (dot != std::string::npos && !already_numbered && try_decode(store, std::string(root) + rel.substr(0, dot) + nn + rel.substr(dot), model)) break;
+            }
             if (!kEmitterOnlyOld && model.vertex_count == 0 && !model.particles.empty()) break;
         }
     }
-    formats::Model& slot = deaths_[actor_model_id];
+    formats::Model& slot = deaths_[slot_key];
     slot = std::move(model);
     return usable(slot) ? &slot : nullptr;
 }
@@ -599,6 +620,21 @@ const formats::Model* MeleeModels::scaffold_model(casc::Storage& store, const st
     return &it->second.model;
 }
 
+const formats::Model* MeleeModels::scaffold_projector(casc::Storage& store, const std::string& actor_model_id, float scale[3]) {
+    float unused[3] = {1.0f, 1.0f, 1.0f};
+    scaffold_model(store, actor_model_id, unused);
+    const auto it = scaffolds_.find(actor_model_id);
+    if (it == scaffolds_.end() || it->second.model.vertex_count != 0 || it->second.model.projectors.empty()) return nullptr;
+    for (int k = 0; k < 3; ++k) scale[k] = it->second.scale[k];
+    auto dit = projector_decals_.find(actor_model_id);
+    if (dit == projector_decals_.end()) {
+        formats::Model copy = it->second.model;
+        if (!prepare_decal_model(copy, actor_model_id)) copy.projectors.clear();
+        dit = projector_decals_.emplace(actor_model_id, std::move(copy)).first;
+    }
+    return dit->second.projectors.empty() ? nullptr : &dit->second;
+}
+
 static void read_portrait_cam(const formats::M3& parsed, MeleeModels::Portrait& p) {
     const formats::M3Section* cam = parsed.section_by_tag("CAM_");
     if (!cam || cam->count == 0) return;
@@ -630,6 +666,137 @@ static void read_portrait_cam(const formats::M3& parsed, MeleeModels::Portrait& 
             p.dof_amount = da;
         }
     }
+}
+
+const MeleeModels::Portrait* MeleeModels::cutscene_model(casc::Storage& store, const std::string& model_id, const std::string& light_id) {
+    if (model_id.empty()) return nullptr;
+    camera_model(store, model_id, light_id);
+    const std::string key = "camera_model:" + model_id + "|" + light_id;
+    auto it = portraits_.find(key);
+    if (it == portraits_.end() || !it->second.model.vertex_count) return nullptr;
+    static const bool kAnimsOld = std::getenv("OMC_CUTSCENE_ANIMS_OLD") != nullptr;
+    if (!kAnimsOld && !it->second.cutscene_anims) {
+        it->second.cutscene_anims = true;
+        static const bool kUnflaggedOld = std::getenv("OMC_ANIM_UNFLAGGED_OLD") != nullptr;
+        it->second.model.unflagged_tracks = !kUnflaggedOld;
+        if (!it->second.story_alias.empty() && glue_story_catalog_)
+            graft_required_anims(store, *glue_story_catalog_, it->second.story_alias, it->second.model, true, true);
+        else {
+            static const bool kAddMissingOld = std::getenv("OMC_CUTSCENE_ADD_MISSING_OLD") != nullptr;
+            graft_required_anims(store, catalog(store), model_id, it->second.model, true, !kAddMissingOld);
+        }
+    }
+    return &it->second;
+}
+
+const MeleeModels::Portrait* MeleeModels::camera_model(casc::Storage& store, const std::string& model_id, const std::string& light_id) {
+    if (model_id.empty()) return nullptr;
+    const std::string key = "camera_model:" + model_id + "|" + light_id;
+    if (auto it = portraits_.find(key); it != portraits_.end()) return it->second.ok ? &it->second : nullptr;
+    Portrait p;
+    data::Catalog& cat = catalog(store);
+    std::optional<std::string> path = cat.scalar("CModel", model_id, "Model");
+    static const bool kGluePathOld = std::getenv("OMC_GLUE_MODEL_PATH_OLD") != nullptr;
+    if ((!path || path->empty()) && !kGluePathOld && cat.find("CModel", "UIGlue"))
+        for (const core::XmlNode& n : cat.resolved("CModel", "UIGlue")) {
+            const std::string* raw = n.name == "Model" ? n.attr("value") : nullptr;
+            if (!raw || raw->empty()) continue;
+            std::string g = *raw;
+            for (std::size_t at = g.find("##id##"); at != std::string::npos; at = g.find("##id##", at + model_id.size())) g.replace(at, 6, model_id);
+            std::string probe = g;
+            for (char& c : probe)
+                if (c == '\\') c = '/';
+            if (asset_ships(store, probe, false)) {
+                path = g;
+                break;
+            }
+        }
+    static const bool kGlueSubfolderOld = std::getenv("OMC_GLUE_SUBFOLDER_OLD") != nullptr;
+    if ((!path || path->empty()) && !kGluePathOld && !kGlueSubfolderOld && cat.find("CModel", "UIGlue"))
+        for (const core::XmlNode& n : cat.resolved("CModel", "UIGlue")) {
+            const std::string* raw = n.name == "Model" ? n.attr("value") : nullptr;
+            if (!raw || raw->empty()) continue;
+            const std::string tmpl = *raw;
+            const std::size_t first = tmpl.find("##id##");
+            if (first == std::string::npos) continue;
+            const std::string head = tmpl.substr(0, first);
+            std::string tail = tmpl.substr(first);
+            for (std::size_t at = tail.find("##id##"); at != std::string::npos; at = tail.find("##id##", at + model_id.size())) tail.replace(at, 6, model_id);
+            for (std::size_t b = 0; b < model_id.size() && !(path && !path->empty());) {
+                std::size_t e = model_id.find('_', b);
+                if (e == std::string::npos) e = model_id.size();
+                if (e > b) {
+                    std::string g = head + model_id.substr(b, e - b) + "\\" + tail;
+                    std::string probe = g;
+                    for (char& c : probe)
+                        if (c == '\\') c = '/';
+                    if (asset_ships(store, probe, false)) path = g;
+                }
+                b = e + 1;
+            }
+            if (path && !path->empty()) break;
+        }
+    static const bool kGlueStoryOld = std::getenv("OMC_GLUE_STORY_MODEL_OLD") != nullptr;
+    if ((!path || path->empty()) && !kGlueStoryOld && model_id.rfind("Glue", 0) == 0 && model_id.size() > 4) {
+        if (!glue_story_ready_) {
+            glue_story_ready_ = true;
+            glue_story_catalog_ = std::make_unique<data::Catalog>();
+            try {
+                glue_story_catalog_->load_campaign(store, {"campaigns/liberty.sc2campaign/base.sc2data", "campaigns/swarm.sc2campaign/base.sc2data",
+                                                           "campaigns/void.sc2campaign/base.sc2data", "campaigns/voidstory.sc2campaign/base.sc2data",
+                                                           "campaigns/swarmstory.sc2campaign/base.sc2data", "campaigns/libertystory.sc2campaign/base.sc2data"});
+            } catch (const std::exception&) {
+            }
+        }
+        const std::string rest = model_id.substr(4);
+        for (const char* pre : {"SMX1", "SMX2", "SMX3", "SM"}) {
+            const std::string alias = std::string(pre) + rest;
+            std::optional<std::string> sp = glue_story_catalog_->scalar("CModel", alias, "Model");
+            if (!sp || sp->empty()) continue;
+            std::string sprobe = glue_story_catalog_->expand_entry_tokens("CModel", alias, *sp);
+            for (char& c : sprobe)
+                if (c == '\\') c = '/';
+            if (!asset_ships(store, sprobe, true)) continue;
+            path = sprobe;
+            p.story_alias = alias;
+            break;
+        }
+    }
+    static const bool kModelScaleOld = std::getenv("OMC_GLUE_MODEL_SCALE_OLD") != nullptr;
+    if (!kModelScaleOld && path && !path->empty()) {
+        const std::optional<std::string> sm = !p.story_alias.empty() && glue_story_catalog_ ? glue_story_catalog_->scalar("CModel", p.story_alias, "ScaleMax")
+                                                                                              : cat.scalar("CModel", model_id, "ScaleMax");
+        float v[3] = {1.0f, 1.0f, 1.0f};
+        if (sm && !sm->empty() && std::sscanf(sm->c_str(), "%f,%f,%f", &v[0], &v[1], &v[2]) == 3 && v[0] > 0.0f && v[1] > 0.0f && v[2] > 0.0f)
+            for (int k = 0; k < 3; ++k) p.model_scale[k] = v[k];
+    }
+    if (path && !path->empty()) {
+        std::string rel = cat.expand_entry_tokens("CModel", model_id, *path);
+        for (char& c : rel)
+            if (c == '\\') c = '/';
+        std::vector<const char*> roots(std::begin(kAssetRoots), std::end(kAssetRoots));
+        if (!p.story_alias.empty()) roots.insert(roots.end(), std::begin(kStoryAssetRoots), std::end(kStoryAssetRoots));
+        for (const char* root : roots) {
+            try {
+                formats::M3 parsed = formats::M3::parse(store.read_by_name(std::string(root) + rel));
+                read_portrait_cam(parsed, p);
+                p.model = parsed.decode_model();
+                if (p.model.vertex_count) {
+                    p.path = std::string(root) + rel;
+                    p.ok = p.cam_bone >= 0;
+                    if (!light_id.empty() && cat.find("CLight", light_id)) {
+                        p.light = data::resolve_environment_light(cat, light_id);
+                        p.light.params["ExposureAsAuthored"] = 1.0;
+                    }
+                    break;
+                }
+            } catch (const std::exception&) {
+            }
+        }
+    }
+    Portrait& slot = portraits_[key];
+    slot = std::move(p);
+    return slot.ok ? &slot : nullptr;
 }
 
 const MeleeModels::Portrait* MeleeModels::portrait(casc::Storage& store, const std::string& unit_id) {
@@ -820,6 +987,59 @@ const formats::Model* MeleeModels::unit_splat(casc::Storage& store, const std::s
     return slot.vertex_count == 0 && !slot.materials.empty() ? &slot : nullptr;
 }
 
+bool MeleeModels::prepare_decal_model(formats::Model& model, const std::string& label) {
+    std::vector<formats::M3Projector> flat;
+    for (const formats::M3Projector& pj : model.projectors) {
+        if (pj.material_type != 3 || pj.material_index >= model.composites.size()) {
+            flat.push_back(pj);
+            continue;
+        }
+        for (const formats::M3CompositeChild& ch : model.composites[pj.material_index].children) {
+            if (!ch.resolved || ch.type != 1) continue;
+            formats::M3Projector c = pj;
+            c.material_type = 1;
+            c.material_index = ch.index;
+            flat.push_back(std::move(c));
+        }
+    }
+    model.projectors = std::move(flat);
+    if (model.projectors.empty()) return false;
+    static const bool kRest = std::getenv("OMC_DECAL_REST_VALUES") != nullptr;
+    int stand = -1;
+    for (std::size_t si = 0; si < model.sequences.size() && stand < 0; ++si)
+        if (model.sequences[si].name.compare(0, 5, "Stand") == 0) stand = int(si);
+    if (kRest || stand < 0) {
+        for (formats::M3Material& mat : model.materials)
+            mat.layers.erase(std::remove_if(mat.layers.begin(), mat.layers.end(),
+                                            [](const formats::M3Layer& L) { return L.usage == "AlphaMask2"; }),
+                             mat.layers.end());
+        return true;
+    }
+    const std::uint32_t s = std::uint32_t(stand);
+    for (formats::M3Material& mat : model.materials)
+        for (formats::M3Layer& L : mat.layers) {
+            formats::M3Layer::AnimRefs& a = L.anim;
+            float v[3];
+            render::animated_layer_field(model, s, a.bright_mult_interp, a.bright_mult_flags, a.bright_mult_id, 0.0f, 1, &a.bright_mult, v);
+            a.bright_mult = v[0];
+            render::animated_layer_field(model, s, a.midtone_interp, a.midtone_flags, a.midtone_id, 0.0f, 1, &a.midtone_offset, v);
+            a.midtone_offset = v[0];
+            render::animated_layer_field(model, s, a.brightness_interp, a.brightness_flags, a.brightness_id, 0.0f, 1, &a.brightness, v);
+            a.brightness = v[0];
+            render::animated_layer_field(model, s, a.uv_offset_interp, a.uv_offset_flags, a.uv_offset_id, 0.0f, 2, a.uv_offset, v);
+            a.uv_offset[0] = v[0]; a.uv_offset[1] = v[1];
+            render::animated_layer_field(model, s, a.uv_angle_interp, a.uv_angle_flags, a.uv_angle_id, 0.0f, 3, a.uv_angle, v);
+            for (int k = 0; k < 3; ++k) a.uv_angle[k] = v[k];
+            render::animated_layer_field(model, s, a.uv_tiling_interp, a.uv_tiling_flags, a.uv_tiling_id, 0.0f, 2, a.uv_tiling, v);
+            a.uv_tiling[0] = v[0]; a.uv_tiling[1] = v[1];
+            if (std::getenv("OMC_SPLAT_TRACE"))
+                std::fprintf(stderr, "[decalstand] %s %s %s '%s' mult %.3f add %.3f bright %.3f uvoff %.3f,%.3f uvang %.3f tile %.3f,%.3f\n", label.c_str(), mat.name.c_str(),
+                             L.usage.c_str(), L.image_path.c_str(), double(a.bright_mult), double(a.midtone_offset), double(a.brightness), double(a.uv_offset[0]),
+                             double(a.uv_offset[1]), double(a.uv_angle[2]), double(a.uv_tiling[0]), double(a.uv_tiling[1]));
+        }
+    return true;
+}
+
 const MeleeModels::GroundDecal* MeleeModels::unit_ground_decal(casc::Storage& store, const std::string& unit_id) {
     if (unit_id.empty()) return nullptr;
     if (auto it = ground_decals_.find(unit_id); it != ground_decals_.end())
@@ -887,55 +1107,7 @@ const MeleeModels::GroundDecal* MeleeModels::unit_ground_decal(casc::Storage& st
                 if (!g.model.projectors.empty()) break;
             }
             if (g.model.projectors.empty() || g.model.vertex_count != 0) continue;
-            std::vector<formats::M3Projector> flat;
-            for (const formats::M3Projector& pj : g.model.projectors) {
-                if (pj.material_type != 3 || pj.material_index >= g.model.composites.size()) {
-                    flat.push_back(pj);
-                    continue;
-                }
-                for (const formats::M3CompositeChild& ch : g.model.composites[pj.material_index].children) {
-                    if (!ch.resolved || ch.type != 1) continue;
-                    formats::M3Projector c = pj;
-                    c.material_type = 1;
-                    c.material_index = ch.index;
-                    flat.push_back(std::move(c));
-                }
-            }
-            g.model.projectors = std::move(flat);
-            if (g.model.projectors.empty()) continue;
-            static const bool kRest = std::getenv("OMC_DECAL_REST_VALUES") != nullptr;
-            int stand = -1;
-            for (std::size_t si = 0; si < g.model.sequences.size() && stand < 0; ++si)
-                if (g.model.sequences[si].name.compare(0, 5, "Stand") == 0) stand = int(si);
-            if (kRest || stand < 0) {
-                for (formats::M3Material& mat : g.model.materials)
-                    mat.layers.erase(std::remove_if(mat.layers.begin(), mat.layers.end(),
-                                                    [](const formats::M3Layer& L) { return L.usage == "AlphaMask2"; }),
-                                     mat.layers.end());
-            } else {
-                const std::uint32_t s = std::uint32_t(stand);
-                for (formats::M3Material& mat : g.model.materials)
-                    for (formats::M3Layer& L : mat.layers) {
-                        formats::M3Layer::AnimRefs& a = L.anim;
-                        float v[3];
-                        render::animated_layer_field(g.model, s, a.bright_mult_interp, a.bright_mult_flags, a.bright_mult_id, 0.0f, 1, &a.bright_mult, v);
-                        a.bright_mult = v[0];
-                        render::animated_layer_field(g.model, s, a.midtone_interp, a.midtone_flags, a.midtone_id, 0.0f, 1, &a.midtone_offset, v);
-                        a.midtone_offset = v[0];
-                        render::animated_layer_field(g.model, s, a.brightness_interp, a.brightness_flags, a.brightness_id, 0.0f, 1, &a.brightness, v);
-                        a.brightness = v[0];
-                        render::animated_layer_field(g.model, s, a.uv_offset_interp, a.uv_offset_flags, a.uv_offset_id, 0.0f, 2, a.uv_offset, v);
-                        a.uv_offset[0] = v[0]; a.uv_offset[1] = v[1];
-                        render::animated_layer_field(g.model, s, a.uv_angle_interp, a.uv_angle_flags, a.uv_angle_id, 0.0f, 3, a.uv_angle, v);
-                        for (int k = 0; k < 3; ++k) a.uv_angle[k] = v[k];
-                        render::animated_layer_field(g.model, s, a.uv_tiling_interp, a.uv_tiling_flags, a.uv_tiling_id, 0.0f, 2, a.uv_tiling, v);
-                        a.uv_tiling[0] = v[0]; a.uv_tiling[1] = v[1];
-                        if (std::getenv("OMC_SPLAT_TRACE"))
-                            std::fprintf(stderr, "[decalstand] %s %s %s '%s' mult %.3f add %.3f bright %.3f uvoff %.3f,%.3f uvang %.3f tile %.3f,%.3f\n", unit_id.c_str(), mat.name.c_str(),
-                                         L.usage.c_str(), L.image_path.c_str(), double(a.bright_mult), double(a.midtone_offset), double(a.brightness), double(a.uv_offset[0]),
-                                         double(a.uv_offset[1]), double(a.uv_angle[2]), double(a.uv_tiling[0]), double(a.uv_tiling[1]));
-                    }
-            }
+            if (!prepare_decal_model(g.model, unit_id)) continue;
             slot = std::move(g);
             return &slot;
         }
@@ -1180,6 +1352,8 @@ MeleeModels::BeamModel MeleeModels::actor_beam_model(casc::Storage& store, const
                 for (const char* root : kAssetRoots)
                     if (try_decode(store, std::string(root) + rel, slot.model)) break;
             }
+            static const bool kBeamScaleOld = std::getenv("OMC_BEAM_MODEL_SCALE_OLD") != nullptr;
+            if (!kBeamScaleOld) slot.scale *= data::resolve_model_scale(cat, model_id)[0];
         }
         it = beams_.emplace(beam_actor_id, std::move(slot)).first;
     }

@@ -1,4 +1,5 @@
 #include "omc/app/shell_screens.hpp"
+#include "omc/app/shell_glue_skin.hpp"
 
 #include <algorithm>
 
@@ -17,7 +18,9 @@ constexpr layout::R kTeamsLabel{736, 880, 300, 24};
 constexpr layout::R kTeams{736, 912, 741, 64};
 constexpr layout::R kBanner{736, 1000, 741, 72};
 
-int seated(const ShellCtx& ctx) {
+}
+
+int lobby_seated(const ShellCtx& ctx) {
     int n = 0;
     for (int i = 0; i < ctx.lobby_rows(); ++i) {
         int ctl = 2, race = 0, diff = 0, team = -1;
@@ -27,7 +30,7 @@ int seated(const ShellCtx& ctx) {
     return n;
 }
 
-int teams_mode(const ShellCtx& ctx) {
+int lobby_teams_mode(const ShellCtx& ctx) {
     for (int i = 0; i < ctx.lobby_rows(); ++i) {
         int ctl = 2, race = 0, diff = 0, team = -1;
         ctx.lobby_row(i, ctl, race, diff, team);
@@ -36,8 +39,8 @@ int teams_mode(const ShellCtx& ctx) {
     return 0;
 }
 
-void set_teams_mode(ShellCtx& ctx, int mode) {
-    const int players = seated(ctx);
+void lobby_set_teams_mode(ShellCtx& ctx, int mode) {
+    const int players = lobby_seated(ctx);
     int k = 0;
     for (int i = 0; i < ctx.lobby_rows(); ++i) {
         int ctl = 2, race = 0, diff = 0, team = -1;
@@ -49,11 +52,9 @@ void set_teams_mode(ShellCtx& ctx, int mode) {
     }
 }
 
-}
-
 bool screen_custom(Ui& ui, ShellCtx& ctx) {
-    chrome(ui, ctx, "CUSTOM GAME", kChromeBack | kChromePlate, "ENTER Start   ESC Back");
-    lobby_glue_layout(ui, ctx);
+    chrome(ui, ctx, "CUSTOM GAME", menu_chrome_flags(), "ENTER Start   ESC Back");
+    const bool glue_lobby = lobby_glue_layout(ui, ctx);
     ui.fluid({FluidSpan{L::kMapListViewport.x, L::kMapListViewport.x + L::kMapListViewport.w, 48.0f / 213.0f},
               FluidSpan{L::kRaceTerranZergProtoss.x, L::kRaceTerranZergProtoss.x + L::kRaceTerranZergProtoss.w, 165.0f / 213.0f}});
     map_picker(ui, ctx, "custom");
@@ -75,17 +76,19 @@ bool screen_custom(Ui& ui, ShellCtx& ctx) {
         int sp = int(ctx.settings.game_speed());
         Opts o;
         o.hint = "How fast the match runs. Ladder melee runs at Faster.";
-        if (ui.segmented("custom/speed", ui.at(kSpeed), {"Slower", "Slow", "Normal", "Fast", "Faster"}, sp, o) &&
+        const std::vector<std::string> speeds = {"Slower", "Slow", "Normal", "Fast", "Faster"};
+        const bool pulldown = glue_lobby && !GlueSkin::pulldown_old();
+        if ((pulldown ? ui.dropdown("custom/speed", ui.at(kSpeed), speeds, sp, o) : ui.segmented("custom/speed", ui.at(kSpeed), speeds, sp, o)) &&
             !ctx.settings.set(ShellSettings::kGameSpeedKey, std::to_string(sp)))
             ctx.fx.toast("Setting could not be saved", true);
     }
     ui.text(ui.at(kTeamsLabel), "TEAMS", v2::kSmall, v2::kTextBody);
     {
-        int mode = teams_mode(ctx);
+        int mode = lobby_teams_mode(ctx);
         Opts o;
-        o.enabled = seated(ctx) >= 2;
+        o.enabled = lobby_seated(ctx) >= 2;
         o.hint = "Free for all: everyone alone. Two teams: the seated rows split into two allied halves; each row's TEAM can still be changed.";
-        if (ui.segmented("custom/teams", ui.at(kTeams), {"Free for all", "Two teams"}, mode, o)) set_teams_mode(ctx, mode);
+        if (ui.segmented("custom/teams", ui.at(kTeams), {"Free for all", "Two teams"}, mode, o)) lobby_set_teams_mode(ctx, mode);
     }
     const std::string& refusal = ctx.match_error();
     if (!refusal.empty()) {
@@ -112,7 +115,7 @@ bool screen_custom(Ui& ui, ShellCtx& ctx) {
                 std::string("CUSTOM MELEE - ") + ShellSettings::speed_name(ctx.settings.game_speed()), v2::kSmall, v2::kTextMuted);
     }
     {
-        const int players = seated(ctx);
+        const int players = lobby_seated(ctx);
         const bool can = have_sel && players >= 2;
         const std::string why = !have_sel ? std::string("Pick a map first.") : "Seat two players or more (You or A.I.).";
         Opts o;

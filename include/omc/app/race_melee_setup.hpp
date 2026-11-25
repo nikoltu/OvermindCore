@@ -273,7 +273,7 @@ inline void apply_race_costs(MeleePlayerSetup& p, const data::Catalog& cat, Race
                             b.morph_steps.push_back({sp.at, at, sp.type, sp.vitals});
                         }
                     }
-                    b.morph_extras = morph_extras(cat, *ms, std::getenv("OMC_MORPH_START_DELAY") != nullptr && std::string(std::getenv("OMC_MORPH_START_DELAY")) == "1",
+                    b.morph_extras = morph_extras(cat, *ms, morph_start_delay_default(),
                                                   std::getenv("OMC_MORPH_BEHAVIOR_SIM_OLD") == nullptr);
                     const std::string fin = cat.morph_finish_behavior(pi.ability);
                     if (!fin.empty() && cat.behavior_is_permanent(fin)) b.morph_finish_beh = behavior_id_hash(fin);

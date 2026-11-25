@@ -12,8 +12,16 @@ namespace omc::render {
 struct ClipLayer {
     uint32_t seq = 0;
     float time_ms = 0.0f;
+    float weight = 0.0f;
 };
 using ClipLayers = std::vector<ClipLayer>;
+
+struct LookAim {
+    int group = -1;
+    float weight = 0.0f;
+    float target[3] = {0.0f, 0.0f, 0.0f};
+};
+using LookAims = std::vector<LookAim>;
 
 int select_sequence(const formats::Model& model,
                     const std::vector<std::string>& tokens, uint64_t seed = 0);
@@ -42,11 +50,11 @@ int select_take(const formats::Model& model, int seq, uint64_t seed, uint32_t lo
 std::vector<Mat4> pose(const formats::Model& model, uint32_t seq, float time_ms);
 bool region_visible(const formats::Model& model, int seq, float time_ms, std::size_t region, const ClipLayers* global = nullptr);
 std::vector<Mat4> pose(const formats::Model& model, uint32_t seq, float time_ms, int yaw_bone, float yaw_rad,
-                       const ClipLayers* global = nullptr);
+                       const ClipLayers* global = nullptr, const LookAims* look = nullptr);
 
 std::vector<Mat4> pose_world(const formats::Model& model, uint32_t seq, float time_ms);
 std::vector<Mat4> pose_world(const formats::Model& model, uint32_t seq, float time_ms, int yaw_bone, float yaw_rad,
-                             const ClipLayers* global = nullptr);
+                             const ClipLayers* global = nullptr, const LookAims* look = nullptr);
 
 bool posed_bounds(const formats::Model& model, int seq, float time_ms, float mn[3], float mx[3]);
 
@@ -72,5 +80,9 @@ struct LayerBurst {
     uint32_t seq = 0;
 };
 LayerBurst layer_burst(const formats::Model& model, const formats::M3Particle& p, const ClipLayers& layers, float life_ms);
+const formats::M3Track* find_track(const formats::Model& m, uint32_t seq, uint32_t anim_id);
+
+float particle_emission_speed(const formats::Model& model, uint32_t seq, const formats::M3Particle& p, float birth_ms, float u,
+                              const ClipLayers* global = nullptr);
 
 }

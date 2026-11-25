@@ -37,6 +37,11 @@ struct HudAuthoredRects {
     R idle_button;
     HudMessageTiming error_timing;
     HudMessageTiming warning_timing;
+    R chat_display;
+    HudMessageTiming chat_timing;
+    std::string style_chat_display;
+    R chat_bar, chat_bar_bg, chat_recipient_image, chat_recipient_label, chat_edit, chat_help;
+    std::string style_chat_bar, style_chat_recipient, style_chat_help;
     std::string style_unit_name, style_unit_type, style_unit_info;
     std::string style_group_count, style_group_index;
     R group_count_box;
@@ -45,6 +50,7 @@ struct HudAuthoredRects {
     R army_button;
     R warp_button;
     R command;
+    R command_tooltip;
     R info;
     R unit_pane;
     R wireframe;

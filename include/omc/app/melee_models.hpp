@@ -63,8 +63,10 @@ public:
     };
     Glazed glazed_model(const formats::Model& body, const formats::Model& glaze);
     BeamModel actor_beam_model(casc::Storage& store, const std::string& beam_actor_id);
-    const formats::Model* death_model(casc::Storage& store, const std::string& actor_model_id);
+    const formats::Model* death_model(casc::Storage& store, const std::string& actor_model_id, unsigned pick = 0);
     const formats::Model* scaffold_model(casc::Storage& store, const std::string& actor_model_id, float scale[3]);
+    const formats::Model* scaffold_projector(casc::Storage& store, const std::string& actor_model_id, float scale[3]);
+    static bool prepare_decal_model(formats::Model& model, const std::string& label);
     const formats::Model* unit_splat(casc::Storage& store, const std::string& unit_id);
     bool unit_splat_from_actor(const std::string& unit_id) const { return actor_created_splats_.count(unit_id) != 0; }
     struct GroundDecal {
@@ -90,8 +92,13 @@ public:
         float dof_focus = 0.0f, dof_start = 0.0f, dof_end = 0.0f, dof_amount = 0.0f;
         data::EnvLight light;
         bool ok = false;
+        bool cutscene_anims = false;
+        float model_scale[3] = {1.0f, 1.0f, 1.0f};
+        std::string story_alias;
     };
     const Portrait* portrait(casc::Storage& store, const std::string& unit_id);
+    const Portrait* camera_model(casc::Storage& store, const std::string& model_id, const std::string& light_id);
+    const Portrait* cutscene_model(casc::Storage& store, const std::string& model_id, const std::string& light_id);
 
     const std::set<std::string>& doodad_misses() const { return doodad_misses_; }
 
@@ -107,6 +114,8 @@ private:
     data::Catalog& unit_catalog(casc::Storage& store, const std::string& token, bool& story);
     std::unique_ptr<data::Catalog> story_catalog_;
     bool story_ready_ = false;
+    std::unique_ptr<data::Catalog> glue_story_catalog_;
+    bool glue_story_ready_ = false;
 
     std::map<std::string, formats::Model> models_;
     std::map<std::string, formats::Model> doodads_;
@@ -128,6 +137,7 @@ private:
     std::map<std::string, Scaffold> scaffolds_;
     std::map<std::string, formats::Model> splats_;
     std::map<std::string, formats::Model> actor_splats_;
+    std::map<std::string, formats::Model> projector_decals_;
     formats::Model load_splat_model(casc::Storage& store, const std::string& actor_id);
     std::map<std::string, Portrait> portraits_;
     std::map<std::string, std::string> splat_actor_by_unit_;

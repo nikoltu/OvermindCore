@@ -25,6 +25,19 @@ public:
     explicit RetailGlue(casc::Storage& store);
 
     static bool switched_off();
+    static bool native_size_old();
+    struct Backdrop {
+        bool main_model = true;
+        std::string cutscene;
+        bool found = false;
+    };
+    Backdrop backdrop(const std::string& template_path);
+    struct ListGeom {
+        float item_h = 0.0f, gap = 0.0f, top = 0.0f, left = 0.0f, bottom = 0.0f, right = 0.0f;
+        std::string value_style, menu_style, background, selected, hover;
+        bool ok = false;
+    };
+    ListGeom pulldown_list(const std::string& template_path);
     bool ready();
 
     static constexpr float kRefH = 1200.0f;
@@ -40,6 +53,9 @@ public:
 
     const Scene* scene(const std::string& template_path, std::uint32_t view_w, std::uint32_t view_h,
                        const std::vector<std::string>& show = {});
+    using Edit = std::function<void(ui::Frame& root)>;
+    const Scene* scene(const std::string& template_path, std::uint32_t view_w, std::uint32_t view_h, const std::string& edit_tag,
+                       const Edit& edit);
 
     int find(const Scene& s, const std::string& name, const std::string& parent = std::string()) const;
     ui::Rect px_rect(const Scene& s, int index) const;
@@ -59,10 +75,12 @@ public:
                     float alpha);
 
     ui::PaintImage image(const std::string& ref);
+    std::string asset_path(const std::string& ref) const;
     int paint_template_at(const std::string& template_path, const ui::Rect& px, std::vector<std::uint8_t>& rgba, std::uint32_t w,
                           std::uint32_t h, const std::string& label, const ui::FrameLook& look);
     int paint_template_at(const std::string& template_path, const ui::Rect& px, std::vector<std::uint8_t>& rgba, std::uint32_t w,
-                          std::uint32_t h, const std::vector<std::pair<std::string, std::string>>& texts, const ui::FrameLook& look);
+                          std::uint32_t h, const std::vector<std::pair<std::string, std::string>>& texts, const ui::FrameLook& look,
+                          const Skip& extra_skip = Skip{}, const std::vector<std::string>& show = {});
     void set_skin(const std::string& race_suffix) { skin_ = race_suffix; }
     const std::string& skin() const { return skin_; }
     struct SkinScope {
@@ -73,10 +91,13 @@ public:
         SkinScope(const SkinScope&) = delete;
         SkinScope& operator=(const SkinScope&) = delete;
     };
+    void set_warn_tint(bool on) { warn_tint_ = on; }
     int textures_missing() const { return textures_missing_; }
     int border_frames() const { return border_frames_; }
 
 private:
+    const Scene* build_scene(const std::string& template_path, std::uint32_t view_w, std::uint32_t view_h, const std::vector<std::string>& show,
+                             const std::string& edit_tag, const Edit& edit);
     casc::Storage& store_;
     bool tried_ = false, ok_ = false;
     data::StringTable assets_;
@@ -88,6 +109,7 @@ private:
     std::map<std::string, bool> missing_;
     int textures_missing_ = 0;
     std::string skin_;
+    bool warn_tint_ = false;
     int border_frames_ = 0;
 };
 

@@ -554,8 +554,16 @@ void texture_map_ground(formats::Model& ground, const casc::Storage& store, cons
         const bool splat_vertices = std::getenv("OMC_SPLAT_EXTENT_VERTICES") != nullptr;
         const float splat_w = splat_vertices ? float(lm.width) : float(lm.cell_width());
         const float splat_h = splat_vertices ? float(lm.height) : float(lm.cell_height());
-        if (set_terrain_splat_gpu(ground, store, palette, lm.texture_mask, splat_w, splat_h, &lm.vertex_tint)) {
+        const formats::VertexTint* tint = std::getenv("OMC_MAP_VERTCOL_OLD") ? &lm.vertex_tint : nullptr;
+        if (set_terrain_splat_gpu(ground, store, palette, lm.texture_mask, splat_w, splat_h, tint)) {
             apply_grid_uvs(ground, uv_tiles, uv_tiles_v);
+            if (lm.uv_tiling.found && !std::getenv("OMC_TERRAIN_UV_OFFSET_OLD")) {
+                const float du = lm.uv_tiling.off_u, dv = 1.0f - lm.uv_tiling.off_v - uv_tiles_v;
+                for (size_t i = 0; i + 1 < ground.uvs.size(); i += 2) {
+                    ground.uvs[i] += du;
+                    ground.uvs[i + 1] += dv;
+                }
+            }
             return;
         }
         std::vector<ResolvedLayer> layers = resolve_map_layers(store, palette);

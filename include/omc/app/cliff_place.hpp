@@ -909,7 +909,7 @@ inline std::size_t append_cliff_ground(formats::Model& ground, const CliffField&
 }
 
 inline std::size_t apply_cliff_vertex_shade(CliffField& cf, const formats::LoadedMap& map) {
-    if (std::getenv("OMC_NO_CLIFF_SHADE")) return 0;
+    if (std::getenv("OMC_NO_CLIFF_SHADE") || !std::getenv("OMC_MAP_VERTCOL_OLD")) return 0;
     std::size_t shaded = 0, idx = 0;
     for (const formats::VertexTint::Patch& vp : map.vertex_tint.patches) {
         ++idx;
@@ -930,6 +930,66 @@ inline std::size_t apply_cliff_vertex_shade(CliffField& cf, const formats::Loade
         }
     }
     return shaded;
+}
+
+inline std::size_t apply_cliff_depth_gain(CliffField& cf) {
+    if (std::getenv("OMC_CLIFF_DEPTH_SHADE_OLD")) return 0;
+    constexpr float kGain = 1.54f;
+    for (render::SceneInstance& in : cf.instances)
+        for (float& c : in.tint) c *= kGain;
+    return cf.instances.size();
+}
+
+inline std::size_t weld_cliff_seams(CliffField& cf) {
+    if (std::getenv("OMC_CLIFF_SEAM_WELD_OLD")) return 0;
+    struct Ref { float z; std::uint32_t inst; std::uint32_t vert; };
+    std::map<std::pair<long long, long long>, std::vector<Ref>> cells;
+    for (std::size_t i = 0; i < cf.instances.size(); ++i) {
+        const render::SceneInstance& in = cf.instances[i];
+        if (!in.model || in.model->positions.size() < std::size_t(in.model->vertex_count) * 3) continue;
+        const float* M = in.world.m.data();
+        if (std::fabs(M[10]) < 1e-6f) continue;
+        const std::vector<float>& p = in.model->positions;
+        for (std::uint32_t v = 0; v < in.model->vertex_count; ++v) {
+            const float x = p[v * 3], y = p[v * 3 + 1], z = p[v * 3 + 2];
+            const float wx = M[0] * x + M[4] * y + M[8] * z + M[12];
+            const float wy = M[1] * x + M[5] * y + M[9] * z + M[13];
+            const float wz = M[2] * x + M[6] * y + M[10] * z + M[14];
+            cells[{std::llround(double(wx) * 1000.0), std::llround(double(wy) * 1000.0)}].push_back({wz, std::uint32_t(i), v});
+        }
+    }
+    std::map<std::uint32_t, std::vector<std::pair<std::uint32_t, float>>> moves;
+    for (auto& kv : cells) {
+        std::vector<Ref>& refs = kv.second;
+        if (refs.size() < 2) continue;
+        std::sort(refs.begin(), refs.end(), [](const Ref& a, const Ref& b) { return a.z < b.z; });
+        std::size_t s = 0;
+        while (s < refs.size()) {
+            std::size_t e = s + 1;
+            while (e < refs.size() && refs[e].z - refs[e - 1].z < 0.1f) ++e;
+            bool multi = false;
+            double sum = 0.0;
+            for (std::size_t k = s; k < e; ++k) {
+                sum += refs[k].z;
+                if (refs[k].inst != refs[s].inst) multi = true;
+            }
+            const float target = float(sum / double(e - s));
+            if (multi && refs[e - 1].z - refs[s].z > 1e-5f)
+                for (std::size_t k = s; k < e; ++k) moves[refs[k].inst].push_back({refs[k].vert, target});
+            s = e;
+        }
+    }
+    for (auto& kv : moves) {
+        render::SceneInstance& in = cf.instances[kv.first];
+        const float* M = in.world.m.data();
+        formats::Model copy = *in.model;
+        for (const auto& mv : kv.second) {
+            float* q = &copy.positions[std::size_t(mv.first) * 3];
+            q[2] = (mv.second - M[2] * q[0] - M[6] * q[1] - M[14]) / M[10];
+        }
+        in.model = &cf.pieces.emplace("#weld" + std::to_string(kv.first), std::move(copy)).first->second;
+    }
+    return moves.size();
 }
 
 }

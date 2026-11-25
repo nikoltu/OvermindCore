@@ -2,6 +2,7 @@
 #include "omc/campaign/mission_load.hpp"
 #include "omc/app/mission_overlay.hpp"
 #include "omc/app/front_end.hpp"
+#include "omc/app/player_files.hpp"
 #include "omc/app/ui_layout_source.hpp"
 #include "omc/render/frame_prof.hpp"
 #include "omc/ui/layout.hpp"
@@ -49,6 +50,7 @@
 #include "omc/data/economy.hpp"
 #include "omc/data/production.hpp"
 #include "omc/app/ui_settings.hpp"
+#include "omc/formats/map_archive.hpp"
 #include "omc/formats/mpq.hpp"
 #include "omc/formats/tga.hpp"
 
@@ -1536,6 +1538,46 @@ void FrontEnd::shell_keyboard(const render::InputState& in, std::uint32_t view_w
     }
 }
 
+// A map without a stored preview image shows its terrain: open ground in green shaded by height, blocked ground dark.
+bool minimap_from_terrain(const formats::LoadedMap& m, std::uint32_t& out_w, std::uint32_t& out_h, std::vector<std::uint8_t>& rgba) {
+    static const bool terrain_old = std::getenv("OMC_MINIMAP_TERRAIN_OLD") != nullptr;
+    if (terrain_old) return false;
+    const formats::TerrainGrid& g = m.terrain;
+    if (!g.width || !g.height || g.heights.size() < g.cell_count() || g.blocked.size() < g.cell_count()) return false;
+    float lo = 1e30f, hi = -1e30f;
+    for (std::size_t i = 0; i < g.cell_count(); ++i)
+        if (!g.blocked[i]) {
+            lo = std::min(lo, g.heights[i]);
+            hi = std::max(hi, g.heights[i]);
+        }
+    if (lo > hi) lo = hi = 0.0f;
+    const float span = std::max(hi - lo, 1.0f);
+    out_w = g.width;
+    out_h = g.height;
+    rgba.assign(std::size_t(out_w) * out_h * 4, 255);
+    for (std::uint32_t py = 0; py < out_h; ++py)
+        for (std::uint32_t px = 0; px < out_w; ++px) {
+            const std::uint32_t y = out_h - 1 - py;
+            const std::size_t i = g.idx(px, y);
+            float r, gr, b;
+            if (g.blocked[i]) {
+                r = 30.0f, gr = 40.0f, b = 54.0f;
+            } else {
+                const float h = std::clamp((g.heights[i] - lo) / span, 0.0f, 1.0f);
+                const float east = px + 1 < g.width ? g.heights[g.idx(px + 1, y)] : g.heights[i];
+                const float north = y + 1 < g.height ? g.heights[g.idx(px, y + 1)] : g.heights[i];
+                const float light = std::clamp(1.0f + (g.heights[i] - east) * 0.35f + (g.heights[i] - north) * 0.35f, 0.6f, 1.4f);
+                const float k = (0.55f + 0.45f * h) * light;
+                r = 70.0f * k, gr = 118.0f * k, b = 52.0f * k;
+            }
+            std::uint8_t* o = &rgba[(std::size_t(py) * out_w + px) * 4];
+            o[0] = std::uint8_t(std::clamp(r, 0.0f, 255.0f));
+            o[1] = std::uint8_t(std::clamp(gr, 0.0f, 255.0f));
+            o[2] = std::uint8_t(std::clamp(b, 0.0f, 255.0f));
+        }
+    return true;
+}
+
 const IconAtlas::Icon* FrontEnd::map_preview(int index) {
     if (index <= 0 || index >= int(maps_.size())) return nullptr;
     const platform::MapEntry& e = maps_[std::size_t(index)];
@@ -1559,6 +1601,13 @@ const IconAtlas::Icon* FrontEnd::map_preview(int index) {
                 icon.w = ti.width;
                 icon.h = ti.height;
                 icon.rgba = std::move(px);
+            }
+        }
+        if (!icon.ok() && arc.contains("t3HeightMap")) {
+            try {
+                const formats::LoadedMap lm = formats::load_map_terrain_from(arc);
+                minimap_from_terrain(lm, icon.w, icon.h, icon.rgba);
+            } catch (const std::exception&) {
             }
         }
     } catch (const std::exception&) {
@@ -1621,6 +1670,8 @@ const GlueScreen* FrontEnd::glue_screen(ScreenId id, std::uint32_t view_w, std::
         if (!options_engine_page_ && options_panel_ >= 0 && std::size_t(options_panel_) < panels.size())
             opts.shown.push_back(panels[std::size_t(options_panel_)]);
     }
+    static const bool hotkeys_dialog_old = std::getenv("OMC_HOTKEYS_DIALOG_OLD") != nullptr;
+    if (id == ScreenId::Hotkeys && !hotkeys_dialog_old) opts.hidden.push_back("HotkeyCreateProfileDialog");
     const float shell_ref = float(app::theme::kDesignRefH);
     e.screen = GlueScreen::harvest(store_, paths, ui::Rect{0, 0, shell_ref * float(view_w) / float(view_h), shell_ref}, opts);
     if (e.screen) e.screen->scale(float(view_h) / shell_ref);
@@ -1633,6 +1684,14 @@ const std::vector<const char*>& FrontEnd::options_panels() {
                                                "ColorOptionsPanel",    "LanguageOptionsPanel",   "ObserverOptionsPanel",
                                                "SocialOptionsPanel",   "StereoscopicOptionsPanel"};
     return k;
+}
+
+void FrontEnd::set_config_io(ConfigGet get, ConfigSet set) {
+    config_get_ = get;
+    config_set_ = set;
+    settings_.set_io(std::move(get), std::move(set));
+    shell::apply_variables_graphics(settings_);
+    apply_performance_settings();
 }
 
 void FrontEnd::select_options_panel(int i) {
@@ -2281,7 +2340,9 @@ bool FrontEnd::build_real_map_phase(int phase) {
                              int(current_env_.key.present), current_env_.params.size());
         } else if (phase == 2) {
             real_cliffs_ = app::place_cliffs(store_, *real_map_);
+            app::weld_cliff_seams(real_cliffs_);
             app::apply_cliff_vertex_shade(real_cliffs_, *real_map_);
+            app::apply_cliff_depth_gain(real_cliffs_);
         } else {
             const bool vertex_ground = !real_map_->cliff.empty();
             const bool cliff_ground = vertex_ground && !real_cliffs_.instances.empty() && !std::getenv("OMC_NO_CLIFF_GROUND");
@@ -2517,6 +2578,7 @@ bool FrontEnd::begin_match() {
     if (console_renderer_) skirmish_->set_console_renderer(console_renderer_);
     if (portrait_renderer_) skirmish_->set_portrait_renderer(portrait_renderer_);
     skirmish_->set_ui_storage(&store_);
+    if (cfg.human_player >= 0) skirmish_->set_player_name(cfg.human_player, settings_.profile_name());
     skirmish_->set_build_verb(sim::BuildVerb::Committed);
     skirmish_->register_creep_masks(cat_);
     skirmish_->set_creep_diffuse(render::resolve_creep_diffuse(store_));
@@ -2529,6 +2591,11 @@ bool FrontEnd::begin_match() {
         }
     if (real_map_) {
         skirmish_->set_tier_heights(formats::tier_heights(*real_map_));
+        {
+            std::vector<sim::Fixed> level_h;
+            for (float f : formats::tier_heights(*real_map_)) level_h.push_back(sim::Fixed::from_double(double(f)));
+            skirmish_->world().set_level_heights(std::move(level_h));
+        }
         skirmish_->set_air_floor(formats::air_floor_z(*real_map_));
         std::uint32_t gw = 0, gh = 0;
         std::vector<float> gh_grid = !real_map_->cliff.empty() ? formats::bake_ground_heights_vertex(*real_map_, gw, gh)
@@ -2778,6 +2845,7 @@ bool FrontEnd::step(const render::InputState& in, float dt_ms,
                     std::vector<render::SceneInstance>& scene, render::Camera& cam) {
     cursor_x_ = in.mouse_x;
     cursor_y_ = in.mouse_y;
+    if (dt_ms > 0.0f) glue_clock_ms_ += double(dt_ms);
     if (!boot_screen_request().empty()) {
         std::string name;
         name.swap(boot_screen_request());
@@ -3500,9 +3568,34 @@ bool FrontEnd::enter_screen(const std::string& boot_name) {
     }
 }
 
+RetailGlue::Backdrop FrontEnd::glue_screen_backdrop(ScreenId id) {
+    RetailGlue::Backdrop none;
+    RetailGlue* rg = retail_.get();
+    if (!rg) return none;
+    const std::string tpl = screen_root_template(id);
+    if (tpl.empty()) return none;
+    auto it = screen_backdrops_.find(tpl);
+    if (it == screen_backdrops_.end()) it = screen_backdrops_.emplace(tpl, rg->backdrop(tpl)).first;
+    return it->second;
+}
+
 bool FrontEnd::run_shell_screen(shell::Pass pass, std::uint32_t view_w, std::uint32_t view_h, const render::InputState* in,
                                 std::vector<std::uint8_t>* out, float dt_ms, std::vector<shell::Control>* controls, bool* escape) {
     if (shell_v1() || !view_w || !view_h) return false;
+    if (custom_lobby_open_) {
+        switch (router_.top()) {
+            case ScreenId::Custom:
+            case ScreenId::Loading:
+            case ScreenId::InGame:
+            case ScreenId::PauseMenu:
+            case ScreenId::GameResult:
+            case ScreenId::Score:
+            case ScreenId::Options:
+            case ScreenId::MapInfo:
+                break;
+            default: custom_lobby_open_ = false;
+        }
+    }
     const shell::ScreenFn fn = shell::screen_fn(router_.top());
     if (!fn) return false;
     shell::Faces faces;
@@ -3512,13 +3605,53 @@ bool FrontEnd::run_shell_screen(shell::Pass pass, std::uint32_t view_w, std::uin
     shell::ShellCtx ctx{*this, settings_, fx_, router_};
     shell::Ui ui(pass, view_w, view_h, in, out, fx_, ui_, faces, dt_ms, double_click_ms_ > 0.0 ? double_click_ms_ : 500.0);
     ui.paste = clipboard_cb_;
-    if (pass == shell::Pass::Paint && !shell::GlueSkin::switched_off() && !RetailGlue::switched_off()) {
+    if (!shell::GlueSkin::switched_off() && !RetailGlue::switched_off()) {
         if (!glue_skin_) {
-            if (RetailGlue* rg = ctx.retail()) glue_skin_ = std::make_unique<shell::GlueSkin>(*rg);
+            if (RetailGlue* rg = ctx.retail()) {
+                auto skin = std::make_unique<shell::GlueSkin>(*rg);
+                skin->set_backdrop([this](std::uint32_t w, std::uint32_t h) -> const GlueBackdrop::Frame* {
+                    if (!backdrop_renderer_) return nullptr;
+                    if (!glue_backdrop_) {
+                        glue_backdrop_ = std::make_unique<GlueBackdrop>(store_, models_, backdrop_renderer_);
+                        glue_backdrop_->set_scene_renderer(backdrop_scene_renderer_);
+                    }
+                    RetailGlue::Backdrop b = glue_screen_backdrop(router_.top());
+                    const ScreenId top = router_.top();
+                    if (top == ScreenId::VersusAI || top == ScreenId::VersusTraining || top == ScreenId::VersusTeams || top == ScreenId::VersusTournaments) {
+                        const LobbyRace r = settings_.profile_race();
+                        const std::string vp = versus_backdrop_path(r == LobbyRace::Terran ? "Terran" : r == LobbyRace::Zerg ? "Zerg" : r == LobbyRace::Protoss ? "Protoss" : "Random");
+                        if (!vp.empty()) {
+                            b = RetailGlue::Backdrop{};
+                            b.found = true;
+                            b.main_model = false;
+                            b.cutscene = vp;
+                        }
+                    }
+                    if (top == ScreenId::Campaign) {
+                        const std::string cp = campaign_backdrop_path(camp_view_, camp_hover_, camp_sel_);
+                        if (!cp.empty()) {
+                            b = RetailGlue::Backdrop{};
+                            b.found = true;
+                            b.main_model = false;
+                            b.cutscene = cp;
+                        }
+                    }
+                    if (!backdrop_cutscene_.empty())
+                        if (const GlueBackdrop::Frame* f = glue_backdrop_->frame(backdrop_cutscene_, w, h, glue_clock_ms_)) return f;
+                    if (b.main_model) return glue_backdrop_->frame(w, h, glue_clock_ms_);
+                    if (b.cutscene.empty()) return glue_backdrop_->black(w, h);
+                    if (const GlueBackdrop::Frame* f = glue_backdrop_->frame(b.cutscene, w, h, glue_clock_ms_)) return f;
+                    return glue_backdrop_->black(w, h);
+                });
+                glue_skin_ = std::move(skin);
+            }
         }
         ui.set_skin(glue_skin_.get());
     }
+    backdrop_cutscene_.clear();
     if (!fn(ui, ctx)) return false;
+    shell::chrome_front(ui, ctx);
+    shell::menu_panel(ui, ctx);
     ui.finish();
     if (controls) *controls = ui.controls();
     if (escape) *escape = ui.escape_pending();
@@ -3560,6 +3693,16 @@ void FrontEnd::remember_last_match() {
     std::strftime(stamp, sizeof stamp, "%Y%m%d-%H%M%S", &tmv);
     m.time = stamp;
     settings_.set_last_match(m);
+    if (!std::getenv("OMC_MATCH_LOG_OLD")) {
+        MatchRecord rec;
+        rec.when = static_cast<long long>(now);
+        rec.type = camp_active_ ? "Campaign" : (setup_screen_ == ScreenId::Custom ? "Custom" : "Versus A.I.");
+        rec.result = o == MatchResult::Outcome::Victory ? "Win" : "Loss";
+        rec.map = m.map;
+        const char* const kRaceWord[4] = {"Terran", "Protoss", "Zerg", "Random"};
+        rec.players = std::string(kRaceWord[std::max(0, std::min(3, m.race[0]))]) + " vs " + kRaceWord[std::max(0, std::min(3, m.race[1]))];
+        settings_.log_match(rec);
+    }
 }
 
 namespace shell {
@@ -3685,6 +3828,36 @@ std::string ShellCtx::map_display_name(int index) {
     }
     fe.map_names_[e.path] = name;
     return name;
+}
+
+std::string ShellCtx::map_doc_info(int index, const std::string& key) {
+    if (index < 0 || index >= int(fe.maps_.size())) return std::string();
+    const platform::MapEntry& e = fe.maps_[std::size_t(index)];
+    if (e.path.empty() || e.casc) return std::string();
+    const std::string cache = e.path + "|" + key;
+    auto it = fe.map_docs_.find(cache);
+    if (it != fe.map_docs_.end()) return it->second;
+    std::string value;
+    try {
+        std::ifstream in(e.path, std::ios::binary);
+        std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        const formats::Mpq arc = formats::Mpq::open(std::move(bytes));
+        const std::string needle = "DocInfo/" + key + "=";
+        for (const char* f : {"enUS.SC2Data\\LocalizedData\\GameStrings.txt", "enus.sc2data\\LocalizedData\\GameStrings.txt"}) {
+            const std::vector<std::uint8_t> b = arc.read_file(f);
+            if (b.empty()) continue;
+            const std::string text(b.begin(), b.end());
+            const std::size_t k = text.find(needle);
+            if (k == std::string::npos) continue;
+            std::size_t a = k + needle.size(), z = a;
+            while (z < text.size() && text[z] != 13 && text[z] != 10) ++z;
+            value = text.substr(a, z - a);
+            break;
+        }
+    } catch (const std::exception&) {
+    }
+    fe.map_docs_[cache] = value;
+    return value;
 }
 
 std::string ShellCtx::stored_map_label() const {
@@ -3882,6 +4055,8 @@ void ShellCtx::prepare_custom_lobby() {
 }
 
 bool ShellCtx::custom_match() const { return fe.setup_screen_ == ScreenId::Custom; }
+bool ShellCtx::custom_lobby_open() const { return fe.custom_lobby_open_; }
+void ShellCtx::set_custom_lobby_open(bool open) { fe.custom_lobby_open_ = open; }
 std::vector<ShellCtx::RecordingRow> ShellCtx::recordings(bool saves) {
     std::vector<RecordingRow> out;
     const std::vector<FrontEnd::ReplayEntry>& files = saves ? fe.saves_ : fe.replays_;
@@ -3922,6 +4097,24 @@ std::vector<ShellCtx::RecordingRow> ShellCtx::recordings(bool saves) {
         }
         out.push_back(std::move(r));
     }
+    for (const PlayerFile& pf : player_files(saves)) {
+        RecordingRow r;
+        r.path = pf.path;
+        r.name = pf.name;
+        r.date = pf.date;
+        r.map = pf.map;
+        r.kind = pf.kind;
+        r.matchup = pf.players;
+        r.ticks = pf.seconds * ticks_per_second();
+        r.difficulty = pf.difficulty;
+        r.image = pf.image;
+        r.version = pf.version;
+        r.old_build = pf.old_build;
+        r.readable = true;
+        r.foreign = true;
+        r.map_missing = false;
+        out.push_back(std::move(r));
+    }
     return out;
 }
 
@@ -3949,6 +4142,55 @@ const std::string& ShellCtx::config_file() const { return fe.about_config_; }
 bool ShellCtx::open_folder(const std::string& path) { return fe.open_folder_cb_ && fe.open_folder_cb_(path); }
 bool ShellCtx::has_folder_opener() const { return bool(fe.open_folder_cb_); }
 
+const data::Catalog& ShellCtx::catalog() const { return fe.cat_; }
+
+bool ShellCtx::install_has(const std::string& path) const {
+    try {
+        return fe.store_.resolve_name_ci(path + "/base.sc2data/UI/Layout/DescIndex.SC2Layout") != nullptr;
+    } catch (const std::exception&) {
+        return false;
+    }
+}
+
+// Starts a map of the installed game as a campaign-style mission (the tutorial entry has no mission row of its own).
+bool ShellCtx::start_install_map(const std::string& map_path, const char* via) {
+    if (map_path.empty() || !router.edge_for(via)) return false;
+    fe.mission_map_path_ = map_path;
+    fe.camp_active_ = true;
+    fe.api_map_bytes_.clear();
+    fe.replay_pending_ = false;
+    fe.match_seed_ = new_match_seed();
+    fe.match_error_.clear();
+    fe.last_outcome_ = MatchResult::Outcome::Ongoing;
+    fe.setup_screen_ = ScreenId::Tutorial;
+    fe.loading_frames_ = 0;
+    fe.load_plan_.reset();
+    return router.follow(via);
+}
+
+
+CollectionCatalog& ShellCtx::collection() {
+    if (!fe.coll_loaded_) {
+        fe.coll_loaded_ = true;
+        try {
+            fe.coll_catalog_.load(fe.store_);
+        } catch (const std::exception&) {
+        }
+    }
+    return fe.coll_catalog_;
+}
+
+AchievementCatalog& ShellCtx::achievements() {
+    if (!fe.ach_loaded_) {
+        fe.ach_loaded_ = true;
+        try {
+            fe.ach_catalog_.load(fe.store_);
+        } catch (const std::exception&) {
+        }
+    }
+    return fe.ach_catalog_;
+}
+
 const std::vector<campaign::CampaignFlow>& ShellCtx::campaign_flows() {
     if (!fe.camp_flows_read_) {
         fe.camp_flows_read_ = true;
@@ -3962,6 +4204,26 @@ const std::vector<campaign::CampaignFlow>& ShellCtx::campaign_flows() {
 }
 
 int ShellCtx::selected_campaign() const { return fe.camp_sel_; }
+
+int ShellCtx::campaign_view() const { return fe.camp_view_; }
+
+void ShellCtx::set_campaign_view(int view) { fe.camp_view_ = std::max(0, std::min(2, view)); }
+
+void ShellCtx::set_campaign_hover(int hero) { fe.camp_hover_ = hero; }
+
+bool ShellCtx::campaign_hero_front(std::vector<std::uint8_t>& out, std::uint32_t w, std::uint32_t h) {
+    static const bool old = std::getenv("OMC_PAGE_HERO_FRONT_OLD") != nullptr;
+    if (old || !fe.glue_backdrop_ || fe.camp_view_ != 1 || out.size() < std::size_t(w) * h * 4) return false;
+    const GlueBackdrop::Frame* f = fe.glue_backdrop_->foreground_layer(campaign_backdrop_path(fe.camp_view_, fe.camp_hover_, fe.camp_sel_), w, h);
+    if (!f) return false;
+    for (std::size_t i = 0; i + 3 < f->rgba.size(); i += 4) {
+        const float a = f->rgba[i + 3] / 255.0f;
+        if (a <= 0.0f && !f->rgba[i] && !f->rgba[i + 1] && !f->rgba[i + 2]) continue;
+        for (int k = 0; k < 3; ++k)
+            out[i + std::size_t(k)] = std::uint8_t(std::min(255.0f, out[i + std::size_t(k)] * (1.0f - a) + f->rgba[i + std::size_t(k)]));
+    }
+    return true;
+}
 
 void ShellCtx::select_campaign(int index) {
     if (index == fe.camp_sel_) return;
@@ -4013,6 +4275,10 @@ bool ShellCtx::leave_mission(const char* via) {
     return router.follow(via);
 }
 
+const IconAtlas::Icon* ShellCtx::glue_image(const std::string& ref) {
+    RetailGlue* rg = retail();
+    return rg ? data_image(rg->asset_path(ref)) : nullptr;
+}
 const IconAtlas::Icon* ShellCtx::data_image(const std::string& path) { return path.empty() ? nullptr : fe.portraits_.texture(fe.store_, path); }
 
 const std::vector<std::string>& ShellCtx::campaign_titles() {
@@ -4035,6 +4301,7 @@ Race ShellCtx::player_default_race() const {
     return r == LobbyRace::Random ? Race::Terran : Race(int(r));
 }
 
+const IconAtlas::Icon* ShellCtx::player_portrait_framed() { return fe.portraits_.framed(fe.cat_, fe.store_, PortraitRef::parse(settings.profile_portrait()), player_default_race()); }
 const IconAtlas::Icon* ShellCtx::player_portrait() { return portrait(PortraitRef::parse(settings.profile_portrait())); }
 const IconAtlas::Icon* ShellCtx::portrait(const PortraitRef& ref) { return fe.portraits_.image(fe.cat_, fe.store_, ref, player_default_race()); }
 const IconAtlas::Icon* ShellCtx::portrait_texture(const std::string& name) { return fe.portraits_.texture(fe.store_, name); }

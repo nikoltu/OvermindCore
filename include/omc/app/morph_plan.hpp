@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cstdlib>
 #include <optional>
 #include <string>
 #include <vector>
@@ -53,6 +54,7 @@ inline std::optional<sim::BehaviorInstance> morph_behavior_instance(const data::
     b.suppress_cloak = bb->suppress_cloak;
     b.disable_abils = bb->disable_abils;
     b.disable_production = bb->disable_production;
+    b.disable_research = bb->disable_research;
     b.disable_spawner = bb->disable_spawner;
     b.disable_morph = bb->disable_morph;
     b.disable_transport = bb->disable_transport;
@@ -61,6 +63,12 @@ inline std::optional<sim::BehaviorInstance> morph_behavior_instance(const data::
     b.benign = bb->benign;
     b.passive = bb->passive;
     return b;
+}
+
+inline bool morph_start_delay_default() {
+    const char* on = std::getenv("OMC_MORPH_START_DELAY");
+    if (on && std::string(on) == "1") return true;
+    return std::getenv("OMC_MORPH_START_DELAY_OLD") == nullptr;
 }
 
 inline sim::MorphExtras morph_extras(const data::Catalog& cat, const data::Catalog::MorphSpec& ms, bool start_delay,

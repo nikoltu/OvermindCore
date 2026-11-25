@@ -22,6 +22,7 @@
 #include "omc/app/mission_text.hpp"
 #include "omc/app/hud.hpp"
 #include "omc/app/ability.hpp"
+#include "omc/app/morph_plan.hpp"
 #include "omc/app/overlay_draw.hpp"
 #include "omc/app/ability_card.hpp"
 #include "omc/app/alerts.hpp"
@@ -46,6 +47,7 @@
 #include "omc/app/melee_research.hpp"
 #include "omc/app/selection.hpp"
 #include "omc/app/tooltip.hpp"
+#include "omc/app/shell_retail.hpp"
 #include "omc/app/ui_icons.hpp"
 #include "omc/ui/layout.hpp"
 #include "omc/data/production.hpp"
@@ -212,6 +214,7 @@ struct MeleeGameConfig {
 render::ActorDriver::BurrowPair depot_morph_pair(const data::Catalog& cat, const std::string& unit_id);
 
 std::array<float, 4> team_colour_for(const data::Catalog* cat, int player, bool selected);
+const std::array<IconAtlas::Icon, 9>& hud_border_pieces(const std::string& key, const IconAtlas::Icon& src);
 std::array<float, 4> team_emissive_for(const data::Catalog* cat, int player);
 void set_map_team_slots(const std::array<int, 16>& slots);
 std::array<std::uint8_t, 3> minimap_attacked_rgb(const data::Catalog* cat, int player);
@@ -333,6 +336,7 @@ public:
     void set_timed_depot(bool on) { timed_depot_ = on; }
     bool human_depot(std::uint32_t id, bool down);
     void set_construction_child_team(bool on) { construction_child_team_ = on; }
+    void mark_placed(std::uint32_t id) { driver_.set_placed(id); }
     std::size_t card_cache_hits() const { return card_cache_hits_; }
     float portrait_hz() const { return portrait_hz_; }
 
@@ -355,15 +359,11 @@ public:
         c.set_ground_height(&ground_height_);
         if (!OMC_ENV_ONCE("OMC_PICK_EXTENT_OLD")) c.set_pick_volumes(&pick_volumes_);
         wire_pick_seen(c);
-        if (select_rules_672_) {
-            Control::BoxRules br;
-            br.on = true;
-            br.rank = [this](const sim::Unit& u) { return select_rank(u); };
-            c.set_box_rules(std::move(br));
-        }
+        wire_box_rules(c);
         return c;
     }
     void wire_pick_seen(Control& c) const;
+    void wire_box_rules(Control& c) const;
     void set_select_rules_672(bool on) { select_rules_672_ = on; }
     int select_rank(const sim::Unit& u) const;
 
@@ -397,6 +397,13 @@ public:
                          std::vector<MeleeResearchDriver::ProtoNames> proto_names);
     void bind_catalog(const data::Catalog& cat) {
         cat_ = &cat;
+        {
+            static const bool kOld = std::getenv("OMC_WATCHTOWER_RULES_OLD") != nullptr;
+            const double range = cat.watchtower_capture_range();
+            if (!kOld && range > 0.0)
+                world_.configure_watchtowers(sim::Fixed::from_double(range),
+                                             cat.watchtower_same_cliff(), true);
+        }
         cloak_look_bound_ = 0;
         wire_addon_bodies();
         build_actor_catalog(cat);
@@ -752,6 +759,7 @@ public:
     void build_overlay(std::uint32_t view_w, std::uint32_t view_h, std::vector<std::uint8_t>& out);
 
     const CommandTooltipBox& last_command_tooltip() const { return last_command_tooltip_; }
+    bool last_command_tooltip_border() const { return last_command_tooltip_border_; }
     int last_command_tooltip_x() const { return last_command_tooltip_origin_x_; }
     int last_command_tooltip_y() const { return last_command_tooltip_origin_y_; }
     std::optional<TooltipInfo> hovered_card_tooltip(std::uint32_t view_w, std::uint32_t view_h,
@@ -936,8 +944,29 @@ public:
     bool hud_selection_on_button(const HudPress& press);
     bool hud_topbar_on_button(const HudPress& press);
     bool hud_chat_on_button(const HudPress& press);
+    bool hud_chat_keys(const render::InputState& in);
+    void hud_chat_send(int player, ChatRecipient to, const std::string& text);
+    void hud_chat_tick(float dt_s);
+    void hud_chat_draw(std::uint32_t view_w, std::uint32_t view_h, std::vector<std::uint8_t>& out,
+                       const std::function<void(const IconAtlas::Icon&, int, int, int, int)>& blit);
+    bool human_has_ally() const;
+    void set_player_name(int player, const std::string& name);
+    std::string chat_sender_name(int player) const;
+    std::string chat_text(const char* key) const;
+    const std::vector<int>& last_chat_line_rows() const { return last_chat_line_rows_; }
+    bool last_chat_bar_drawn() const { return last_chat_bar_drawn_; }
+    bool heal_beam_drawn(std::uint32_t caster, std::uint32_t target) const {
+        for (const BeamFx& b : beams_)
+            if (b.heal && b.attacker == caster && b.target == target && b.model) return true;
+        return false;
+    }
     void hud_ui_tick(float dt_s);
     void hud_menu_hotkeys(const render::InputState& in);
+    bool hud_help_input(const render::InputState& in);
+    void hud_help_draw(std::uint32_t view_w, std::uint32_t view_h, std::vector<std::uint8_t>& out);
+    bool last_help_drawn() const { return last_help_painted_ > 0; }
+    bool last_social_drawn() const { return last_social_painted_ > 0; }
+    bool last_chat_panel_drawn() const { return last_chat_panel_painted_ > 0; }
     void hud_menu_draw(std::uint32_t view_w, std::uint32_t view_h, std::vector<std::uint8_t>& out);
     void mission_text_draw(std::uint32_t view_w, std::uint32_t view_h, std::vector<std::uint8_t>& out, bool objectives = true);
     std::function<MissionText(int)> mission_text_;
@@ -1172,6 +1201,7 @@ private:
     std::unique_ptr<MeleeResearchDriver> research_;
     std::vector<AiResearchPlan> ai_research_;
     std::unique_ptr<CastPolicy> cast_policy_;
+    std::size_t autocast_primed_ = 0;
     const data::Catalog* cat_ = nullptr;
     std::unique_ptr<data::ActorCatalog> actor_cat_;
     mutable std::map<std::string, std::vector<std::pair<std::string, std::string>>> upgrade_model_swaps_;
@@ -1179,6 +1209,7 @@ private:
     std::map<std::string, render::ActorRules> actor_rules_;
     void build_actor_catalog(const data::Catalog& cat);
     void spawn_corpse(const sim::Unit& u);
+    DeathValidatorCache death_validators_;
     std::string last_alert_sound_;
     std::string last_effect_sound_;
     std::string last_error_sound_;
@@ -1436,6 +1467,7 @@ private:
     std::unordered_map<std::string, std::optional<std::array<float, 3>>> tint_cache_;
     std::unordered_map<std::string, float> flying_height_cache_;
     float display_height(const std::string& id, bool flying_variant);
+    static float lift_air_height(const sim::Unit& u);
     struct DoodadDraw {
         bool ready = false;
         formats::PlacedDoodad src;
@@ -1519,7 +1551,9 @@ private:
     std::unordered_map<std::uint32_t, BurnFx> burning_;
     void beam_refresh(std::uint32_t attacker, std::uint32_t target, std::uint8_t slot, const std::string& key,
                       bool heal, float keep_ms);
-    bool unit_attach_world(const sim::Unit& u, const char* first, const char* second, float out[3]);
+    bool unit_attach_world(const sim::Unit& u, const char* first, const char* second, float out[3], bool scaled = false);
+    bool impact_volume_point(const sim::Unit& victim, float from_x, float from_y, std::uint64_t seed, float out[3]);
+    std::unordered_map<std::string, bool> volume_impacts_;
     std::uint32_t hover_unit_ = 0xFFFFFFFFu;
     std::vector<double> flash_hp_;
     std::vector<double> flash_ms_;
@@ -1537,6 +1571,15 @@ public:
 
 private:
     double clock_ms_ = 0.0;
+    std::vector<std::string> player_names_;
+    std::vector<int> last_chat_line_rows_;
+    bool last_chat_bar_drawn_ = false;
+    std::unique_ptr<RetailGlue> help_glue_;
+    int last_help_painted_ = 0;
+    int help_close_px_[4] = {0, 0, 0, 0};
+    int last_social_painted_ = 0;
+    int last_chat_panel_painted_ = 0;
+    int social_close_px_[4] = {0, 0, 0, 0};
     struct SeenShot { render::SceneInstance inst; double last_ms = 0.0; float trail_s = 0.0f; };
     std::map<std::string, SeenShot> shots_seen_;
     struct SpentFx { render::SceneInstance inst; double start_ms = 0.0; float life_ms = 0.0f; };
@@ -1601,6 +1644,7 @@ private:
                                       std::vector<TrainCardEntry>& trains, std::vector<SubmenuCardEntry>& submenus);
     bool pending_build_ = false;
     std::uint32_t build_caster_ = sim::kNoTarget;
+    bool build_transfers_selection_ = false;
     bool pending_refinery_ = false;
     bool pending_warp_ = false;
     std::uint32_t pending_warp_gate_ = sim::kNoTarget;
@@ -1629,8 +1673,12 @@ private:
         std::string abil;
         std::string requirement;
         std::vector<std::uint32_t> not_behaviors;
+        bool automatic = false;
     };
     std::unordered_map<std::string, std::vector<MorphAutocast>> morph_autocast_cache_;
+    std::vector<char> auto_build_seen_;
+    bool auto_build_baselined_ = false;
+    std::unordered_map<std::string, double> auto_build_time_;
     struct MorphShow {
         const formats::Model* model = nullptr;
         int seq = -1;
@@ -1643,7 +1691,7 @@ private:
     bool morph_upgrade_fold_ = false;
     bool morph_lock_order_ = false;
     bool morph_swap_at_data_ = false;
-    bool morph_start_delay_ = std::getenv("OMC_MORPH_START_DELAY") != nullptr && std::string(std::getenv("OMC_MORPH_START_DELAY")) == "1";
+    bool morph_start_delay_ = morph_start_delay_default();
     bool morph_behaviors_sim_ = std::getenv("OMC_MORPH_BEHAVIOR_SIM_OLD") == nullptr;
     bool upgrade_fold_new_ = false;
     bool upgrade_on_create_ = false;
@@ -1664,6 +1712,7 @@ private:
     std::map<std::string, std::string> inject_abil_;
     bool timed_depot_ = std::getenv("OMC_DEPOT_MORPH_INSTANT_OLD") == nullptr;
     CommandTooltipBox last_command_tooltip_;
+    bool last_command_tooltip_border_ = false;
     int last_command_tooltip_origin_x_ = 0, last_command_tooltip_origin_y_ = 0;
     bool train_gate_strict_ = false;
     bool hall_needs_builder_ = false;
@@ -1676,6 +1725,12 @@ private:
     bool zone_markers_ = false;
     bool actor_game_clock_ = false;
     std::unordered_map<std::uint32_t, std::pair<std::string, int>> zone_marker_;
+    struct ZoneBed {
+        std::string actor;
+        float x = 0.0f, y = 0.0f;
+        formats::Model bed;
+    };
+    std::unordered_map<std::uint32_t, ZoneBed> zone_beds_;
     std::string zone_marker_of(const std::string& unit_id) const;
     bool construction_child_team_ = true;
     std::unordered_map<std::string, MorphShow> morph_show_;

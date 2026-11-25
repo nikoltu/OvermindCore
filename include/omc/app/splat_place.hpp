@@ -32,6 +32,7 @@ inline formats::Model build_projector_items(const std::vector<ProjectorItem>& it
                                             const std::function<float(std::size_t)>* box_scale = nullptr) {
     using Item = ProjectorItem;
     formats::Model m;
+    m.projected = true;
     std::map<std::pair<const formats::Model*, std::uint64_t>, int> material_of;
     static const bool kTint = std::getenv("OMC_NO_PLACEMENT_TINT") == nullptr;
     bool any_tint = false;

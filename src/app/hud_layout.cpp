@@ -186,6 +186,24 @@ const HudAuthoredRects* hud_authored_rects(casc::Storage& store, float aspect) {
         };
         timing_of("ErrorDisplay", r->error_timing);
         timing_of("WarningDisplay", r->warning_timing);
+        r->chat_display = find_rect(solved, "ChatDisplay", cw, ch);
+        timing_of("ChatDisplay", r->chat_timing);
+        r->chat_bar = find_rect(solved, "ChatBar", cw, ch);
+        r->chat_bar_bg = find_rect(solved, "BackgroundImage", cw, ch, "ChatBar");
+        r->chat_recipient_image = find_rect(solved, "RecipientImage", cw, ch, "ChatBar");
+        r->chat_recipient_label = find_rect(solved, "RecipientLabel", cw, ch, "ChatBar");
+        r->chat_edit = find_rect(solved, "ChatEditBox", cw, ch, "ChatBar");
+        auto find_spot = [&](const char* name, HudAuthoredRects::R& out) {
+            if (out.ok()) return;
+            for (const ui::SolvedFrame& f : solved)
+                if (f.name == name && f.parent == "ChatBar" && f.rect.x >= 0 && f.rect.y >= 0) {
+                    out = {f.rect.x, f.rect.y, f.rect.x + std::max(1.0f, f.rect.w), f.rect.y + std::max(1.0f, f.rect.h)};
+                    return;
+                }
+        };
+        r->chat_help = find_rect(solved, "HelpLabel", cw, ch, "ChatBar");
+        find_spot("HelpLabel", r->chat_help);
+        find_spot("RecipientLabel", r->chat_recipient_label);
         auto style_of = [&inst](const char* frame_name, std::string& out) {
             const ui::Frame* f = inst.find(frame_name);
             if (!f) return;
@@ -204,6 +222,18 @@ const HudAuthoredRects* hud_authored_rects(casc::Storage& store, float aspect) {
         pane_style_of("TypeLabel", r->style_unit_type);
         pane_style_of("InfoLabel", r->style_unit_info);
         style_of("CountLabel", r->style_group_count);
+        style_of("ChatDisplay", r->style_chat_display);
+        if (const ui::Frame* bar = inst.find("ChatBar")) {
+            auto bar_style = [bar](const char* frame_name, std::string& out) {
+                if (const ui::Frame* f = bar->find(frame_name))
+                    if (const core::XmlNode* n = f->prop("Style")) out = n->attr_or("val", "");
+            };
+            if (const ui::Frame* edit = bar->find("ChatEditBox"))
+                if (const ui::Frame* f = edit->find("Label"))
+                    if (const core::XmlNode* n = f->prop("Style")) r->style_chat_bar = n->attr_or("val", "");
+            bar_style("RecipientLabel", r->style_chat_recipient);
+            bar_style("HelpLabel", r->style_chat_help);
+        }
         style_of("IndexLabel", r->style_group_index);
         {
             const HudAuthoredRects::R b0 = find_rect(solved, "ControlGroupButton0", cw, ch);
@@ -252,6 +282,7 @@ const HudAuthoredRects* hud_authored_rects(casc::Storage& store, float aspect) {
             r->cargo_slots_ok = found > 0;
         }
         r->command = find_rect(solved, "CommandPanel", cw, ch);
+        r->command_tooltip = find_rect(solved, "CommandTooltip", cw, ch, "CommandPanel");
         r->info = find_rect(solved, "InfoPanel", cw, ch);
         r->unit_pane = find_rect(solved, "InfoPaneUnit", cw, ch);
         r->wireframe = find_rect(solved, "UnitWireframe", cw, ch);

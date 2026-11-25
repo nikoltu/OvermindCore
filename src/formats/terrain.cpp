@@ -69,10 +69,15 @@ TerrainUvTiling parse_terrain_uvtiling(const std::vector<uint8_t>& t3terrain_xml
         stack.pop_back();
         if (n->name == "heightMap") {
             if (const std::string* s = n->attr("uvtiling")) {
-                float u = 0, v = 0;
-                if (std::sscanf(s->c_str(), "%f %f", &u, &v) == 2 && u > 0.0f && v > 0.0f) {
+                float u = 0, v = 0, ou = 0, ov = 0;
+                const int n_read = std::sscanf(s->c_str(), "%f %f %f %f", &u, &v, &ou, &ov);
+                if (n_read >= 2 && u > 0.0f && v > 0.0f) {
                     out.u = u;
                     out.v = v;
+                    if (n_read == 4) {
+                        out.off_u = ou;
+                        out.off_v = ov;
+                    }
                     out.found = true;
                 }
             }

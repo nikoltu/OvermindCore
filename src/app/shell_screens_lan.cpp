@@ -19,7 +19,7 @@ constexpr layout::R kJoin{1469, 984, 576, 64};
 }
 
 bool screen_lan(Ui& ui, ShellCtx& ctx) {
-    chrome(ui, ctx, "LAN GAME", kChromeBack | kChromePlate, "ESC Back");
+    chrome(ui, ctx, "LAN GAME", menu_chrome_flags(true), "ESC Back");
     const std::string soon = "LAN play arrives in version 0.4.";
     ui.banner(ui.at(kNotice), State::Warn, "Not available yet", "This window shows what LAN play will offer. Nothing is sent on the network.");
     ui.publish_region("lan/notice", ui.at(kNotice), "Not available yet");

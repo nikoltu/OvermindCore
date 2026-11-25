@@ -11,6 +11,10 @@
 #include "omc/render/anim.hpp"
 #include "omc/sim/world.hpp"
 
+namespace omc::data {
+class Catalog;
+}
+
 namespace omc::render {
 
 struct ActorRules;
@@ -39,6 +43,7 @@ struct AnimSlot {
     bool stop_pending = false;
     bool global = false;
     bool clip_once = false;
+    bool release_on_close = false;
     float rate = 1.0f;
     float phase_rate = 1.0f;
 };
@@ -60,6 +65,23 @@ struct ActorTimer {
     std::string name;
     float left_ms = 0;
 };
+
+struct LookAtDef {
+    std::string id;
+    std::vector<std::string> aliases;
+    std::string group;
+    float weight = 1.0f;
+    float start_ms = 0.0f;
+    float stop_ms = 0.0f;
+};
+
+struct LookAtState {
+    LookAtDef def;
+    bool engaged = false;
+    float level = 0.0f;
+};
+
+std::vector<LookAtDef> lookat_defs_for(const data::Catalog& cat, const std::vector<ActorEventRule>& rules);
 
 struct ActorInstance;
 struct ActorChild {
@@ -93,6 +115,8 @@ struct ActorInstance {
     static constexpr float kDefaultBlendMs = 200.0f;
     float blend_time_ms = kDefaultBlendMs;
     bool blend_time_set = false;
+    float bus_blend_ms = -1.0f;
+    float latched_blend_ms = -1.0f;
     int prev_seq = -1;
     float prev_time_ms = 0;
     float blend_left_ms = 0, blend_total_ms = 0;
@@ -121,6 +145,14 @@ struct ActorInstance {
     float turret_fidget_offset = 0.0f;
     bool turret_fidget_turning = false;
     std::uint32_t turret_fidget_rng = 0;
+    std::vector<LookAtState> lookats;
+    std::string lookat_for;
+    std::uint32_t look_target_unit = 0xffffffffu;
+    bool look_has_point = false;
+    float look_point[3] = {0.0f, 0.0f, 0.0f};
+    bool turret_target_set = false;
+    void lookat_verb(const std::string& target, const std::string& verb);
+    void advance_lookats(float dt_ms);
     void note_pose(int seq, float time_ms);
     float blend_weight() const {
         return (prev_seq >= 0 && blend_total_ms > 0.0f && blend_left_ms > 0.0f) ? blend_left_ms / blend_total_ms : 0.0f;
@@ -177,6 +209,7 @@ struct ActorInstance {
     float bus_opacity = 1.0f;
     bool bus_opacity_set = false;
     std::map<std::string, float> anim_time_scales;
+    float walk_anim_bus = 0.0f;
     bool bus_visible = true;
     bool bus_visible_set = false;
     float opacity_from = 1.0f, opacity_to = 1.0f, opacity_blend_ms = 0.0f, opacity_left_ms = 0.0f;
@@ -228,6 +261,8 @@ struct ActorDriver {
     std::function<std::vector<ActorEventRule>(const std::string&)> unit_rules;
     std::function<std::vector<ActorEventRule>(const std::string&)> sub_actor_rules;
     std::function<std::string(const std::string&)> harvest_ability;
+    std::function<std::vector<LookAtDef>(const std::string&)> unit_lookats;
+    std::function<std::uint32_t(std::uint32_t)> turret_lock_target;
 
     struct BurrowPair {
         std::string down_ability;
@@ -242,6 +277,15 @@ struct ActorDriver {
     std::function<BurrowPair(const std::string&)> depot_pair;
     std::function<std::string(uint32_t)> morph_target;
     std::function<int(int, const std::string&)> validate_player;
+    const data::Catalog* catalog = nullptr;
+    std::function<float(const sim::Unit&)> unit_height;
+    std::function<std::string(const sim::Unit&, int)> cooldown_ability;
+    struct FidgetSpec {
+        double delay_min = 0, delay_max = 0, turn_angle = 0, turning_rate = 0;
+        double w_anim = 0, w_idle = 0, w_turn = 0, w_move = 0;
+    };
+    std::map<std::string, FidgetSpec> fidget_specs;
+    std::map<std::string, std::string> transport_abilities;
     std::map<int, std::size_t> upgrades_seen;
 
     struct Shadow {
@@ -249,6 +293,7 @@ struct ActorDriver {
         bool alive = true;
         sim::Fixed x, y, cooldown;
         std::uint32_t cast_count = 0;
+        int build_charges = -2;
         bool flying = false;
         bool gathering = false;
         int res_level = -1;
@@ -270,6 +315,15 @@ struct ActorDriver {
         bool moving = false;
         bool created_raised = false;
         bool destroyed_raised = false;
+        bool attacking = false;
+        std::string last_weapon;
+        float fidget_left_ms = -1.0f;
+        std::uint32_t fidget_count = 0;
+        bool turn_active = false;
+        float turn_target = 0.0f;
+        bool loaded = false;
+        std::string cargo_ability;
+        std::vector<std::string> cooldown_live;
         float dead_ms = 0.0f;
         float parked_ms = 0.0f;
     };
@@ -299,6 +353,11 @@ struct ActorDriver {
     }
     std::vector<float> spawn_facing;
     std::vector<char> spawn_facing_set;
+    void set_placed(uint32_t unit_id) {
+        if (unit_id >= placed.size()) placed.resize(unit_id + 1, 0);
+        placed[unit_id] = 1;
+    }
+    std::vector<char> placed;
     void observe(const sim::World& world, float dt_ms, bool sim_ticked = true);
 };
 

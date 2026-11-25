@@ -1,5 +1,7 @@
 #pragma once
 
+#include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <cstdint>
 #include <vector>
@@ -8,6 +10,11 @@
 #include "omc/render/mat4.hpp"
 
 namespace omc::render {
+
+constexpr float kCliffDepthRate = 0.08f;
+constexpr float kCliffHeightRate = 0.069f;
+constexpr float kCliffHeightCap = 8.0f;
+constexpr float kCliffDepthCap = 12.0f;
 
 struct Vertex {
     float pos[3];
@@ -24,7 +31,26 @@ struct Draw {
     uint32_t index_count;
     int material;
     bool overlay = false;
+    int composite = -1;
+    int child = -1;
 };
+
+inline bool composite_alpha_old() {
+    static const bool old = std::getenv("OMC_COMPOSITE_ALPHA_OLD") != nullptr;
+    return old;
+}
+
+inline float composite_child_static_alpha(const formats::M3CompositeChild& ch) {
+    return composite_alpha_old() ? 1.0f : ch.alpha;
+}
+
+inline bool composite_child_has_track(const formats::Model& m, const formats::M3CompositeChild& ch) {
+    if (!ch.alpha_id || ch.alpha_flags == 0) return false;
+    for (const formats::M3STC& c : m.stc)
+        for (std::uint32_t id : c.anim_ids)
+            if (id == ch.alpha_id) return true;
+    return false;
+}
 
 inline std::vector<uint32_t> resolve_indices(const formats::Model& m,
                                              std::vector<Draw>& draws) {
@@ -52,18 +78,26 @@ inline std::vector<uint32_t> resolve_indices(const formats::Model& m,
             const int ci = m.region_composite[ri];
             if (ci < 0 || size_t(ci) >= m.composites.size()) continue;
             bool first = true;
+            int child_no = -1;
             for (const formats::M3CompositeChild& ch : m.composites[size_t(ci)].children) {
+                ++child_no;
                 if (!ch.resolved || ch.type != 1 || ch.index >= m.materials.size()) continue;
                 if (first) {
                     first = false;
+                    static const bool kFirstAlphaOld = std::getenv("OMC_COMPOSITE_FIRST_ALPHA_OLD") != nullptr;
+                    if (!kFirstAlphaOld && !composite_alpha_old() && ri < draws.size() && ch.alpha < 1.0f && composite_child_has_track(m, ch)) {
+                        draws[ri].composite = ci;
+                        draws[ri].child = child_no;
+                    }
                     continue;
                 }
-                if (m.materials[ch.index].layers.empty() || ch.alpha <= 0.0f) continue;
+                if (m.materials[ch.index].layers.empty()) continue;
+                if (ch.alpha <= 0.0f && (composite_alpha_old() || !composite_child_has_track(m, ch))) continue;
                 const uint32_t start = uint32_t(out.size());
                 const formats::M3Region& r = m.regions[ri];
                 for (uint32_t k = r.first_index; k < r.first_index + r.num_indices && k < m.indices.size(); ++k)
                     out.push_back(m.indices[k] + r.first_vertex);
-                draws.push_back({start, uint32_t(out.size()) - start, int(ch.index), true});
+                draws.push_back({start, uint32_t(out.size()) - start, int(ch.index), true, ci, child_no});
             }
         }
     if (m.regions.empty()) {
@@ -95,6 +129,10 @@ inline std::vector<Vertex> build_vertices(const formats::Model& m,
             const int mat = m.region_material[ri];
             if (mat >= 0 && size_t(mat) < m.materials.size() && (m.materials[size_t(mat)].flags & 0x1u) != 0) region_coloured[ri] = 1;
         }
+    static const bool kCliffDepthShade = std::getenv("OMC_CLIFF_DEPTH_SHADE_OLD") == nullptr;
+    float cliff_h = 0.0f;
+    if (kCliffDepthShade && m.vertex_alpha_coverage)
+        for (uint32_t i = 0; i < n_pos; ++i) cliff_h = std::max(cliff_h, m.positions[i * 3 + 2]);
     for (uint32_t i = 0; i < n_pos; ++i) {
         v[i] = {};
         if (!region_coloured.empty() && region_coloured[vregion[i]]) {
@@ -102,6 +140,12 @@ inline std::vector<Vertex> build_vertices(const formats::Model& m,
             v[i].color = uint32_t(c[2]) | (uint32_t(c[1]) << 8) | (uint32_t(c[0]) << 16) | (uint32_t(c[3]) << 24);
         }
         v[i].color = (v[i].color & 0x00ffffffu) | (uint32_t(i < m.vertex_ao.size() ? m.vertex_ao[i] : 255u) << 24);
+        if (kCliffDepthShade && m.vertex_alpha_coverage) {
+            const float depth = std::clamp(cliff_h - m.positions[i * 3 + 2], 0.0f, kCliffDepthCap);
+            const float f = std::exp(-kCliffDepthRate * depth - kCliffHeightRate * std::min(cliff_h, kCliffHeightCap));
+            const uint32_t g = uint32_t(std::clamp(f, 0.0f, 1.0f) * 255.0f + 0.5f);
+            v[i].color = (v[i].color & 0xff000000u) | g | (g << 8) | (g << 16);
+        }
         v[i].pos[0] = m.positions[i * 3];
         v[i].pos[1] = m.positions[i * 3 + 1];
         v[i].pos[2] = m.positions[i * 3 + 2];

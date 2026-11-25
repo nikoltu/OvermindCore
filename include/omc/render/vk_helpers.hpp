@@ -12,6 +12,7 @@
 #include <utility>
 #include <vector>
 
+#include "omc/render/gpu_name.hpp"
 #include "omc/render/vk_raii.hpp"
 
 namespace omc::render {
@@ -262,6 +263,7 @@ inline void log_chosen_device(VkPhysicalDevice pd, uint32_t index, size_t count)
     if (said.exchange(true)) return;
     VkPhysicalDeviceProperties p{};
     vkGetPhysicalDeviceProperties(pd, &p);
+    set_gpu_name(p.deviceName);
     std::fprintf(stderr, "[render] gpu: %s (%s, index %u of %zu)\n", p.deviceName,
                  device_type_name(p.deviceType), index, count);
     std::fflush(stderr);

@@ -1,10 +1,13 @@
 #pragma once
 
+#include <map>
 #include <optional>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
+#include "omc/data/actor_catalog.hpp"
 #include "omc/data/catalog.hpp"
 #include "omc/data/upgrades.hpp"
 #include "omc/sim/ability_system.hpp"
@@ -37,6 +40,29 @@ void apply_unit_upgrades(const data::Catalog& cat, const data::UpgradeCatalog& u
 
 std::string form_unit_id(const data::Catalog& cat, const sim::Unit& u);
 const std::string& burrow_form_id(const data::Catalog& cat, const sim::Unit& u);
+
+struct DeathValidatorCache {
+    struct Entry {
+        std::vector<sim::ValidatorOp> ops;
+        int root = -1;
+    };
+    std::unordered_map<std::string, Entry> compiled;
+    std::set<std::string> addon_behaviors;
+    bool addon_behaviors_resolved = false;
+};
+
+struct DeathCustomizeLook {
+    bool illusion = false;
+    int variation = -1;
+    DeathValidatorCache* cache = nullptr;
+};
+
+int death_validator_passes(const data::Catalog& cat, const sim::World& w, std::uint32_t unit, const std::string& vid,
+                           DeathValidatorCache& cache);
+
+std::string death_customize(const data::Catalog& cat, const std::vector<data::ActorRule>& rules, const sim::World& w,
+                            std::uint32_t unit, const std::map<std::string, int>* status,
+                            const DeathCustomizeLook& look = {});
 
 sim::Unit make_unit_upgraded(const data::Catalog& cat, const data::UpgradeCatalog& up,
                              const std::string& unit_id, int player,
@@ -106,6 +132,7 @@ std::vector<std::string> innate_behavior_gaps(const data::Catalog& cat, const st
 std::vector<std::string> weapon_side_gaps(const data::Catalog& cat, const std::string& weapon);
 std::unordered_map<std::string, sim::EffectRef> build_weapon_side_effects(const data::Catalog& cat, sim::World& world);
 std::unordered_map<std::string, std::vector<sim::Fixed>> build_weapon_strikes(const data::Catalog& cat);
+std::unordered_map<std::string, sim::Fixed> build_weapon_delays(const data::Catalog& cat);
 std::unordered_map<std::string, std::vector<sim::EffectRef>> build_innate_behaviors(const data::Catalog& cat,
                                                                                    sim::World& world);
 
@@ -113,6 +140,7 @@ std::optional<AbilityBuild> make_ability(const data::Catalog& cat, const std::st
 std::optional<AbilityBuild> make_ability_flat(const data::Catalog& cat, const std::string& abil_id);
 std::optional<AbilityBuild> make_ability_ai(const data::Catalog& cat, const std::string& abil_id);
 void parse_ability_autocast_validators(const data::Catalog& cat, const std::string& abil_id, AbilityBuild& b);
+int compile_unit_validator_strict(const data::Catalog& cat, const std::string& vid, std::vector<sim::ValidatorOp>& ops);
 void compile_autocast_validators(const data::Catalog& cat, const std::string& abil_id, std::vector<sim::ValidatorOp>& ops,
                                  std::vector<std::uint16_t>& roots);
 struct AutoCastFilter {

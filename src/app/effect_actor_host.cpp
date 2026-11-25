@@ -186,8 +186,12 @@ const std::vector<render::ActorEventRule>& EffectActorHost::unit_rules(const std
     if (jump_look_)
         if (!cat_->find("CActorUnit", actor) && cat_->find("CActorMissile", actor)) family = "CActorMissile";
     static const bool kUnitSignalOld = std::getenv("OMC_ACTOR_UNIT_SIGNAL_OLD") != nullptr;
+    static const bool kCastClipOld = std::getenv("OMC_CAST_CLIP_RULES_OLD") != nullptr;
+    static const bool kUnitBirthOld = std::getenv("OMC_HOST_UNIT_BIRTH_OLD") != nullptr;
     for (render::ActorEventRule& r : rules_of(actor, family))
-        if (r.head == "Behavior" || r.head == "Effect" || (!kUnitSignalOld && r.head == "Signal")) keep.push_back(std::move(r));
+        if (r.head == "Behavior" || r.head == "Effect" || (!kUnitSignalOld && r.head == "Signal") || (!kCastClipOld && r.head == "Abil") ||
+            (!kUnitBirthOld && r.head == "UnitBirth" && r.verb == "Create" && !r.args.empty() && r.target.empty()))
+            keep.push_back(std::move(r));
     return unit_rules_.emplace(catalog_id, std::move(keep)).first->second;
 }
 
@@ -240,7 +244,33 @@ void EffectActorHost::raise_on_unit(const sim::World& w, const Edge& e, std::uin
         L.bus.route_sends = 2;
         L.bus.bind_event_rules(rules);
     }
-    L.bus.raise(e.head, e.subject, e.sub, {{"At", at}});
+    std::vector<std::pair<std::string, std::string>> ctx = {{"At", at}};
+    static const bool kSourceAtOld = std::getenv("OMC_EFFECT_AT_SOURCE_OLD") != nullptr;
+    if (!kSourceAtOld && e.head == "Effect" && std::string(at) == "Caster") ctx.emplace_back("At", "Source");
+    static const bool kCastClipOld = std::getenv("OMC_CAST_CLIP_RULES_OLD") != nullptr;
+    if (!kCastClipOld && e.head == "Abil") {
+        const sim::Unit& cu = w.units()[unit];
+        std::string shown = cu.catalog_id;
+        if (cu.burrowed) {
+            const std::string variant = cat_->burrowed_variant(cu.catalog_id);
+            if (!variant.empty()) shown = variant;
+        }
+        for (const render::ActorEventRule& r : rules) {
+            if (r.head != e.head) continue;
+            for (const auto& f : r.filters) {
+                if (f.first != "ValidateUnit" && f.first != "!ValidateUnit") continue;
+                const data::Catalog::Entry* ve = cat_->find("CValidator", f.second);
+                if (!ve || ve->tag != "CValidatorUnitType") continue;
+                const bool pass = !cat_->unit_type_validator_rejects(f.second, shown);
+                const std::string val = pass ? f.second : "Not " + f.second;
+                bool have = false;
+                for (const auto& c : ctx)
+                    if (c.first == "ValidateUnit" && c.second == val) have = true;
+                if (!have) ctx.emplace_back("ValidateUnit", val);
+            }
+        }
+    }
+    L.bus.raise(e.head, e.subject, e.sub, std::move(ctx));
     L.bus.pump(0.0f);
     Edge here = e;
     here.on_unit = unit;
@@ -599,6 +629,8 @@ void EffectActorHost::edge(const sim::World& w, const Edge& e) {
             }
         } else if (e.head == "Behavior") {
             raise_on_unit(w, e, e.on_unit, "Target");
+        } else if (e.head == "Abil" && std::getenv("OMC_CAST_CLIP_RULES_OLD") == nullptr) {
+            raise_on_unit(w, e, e.on_unit, "Caster");
         }
     }
     for (const data::Catalog::ActorSubscription& s : cat_->actors_on(e.head, e.subject, e.sub)) {
@@ -797,10 +829,51 @@ void EffectActorHost::observe(const sim::World& w, float dt_ms, bool ticked) {
         e.player = pe.player;
         edge(w, e);
     }
+    static const bool kUnitBirthOld = std::getenv("OMC_HOST_UNIT_BIRTH_OLD") != nullptr;
+    if (ticked && visuals_ && !kUnitBirthOld) {
+        const bool primed = birth_primed_;
+        birth_primed_ = true;
+        if (birth_seen_.size() < w.units().size()) birth_seen_.resize(w.units().size(), 0);
+        for (const sim::Unit& u : w.units()) {
+            if (!u.alive || birth_seen_[u.id]) continue;
+            birth_seen_[u.id] = 1;
+            if (!primed || u.constructing || w.tick() <= 0 || u.catalog_id.empty()) continue;
+            Edge e;
+            e.head = "UnitBirth";
+            e.subject = u.catalog_id;
+            e.sub = "Normal";
+            e.on_unit = e.caster = e.target = u.id;
+            e.src_x = e.tx = float(u.x.to_double());
+            e.src_y = e.ty = float(u.y.to_double());
+            e.player = u.player;
+            const std::vector<render::ActorEventRule>& rules = unit_rules(u.catalog_id);
+            bool hit = false;
+            for (const render::ActorEventRule& r : rules)
+                hit = hit || (r.head == "UnitBirth" && r.sub.empty() && r.verb == "Create" && !r.args.empty() && r.target.empty());
+            if (!hit) continue;
+            UnitLook& L = looks_[u.id];
+            if (L.bus.event_rules.empty()) {
+                L.bus.host_owned = true;
+                L.bus.route_sends = 2;
+                L.bus.bind_event_rules(rules);
+            }
+            L.bus.raise(e.head, e.subject, std::string(), {{"ExactSub", "1"}});
+            L.bus.pump(0.0f);
+            std::vector<render::ActorEventRule> out;
+            for (render::ActorEventRule& r : looks_[u.id].bus.outbox)
+                if (r.verb == "Create" && !r.args.empty() && r.target.empty() && family_of(r.args[0]) == "CActorModel")
+                    out.push_back(std::move(r));
+            looks_[u.id].bus.outbox.clear();
+            if (!out.empty()) deliver(w, e, u.id, std::string(), std::string(), std::move(out));
+        }
+    }
     if (ticked) {
+        static const bool kEnableEdgeOld = std::getenv("OMC_BEHAVIOR_ENABLE_EDGE_OLD") != nullptr;
         std::map<std::uint32_t, std::set<std::uint32_t>> now;
         for (const sim::Unit& u : w.units()) {
-            if (!u.alive || u.behaviors.empty()) continue;
+            if (!u.alive) continue;
+            if (!kEnableEdgeOld && u.barrier_beh_tag != 0 && u.barrier.raw() > 0) now[u.id].insert(u.barrier_beh_tag);
+            if (u.behaviors.empty()) continue;
             for (const sim::BehaviorInstance& b : u.behaviors) {
                 if (b.innate) continue;
                 const std::uint32_t tag = b.src != 0 ? b.src : b.present_src;
@@ -837,6 +910,7 @@ void EffectActorHost::observe(const sim::World& w, float dt_ms, bool ticked) {
                     for (const sim::BehaviorInstance& b : w.units()[unit].behaviors)
                         if ((b.src != 0 ? b.src : b.present_src) == t) { caster = b.caster; break; }
                     beh_edge(unit, t, "On", caster);
+                    if (!kEnableEdgeOld) beh_edge(unit, t, "Enable", caster);
                 }
         }
         held_ = std::move(now);

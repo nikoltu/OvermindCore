@@ -1,5 +1,6 @@
 #include "omc/app/glue_screen.hpp"
 
+#include <algorithm>
 #include <exception>
 
 #include "omc/app/ui_layout_source.hpp"
@@ -70,6 +71,7 @@ std::optional<GlueScreen> GlueScreen::harvest(casc::Storage& store,
         out.documents_ = int(screens.size());
         for (const ui::Layout& screen : screens)
             for (const ui::Frame& top : screen.frames) {
+                if (std::find(opts.hidden.begin(), opts.hidden.end(), top.name) != opts.hidden.end()) continue;
                 ui::Frame inst = set.instantiate(top);
                 const std::vector<ui::SolvedFrame> solved =
                     ui::solve_layout(inst, canvas, resolve_text, ui::FrameCollapsed{}, opts.data);

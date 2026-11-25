@@ -507,6 +507,14 @@ std::vector<MissionInfo> mission_records(const std::vector<std::string>& scripts
     return out;
 }
 
+// Test hook: a package stem named here is treated as absent from the install.
+std::string hidden_package() {
+    const char* v = std::getenv("OMC_TEST_HIDE_CAMPAIGN_PACKAGE");
+    std::string out = v ? v : "";
+    for (char& c : out) c = char(std::tolower(static_cast<unsigned char>(c)));
+    return out;
+}
+
 bool mission_catalog_old() {
     const char* e = std::getenv("OMC_CAMPAIGN_MENU_OLD");
     return e && *e && *e != '0';
@@ -591,8 +599,15 @@ std::vector<CampaignFlow> load_campaign_flow(const casc::Storage& store) {
     const bool catalog = !mission_catalog_old();
     std::map<std::string, std::string> map_folders;
     std::map<std::string, std::vector<std::string>> textures;
+    std::set<std::string> map_packages;
+    const std::string hidden = hidden_package();
     for (const auto& entry : store.mndx().enumerate()) {
         const std::string l = lower(entry.first);
+        if (!hidden.empty()) {
+            const std::size_t he = l.find(ext + "/");
+            const std::size_t hs = he == std::string::npos ? std::string::npos : l.rfind('/', he);
+            if (he != std::string::npos && l.substr(hs == std::string::npos ? 0 : hs + 1, he - (hs == std::string::npos ? 0 : hs + 1)) == hidden) continue;
+        }
         if (catalog) {
             static const std::string kInfo = ".sc2map/mapinfo";
             if (ends_with(l, kInfo)) {
@@ -611,6 +626,7 @@ std::vector<CampaignFlow> load_campaign_flow(const casc::Storage& store) {
         const std::size_t s = slash == std::string::npos ? 0 : slash + 1;
         const std::string stem = l.substr(s, e - s);
         packages.insert(stem);
+        if (ends_with(l, ".sc2map/mapinfo")) map_packages.insert(stem);
         if (l.compare(e + ext.size(), std::string::npos, list_tail) == 0)
             roots[stem] = entry.first.substr(0, e + ext.size());
     }
@@ -679,6 +695,9 @@ std::vector<CampaignFlow> load_campaign_flow(const casc::Storage& store) {
                 m.report_image = image(m.report_image);
             }
         }
+        // The mission maps count as present when the campaign or its story package ships map folders.
+        f.installed = !f.title_stem.empty() && packages.count(f.title_stem) && packages.count(stem) &&
+                      (map_packages.count(f.title_stem) || map_packages.count(stem));
         out.push_back(std::move(f));
     }
     return out;

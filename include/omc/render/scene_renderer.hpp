@@ -184,6 +184,7 @@ private:
         bool any_masklv = false;
         std::vector<std::uint8_t> draw_masklv_anim;
         std::vector<float> draw_specm;
+        std::vector<float> draw_spec_anim;
         bool any_specm = false;
         std::vector<std::array<float, 3>> draw_specl;
         std::vector<std::uint8_t> draw_specluma;
@@ -192,6 +193,8 @@ private:
         std::vector<std::array<Vec3, 2>> draw_box;
         std::vector<std::uint8_t> draw_box_static;
         bool any_uvsrc = false;
+        std::vector<std::uint8_t> draw_axis_clamp;
+        bool any_axis_clamp = false;
     };
 
     void one_time(const std::function<void(VkCommandBuffer)>& rec);
@@ -287,6 +290,7 @@ private:
         float att_near = 0.0f, att_far = 0.0f;
         Vec3 spot_dir{0, 0, 0};
         float cos_outer = 0.0f, cone_scale = 0.0f;
+        float spec_scale = 0.0f, spec_packed = 0.0f;
     };
     std::vector<FrameLight> frame_lights_;
     size_t lights_seen_ = 0, lights_drawn_ = 0;
@@ -303,12 +307,12 @@ private:
     Unique<VkShaderModule> aofs_;
     Unique<VkRenderPass> aoPass_;
     Unique<VkFramebuffer> aoFb_;
-    Image bloomA_, bloomB_;
+    Image bloomA_, bloomB_, bloomC_;
     uint32_t bloom_w_ = 0, bloom_h_ = 0;
     Unique<VkRenderPass> bloomPass_;
-    Unique<VkFramebuffer> bloomFbA_, bloomFbB_;
+    Unique<VkFramebuffer> bloomFbA_, bloomFbB_, bloomFbC_;
     Unique<VkDescriptorPool> bloomPool_;
-    VkDescriptorSet bloom_set_[3] = {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
+    VkDescriptorSet bloom_set_[4] = {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
     Unique<VkPipeline> bloomPipeline_;
     Unique<VkShaderModule> bloomfs_;
     Unique<VkPipeline> splatPipeline_;

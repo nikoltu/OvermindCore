@@ -220,10 +220,11 @@ void UnitOverlay::render_status_into(std::vector<uint8_t>& rgba, int& dirty_y0, 
         if (sim::World::not_drawn(u)) continue;
         const float bar_off = (o.bar_offset && u.id < o.bar_offset->size()) ? (*o.bar_offset)[u.id] : 0.0f;
         if (bar_off > 0.0f) {
+            const std::uint8_t off = (o.rows_off && u.id < o.rows_off->size()) ? (*o.rows_off)[u.id] : std::uint8_t(0);
             const bool own = o.own_rows && u.player == o.viewer_player && !u.constructing;
             sim::Fixed tpf;
-            const bool training = own && queue_progress(u.id, tpf);
-            const bool cargo = own && u.cargo_space > 0 && (!o.cargo_ok || u.id >= o.cargo_ok->size() || (*o.cargo_ok)[u.id]);
+            const bool training = own && (off & kRowProgress) == 0 && queue_progress(u.id, tpf);
+            const bool cargo = own && (off & kRowCargo) == 0 && u.cargo_space > 0 && (!o.cargo_ok || u.id >= o.cargo_ok->size() || (*o.cargo_ok)[u.id]);
             const bool shield = u.shields_max.raw() > 0, energy = u.energy_max.raw() > 0;
             const bool hurt = u.hp < u.hp_max || (shield && u.shields < u.shields_max) || (energy && u.energy < u.energy_max);
             bool vitals = o.reveal_all;
@@ -267,9 +268,9 @@ void UnitOverlay::render_status_into(std::vector<uint8_t>& rgba, int& dirty_y0, 
             const bool short_only = !kWholeStack && o.mode == Mode::Damaged && !o.reveal_all && !selected(u.id);
             const bool shield_hurt = shield && u.shields < u.shields_max;
             const bool pair_hurt = !kStackOld && shield && (shield_hurt || u.hp < u.hp_max);
-            const bool row_shield = shield && (!short_only || shield_hurt || pair_hurt);
-            const bool row_life = !short_only || u.hp < u.hp_max || pair_hurt;
-            const bool row_energy = energy && (!short_only || u.energy < u.energy_max);
+            const bool row_life = (off & kRowLife) == 0 && (!short_only || u.hp < u.hp_max || pair_hurt);
+            const bool row_shield = (off & kRowShields) == 0 && shield && (!short_only || shield_hurt || pair_hurt);
+            const bool row_energy = (off & kRowEnergy) == 0 && energy && (!short_only || u.energy < u.energy_max);
             if (vitals) {
                 if (row_shield) {
                     const double st = (o.shield_trail && u.id < o.shield_trail->size()) ? double((*o.shield_trail)[u.id]) : -1.0;
@@ -286,7 +287,7 @@ void UnitOverlay::render_status_into(std::vector<uint8_t>& rgba, int& dirty_y0, 
                 const double lt = (o.life_trail && u.id < o.life_trail->size()) ? double((*o.life_trail)[u.id]) : -1.0;
                 if (row_life) rows[n++] = Row{lf, life, kScreenEmpty, segs, kTrailOld ? lt : -1.0};
                 if (row_energy) rows[n++] = Row{u.energy.to_double() / u.energy_max.to_double(), screen(kEnergy), kScreenEmpty, segs, -1.0};
-                if (u.constructing) rows[n++] = Row{u.build_progress.to_double(), Color{45, 141, 165, 255}, kScreenEmpty, 1, -1.0};
+                if (u.constructing && (off & kRowProgress) == 0) rows[n++] = Row{u.build_progress.to_double(), Color{45, 141, 165, 255}, kScreenEmpty, 1, -1.0};
                 if (u.time_life.raw() > 0 && u.time_life_max.raw() > 0)
                     rows[n++] = Row{u.time_life.to_double() / u.time_life_max.to_double(), screen(kDuration), screen(kDurationEmpty), 1, -1.0};
             }

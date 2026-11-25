@@ -6,11 +6,16 @@
 
 #include "omc/app/platform.hpp"
 #include "omc/app/screen_router.hpp"
+#include "omc/app/collection_data.hpp"
 #include "omc/app/shell_ui.hpp"
 #include "omc/app/shell_widgets.hpp"
 #include "omc/app/ui_icons.hpp"
 #include "omc/campaign/flow.hpp"
 #include "omc/app/shell_retail.hpp"
+
+namespace omc::data {
+class Catalog;
+}
 
 namespace omc::app {
 class FrontEnd;
@@ -58,6 +63,7 @@ struct ShellCtx {
     int setup_map() const;
     std::string map_title(int index) const;
     std::string map_display_name(int index);
+    std::string map_doc_info(int index, const std::string& key);
     std::string stored_map_label() const;
     int map_by_title(const std::string& title) const;
     bool start_match(const char* via);
@@ -96,9 +102,17 @@ struct ShellCtx {
     void set_lobby_row(int i, int controller, int race, int difficulty, int team);
     void prepare_custom_lobby();
     bool custom_match() const;
+    bool custom_lobby_open() const;
+    void set_custom_lobby_open(bool open);
     const std::vector<std::string>& campaign_titles();
     const std::vector<campaign::CampaignFlow>& campaign_flows();
+    AchievementCatalog& achievements();
+    CollectionCatalog& collection();
     int selected_campaign() const;
+    int campaign_view() const;
+    void set_campaign_view(int view);
+    void set_campaign_hover(int hero);
+    bool campaign_hero_front(std::vector<std::uint8_t>& out, std::uint32_t w, std::uint32_t h);
     void select_campaign(int index);
     const campaign::MissionInfo* picked_mission() const;
     void pick_mission(const std::string& id);
@@ -113,7 +127,12 @@ struct ShellCtx {
         std::string path, name, date, map, matchup;
         long long ticks = 0;
         bool readable = false, map_missing = false;
+        bool foreign = false;  // a file of the installed game in the player's own folder: listed, not playable here
+        std::string kind;      // Campaign, Challenge, Multiplayer or empty
+        std::string difficulty, image, version;
+        bool old_build = false;
     };
+    const IconAtlas::Icon* glue_image(const std::string& ref);
     std::vector<RecordingRow> recordings(bool saves);
     int selected_recording() const;
     void select_recording(int index);
@@ -129,6 +148,7 @@ struct ShellCtx {
     std::string player_name() const;
     Race player_default_race() const;
     const IconAtlas::Icon* player_portrait();
+    const IconAtlas::Icon* player_portrait_framed();
     const IconAtlas::Icon* portrait(const PortraitRef& ref);
     const IconAtlas::Icon* portrait_texture(const std::string& name);
     const IconAtlas::Icon* ai_avatar();
@@ -149,6 +169,9 @@ struct ShellCtx {
     };
     GameData game_data();
     RetailGlue* retail();
+    const data::Catalog& catalog() const;
+    bool install_has(const std::string& path) const;
+    bool start_install_map(const std::string& map_path, const char* via);
 };
 
 inline std::vector<std::vector<int>> team_columns(const std::vector<int>& teams) {
@@ -183,9 +206,24 @@ enum ChromeFlag : unsigned {
     kChromePlate = 2u,
     kChromeHome = 4u,
     kChromeBare = 8u,
+    kChromeFrame = 16u,
+    kChromeEsc = 32u,
+    kChromeNoHint = 64u,
 };
+unsigned menu_chrome_flags(bool with_back = false);
+bool menu_chrome_old();
 bool chrome(Ui& ui, ShellCtx& ctx, const std::string& title, unsigned flags, const std::string& legend = {});
+// Draws the foreground layout's clock text again, above whatever has been painted since (a dialog's dimming layer).
+void chrome_clock_on_top(Ui& ui, ShellCtx& ctx);
+void chrome_front(Ui& ui, ShellCtx& ctx);
 void toasts(Ui& ui, ShellCtx& ctx);
+bool profile_old();
+bool social_old();
+void social_overlay(Ui& ui, ShellCtx& ctx);
+bool screen_profile_window(Ui& ui, ShellCtx& ctx);
+bool glue_menu_panel(Ui& ui, ShellCtx& ctx);
+void menu_panel(Ui& ui, ShellCtx& ctx);
+void open_menu_panel(Ui& ui);
 
 enum class Confirm { None, Yes, No };
 Confirm confirm(Ui& ui, const std::string& id, const std::string& title, const std::string& body, const std::string& no_label,
@@ -201,12 +239,21 @@ bool result_dialog_old();
 bool screen_loading_glue(Ui&, ShellCtx&);
 bool loading_glue_old();
 bool home_glue_old();
+bool home_rows_old();
+bool home_news_old();
+bool home_party_old();
+bool home_chat_old();
+bool campaign_hub_old();
 bool nav_edges_old();
+bool vignette_old();
 bool lobby_glue_old();
 bool lobby_glue_layout(Ui& ui, ShellCtx& ctx);
 bool screen_score_glue(Ui&, ShellCtx&);
 bool score_glue_old();
+bool options_glue_old();
+bool options_chrome_old();
 bool screen_settings(Ui&, ShellCtx&);
+void apply_variables_graphics(ShellSettings& st);
 bool screen_profile(Ui&, ShellCtx&);
 bool screen_portraits(Ui&, ShellCtx&);
 bool screen_replays(Ui&, ShellCtx&);
@@ -216,6 +263,41 @@ bool screen_custom(Ui&, ShellCtx&);
 bool screen_campaign(Ui&, ShellCtx&);
 bool screen_campaign_difficulty(Ui&, ShellCtx&);
 bool screen_lan(Ui&, ShellCtx&);
+int lobby_seated(const ShellCtx& ctx);
+int lobby_teams_mode(const ShellCtx& ctx);
+void lobby_set_teams_mode(ShellCtx& ctx, int mode);
+bool lobby_window(Ui& ui, ShellCtx& ctx);
+bool versus_old();
+bool custom_pages_old();
+bool screen_versus_ai(Ui&, ShellCtx&);
+bool screen_custom_melee(Ui&, ShellCtx&);
+bool screen_versus_training(Ui&, ShellCtx&);
+bool screen_versus_teams(Ui&, ShellCtx&);
+bool screen_versus_tournaments(Ui&, ShellCtx&);
+bool screen_custom_lobbies(Ui&, ShellCtx&);
+bool screen_custom_arcade(Ui&, ShellCtx&);
+bool screen_custom_campaigns(Ui&, ShellCtx&);
+bool screen_map_info(Ui&, ShellCtx&);
+bool screen_collection(Ui&, ShellCtx&);
+bool screen_coop(Ui&, ShellCtx&);
+bool screen_coop_missions(Ui&, ShellCtx&);
+// Collection and Co-op pages with the sub-navigation row in the chrome; the first drafts stay behind OMC_COLLECTION_PAGES_OLD / OMC_COOP_PAGES_OLD.
+bool screen_collection_pages(Ui&, ShellCtx&);
+bool screen_coop_pages(Ui&, ShellCtx&);
+bool collection_pages_old();
+bool coop_pages_old();
+bool screen_help(Ui&, ShellCtx&);
+bool screen_tutorial(Ui&, ShellCtx&);
+bool screen_hotkeys(Ui&, ShellCtx&);
+bool screen_friends(Ui&, ShellCtx&);
+bool screen_challenges(Ui&, ShellCtx&);
+bool screen_archives(Ui&, ShellCtx&);
+bool screen_achievements(Ui&, ShellCtx&);
+bool screen_ladders(Ui&, ShellCtx&);
+bool screen_match_history(Ui&, ShellCtx&);
+bool screen_load_game(Ui&, ShellCtx&);
+const IconAtlas::Icon* file_row_icon(ShellCtx& ctx, const ShellCtx::RecordingRow& r, bool save);
+void place_button_icon(RetailGlue& rg, RetailGlue::Scene& s, const char* button, const char* fallback_texture);
 
 std::string plain_text(const std::string& s);
 int text_block(Ui& ui, Rect r, const std::string& s, theme::Type role, theme::Rgb c, int line_h);

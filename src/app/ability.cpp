@@ -255,6 +255,9 @@ static bool cabil_flag(const data::Catalog& cat, const std::string& id, const st
 
 static void bind_cast_times(const data::Catalog& cat, const std::string& abil_id, AbilityBuild& b) {
     b.def.transient = cabil_flag(cat, abil_id, "Transient");
+    static const bool kPreferredOld = std::getenv("OMC_TRANSIENT_PREFERRED_OLD") != nullptr;
+    b.def.transient_preferred = !kPreferredOld && cabil_flag(cat, abil_id, "TransientPreferred");
+    b.def.defer_cooldown = cabil_flag(cat, abil_id, "DeferCooldown");
     b.cast_intro_time = cabil_cast_phase(cat, abil_id, "CastIntroTime");
     b.cast_finish_time = cabil_cast_phase(cat, abil_id, "FinishTime");
     b.cast_outro_time = cabil_cast_phase(cat, abil_id, "CastOutroTime");
@@ -1069,7 +1072,13 @@ static std::optional<AbilityBuild> make_ability_cascade(const data::Catalog& cat
         if (build_effect(cat, eff, tp) >= 0) {
             tp.def.kind = tp.tree[tp.tree_root].kind;
             if (auto r = cat.scalar_num("CEffect", eff, "Range"); r && *r > 0)
+            {
                 tp.def.range = Fixed::from_double(*r);
+                static const bool kReachOld = std::getenv("OMC_BLINK_REACH_OLD") != nullptr;
+                if (!kReachOld)
+                    if (auto ar = cat.scalar("CAbil", abil_id, "Range"); ar && !ar->empty() && Fixed::parse(*ar) > tp.def.range)
+                        tp.def.range = Fixed::parse(*ar);
+            }
             else if (auto ar = cat.scalar("CAbil", abil_id, "Range"); ar && !ar->empty())
                 tp.def.range = Fixed::parse(*ar);
             tp.energy_cost = cabil_energy(cat, abil_id);
@@ -1107,6 +1116,13 @@ static std::optional<AbilityBuild> make_ability_cascade(const data::Catalog& cat
             lift.def.duration = Fixed::from_double((*pc) * (*pp));
             lift.def.beh_stun = true;
             lift.def.beh_lift = cat.persistent_applies_airlift(eff);
+            static const bool kLiftHeightOld = std::getenv("OMC_LIFT_HEIGHT_OLD") != nullptr;
+            if (!kLiftHeightOld && lift.def.beh_lift) {
+                const data::Catalog::AirLift al = cat.persistent_airlift(eff);
+                lift.def.lift_height = Fixed::from_double(al.height);
+                lift.def.lift_up = Fixed::from_double(al.up);
+                lift.def.lift_down = Fixed::from_double(al.down);
+            }
             static const bool kLiftEdgeOld = std::getenv("OMC_CHANNEL_LIFT_EDGE_OLD") != nullptr;
             if (!kLiftEdgeOld && (!cat.actors_on("Effect", eff, "Start").empty() || !cat.actors_on("Effect", eff, "Stop").empty())) {
                 lift.def.fx_tag = behavior_id_hash(eff);
@@ -1297,6 +1313,7 @@ static std::optional<AbilityBuild> make_ability_cascade(const data::Catalog& cat
         b.def.beh_suppress_cloak = bb->suppress_cloak;
         b.def.beh_disable_abils = bb->disable_abils;
         b.def.beh_disable_production = bb->disable_production;
+        b.def.beh_disable_research = bb->disable_research;
         b.def.beh_disable_morph = bb->disable_morph;
         b.def.beh_disable_transport = bb->disable_transport;
         b.def.beh_weapon_range = sim::Fixed::from_double(bb->weapon_range_bonus);
@@ -1433,7 +1450,8 @@ void unread_modification(const data::Catalog& cat, const std::string& beh, std::
                                          "NoDraw", "Unselectable", "IsKiting", "Summoned", "SuppressLifeRegen",
                                          "SuppressShieldsRegen", "SuppressEnergyRegen", "Stasis", "Unstoppable"};
     static const char* const kAbilClass[] = {"CAbilAttack", "CAbilMove", "CAbilTrain", "CAbilQueue", "CAbilWarpTrain",
-                                             "CAbilMorph", "CAbilMorphPlacement", "CAbilTransport"};
+                                             "CAbilMorph", "CAbilMorphPlacement", "CAbilTransport", "CAbilResearch"};
+    const std::size_t n_abil_class = sizeof(kAbilClass) / sizeof(kAbilClass[0]) - (OMC_ENV_ONCE("OMC_CONTAMINATE_RESEARCH_OLD") ? 1 : 0);
     auto in = [](const std::string& v, const char* const* list, std::size_t count) {
         for (std::size_t i = 0; i < count; ++i)
             if (v == list[i]) return true;
@@ -1465,6 +1483,7 @@ void unread_modification(const data::Catalog& cat, const std::string& beh, std::
                 g.name == "WeaponDisableArray" || g.name == "AbilLinkDisableArray")
                 continue;
             if (g.name == "VitalMaxArray" && idx == "Life") continue;
+            if (g.name == "DamageDealtAttributeScaled" && !OMC_ENV_ONCE("OMC_ATTR_SCALED_OLD")) continue;
             static const bool kWeaponRowOld = std::getenv("OMC_LOCK_ON_OLD") != nullptr;
             if (!kWeaponRowOld && g.name == "WeaponArray") {
                 bool removed = false;
@@ -1476,6 +1495,7 @@ void unread_modification(const data::Catalog& cat, const std::string& beh, std::
             }
             if (g.name == "StateFlags") {
                 if (val == "0" || in(idx, kState, n_state)) continue;
+                if (idx == "Cloak" && !OMC_ENV_ONCE("OMC_CLOAK_STATE_OLD")) continue;
                 if (!kBlindOld && idx == "SuppressCombat") {
                     tolerated.push_back("Modification.StateFlags[SuppressCombat]");
                     continue;
@@ -1485,7 +1505,7 @@ void unread_modification(const data::Catalog& cat, const std::string& beh, std::
                 if (!kBlindOld && (idx == "EnableAttack" || idx == "EnableMove")) continue;
                 if (idx == "Reveal" && !std::getenv("OMC_SCAN_VISION_OLD")) continue;
             } else if (g.name == "AbilClassDisableArray") {
-                if (val == "0" || in(idx, kAbilClass, sizeof(kAbilClass) / sizeof(kAbilClass[0]))) continue;
+                if (val == "0" || in(idx, kAbilClass, n_abil_class)) continue;
             } else if (g.name == "BehaviorLinkDisableArray") {
                 if (val == "SpawnLarva") continue;
             }
@@ -1545,10 +1565,10 @@ bool g_launch_effect = false;
 std::string g_weapon_display;
 bool g_autocast_validators = false;
 int compile_validator(const data::Catalog& cat, const std::string& vid, std::vector<sim::ValidatorOp>& ops,
-                      int depth, bool inverted, bool strict = false);
+                      int depth, bool inverted, bool strict = false, bool skip_dash = false);
 
 int compile_validator(const data::Catalog& cat, const std::string& vid, std::vector<sim::ValidatorOp>& ops,
-                      int depth, bool inverted, bool strict) {
+                      int depth, bool inverted, bool strict, bool skip_dash) {
     if (vid.empty() || depth > 8) return -1;
     const data::Catalog::Entry* ve = cat.find("CValidator", vid);
     if (!ve) return -1;
@@ -1575,7 +1595,10 @@ int compile_validator(const data::Catalog& cat, const std::string& vid, std::vec
         std::string low = link;
         for (char& c : low)
             if (c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
-        if (!link.empty() && low != "attack" && low != "move" && low != "patrol" && low != "gather" && low != "harvest" && low != "stop") {
+        static const bool kLoadOrderOld = std::getenv("OMC_LOAD_ORDER_VALIDATOR_OLD") != nullptr;
+        const data::Catalog::Entry* le = link.empty() ? nullptr : cat.find("CAbil", link);
+        const bool load_link = !kLoadOrderOld && le && le->tag == "CAbilTransport";
+        if (!link.empty() && !load_link && low != "attack" && low != "move" && low != "patrol" && low != "gather" && low != "harvest" && low != "stop") {
             const bool find = cat.scalar("CValidator", vid, "Find").value_or("1") != "0";
             op.kind = sim::ValidatorOp::OrderCount;
             op.abil_tag = behavior_id_hash(link);
@@ -1591,7 +1614,7 @@ int compile_validator(const data::Catalog& cat, const std::string& vid, std::vec
         const bool inv = inverted != op.negate;
         const bool may_drop = (op.kind == sim::ValidatorOp::And) != inv;
         for (const std::string& c : cat.array_links("CValidator", vid, "CombineArray")) {
-            const int k = compile_validator(cat, c, ops, depth + 1, inv, strict);
+            const int k = compile_validator(cat, c, ops, depth + 1, inv, strict, skip_dash);
             if (k < 0 && (strict || !may_drop)) return -1;
             if (k >= 0) op.kids.push_back(std::uint16_t(k));
         }
@@ -1652,10 +1675,15 @@ int compile_validator(const data::Catalog& cat, const std::string& vid, std::vec
     } else if (tag == "CValidatorPlayerRequirement") {
         const std::string req = cat.scalar("CValidator", vid, "Value").value_or("");
         if (req.empty()) return -1;
+        static const bool kPlayerReqOld = std::getenv("OMC_PLAYER_REQ_OLD") != nullptr;
         op.kind = sim::ValidatorOp::PlayerRequirement;
         op.requirement = req;
-        op.find = cat.scalar("CValidator", vid, "Find").value_or("1") != "0";
+        op.find = cat.scalar("CValidator", vid, "Find").value_or(kPlayerReqOld ? "1" : "0") != "0";
         op.on_caster = true;
+        if (!kPlayerReqOld && validator_cap(cat, vid, tag, "WhichPlayer") == "Target") {
+            op.on_caster = false;
+            op.player_target = true;
+        }
     } else if (tag == "CValidatorUnitOrderQueue") {
         const std::string link = cat.scalar("CValidator", vid, "AbilLink").value_or("");
         const std::string idx = cat.scalar("CValidator", vid, "AbilCmdIndex").value_or("");
@@ -1669,10 +1697,22 @@ int compile_validator(const data::Catalog& cat, const std::string& vid, std::vec
         else if (low == "patrol") mask = bit(sim::OrderType::Patrol);
         else if (low == "gather" || low == "harvest") mask = bit(sim::OrderType::Gather);
         else if (low == "stop") mask = 0;
+        else if (const data::Catalog::Entry* le = cat.find("CAbil", link);
+                 le && le->tag == "CAbilTransport" && !std::getenv("OMC_LOAD_ORDER_VALIDATOR_OLD"))
+            mask = bit(sim::OrderType::Load);
         else return -1;
         op.kind = sim::ValidatorOp::OrderQueue;
         op.order_mask = mask;
         op.find = cat.scalar("CValidator", vid, "Find").value_or("1") != "0";
+        static const bool kOrderTargetOld = std::getenv("OMC_ORDER_TARGET_OLD") != nullptr;
+        if (const std::string tw = validator_cap(cat, vid, tag, "Target");
+            !kOrderTargetOld && !tw.empty() && tw != "Unknown") {
+            if (mask == 0) return -1;
+            if (tw == "CasterUnit" || tw == "Caster") op.order_target_which = 1;
+            else if (tw == "SourceUnit" || tw == "Source") op.order_target_which = 2;
+            else if (tw == "TargetUnit" || tw == "Target") op.order_target_which = 3;
+            else return -1;
+        }
         if (cat.scalar("CValidator", vid, "WhichUnit").value_or("").empty() && which_unit(cat, "CValidator", vid).value.empty())
             op.on_caster = true;
     } else if (tag == "CValidatorLocationCompareRange") {
@@ -1815,7 +1855,7 @@ int compile_validator(const data::Catalog& cat, const std::string& vid, std::vec
         });
         if (!ok) return -1;
         if (!avalid.empty()) {
-            const int k = compile_validator(cat, avalid, ops, depth + 1, false, strict);
+            const int k = compile_validator(cat, avalid, ops, depth + 1, false, strict, skip_dash);
             if (k < 0) return -1;
             op.kids.push_back(std::uint16_t(k));
         }
@@ -1825,8 +1865,8 @@ int compile_validator(const data::Catalog& cat, const std::string& vid, std::vec
         std::vector<std::uint16_t> rows;
         for (const core::XmlNode& n : cat.resolved("CValidator", vid)) {
             if (n.name != "IfArray") continue;
-            const int t = compile_validator(cat, n.attr_or("Test", ""), ops, depth + 1, false, strict);
-            const int ret = compile_validator(cat, n.attr_or("Return", ""), ops, depth + 1, false, strict);
+            const int t = compile_validator(cat, n.attr_or("Test", ""), ops, depth + 1, false, strict, skip_dash);
+            const int ret = compile_validator(cat, n.attr_or("Return", ""), ops, depth + 1, false, strict, skip_dash);
             if (t < 0 || ret < 0) return -1;
             if (ops[std::size_t(ret)].kind == sim::ValidatorOp::Filters &&
                 cat.scalar("CValidator", n.attr_or("Return", ""), "Filters").value_or("").rfind("Visible", 0) == 0)
@@ -1895,7 +1935,7 @@ int compile_validator(const data::Catalog& cat, const std::string& vid, std::vec
                    t == "RawResource" || t == "HarvestableResource" || t == "Visible";
         };
         each(req, [&](const std::string& t) {
-            if (g_full_validators && t == "-") return;
+            if ((g_full_validators || skip_dash) && t == "-") return;
             if (g_full_validators && t == "Visible") return;
             if (g_full_validators && !kLockOnOld && t == "Cloaked") { op.req_cloaked = true; modelled = true; return; }
             if (g_full_validators && !kLockOnOld && t == "Buried") { op.req_buried = true; modelled = true; return; }
@@ -1969,12 +2009,12 @@ int compile_validator(const data::Catalog& cat, const std::string& vid, std::vec
             const std::string pv = validator_field(cat, vid, tag, "Point", "");
             const std::string uv = validator_field(cat, vid, tag, "Unit", "");
             if (!pv.empty()) {
-                const int k = compile_validator(cat, pv, ops, depth + 1, false, strict);
+                const int k = compile_validator(cat, pv, ops, depth + 1, false, strict, skip_dash);
                 if (k < 0) return -1;
                 op.point_kid = std::uint16_t(k);
             }
             if (!uv.empty()) {
-                const int k = compile_validator(cat, uv, ops, depth + 1, false, strict);
+                const int k = compile_validator(cat, uv, ops, depth + 1, false, strict, skip_dash);
                 if (k < 0) return -1;
                 op.unit_kid = std::uint16_t(k);
             }
@@ -2012,6 +2052,9 @@ int compile_validator(const data::Catalog& cat, const std::string& vid, std::vec
         op.kind = sim::ValidatorOp::OrderTargetRange;
         if (low == "attack") op.order_mask = std::uint16_t(bit(sim::OrderType::Attack) | bit(sim::OrderType::AttackMove));
         else if (low == "move") op.order_mask = bit(sim::OrderType::Move);
+        else if (const data::Catalog::Entry* le = cat.find("CAbil", link);
+                 le && le->tag == "CAbilTransport" && !std::getenv("OMC_LOAD_ORDER_VALIDATOR_OLD"))
+            op.order_mask = bit(sim::OrderType::Load);
         else op.abil_tag = behavior_id_hash(link);
         op.cmp = std::uint8_t(code);
         op.value = sim::Fixed::from_double(std::strtod(validator_field(cat, vid, tag, "Value", "0").c_str(), nullptr));
@@ -2074,6 +2117,7 @@ static void fill_buff_fields(const data::Catalog::BehaviorBuff& bbv, sim::Effect
     n.beh_suppress_cloak = bb->suppress_cloak;
     n.beh_disable_abils = bb->disable_abils;
     n.beh_disable_production = bb->disable_production;
+    n.beh_disable_research = bb->disable_research;
     n.beh_disable_morph = bb->disable_morph;
     n.beh_disable_transport = bb->disable_transport;
     n.beh_weapon_range = sim::Fixed::from_double(bb->weapon_range_bonus);
@@ -2162,9 +2206,39 @@ int32_t build_effect_node(const data::Catalog& cat, const std::string& eff, Abil
             const int32_t r = build_effect_rec(cat, cat.scalar("CEffect", eff, "SpawnEffect").value_or(""), b, depth + 1);
             if (r >= 0 && b.unbuilt.size() == gaps_before) return r;
             b.unbuilt.resize(gaps_before);
-            b.tolerated.push_back("Knockback " + eff + " (target not moved)");
             sim::EffectNode n;
             n.kind = sim::EffectKind::Set;
+            static const bool kPushOld = std::getenv("OMC_KD8_PUSH_OLD") != nullptr;
+            double dist = 0.0, flight = 0.0;
+            if (const std::string off = cat.scalar("CEffect", eff, "SpawnOffset").value_or(""); !kPushOld && !off.empty()) {
+                const std::size_t comma = off.find(',');
+                if (comma != std::string::npos) {
+                    const double ox = std::strtod(off.substr(0, comma).c_str(), nullptr);
+                    const double oy = std::strtod(off.substr(comma + 1).c_str(), nullptr);
+                    dist = std::sqrt(ox * ox + oy * oy);
+                }
+                const std::string se = cat.scalar("CEffect", eff, "SpawnEffect").value_or("");
+                std::vector<std::string> parts{se};
+                if (cat.effect_subclass(se) == "Set")
+                    for (const std::string& c : cat.effect_set_children(se)) parts.push_back(c);
+                for (const std::string& part : parts) {
+                    if (cat.effect_subclass(part) != "LaunchMissile") continue;
+                    for (const core::XmlNode& mv : cat.resolved("CEffect", part)) {
+                        if (mv.name != "Movers") continue;
+                        for (const core::XmlNode& ph : cat.resolved("CMover", mv.attr_or("Link", "")))
+                            if (ph.name == "MotionPhases")
+                                for (const core::XmlNode& c : ph.children)
+                                    if (c.name == "FlightTime") flight = std::strtod(c.attr_or("value", "0").c_str(), nullptr);
+                    }
+                }
+            }
+            if (dist > 0.0 && flight > 0.0) {
+                n.kind = sim::EffectKind::Force;
+                n.amount = sim::Fixed::from_double(dist);
+                n.duration = sim::Fixed::from_double(flight);
+            } else {
+                b.tolerated.push_back("Knockback " + eff + " (target not moved)");
+            }
             b.tree.push_back(std::move(n));
             return int32_t(b.tree.size()) - 1;
         }
@@ -2176,6 +2250,11 @@ int32_t build_effect_node(const data::Catalog& cat, const std::string& eff, Abil
         n.kind = sim::EffectKind::CreateUnit;
         n.spawn_count = std::max(1, int(cat.scalar_num("CEffect", eff, "SpawnCount").value_or(1)));
         n.spawn_neutral = effect_cap_value(cat, eff, "SpawnOwner") == "Neutral";
+        static const bool kSpawnOwnerOld = std::getenv("OMC_SPAWN_OWNER_OLD") != nullptr;
+        if (!kSpawnOwnerOld) {
+            const std::string so = effect_cap_value(cat, eff, "SpawnOwner");
+            n.spawn_owner_target = so == "Target" || so == "TargetUnit";
+        }
         n.area_at_source = names_caster_location(effect_cap_value(cat, eff, "WhichLocation"));
         n.spawn_exact = true;
         if (g_weapon_tree && !std::getenv("OMC_LURKER_SPINE_OLD") && effect_cap_value(cat, eff, "WhichLocation") == "TargetPoint") {
@@ -2225,9 +2304,19 @@ int32_t build_effect_node(const data::Catalog& cat, const std::string& eff, Abil
                 n.initial = int32_t(b.tree.size()) - 1;
             }
         }
+        static const bool kSelectOld = std::getenv("OMC_SELECT_SPAWN_OLD") != nullptr;
+        if (!kSelectOld && effect_cap_value(cat, eff, "SelectUnit") == "Caster") n.spawn_select_caster = true;
         for (const core::XmlNode& f : cat.resolved("CEffect", eff))
             if (f.name == "CreateFlags" && f.attr_or("value", "1") != "0") {
                 const std::string ix = f.attr_or("index", "");
+                if (ix == "SelectControlGroups" && n.spawn_select_caster) {
+                    n.spawn_select_groups = true;
+                    continue;
+                }
+                if (ix == "SetFacing" && !OMC_ENV_ONCE("OMC_SPAWN_FACE_CASTER_OLD") && n.area_at_source) {
+                    n.spawn_face_source = true;
+                    continue;
+                }
                 if (ix == "SetFacing" && g_weapon_tree && !std::getenv("OMC_BROOD_ESCORT_OLD")) {
                     n.spawn_face_source = true;
                     continue;
@@ -2348,6 +2437,14 @@ int32_t build_effect_node(const data::Catalog& cat, const std::string& eff, Abil
         static const bool kStartSpeedOld = std::getenv("OMC_LOCK_ON_OLD") != nullptr;
         if (!kStartSpeedOld && ammo_accel > 0.0)
             n.missile_start_speed = sim::Fixed::from_double(cat.effect_missile_movers(eff).front().speed);
+        if (b.full_tree)
+            if (const auto movers = cat.effect_missile_movers(eff); !movers.empty() && movers.front().phased) {
+                const auto& g = movers.front();
+                n.missile_pre = sim::Fixed::from_double(g.pre_time);
+                n.missile_speed = sim::Fixed::from_double(g.g_max > 0.0 ? g.g_max : g.g_speed);
+                n.missile_accel = sim::Fixed::from_double(g.g_accel);
+                n.missile_start_speed = sim::Fixed::from_double(g.g_speed);
+            }
         auto loc = [&](const char* fld, std::uint8_t def) {
             std::uint8_t out = def;
             for (const core::XmlNode& x : cat.resolved("CEffect", eff)) {
@@ -2412,6 +2509,90 @@ int32_t build_effect_node(const data::Catalog& cat, const std::string& eff, Abil
                 for (const char* fld : {"RadiusBonus", "Arc", "Validator"})
                     if (const std::string* v = a.attr(fld); v && !v->empty() && *v != "0" && *v != "360")
                         b.unbuilt.push_back(std::string("AreaArray.") + fld + " on " + eff);
+            }
+            static const bool kRowsOld = std::getenv("OMC_AREA_ROWS_OLD") != nullptr;
+            if (!kRowsOld && n.search_max_count == 0)
+                n.search_max_count = int32_t(cat.scalar_num("CEffect", eff, "MaxCount").value_or(0));
+            bool sorted = false;
+            static const bool kSortsOld = std::getenv("OMC_TARGET_SORTS_OLD") != nullptr;
+            for (const core::XmlNode& a : cat.resolved("CEffect", eff)) {
+                if (a.name != "TargetSorts") continue;
+                sorted = true;
+                if (kSortsOld) continue;
+                for (const core::XmlNode& sa : a.children) {
+                    if (sa.name != "SortArray") continue;
+                    const std::string sid = sa.attr_or("value", "");
+                    const data::Catalog::Entry* se = sid.empty() ? nullptr : cat.find("CTargetSort", sid);
+                    sim::EffectNode::SearchSort key;
+                    key.descending = cat.scalar("CTargetSort", sid, "Descending").value_or("0") != "0";
+                    bool known = se != nullptr;
+                    if (known && se->tag == "CTargetSortDistance") {
+                        key.kind = 2;
+                        const std::string wl = cat.scalar("CTargetSort", sid, "WhichLocation").value_or("");
+                        if (!wl.empty() && wl != "CasterUnit" && wl != "CasterPoint" && wl != "SourceUnit" && wl != "SourcePoint")
+                            known = false;
+                    } else if (known && se->tag == "CTargetSortPriority") {
+                        key.kind = 1;
+                    } else if (known && se->tag == "CTargetSortValidator") {
+                        key.kind = 0;
+                        const int r = compile_validator(cat, cat.scalar("CTargetSort", sid, "Validator").value_or(""), n.sort_ops, 0, false);
+                        if (r < 0) known = false;
+                        else key.root = std::uint16_t(r);
+                    } else {
+                        known = false;
+                    }
+                    if (known) n.search_sorts.push_back(key);
+                    else b.tolerated.push_back("TargetSort " + sid + " on " + eff);
+                }
+            }
+            if (rows > 1 && !kRowsOld && (!sorted || !kSortsOld)) {
+                struct Row { std::string effect; double radius = 0; int max_count = 0; bool removed = false; };
+                std::map<long, Row> slots;
+                long counter = 0;
+                for (const core::XmlNode& a : cat.resolved("CEffect", eff)) {
+                    if (a.name != "AreaArray") continue;
+                    long idx = counter++;
+                    if (const std::string* ix = a.attr("index"); ix && !ix->empty()) {
+                        idx = std::strtol(ix->c_str(), nullptr, 10);
+                        counter = idx + 1;
+                    }
+                    Row& r = slots[idx];
+                    if (a.attr_or("removed", "0") != "0") {
+                        r = Row{};
+                        r.removed = true;
+                        continue;
+                    }
+                    if (const std::string* v = a.attr("Effect")) r.effect = *v;
+                    if (const std::string* v = a.attr("Radius")) r.radius = std::strtod(v->c_str(), nullptr);
+                    if (const std::string* v = a.attr("MaxCount")) r.max_count = std::atoi(v->c_str());
+                }
+                std::vector<int32_t> kids;
+                for (const auto& [idx, r] : slots) {
+                    if (r.removed || r.effect.empty()) continue;
+                    if (idx == 0) {
+                        kids.push_back(-1);
+                        continue;
+                    }
+                    const int32_t rc = build_effect_rec(cat, r.effect, b, depth + 1);
+                    if (rc < 0) return -1;
+                    sim::EffectNode rn = n;
+                    rn.radius = sim::Fixed::from_double(r.radius);
+                    rn.search_max_count = r.max_count > 0 ? r.max_count
+                                                          : int32_t(cat.scalar_num("CEffect", eff, "MaxCount").value_or(0));
+                    rn.children = {rc};
+                    b.tree.push_back(std::move(rn));
+                    kids.push_back(int32_t(b.tree.size()) - 1);
+                }
+                n.children = {child};
+                b.tree.push_back(std::move(n));
+                const int32_t first = int32_t(b.tree.size()) - 1;
+                for (int32_t& k : kids)
+                    if (k < 0) k = first;
+                sim::EffectNode set;
+                set.kind = sim::EffectKind::Set;
+                set.children = std::move(kids);
+                b.tree.push_back(std::move(set));
+                return int32_t(b.tree.size()) - 1;
             }
             if (rows > 1) b.unbuilt.push_back("AreaArray rows > 1 on " + eff);
         }
@@ -2624,9 +2805,17 @@ int32_t build_effect_node(const data::Catalog& cat, const std::string& eff, Abil
         int32_t dk = uncond;
         if (dk < 0) {
             const std::string def = cat.scalar("CEffect", eff, "CaseDefault").value_or("");
-            if (def.empty()) return -1;
-            dk = build_effect_rec(cat, def, b, depth + 1);
-            if (dk < 0) return -1;
+            static const bool kNoDefaultOld = std::getenv("OMC_SWITCH_NODEFAULT_OLD") != nullptr;
+            if (def.empty() && !kNoDefaultOld && b.full_tree && !case_kids.empty()) {
+                sim::EffectNode none;
+                none.kind = sim::EffectKind::Set;
+                b.tree.push_back(std::move(none));
+                dk = int32_t(b.tree.size()) - 1;
+            } else {
+                if (def.empty()) return -1;
+                dk = build_effect_rec(cat, def, b, depth + 1);
+                if (dk < 0) return -1;
+            }
         }
         sim::EffectNode n;
         n.kind = sim::EffectKind::Switch;
@@ -2665,6 +2854,11 @@ int32_t build_effect_node(const data::Catalog& cat, const std::string& eff, Abil
                 n.teleport_to_cast_point = true;
         if (!std::getenv("OMC_TELEPORT_CLAMP_OLD"))
             if (auto r = cat.scalar_num("CEffect", eff, "Range"); r && *r > 0) n.teleport_range = sim::Fixed::from_double(*r);
+        if (!std::getenv("OMC_TELEPORT_PLACEMENT_OLD")) {
+            if (auto r = cat.scalar_num("CEffect", eff, "PlacementRange"); r && *r > 0 && *r < 500)
+                n.teleport_place_range = sim::Fixed::from_double(*r);
+            n.teleport_clear_orders = cat.scalar_num("CEffect", eff, "ClearQueuedOrders").value_or(1) != 0;
+        }
         b.tree.push_back(std::move(n));
         return int32_t(b.tree.size()) - 1;
     }
@@ -2715,6 +2909,25 @@ int32_t build_effect_node(const data::Catalog& cat, const std::string& eff, Abil
     if (sub == "IssueOrder") {
         static const bool kSourceHolderOld = std::getenv("OMC_SPAWN_OFFSET_OLD") != nullptr;
         const std::string abil = cat.scalar("CEffect", eff, "Abil").value_or("");
+        static const bool kAutocastOld = std::getenv("OMC_ORDER_AUTOCAST_OLD") != nullptr;
+        if (!kAutocastOld && b.full_tree && !abil.empty()) {
+            bool set = false, on = false;
+            for (const core::XmlNode& f : cat.resolved("CEffect", eff)) {
+                if (f.name != "CmdFlags") continue;
+                if (f.attr_or("index", "") == "SetAutoCast") set = f.attr_or("value", "1") != "0";
+                if (f.attr_or("index", "") == "SetAutoCastOn") on = f.attr_or("value", "1") != "0";
+            }
+            if (set) {
+                sim::EffectNode n;
+                n.kind = sim::EffectKind::IssueOrder;
+                n.issue_autocast = abil;
+                n.issue_autocast_on = on;
+                n.beh_on_caster = which_unit(cat, "CEffect", eff).on_caster();
+                n.issue_on_source = !kSourceHolderOld && which_unit(cat, "CEffect", eff).value == "Source";
+                b.tree.push_back(std::move(n));
+                return int32_t(b.tree.size()) - 1;
+            }
+        }
         static const bool kBlindOrderOld = std::getenv("OMC_BLIND_EFFECTS_OLD") != nullptr;
         if (const data::Catalog::Entry* ae = abil.empty() ? nullptr : cat.find("CAbil", abil);
             !kBlindOrderOld && b.full_tree && ae && ae->tag.rfind("CAbilEffect", 0) == 0) {
@@ -2733,6 +2946,7 @@ int32_t build_effect_node(const data::Catalog& cat, const std::string& eff, Abil
                     if (const std::string* fx = f.attr("Effect"); fx && !fx->empty()) {
                         n.issue_frame = behavior_id_hash(*fx);
                         b.frame_refs.push_back(n.issue_frame);
+                        n.issue_frame_point = f.attr_or("Value", "") == "TargetPoint" && !OMC_ENV_ONCE("OMC_ISSUE_POINT_OLD");
                     }
             b.tree.push_back(std::move(n));
             return int32_t(b.tree.size()) - 1;
@@ -2793,6 +3007,7 @@ int32_t build_effect_node(const data::Catalog& cat, const std::string& eff, Abil
                 if (const std::string* fx = f.attr("Effect"); fx && !fx->empty()) {
                     n.issue_frame = behavior_id_hash(*fx);
                     b.frame_refs.push_back(n.issue_frame);
+                    n.issue_frame_point = f.attr_or("Value", "") == "TargetPoint" && !OMC_ENV_ONCE("OMC_ISSUE_POINT_OLD");
                 }
             if (f.name != "CmdFlags") continue;
             if (f.attr_or("index", "") == "Queued") n.issue_queued = f.attr_or("value", "1") != "0";
@@ -3024,6 +3239,9 @@ int32_t build_effect_node(const data::Catalog& cat, const std::string& eff, Abil
         if (const data::Catalog::DamageResponse dr = cat.behavior_damage_response(*beh); !dr.handled.empty())
             n.resp_handled = build_effect_rec(cat, dr.handled, b, depth + 1);
         n.beh_resp_fatal = cat.behavior_damage_response(*beh).fatal;
+        if (!OMC_ENV_ONCE("OMC_CLOAK_STATE_OLD")) n.beh_cloak = bb->cloak;
+        if (!OMC_ENV_ONCE("OMC_RESP_FRACTION_OLD") && cat.behavior_damage_response(*beh).present)
+            n.beh_resp_fraction = sim::Fixed::from_double(cat.behavior_damage_response(*beh).fraction);
         static const bool kRespMinOld = std::getenv("OMC_RESP_MINIMUM_OLD") != nullptr;
         if (!kRespMinOld) {
             const data::Catalog::DamageResponse dr = cat.behavior_damage_response(*beh);
@@ -3057,7 +3275,7 @@ int32_t build_effect_node(const data::Catalog& cat, const std::string& eff, Abil
             if (dr.present) {
                 n.beh_resp_amount = sim::Fixed::from_double(dr.modify_amount);
                 n.beh_resp_kinds = dr.kinds;
-                if (dr.fraction != 1.0 || dr.modify_limit != 0.0 ||
+                if ((OMC_ENV_ONCE("OMC_RESP_FRACTION_OLD") && dr.fraction != 1.0) || dr.modify_limit != 0.0 ||
                     (kRespMinOld && (dr.clamp_max != 0.0 || dr.clamp_min != 0.0 || dr.minimum != 0.0)))
                     b.unbuilt.push_back("Behavior " + *beh + " DamageResponse fraction / limit / clamp");
             }
@@ -3228,6 +3446,48 @@ int32_t build_effect_node(const data::Catalog& cat, const std::string& eff, Abil
         return int32_t(b.tree.size()) - 1;
     }
     if (sub == "ModifyUnit") {
+        static const bool kModFlagsOld = std::getenv("OMC_MODIFY_FLAGS_OLD") != nullptr;
+        if (!kModFlagsOld && b.full_tree) {
+            bool owner = false, mimic = false, other = false;
+            for (const core::XmlNode& f : cat.resolved("CEffect", eff)) {
+                if (f.name == "VitalArray" || f.name == "Cost" || f.name == "Weapon" || f.name == "SalvageFactor" ||
+                    f.name == "Charge" || f.name == "Cooldown" || f.name == "XPGain" || f.name == "ModifyTurret")
+                    other = true;
+                if (f.name != "ModifyFlags" || f.attr_or("value", "1") == "0") continue;
+                const std::string ix = f.attr_or("index", "");
+                if (ix == "Owner") owner = true;
+                else if (ix == "Mimic") mimic = true;
+                else if (ix != "CopyAutoCast") other = true;
+            }
+            const int32_t copy = int32_t(cat.scalar_num("CEffect", eff, "CopyOrderCount").value_or(0));
+            if ((owner || mimic || copy > 0) && !other) {
+                sim::EffectNode n;
+                n.kind = sim::EffectKind::ModifyUnitFlags;
+                if (owner) {
+                    const std::string who = effect_cap_value(cat, eff, "ModifyOwnerPlayer");
+                    if (who != "Caster" && who != "CasterUnit" && who != "Source" && who != "SourceUnit") return -1;
+                    n.mod_owner = 1;
+                }
+                n.mod_mimic = mimic;
+                n.copy_orders = copy;
+                for (const core::XmlNode& f : cat.resolved("CEffect", eff)) {
+                    if (f.name != "LaunchUnit") continue;
+                    const std::string* fx = f.attr("Effect");
+                    if (!fx || fx->empty()) {
+                        const std::string v = f.attr_or("Value", "");
+                        if (!v.empty() && v != "Caster" && v != "CasterUnit" && v != "Source" && v != "SourceUnit")
+                            return -1;
+                        continue;
+                    }
+                    const std::string v = f.attr_or("Value", "");
+                    if (!v.empty() && v != "Target" && v != "TargetUnit") return -1;
+                    n.transfer_from_frame = behavior_id_hash(*fx);
+                    b.frame_refs.push_back(n.transfer_from_frame);
+                }
+                b.tree.push_back(std::move(n));
+                return int32_t(b.tree.size()) - 1;
+            }
+        }
         if (auto f = cat.effect_energy_fraction(eff); f && *f > 0) {
             sim::EffectNode n;
             n.kind = sim::EffectKind::ModifyEnergy;
@@ -3392,6 +3652,10 @@ int compile_unit_validator(const data::Catalog& cat, const std::string& vid, std
     return compile_validator(cat, vid, ops, 0, false, false);
 }
 
+int compile_unit_validator_strict(const data::Catalog& cat, const std::string& vid, std::vector<sim::ValidatorOp>& ops) {
+    return compile_validator(cat, vid, ops, 0, false, true);
+}
+
 int32_t build_effect(const data::Catalog& cat, const std::string& effect_id, AbilityBuild& b) {
     const int32_t root = build_effect_rec(cat, effect_id, b, 0);
     b.tree_root = root;
@@ -3450,6 +3714,23 @@ bool innate_hand_path(const data::Catalog& cat, const std::string& beh) {
         if (bb && bb->cloak) return true;
     }
     return false;
+}
+
+struct InnateTimedStandIn {
+    const char* behavior;
+    const char* engine_system;
+};
+constexpr InnateTimedStandIn kInnateTimedStandIns[] = {
+    {"CommandCenterKnockbackBehavior", "landing placement push"},
+    {"TerranStructuresKnockbackBehavior", "landing placement push"},
+    {"WorkerPeriodicRefineryCheck", "gather queue"},
+    {"SCVMoveToGatherSeek", "gather queue"},
+};
+
+const char* innate_timed_stand_in(const std::string& beh) {
+    for (const InnateTimedStandIn& s : kInnateTimedStandIns)
+        if (beh == s.behavior) return s.engine_system;
+    return nullptr;
 }
 
 sim::EffectRef innate_behavior_node(const data::Catalog& cat, sim::World& world, const std::string& beh,
@@ -3549,8 +3830,38 @@ sim::EffectRef innate_behavior_node(const data::Catalog& cat, sim::World& world,
             gaps_out->push_back("a RemoveValidator of " + beh + " not built");
         }
     }
+    static const bool kZonesOld = std::getenv("OMC_ZONES_OLD") != nullptr;
+    static const bool kTimedOld = std::getenv("OMC_INNATE_TIMED_OLD") != nullptr;
+    auto zone_periodic = [&](const std::string& per) {
+        const auto area = per.empty() ? std::nullopt : cat.effect_enum_area(per);
+        return area && !area->child.empty() && cat.effect_subclass(area->child) == "ApplyBehavior";
+    };
+    if (const char* sys = n.beh_innate_full && !kTimedOld ? innate_timed_stand_in(beh) : nullptr) {
+        if (gaps_out) gaps_out->push_back("the timed effects of " + beh + " are left to the engine's " + sys);
+    } else if (n.beh_innate_full && !kTimedOld) {
+        n.initial = sub(cat.scalar("CBehavior", beh, "InitialEffect").value_or(""));
+        const std::string per = cat.scalar("CBehavior", beh, "PeriodicEffect").value_or("");
+        const double period = cat.scalar_num("CBehavior", beh, "Period").value_or(0.0);
+        if (!per.empty() && period > 0.0 && (!kZonesOld || !zone_periodic(per))) {
+            n.periodic = sub(per);
+            if (n.periodic >= 0) n.period = sim::Fixed::from_double(period);
+        }
+        n.expire = sub(cat.scalar("CBehavior", beh, "ExpireEffect").value_or(""));
+    } else if (n.beh_innate_full && !kZonesOld) {
+        const std::string per = cat.scalar("CBehavior", beh, "PeriodicEffect").value_or("");
+        const double period = cat.scalar_num("CBehavior", beh, "Period").value_or(0.0);
+        if (period > 0.0 && zone_periodic(per)) {
+            n.periodic = sub(per);
+            if (n.periodic >= 0) n.period = sim::Fixed::from_double(period);
+        }
+    }
     g_full_validators = false;
     g_full_tolerated = nullptr;
+    static const bool kInnateFramesOld = std::getenv("OMC_INNATE_FRAMES_OLD") != nullptr;
+    if (!kInnateFramesOld)
+        for (sim::EffectNode& fn : t.tree)
+            if (fn.frame_tag != 0 && std::find(t.frame_refs.begin(), t.frame_refs.end(), fn.frame_tag) != t.frame_refs.end())
+                fn.frame_saved = true;
     for (const auto& sp : t.tree_spawns)
         if (sp.first >= 0 && sp.first < int32_t(t.tree.size()) && t.tree[std::size_t(sp.first)].spawn_proto < 0)
             t.tree[std::size_t(sp.first)].spawn_proto = world.add_spawn_proto(make_unit(cat, sp.second, 0));
@@ -3818,6 +4129,44 @@ std::unordered_map<std::string, std::vector<sim::Fixed>> build_weapon_strikes(co
     return out;
 }
 
+std::unordered_map<std::string, sim::Fixed> build_weapon_delays(const data::Catalog& cat) {
+    std::unordered_map<std::string, sim::Fixed> out;
+    for (const std::string& unit : cat.ids("CUnit")) {
+        const data::Catalog::Entry* ue = cat.find("CUnit", unit);
+        if (!ue || ue->is_default) continue;
+        for (const std::string& w : cat.array_links("CUnit", unit, "WeaponArray")) {
+            if (w.empty() || out.count(w) || !cat.find("CWeapon", w)) continue;
+            const std::optional<std::string> dmg = cat.weapon_damage_effect_id(w);
+            if (!dmg || dmg->empty()) continue;
+            double best = -1.0;
+            std::vector<std::string> seen;
+            std::function<void(const std::string&, int)> walk = [&](const std::string& id, int depth) {
+                if (id.empty() || depth > 6 || std::find(seen.begin(), seen.end(), id) != seen.end()) return;
+                seen.push_back(id);
+                const std::string sub = cat.effect_subclass(id);
+                if (sub == "Set") {
+                    for (const std::string& c : cat.array_links("CEffect", id, "EffectArray")) walk(c, depth + 1);
+                } else if (sub == "EnumArea") {
+                    if (auto a = cat.effect_enum_area(id)) walk(a->child, depth + 1);
+                } else if (sub == "CreatePersistent") {
+                    const std::vector<std::string> per = cat.array_links("CEffect", id, "PeriodicEffectArray");
+                    if (per.empty()) {
+                        const double d = cat.scalar_num("CEffect", id, "ExpireDelay").value_or(0.0);
+                        const std::string fin = cat.scalar("CEffect", id, "FinalEffect").value_or("");
+                        const std::string exp = cat.scalar("CEffect", id, "ExpireEffect").value_or("");
+                        if (d > 0.0 && (fin == *dmg || exp == *dmg) && (best < 0.0 || d < best)) best = d;
+                        return;
+                    }
+                    for (const std::string& c : per) walk(c, depth + 1);
+                }
+            };
+            walk(cat.weapon_effect_id(w), 0);
+            if (best > 0.0) out.emplace(w, sim::Fixed::from_ratio(int(std::lround(best * 4096.0)), 4096));
+        }
+    }
+    return out;
+}
+
 std::unordered_map<std::string, sim::EffectRef> build_weapon_side_effects(const data::Catalog& cat, sim::World& world) {
     std::unordered_map<std::string, sim::EffectRef> out;
     for (const std::string& unit : cat.ids("CUnit")) {
@@ -4008,7 +4357,10 @@ static std::optional<AbilityBuild> make_ability_body(const data::Catalog& cat, c
     const std::string eff = cat.cabil_effect_link(abil_id);
     if (eff.empty()) return flat;
     AbilityBuild t;
-    if (!build_generic_tree(cat, abil_id, eff, flat, t)) return flat;
+    if (!build_generic_tree(cat, abil_id, eff, flat, t)) {
+        if (flat) flat->unbuilt = std::move(t.unbuilt);
+        return flat;
+    }
     if (flat) {
         t.def = flat->def;
         t.spawn_unit = flat->spawn_unit;
@@ -4077,6 +4429,102 @@ std::string form_unit_id(const data::Catalog& cat, const sim::Unit& u) {
                 return ms->target;
     }
     return u.catalog_id;
+}
+
+static bool death_validator_unmodelled(const data::Catalog& cat, const std::string& vid, DeathValidatorCache& cache, int depth) {
+    if (depth > 8) return true;
+    if (!cache.addon_behaviors_resolved) {
+        cache.addon_behaviors_resolved = true;
+        for (const std::string& id : cat.ids("CUnit"))
+            for (const core::XmlNode& n : cat.resolved("CUnit", id))
+                if (n.name == "AddedOnArray") {
+                    const std::string b = n.attr_or("BehaviorLink", "");
+                    if (!b.empty()) cache.addon_behaviors.insert(b);
+                }
+    }
+    const data::Catalog::Entry* ve = cat.find("CValidator", vid);
+    if (!ve) return true;
+    if (ve->tag == "CValidatorCombine") {
+        for (const std::string& c : cat.array_links("CValidator", vid, "CombineArray"))
+            if (death_validator_unmodelled(cat, c, cache, depth + 1)) return true;
+        return false;
+    }
+    if (ve->tag == "CValidatorUnitCompareBehaviorCount")
+        return cache.addon_behaviors.count(cat.scalar("CValidator", vid, "Behavior").value_or("")) != 0;
+    return false;
+}
+
+int death_validator_passes(const data::Catalog& cat, const sim::World& w, std::uint32_t unit, const std::string& vid,
+                           DeathValidatorCache& cache) {
+    auto it = cache.compiled.find(vid);
+    if (it == cache.compiled.end()) {
+        DeathValidatorCache::Entry e;
+        if (!death_validator_unmodelled(cat, vid, cache, 0)) e.root = compile_validator(cat, vid, e.ops, 0, false, true, true);
+        it = cache.compiled.emplace(vid, std::move(e)).first;
+    }
+    if (it->second.root < 0 || unit >= w.units().size()) return -1;
+    return w.validators_pass(it->second.ops, std::uint16_t(it->second.root), unit, unit) ? 1 : 0;
+}
+
+std::string death_customize(const data::Catalog& cat, const std::vector<data::ActorRule>& rules, const sim::World& w,
+                            std::uint32_t unit, const std::map<std::string, int>* status,
+                            const DeathCustomizeLook& look) {
+    if (unit >= w.units().size()) return {};
+    static const bool kFiltersOld = std::getenv("OMC_DEATH_FILTERS_OLD") != nullptr;
+    static const bool kInAirOld = std::getenv("OMC_DEATH_INAIR_OLD") != nullptr;
+    const sim::Unit& u = w.units()[unit];
+    const std::string form = form_unit_id(cat, u);
+    DeathValidatorCache local;
+    DeathValidatorCache& cache = look.cache ? *look.cache : local;
+    std::string custom;
+    for (const data::ActorRule& r : rules) {
+        if (r.event_head != "UnitDeathCustomize" || r.verb != "DeathCustomize" || r.args.empty()) continue;
+        const std::size_t dot = r.event.find('.');
+        if (dot != std::string::npos) {
+            const std::string subject = r.event.substr(dot + 1);
+            if (kFiltersOld || (subject != form && subject != u.catalog_id)) continue;
+        }
+        bool pass = true;
+        for (std::string f : r.filters) {
+            while (!f.empty() && f.front() == ' ') f.erase(f.begin());
+            while (!f.empty() && f.back() == ' ') f.pop_back();
+            if (f == "ValidateUnit IsHallucination") { pass = look.illusion; }
+            else if (f == "ValidateUnit NoVespene") { pass = u.is_gas && u.resource_left <= 0; }
+            else if (f.rfind("ModelVariation ", 0) == 0) { pass = look.variation >= 0 && std::atoi(f.c_str() + 15) == look.variation; }
+            else if (f == "IsStatus InAir 1") { pass = kInAirOld ? u.flying : (status && status->count("InAir") && status->at("InAir") > 0); }
+            else if (kFiltersOld) { pass = false; }
+            else {
+                const bool neg = !f.empty() && f[0] == '!';
+                const std::string body = neg ? f.substr(1) : f;
+                const std::size_t sp = body.find(' ');
+                const std::string key = body.substr(0, sp);
+                const std::string arg = sp == std::string::npos ? std::string() : body.substr(sp + 1);
+                if (key == "ValidateUnit" && arg == "IsHallucination") {
+                    pass = look.illusion != neg;
+                } else if (key == "ValidateUnit") {
+                    const int v = death_validator_passes(cat, w, unit, arg, cache);
+                    pass = v >= 0 && (v == 1) != neg;
+                } else if (key == "IsStatus" || key == "HasStatus") {
+                    const std::size_t vs = arg.find(' ');
+                    const std::string name = arg.substr(0, vs);
+                    const int want = vs == std::string::npos ? 0 : std::atoi(arg.c_str() + vs + 1);
+                    int have = 0;
+                    bool known = false;
+                    if (status)
+                        if (const auto it = status->find(name); it != status->end()) { have = it->second; known = true; }
+                    if (!known && name == "InAir" && kInAirOld) have = u.flying ? 1 : 0;
+                    pass = (key == "HasStatus" ? have > 0 : have == want) != neg;
+                } else if (key == "Death") {
+                    pass = (arg == sim::death_name_of(u.death_code)) != neg;
+                } else {
+                    pass = false;
+                }
+            }
+            if (!pass) break;
+        }
+        if (pass) custom = r.args.front();
+    }
+    return custom;
 }
 
 sim::Unit make_unit_upgraded(const data::Catalog& cat, const data::UpgradeCatalog& up,

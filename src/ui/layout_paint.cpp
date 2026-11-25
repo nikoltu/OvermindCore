@@ -114,9 +114,20 @@ static void blit_border(const PaintTarget& t, int x0, int y0, int x1, int y1, co
         draw_region(t, float(dx0), float(dy0), float(dx1), float(dy1), ti, Region{0.0f, 0.0f, float(s), float(s)}, 0.0f, 0.0f, tint, alpha,
                     additive);
     };
+    static const bool sides_old = [] {
+        const char* e = std::getenv("OMC_OPTIONS_FRAME_OLD");
+        return e && *e && *e != '0';
+    }();
+    auto side = [&](int i, int dx0, int dy0, int dx1, int dy1) {
+        const bool plain = rotated_edges && !sides_old;
+        const int from = plain ? i - 4 : i;
+        const float top = plain ? float(s) - float(s) / 8.0f : 0.0f;
+        draw_region(t, float(dx0), float(dy0), float(dx1), float(dy1), img, Region{float(from * s), top, float((from + 1) * s), float(s)}, 0.0f, 0.0f, tint,
+                    alpha, additive);
+    };
     if (tiles > 8) part(8, x0 + d, y0 + d, x1 - d, y1 - d);
-    part(4, x0, y0 + d, x0 + d, y1 - d);
-    part(5, x1 - d, y0 + d, x1, y1 - d);
+    side(4, x0, y0 + d, x0 + d, y1 - d);
+    side(5, x1 - d, y0 + d, x1, y1 - d);
     if (rotated_edges) {
         part_turned(6, x0 + d, y0, x1 - d, y0 + d);
         part_turned(7, x0 + d, y1 - d, x1 - d, y1);
@@ -193,8 +204,59 @@ void blit_frame(const PaintTarget& t, int x0, int y0, int x1, int y1, const Pain
                     0.0f, tint, alpha, additive);
         return;
     }
-    draw_region(t, float(x0), float(y0), float(x1), float(y1), img, Region{0.0f, 0.0f, tw, th}, tiled ? tw * ts : 0.0f,
-                tiled ? th * ts : 0.0f, tint, alpha, additive);
+    const int bands = layers_old() ? 1 : std::max(1, state_count);
+    const float bh = th / float(bands), v0 = bh * float(std::clamp(state, 0, bands - 1));
+    draw_region(t, float(x0), float(y0), float(x1), float(y1), img, Region{0.0f, v0, tw, v0 + bh}, tiled ? tw * ts : 0.0f,
+                tiled ? bh * ts : 0.0f, tint, alpha, additive);
+}
+
+static int blit_masked(const PaintTarget& t, int x0, int y0, int x1, int y1, const PaintProps& p, const PaintEnv& env, float alpha) {
+    if (!env.image || !t.rgba || x1 <= x0 || y1 <= y0 || alpha <= 0.0f) return 0;
+    const PaintImage mask = env.image(p.layer[0].texture);
+    if (!mask.ok()) return 0;
+    const float ts = env.tex_scale > 0.0f ? env.tex_scale : 1.0f;
+    const float tint[3] = {p.has_color ? p.r / 255.0f : 1.0f, p.has_color ? p.g / 255.0f : 1.0f, p.has_color ? p.b / 255.0f : 1.0f};
+    const int cx0 = std::max({x0, 0, t.clip_x0}), cy0 = std::max({y0, 0, t.clip_y0});
+    const int cx1 = std::min({x1, int(t.w), t.clip_x1}), cy1 = std::min({y1, int(t.h), t.clip_y1});
+    const float dw = float(x1 - x0), dh = float(y1 - y0);
+    const float mw = float(mask.w), mh = float(mask.h);
+    const auto tile = [](float v, float span) {
+        const float r = std::fmod(v, span);
+        return r < 0.0f ? r + span : r;
+    };
+    int drawn = 0;
+    for (int l = 1; l < p.layer_count && l < PaintProps::kLayers; ++l) {
+        const PaintLayer& L = p.layer[l];
+        if (L.texture.empty() || L.alpha <= 0.0f) continue;
+        const PaintImage img = env.image(L.texture);
+        if (!img.ok()) continue;
+        const float iw = float(img.w), ih = float(img.h);
+        float m[4], c[4];
+        for (int y = cy0; y < cy1; ++y) {
+            const float ry = float(y) + 0.5f - float(y0);
+            const float mv = p.layer[0].tiled ? tile(ry / ts, mh) : ry / dh * mh;
+            const float iv = L.tiled ? tile(ry / ts, ih) : ry / dh * ih;
+            for (int x = cx0; x < cx1; ++x) {
+                const float rx = float(x) + 0.5f - float(x0);
+                sample(mask, p.layer[0].tiled ? tile(rx / ts, mw) : rx / dw * mw, mv, m);
+                if (m[3] <= 0.0f) continue;
+                float fx = L.tiled ? rx / ts / iw : rx / dw;
+                fx += L.u_off;
+                fx -= std::floor(fx);
+                sample(img, fx * iw, iv, c);
+                put(t, x, y, c[0] * tint[0], c[1] * tint[1], c[2] * tint[2], c[3] * m[3] * L.alpha * alpha, p.additive);
+            }
+        }
+        ++drawn;
+    }
+    return drawn;
+}
+
+namespace {
+bool label_order_old() {
+    static const bool old = std::getenv("OMC_LAYOUT_LABEL_ORDER_OLD") != nullptr;
+    return old;
+}
 }
 
 int paint_layout(const PaintTarget& t, const std::vector<SolvedFrame>& frames, const std::vector<PaintProps>& props,
@@ -205,11 +267,16 @@ int paint_layout(const PaintTarget& t, const std::vector<SolvedFrame>& frames, c
         bool hidden;
         std::string owner;
         int priority;
+        std::size_t index;
+        bool button;
     };
     struct Item {
         std::size_t index;
         int priority;
         std::string owner;
+        std::size_t parent;
+        bool button_label, state_image;
+        double key;
     };
     std::vector<Level> stack;
     std::vector<Item> items;
@@ -223,16 +290,33 @@ int paint_layout(const PaintTarget& t, const std::vector<SolvedFrame>& frames, c
         std::string owner = stack.empty() ? std::string() : stack.back().owner;
         if (f.type == "Button" || f.type == "CheckBox") owner = f.name;
         const int prio = p.priority >= 0 ? p.priority : (stack.empty() ? 512 : stack.back().priority);
-        stack.push_back({f.depth, hidden, owner, prio});
-        if (!hidden) items.push_back({i, prio, owner});
+        const std::size_t parent = stack.empty() ? std::size_t(-1) : stack.back().index;
+        const bool under_button = !stack.empty() && stack.back().button;
+        stack.push_back({f.depth, hidden, owner, prio, i, f.type == "Button"});
+        if (!hidden) {
+            const bool state_image = under_button && f.type == "Image" &&
+                                     (f.name.rfind("Normal", 0) == 0 || f.name.rfind("Hover", 0) == 0 || f.name.rfind("Pressed", 0) == 0 ||
+                                      f.name.rfind("Disabled", 0) == 0 || f.name.rfind("Toggled", 0) == 0);
+            items.push_back({i, prio, owner, parent, under_button && f.type == "Label", state_image, double(i)});
+        }
     }
-    std::stable_sort(items.begin(), items.end(), [](const Item& a, const Item& b) { return a.priority < b.priority; });
+    if (!label_order_old())
+        for (Item& label : items) {
+            if (!label.button_label) continue;
+            for (const Item& other : items)
+                if (other.state_image && other.parent == label.parent && other.index > label.index) label.key = std::max(label.key, double(other.index) + 0.5);
+        }
+    std::stable_sort(items.begin(), items.end(), [](const Item& a, const Item& b) {
+        if (a.priority != b.priority) return a.priority < b.priority;
+        return a.key < b.key;
+    });
     int drawn = 0;
     for (const Item& it : items) {
         const SolvedFrame& f = frames[it.index];
         const PaintProps& p = props[it.index];
         const FrameLook look = env.look && !it.owner.empty() ? env.look(it.owner) : FrameLook{};
-        if (look.hide || p.masked) continue;
+        const bool layered = f.type == "Image" && p.layer_count > 1 && p.layer[0].alpha_mask && !p.layer[0].texture.empty() && !layers_old();
+        if (look.hide || (p.masked && !layered)) continue;
         float alpha = p.alpha;
         if (p.hover_alpha >= 0.0f) alpha += (p.hover_alpha - alpha) * look.hover;
         if (p.toggle_alpha >= 0.0f) alpha += (p.toggle_alpha - alpha) * look.toggled;
@@ -248,6 +332,10 @@ int paint_layout(const PaintTarget& t, const std::vector<SolvedFrame>& frames, c
                 env.label(f, p, x0, y0, x1, y1, look, alpha);
                 ++drawn;
             }
+            continue;
+        }
+        if (layered) {
+            drawn += blit_masked(t, x0, y0, x1, y1, p, env, alpha);
             continue;
         }
         int layer = look.disabled ? 3 : (look.pressed ? 1 : 0);

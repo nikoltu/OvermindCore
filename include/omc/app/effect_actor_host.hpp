@@ -158,6 +158,8 @@ private:
     std::unordered_map<std::uint32_t, int> jumps_;
     std::unordered_map<std::string, std::string> jump_behaviors_;
     std::vector<float> last_xy_;
+    std::vector<std::uint8_t> birth_seen_;
+    bool birth_primed_ = false;
     UnitSend unit_send_;
     int signal_depth_ = 0;
     std::unordered_map<std::uint32_t, UnitLook> looks_;

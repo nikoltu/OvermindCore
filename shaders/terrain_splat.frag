@@ -69,12 +69,12 @@ vec3 point_lights(vec3 p, vec3 n) {
 float ground_lambert(float nl) {
     return clamp((g.lightDir.w > 0.5 || pc.team.x > 0.5) ? 2.0 * nl - 1.0 : nl, 0.0, 1.0);
 }
-vec3 rig_shade(vec3 n, float shF, float dg) {
+vec3 rig_shade(vec3 n, float shF, float dg, float ao) {
     if (g.keySpec.w > 0.5) {
-        vec3 s = g.rigAmbient.rgb;
+        vec3 s = g.rigAmbient.rgb * ao;
         for (int i = 0; i < 3; ++i) {
             if (g.rigDir[i].w < 0.5) continue;
-            s += g.rigColor[i].rgb * ground_lambert(dot(n, -g.rigDir[i].xyz)) * (i == 0 ? shF : 1.0) * dg;
+            s += g.rigColor[i].rgb * ground_lambert(dot(n, -g.rigDir[i].xyz)) * (i == 0 ? shF : ao) * dg;
         }
         return s;
     }
@@ -229,7 +229,9 @@ void main() {
         diff = texture(layerDiffuse, vec3(vUV, 0.0)).rgb;
         if (g.keySpec.w > 0.5) diff = to_gamma(diff);
     }
-    diff *= texture(layerWeight, vec3(maskUV, 2.0)).r;
+    const float tintV = texture(layerWeight, vec3(maskUV, 2.0)).r;
+    const bool tintAO = g.shadowExtra.w < 0.5 && g.keySpec.w > 0.5 && g.rigAmbient.w > 0.5;
+    if (!tintAO) diff *= tintV;
     vec3 N = normalize(vNormal);
     vec3 n = N;
     if (wsum > 0.0 && dot(nacc, nacc) > 1e-6) {
@@ -245,7 +247,7 @@ void main() {
     float shF = mix(1.0, shadow_factor(), g.shadowParams.z);
     float shade = 0.35 + 0.65 * dl * shF;
     const float dgain = g.rigAmbient.w > 0.5 ? max(g.terrainColorize.x, 0.0) : 1.0;
-    vec3 shadeRGB = g.rigAmbient.w > 0.5 ? rig_shade(n, shF, dgain) : vec3(shade);
+    vec3 shadeRGB = g.rigAmbient.w > 0.5 ? rig_shade(n, shF, dgain, tintAO ? tintV : 1.0) : vec3(shade);
     vec3 spec = vec3(0.0);
     if (g.terrainColorize.y > 0.0 && g.rigAmbient.w > 0.5 && g.rigDir[0].w > 0.5 && wsum > 0.0) {
         const vec3 v = normalize(g.eyePos.xyz - vWorldPos);

@@ -736,9 +736,14 @@ void MeleeAI::run_army(sim::World& w) {
         Fixed d2 = dx * dx + dy * dy;
         Fixed arrive = u.radius + Fixed::from_int(1);
         if (d2 <= arrive * arrive) {
-            if (needs(u, OrderType::HoldPosition))
-                w.issue(id, Order{OrderType::HoldPosition, Fixed(), Fixed(),
-                                  sim::kNoTarget});
+            static const bool kRallyHoldOld = std::getenv("OMC_AI_RALLY_HOLD_OLD") != nullptr;
+            if (kRallyHoldOld) {
+                if (needs(u, OrderType::HoldPosition))
+                    w.issue(id, Order{OrderType::HoldPosition, Fixed(), Fixed(),
+                                      sim::kNoTarget});
+            } else if (!u.orders.empty()) {
+                w.stop(id);
+            }
         } else if (needs(u, OrderType::Move)) {
             w.issue(id, Order{OrderType::Move, cfg_.rally_x, cfg_.rally_y,
                               sim::kNoTarget});

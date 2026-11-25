@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(overmindcore VERSION 0.1.169 LANGUAGES CXX)
+project(overmindcore VERSION 0.2.0 LANGUAGES CXX)
 
 set(OVERMINDCORE_STAGE "alpha")
 set(OMC_GENERATED_DIR ${CMAKE_CURRENT_BINARY_DIR}/generated)
@@ -76,14 +76,30 @@ add_library(omc_core STATIC
   src/app/shell_screens_loading_glue.cpp
   src/app/shell_screens_score_glue.cpp
   src/app/shell_glue_skin.cpp
+  src/app/glue_backdrop.cpp
   src/app/shell_screens_lobby_glue.cpp
   src/app/shell_screens_settings.cpp
+  src/app/player_variables.cpp
+  src/app/player_files.cpp
   src/app/shell_screens_profile.cpp
+  src/app/profile_data.cpp
+  src/app/shell_screens_profile_pages.cpp
+  src/app/shell_screens_social.cpp
+  src/app/collection_data.cpp
+  src/app/shell_screens_collection.cpp
+  src/app/shell_screens_collection_tabs.cpp
+  src/app/shell_screens_coop_pages.cpp
+  src/app/shell_screens_help.cpp
   src/app/shell_screens_replays.cpp
+  src/app/shell_screens_loadgame.cpp
   src/app/shell_screens_about.cpp
   src/app/shell_screens_custom.cpp
   src/app/shell_screens_campaign.cpp
   src/app/shell_screens_lan.cpp
+  src/app/shell_screens_stubs.cpp
+  src/app/shell_screens_versus.cpp
+  src/app/shell_screens_custompages.cpp
+  src/app/shell_screens_lobbywin.cpp
   src/app/shell_screens_widgets.cpp
   src/app/portrait_catalog.cpp
   src/core/inflate.cpp
@@ -231,6 +247,7 @@ if(Vulkan_FOUND AND Vulkan_GLSLC_EXECUTABLE)
     src/render/vulkan_scene.cpp
     src/render/scene_renderer.cpp
     src/render/vulkan_offscreen.cpp
+    src/render/cutscene_render.cpp
     src/render/window.cpp
     src/render/game_window.cpp
     src/render/game_offscreen.cpp
@@ -274,6 +291,11 @@ if(OMC_HAVE_VULKAN)
   target_link_options(overmindcore PRIVATE -mwindows)
   set_target_properties(overmindcore PROPERTIES
     OUTPUT_NAME "overmindcore_v${PROJECT_VERSION}-${OVERMINDCORE_STAGE}")
+  add_custom_command(TARGET overmindcore POST_BUILD
+    COMMAND "${CMAKE_COMMAND}"
+            -DKEEP=$<TARGET_FILE_NAME:overmindcore>
+            -DDIR=$<TARGET_FILE_DIR:overmindcore>
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/prune_versioned_clients.cmake")
   if(OMC_API)
     target_compile_definitions(overmindcore PRIVATE OMC_HAVE_API=1)
     target_link_libraries(overmindcore PRIVATE omc_api)

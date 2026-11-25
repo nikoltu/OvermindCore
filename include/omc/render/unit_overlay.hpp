@@ -39,8 +39,10 @@ public:
         const std::vector<float>* bar_width = nullptr;
         const std::vector<float>* bar_offset = nullptr;
         const std::vector<std::uint8_t>* cargo_ok = nullptr;
+        const std::vector<std::uint8_t>* rows_off = nullptr;
         float px_scale = 1.0f;
     };
+    static constexpr std::uint8_t kRowShields = 1, kRowLife = 2, kRowEnergy = 4, kRowProgress = 8, kRowCargo = 16;
     static constexpr int kStatusBarWidth = 60;
     static constexpr int kStatusBarHeight = 7;
     static constexpr int kStatusBarDistance = 34;

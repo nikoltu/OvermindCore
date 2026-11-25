@@ -27,8 +27,10 @@ void main() {
         return;
     }
     vec4 t = texture(diffuse, vUV);
-    const float eGain = floor(pc.emis.w / 10.0);
-    float eLow = pc.emis.w - 10.0 * eGain;
+    const bool teamImage = pc.emis.w < -0.5;
+    const float eCode = abs(pc.emis.w);
+    const float eGain = floor(eCode / 10.0);
+    float eLow = eCode - 10.0 * eGain;
     const bool teamOp = eLow > 7.5;
     if (teamOp) eLow -= 8.0;
     if (mod(eLow, 2.0) > 0.5) t = vec4(t.aaa, t.a);
@@ -52,11 +54,12 @@ void main() {
         t.a = 1.0;
     }
     if (pc.soft.w > 0.5) lit = min(lit, vec3(1.0));
-    if (!teamOp && eLow < 3.5) lit += pc.emis.rgb * vColor.rgb;
+    if (!teamOp && !teamImage && eLow < 3.5) lit += pc.emis.rgb * vColor.rgb;
     if (eGain > 0.5) {
         const vec4 e = texture(emissiveTex, vUV);
         vec3 ec = eLow > 1.5 ? vec3(e.a) : e.rgb;
         if (pc.flags.x > 0.5) ec = to_gamma(ec);
+        if (teamImage) ec = min(ec, vec3(1.0)) * pc.emis.rgb;
         lit += ec * (eGain * 0.01) * vColor.rgb;
     }
     outColor = vec4(mix(lit, vFog.rgb, vFog.a), (maskCovers ? 1.0 : t.a) * vColor.a * cover);

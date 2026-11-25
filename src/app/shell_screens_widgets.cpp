@@ -22,7 +22,7 @@ Live& live() {
 }
 
 bool screen_widgets(Ui& ui, ShellCtx& ctx) {
-    chrome(ui, ctx, "WIDGETS", kChromeBack | kChromePlate, "ESC Back");
+    chrome(ui, ctx, "WIDGETS", menu_chrome_flags(true), "ESC Back");
     Live& l = live();
     static const char* const kStates[] = {"NORMAL", "HOVER", "PRESSED", "FOCUSED", "DISABLED"};
     const float x0 = 304.0f, col = 272.0f, w = 256.0f;

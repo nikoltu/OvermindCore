@@ -62,6 +62,8 @@ std::vector<FormationTarget> formation_targets(const sim::World& world, const st
                                                sim::Fixed tx, sim::Fixed ty, float mixed_formation_diameter = 6.0f,
                                                float air_formation_diameter = 8.0f);
 
+bool select_hidden(const sim::World& world, const sim::Unit& u, int player);
+
 class Control {
 public:
     Control(const render::Mat4& mvp, uint32_t view_w, uint32_t view_h,

@@ -49,6 +49,9 @@ struct CampaignFlow {
     std::vector<MissionInfo> missions;
     const MissionInfo* mission(const MissionId& id) const;
     std::string title_stem;
+    // True when the install holds the campaign package, its story package and its mission maps (map folders shipped
+    // in either package; a hidden or missing package drops them).
+    bool installed = false;
     std::vector<MissionNode> nodes;
     std::map<MissionId, std::size_t> index;
 

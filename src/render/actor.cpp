@@ -91,11 +91,48 @@ bool trigger_field_matches(const std::string& authored, const std::string& actua
     return authored.empty() || authored == "*" || authored == actual;
 }
 
+bool compare_term(const std::string& authored, const std::string& actual) {
+    const std::size_t sp = authored.find(' ');
+    if (sp == std::string::npos) return false;
+    const std::string op = authored.substr(0, sp);
+    const double want = std::atof(authored.c_str() + sp + 1);
+    const double have = std::atof(actual.c_str());
+    if (op == "GE") return have >= want;
+    if (op == "GT") return have > want;
+    if (op == "LE") return have <= want;
+    if (op == "LT") return have < want;
+    if (op == "EQ") return have == want;
+    if (op == "NE") return have != want;
+    return false;
+}
+
 bool filters_match(const ActorEventRule& r, const ActorEvent& ev, std::size_t* unanswerable,
-                   const std::map<std::string, int>* status) {
+                   const std::map<std::string, int>* status, const ActorInstance* self = nullptr) {
+    static const bool kUnitFiltersOld = std::getenv("OMC_UNIT_RULE_FILTERS_OLD") != nullptr;
+    static const bool kElevationOld = std::getenv("OMC_ATTACK_ELEVATION_OLD") != nullptr;
     for (const auto& f : r.filters) {
         const bool negated = !f.first.empty() && f.first[0] == '!';
         const std::string fkey = negated ? f.first.substr(1) : f.first;
+        if (!kElevationOld && (fkey == "WeaponTargetElevation" || fkey == "WeaponTargetDistance")) {
+            const std::string* have = nullptr;
+            for (const auto& c : ev.ctx)
+                if (c.first == fkey) have = &c.second;
+            if (!have) {
+                if (unanswerable) ++*unanswerable;
+                return false;
+            }
+            if (compare_term(f.second, *have) == negated) return false;
+            continue;
+        }
+        if (!kUnitFiltersOld && self && !self->host_owned && fkey == "AnimPlaying") {
+            if (self->anim_playing(f.second) == negated) return false;
+            continue;
+        }
+        if (!kUnitFiltersOld && self && !self->host_owned && fkey == "UnitWalking") {
+            const bool walking = self->baseline == AnimState::Walk || self->baseline == AnimState::FlyWalk;
+            if (walking == negated) return false;
+            continue;
+        }
         if (status && (fkey == "HasStatus" || fkey == "IsStatus")) {
             std::string name = f.second;
             int want = 0;
@@ -108,6 +145,12 @@ bool filters_match(const ActorEventRule& r, const ActorEvent& ev, std::size_t* u
             const auto it = status->find(name);
             const int have = it == status->end() ? 0 : it->second;
             truth = fkey == "HasStatus" ? have > 0 : have == want;
+            if (truth == negated) return false;
+            continue;
+        }
+        static const bool kOptionOld = std::getenv("OMC_ACTOR_OPTION_EFFECTS_OLD") != nullptr;
+        if (!kOptionOld && fkey == "Option" && f.second.rfind("Effects ", 0) == 0) {
+            const bool truth = f.second.substr(8) == "Ultra";
             if (truth == negated) return false;
             continue;
         }
@@ -268,6 +311,75 @@ void ActorInstance::send(const std::string& verb, const std::vector<std::string>
     queued.insert(queued.end(), raised.begin(), raised.end());
 }
 
+std::vector<LookAtDef> lookat_defs_for(const data::Catalog& cat, const std::vector<ActorEventRule>& rules) {
+    static std::map<const void*, std::map<std::string, LookAtDef>> defs_by_cat;
+    static std::map<const void*, std::map<std::string, std::vector<std::string>>> alias_by_cat;
+    std::map<std::string, LookAtDef>& defs = defs_by_cat[&cat];
+    std::map<std::string, std::vector<std::string>>& by_alias = alias_by_cat[&cat];
+    if (defs.empty()) {
+        for (const std::string& lid : cat.ids("CActorLookAt")) {
+            LookAtDef d;
+            d.id = lid;
+            const std::string type = cat.scalar("CActorLookAt", lid, "Type").value_or("");
+            for (const core::XmlNode& n : cat.resolved("CActorLookAt", lid)) {
+                if (n.name == "Aliases") {
+                    if (const std::string* v = n.attr("value")) {
+                        d.aliases.push_back(*v);
+                        by_alias[*v].push_back(lid);
+                    }
+                } else if (n.name == "Types" && !type.empty() && n.attr_or("Id", "") == type) {
+                    for (const core::XmlNode& c : n.children) {
+                        if (c.name == "Start") {
+                            d.group = c.attr_or("Group", d.group);
+                            d.weight = float(std::atof(c.attr_or("Weight", "1").c_str()));
+                            d.start_ms = float(std::atof(c.attr_or("Time", "0").c_str()));
+                        } else if (c.name == "Stop") {
+                            d.stop_ms = float(std::atof(c.attr_or("Time", "0").c_str()));
+                        }
+                    }
+                }
+            }
+            defs[lid] = std::move(d);
+        }
+    }
+    std::vector<LookAtDef> out;
+    std::set<std::string> seen;
+    const auto take = [&](const std::string& name) {
+        std::vector<std::string> ids;
+        if (defs.count(name)) ids.push_back(name);
+        if (auto al = by_alias.find(name); al != by_alias.end()) ids.insert(ids.end(), al->second.begin(), al->second.end());
+        for (const std::string& lid : ids)
+            if (seen.insert(lid).second && !defs[lid].group.empty()) out.push_back(defs[lid]);
+    };
+    for (const ActorEventRule& r : rules) {
+        if (r.verb.rfind("LookAt", 0) == 0 && !r.target.empty()) take(r.target);
+        if (r.verb == "Create" && r.args.size() == 1) take(r.args[0]);
+    }
+    return out;
+}
+
+void ActorInstance::lookat_verb(const std::string& target, const std::string& verb) {
+    for (LookAtState& ls : lookats) {
+        bool hit = ls.def.id == target;
+        for (const std::string& al : ls.def.aliases)
+            if (al == target) hit = true;
+        if (!hit) continue;
+        ls.engaged = verb == "LookAtEngage";
+        if (verb == "LookAtStop") ls.level = 0.0f;
+    }
+}
+
+void ActorInstance::advance_lookats(float dt_ms) {
+    for (LookAtState& ls : lookats) {
+        const float full = ls.def.weight;
+        if (ls.engaged) {
+            ls.level = ls.def.start_ms > 0.0f ? std::min(full, ls.level + full * dt_ms / ls.def.start_ms) : full;
+        } else {
+            ls.level = ls.def.stop_ms > 0.0f ? std::max(0.0f, ls.level - full * dt_ms / ls.def.stop_ms) : 0.0f;
+        }
+    }
+}
+
 void ActorInstance::pump(float dt_ms) {
     if (tint_left_ms > 0.0f) advance_tint(dt_ms);
     if (opacity_left_ms > 0.0f) {
@@ -299,12 +411,21 @@ void ActorInstance::pump(float dt_ms) {
         bool exact_sub = false;
         for (const auto& c : ev.ctx)
             if (c.first == "ExactSub") exact_sub = true;
+        std::set<std::string> bracket_started;
+        static const bool kBracketFirstOld = std::getenv("OMC_ATTACK_ELEVATION_OLD") != nullptr;
         for (const ActorEventRule& r : event_rules) {
             if (exact_sub && r.sub != ev.sub) continue;
             if (!trigger_field_matches(r.head, ev.head)) continue;
             if (!trigger_field_matches(r.subject, ev.subject)) continue;
             if (!trigger_field_matches(r.sub, ev.sub)) continue;
-            if (!filters_match(r, ev, &unanswerable_filters, &status)) continue;
+            if (!filters_match(r, ev, &unanswerable_filters, &status, this)) continue;
+            if ((r.verb == "LookAtEngage" || r.verb == "LookAtDisengage" || r.verb == "LookAtStop") && !r.target.empty() &&
+                OMC_ENV_ONCE("OMC_LOOKAT_OLD") == nullptr) {
+                lookat_verb(r.target, r.verb);
+                ++done;
+                ++rules_fired;
+                continue;
+            }
             if (route_sends > 0) {
                 const bool material = r.verb.rfind("ModelMaterial", 0) == 0;
                 const bool aimed = !r.target.empty() && r.target != "::Self" && r.target != "::Main";
@@ -315,6 +436,14 @@ void ActorInstance::pump(float dt_ms) {
                     continue;
                 }
             }
+            static const bool kBlendVerbOld = std::getenv("OMC_ANIM_BLEND_VERB_OLD") != nullptr;
+            if (!kBlendVerbOld && r.target.empty() && r.verb == "AnimBlendTimeApply") {
+                const float v = r.args.empty() ? -1.0f : float(std::atof(r.args[0].c_str())) * 1000.0f;
+                bus_blend_ms = r.args.empty() ? -1.0f : (v > 0.0f ? v : 0.0f);
+                ++done;
+                continue;
+            }
+            if (!kBlendVerbOld && r.target.empty() && r.verb.rfind("Anim", 0) == 0) latched_blend_ms = bus_blend_ms;
             static const bool kTargetOnHost = std::getenv("OMC_ACTOR_TARGET_ON_HOST") != nullptr;
             if (!kTargetOnHost && !r.target.empty() && r.target != "::Host" && r.target != "::Self" && r.target != "::Main") {
                 for (std::size_t ci = 0; ci < children.size(); ++ci) {
@@ -414,6 +543,7 @@ void ActorInstance::pump(float dt_ms) {
                     return out;
                 };
                 const std::string slot_name = r.args[0];
+                if (!kBracketFirstOld && ev.head == "WeaponStart" && r.verb == "AnimBracketStart" && !bracket_started.insert(slot_name).second) continue;
                 const std::vector<std::string> opening = split(r.args[1]);
                 std::vector<std::string> closing;
                 if (r.verb == "AnimGroupApply") {
@@ -456,8 +586,11 @@ void ActorInstance::pump(float dt_ms) {
                     for (std::size_t ai = 4; ai < r.args.size(); ++ai)
                         for (const std::string& fl : split(r.args[ai]))
                             if (fl == "ContentPlayOnce") once = true;
+                static const bool kReleaseOld = std::getenv("OMC_CARGO_ANIM_OLD") != nullptr;
+                static const bool kBracketReleaseOld = std::getenv("OMC_BRACKET_RELEASE_OLD") != nullptr;
                 for (AnimSlot& sl : slots)
                     if (sl.name == slot_name) {
+                        if (!host_owned && r.verb == "AnimBracketStart" && ((!kReleaseOld && slot_name == "Unload") || !kBracketReleaseOld)) sl.release_on_close = true;
                         sl.group = slot_name;
                         sl.closing = closing;
                         sl.content = content;
@@ -504,10 +637,12 @@ void ActorInstance::pump(float dt_ms) {
                     }
                 std::vector<std::string> closing;
                 float close_rate = 1.0f;
+                bool close_release = false;
                 for (const AnimSlot& sl : slots)
                     if (sl.name == tgt || sl.group == tgt) {
                         closing = sl.closing;
                         close_rate = sl.phase_rate;
+                        close_release = sl.release_on_close;
                         break;
                     }
                 for (std::size_t k = 0; k < slots.size();) {
@@ -523,6 +658,7 @@ void ActorInstance::pump(float dt_ms) {
                         if (sl.name == tgt) {
                             sl.group = tgt;
                             sl.closing_phase = true;
+                            sl.release_on_close = close_release;
                             sl.rate = close_rate;
                             sl.phase_rate = close_rate;
                             if (sl.sequence < 0) closed_now = true;
@@ -621,6 +757,9 @@ void ActorInstance::pump(float dt_ms) {
             } else if (r.verb == "AnimSetTimeScale" && r.args.size() >= 2 && std::getenv("OMC_ANIM_TIME_SCALE_OLD") == nullptr) {
                 const float v = float(std::atof(r.args[1].c_str()));
                 if (v > 0.0f) anim_time_scales[r.args[0]] = v;
+            } else if (r.verb == "SetWalkAnimMoveSpeed" && !r.args.empty() && std::getenv("OMC_WALK_ANIM_VERB_OLD") == nullptr) {
+                const float v = float(std::atof(r.args[0].c_str()));
+                walk_anim_bus = v > 0.0f ? v : 0.0f;
             } else if (host_owned && r.verb == "SetVisibility" && std::getenv("OMC_ACTOR_VISIBILITY_OLD") == nullptr) {
                 bus_visible = !r.args.empty() && std::atof(r.args[0].c_str()) != 0.0;
                 bus_visible_set = true;
@@ -808,20 +947,34 @@ void ActorInstance::set_activity(bool moving, bool gathering) {
 }
 
 void ActorInstance::note_pose(int seq, float time_ms) {
-    if (noted_seq >= 0 && seq != noted_seq && seq >= 0 && blend_time_ms > 0.0f) {
-        prev_seq = noted_seq;
-        prev_time_ms = clock;
-        blend_total_ms = blend_time_ms;
-        blend_left_ms = blend_time_ms;
+    const float bt = latched_blend_ms >= 0.0f ? latched_blend_ms : bus_blend_ms >= 0.0f ? bus_blend_ms : blend_time_ms;
+    if (noted_seq >= 0 && seq != noted_seq && seq >= 0) {
+        const bool bus_set = latched_blend_ms >= 0.0f || bus_blend_ms >= 0.0f;
+        latched_blend_ms = -1.0f;
+        if (bt > 0.0f) {
+            prev_seq = noted_seq;
+            prev_time_ms = clock;
+            blend_total_ms = bt;
+            blend_left_ms = bt;
+        } else if (bus_set) {
+            blend_left_ms = 0.0f;
+        }
     }
     noted_seq = seq;
     (void)time_ms;
 }
 
 void ActorInstance::close_bracket_now(const std::string& name) {
+    static const bool kCloseRateOld = std::getenv("OMC_BRACKET_CLOSE_RATE_OLD") != nullptr;
     std::vector<std::string> closing;
+    bool release = false;
+    float close_rate = 1.0f;
     for (const AnimSlot& s : slots)
-        if (s.name == name) closing = s.closing;
+        if (s.name == name) {
+            closing = s.closing;
+            release = s.release_on_close;
+            close_rate = s.phase_rate;
+        }
     for (std::size_t k = 0; k < slots.size();)
         if (slots[k].name == name) slots.erase(slots.begin() + long(k));
         else ++k;
@@ -833,6 +986,11 @@ void ActorInstance::close_bracket_now(const std::string& name) {
             if (s2.name != name) { ++k; continue; }
             s2.group = name;
             s2.closing_phase = true;
+            s2.release_on_close = release;
+            if (!kCloseRateOld) {
+                s2.rate = close_rate;
+                s2.phase_rate = close_rate;
+            }
             if (s2.sequence < 0) {
                 closed = true;
                 slots.erase(slots.begin() + long(k));
@@ -889,6 +1047,7 @@ void ActorInstance::advance(float dt_ms) {
         if (ch.rig) ch.rig->advance(dt_ms);
     }
     last_events.clear();
+    if (!lookats.empty()) advance_lookats(dt_ms);
     if (host_owned) settle_brackets();
     if (turret_bone >= 0 && turret_rate_rad > 0.0f) {
         const float dt = dt_ms / 1000.0f;
@@ -1023,7 +1182,14 @@ void ActorInstance::advance(float dt_ms) {
         if (just_finished)
             raise("AnimDone", std::string(), "Complete", {{"AnimName", finished_slot}});
         const bool drop_once = just_finished && sl->clip_once && !baseline_stopped && !sl->closing_phase && sl->content.empty();
-        if (closing_done) {
+        if (just_finished && !host_owned && sl->closing_phase && sl->release_on_close) {
+            for (std::size_t k = 0; k < slots.size(); ++k)
+                if (slots[k].name == finished_slot && slots[k].closing_phase && slots[k].release_on_close) {
+                    slots.erase(slots.begin() + long(k));
+                    break;
+                }
+            bracket_closed(finished_slot);
+        } else if (closing_done) {
             bracket_closed(finished_slot);
         } else if (once_done) {
             close_bracket_now(sl->name);
@@ -1093,15 +1259,76 @@ static std::vector<std::pair<std::string, std::string>> creation_ctx(
     const ActorInstance& a, int player, const std::function<int(int, const std::string&)>& validate) {
     std::vector<std::pair<std::string, std::string>> ctx;
     if (!validate) return ctx;
-    for (const ActorEventRule& r : a.event_rules)
+    static const bool kUnitOld = std::getenv("OMC_CREATION_VALIDATE_UNIT_OLD") != nullptr;
+    for (const ActorEventRule& r : a.event_rules) {
         for (const auto& f : r.filters) {
-            if (f.first != "ValidatePlayer" || f.second.empty()) continue;
+            static const bool kUnitFiltersOld = std::getenv("OMC_UNIT_RULE_FILTERS_OLD") != nullptr;
+            const bool unit = !kUnitFiltersOld && f.first == "ValidateUnit" && !(kUnitOld && r.head == "ActorCreation");
+            if ((f.first != "ValidatePlayer" && !unit) || f.second.empty()) continue;
             bool have = false;
             for (const auto& c : ctx)
-                if (c.second == f.second) have = true;
-            if (!have && validate(player, f.second) == 1) ctx.emplace_back("ValidatePlayer", f.second);
+                if (c.first == f.first && c.second == f.second) have = true;
+            if (!have && validate(player, f.second) == 1) ctx.emplace_back(f.first, f.second);
         }
+    }
     return ctx;
+}
+
+static std::uint64_t mix64(std::uint64_t x) {
+    x += 0x9E3779B97F4A7C15ull;
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull;
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EBull;
+    return x ^ (x >> 31);
+}
+
+static float presentation_random(std::uint32_t unit, std::uint32_t count, std::uint64_t salt) {
+    const std::uint64_t h = mix64((std::uint64_t(unit) + 1) * 0xD6E8FEB86659FD93ull ^ (std::uint64_t(count) << 20) ^ salt);
+    return float(h & 0xFFFFFFu) / float(0x1000000u);
+}
+
+static ActorDriver::FidgetSpec read_fidget_spec(const data::Catalog& cat, const std::string& unit) {
+    ActorDriver::FidgetSpec fs;
+    std::map<std::string, double> chance;
+    auto scan = [&](const auto& nodes) {
+        for (const core::XmlNode& fn : nodes) {
+            if (fn.name != "Fidget") continue;
+            auto take = [&](const char* name, double& out) {
+                if (const std::string* a = fn.attr(name)) out = std::atof(a->c_str());
+                for (const core::XmlNode& c : fn.children)
+                    if (c.name == name)
+                        if (const std::string* v = c.attr("value")) out = std::atof(v->c_str());
+            };
+            take("DelayMin", fs.delay_min);
+            take("DelayMax", fs.delay_max);
+            take("TurnAngle", fs.turn_angle);
+            take("TurningRate", fs.turning_rate);
+            for (const core::XmlNode& c : fn.children)
+                if (c.name == "ChanceArray")
+                    if (const std::string* v = c.attr("value")) chance[c.attr_or("index", "")] = std::atof(v->c_str());
+        }
+    };
+    if (const auto* d = cat.tag_default_nodes("CUnit")) scan(*d);
+    scan(cat.resolved("CUnit", unit));
+    fs.w_anim = chance["Anim"];
+    fs.w_idle = chance["Idle"];
+    fs.w_turn = chance["Turn"];
+    fs.w_move = chance["Move"];
+    if (fs.delay_min > fs.delay_max) fs.delay_min = fs.delay_max;
+    return fs;
+}
+
+static const std::string& fired_weapon_of(const sim::Unit& u, const sim::Unit& tgt) {
+    const std::uint32_t plane_bit = tgt.flying ? 2u : 1u;
+    const bool w1 = (u.wpn_target_filter & plane_bit) != 0;
+    const bool w2 = u.wpn2_damage.raw() > 0 && (u.wpn2_target_filter & plane_bit) != 0;
+    if (w2 && (!w1 || u.wpn2_range > u.wpn_range)) return u.wpn2_id;
+    return u.wpn_id;
+}
+
+static float wrap_pi(float a) {
+    while (a > 3.14159265f) a -= 6.2831853f;
+    while (a < -3.14159265f) a += 6.2831853f;
+    return a;
 }
 
 void ActorDriver::observe(const sim::World& world, float dt_ms, bool sim_ticked) {
@@ -1164,7 +1391,9 @@ void ActorDriver::observe(const sim::World& world, float dt_ms, bool sim_ticked)
             if (sub_actor_rules) a.child_rules = sub_actor_rules;
             if (harvest_ability && !u.catalog_id.empty())
                 a.harvest_abil = harvest_ability(u.catalog_id);
-            if (a.model && select_sequence(*a.model, a.tokens_of(AnimState::Birth), a.seed) >= 0)
+            static const bool kPlacedOld = std::getenv("OMC_PLACED_BIRTH_OLD") != nullptr;
+            const bool placed_unit = !kPlacedOld && u.id < placed.size() && placed[u.id];
+            if (!placed_unit && a.model && select_sequence(*a.model, a.tokens_of(AnimState::Birth), a.seed) >= 0)
                 a.trigger(AnimState::Birth);
             else
                 a.has_oneshot = false;
@@ -1185,7 +1414,7 @@ void ActorDriver::observe(const sim::World& world, float dt_ms, bool sim_ticked)
             }
             static const bool kBirthNormalOld = std::getenv("OMC_UNIT_BIRTH_NORMAL_OLD") != nullptr;
             if (!kBirthNormalOld && !s.created_raised && u.alive && !u.constructing && world.tick() > 0)
-                a.raise("UnitBirth", u.catalog_id, "Normal", {{"ExactSub", "1"}});
+                a.raise("UnitBirth", u.catalog_id, placed_unit ? "Suppressed" : "Normal", {{"ExactSub", "1"}});
             if (!s.created_raised) {
                 a.raise("ActorCreation", u.catalog_id, std::string(), creation_ctx(a, u.player, validate_player));
                 s.created_raised = true;
@@ -1373,8 +1602,87 @@ void ActorDriver::observe(const sim::World& world, float dt_ms, bool sim_ticked)
                     s.res_level = level;
                 }
             }
-            if (u.cooldown > s.cooldown && s.cooldown == sim::Fixed::from_int(0) && u.alive)
-                a.raise("WeaponStart", u.catalog_id, "AttackStart");
+            static const bool kLookAtOld = std::getenv("OMC_LOOKAT_OLD") != nullptr;
+            if (!kLookAtOld && !u.catalog_id.empty() && a.lookat_for != u.catalog_id) {
+                a.lookat_for = u.catalog_id;
+                a.lookats.clear();
+                if (unit_lookats)
+                    for (LookAtDef& d : unit_lookats(u.catalog_id)) {
+                        LookAtState ls;
+                        ls.def = std::move(d);
+                        a.lookats.push_back(std::move(ls));
+                    }
+            }
+            if (!kLookAtOld && !a.lookats.empty()) {
+                std::uint32_t aim = u.target;
+                static const bool kLockOld = std::getenv("OMC_LOOKAT_LOCK_OLD") != nullptr;
+                if (turret_lock_target && !kLockOld) {
+                    const std::uint32_t lk = turret_lock_target(u.id);
+                    if (lk != sim::kNoTarget) aim = lk;
+                }
+                const bool target_live = u.alive && aim != sim::kNoTarget && size_t(aim) < units.size() && units[aim].alive;
+                if (target_live) a.look_target_unit = aim;
+                if (target_live != a.turret_target_set) {
+                    a.turret_target_set = target_live;
+                    const std::string tid = catalog && !u.wpn_id.empty() ? catalog->weapon_turret(u.catalog_id, u.wpn_id) : std::string();
+                    if (!tid.empty())
+                        for (const ActorEventRule& rr : a.event_rules)
+                            if (rr.head == "TurretTarget" && rr.subject == tid) {
+                                a.raise("TurretTarget", tid, target_live ? "Set" : "Clear");
+                                break;
+                            }
+                }
+            }
+            static const bool kChargeAnimOld = std::getenv("OMC_ABIL_CHARGE_ANIM_OLD") != nullptr;
+            if (!kChargeAnimOld && u.alive && u.build_charges >= 0 && !a.event_rules.empty()) {
+                if (s.build_charges >= 0 && u.build_charges != s.build_charges) {
+                    const char* edge = u.build_charges < s.build_charges ? "Spend" : "Regen";
+                    for (const ActorEventRule& rr : a.event_rules)
+                        if (rr.head == "AbilCharge" && rr.sub == edge) {
+                            const std::string subject = rr.subject;
+                            a.raise("AbilCharge", subject, edge);
+                            break;
+                        }
+                }
+                s.build_charges = u.build_charges;
+            }
+            if (u.cooldown > s.cooldown && s.cooldown == sim::Fixed::from_int(0) && u.alive) {
+                static const bool kElevationOld = std::getenv("OMC_ATTACK_ELEVATION_OLD") != nullptr;
+                std::string weapon_subject = u.catalog_id;
+                std::vector<std::pair<std::string, std::string>> wctx;
+                if (!kElevationOld && u.target != sim::kNoTarget && size_t(u.target) < units.size()) {
+                    const sim::Unit& tg = units[u.target];
+                    const std::string& wid = fired_weapon_of(u, tg);
+                    if (!wid.empty()) weapon_subject = wid;
+                    const double dx = (tg.x - u.x).to_double(), dy = (tg.y - u.y).to_double();
+                    const double ground = std::sqrt(dx * dx + dy * dy);
+                    const double zs = unit_height ? double(unit_height(u)) : 0.0;
+                    const double zt = unit_height ? double(unit_height(tg)) : 0.0;
+                    const double elev = std::atan2(zt - zs, ground > 1e-6 ? ground : 1e-6) * 57.29577951308232;
+                    const double edge = ground - u.radius.to_double() - tg.radius.to_double();
+                    wctx.emplace_back("WeaponTargetElevation", std::to_string(elev));
+                    wctx.emplace_back("WeaponTargetDistance", std::to_string(edge > 0.0 ? edge : 0.0));
+                    static const bool kRuleFiltersOld = std::getenv("OMC_UNIT_RULE_FILTERS_OLD") != nullptr;
+                    if (validate_player && !kRuleFiltersOld)
+                        for (const ActorEventRule& rr : a.event_rules)
+                            if (rr.head == "WeaponStart")
+                                for (const auto& f : rr.filters)
+                                    if (f.first == "ValidateUnit" && validate_player(u.player, f.second) == 1) {
+                                        bool have = false;
+                                        for (const auto& c : wctx)
+                                            if (c.first == "ValidateUnit" && c.second == f.second) have = true;
+                                        if (!have) wctx.emplace_back("ValidateUnit", f.second);
+                                    }
+                }
+                s.last_weapon = weapon_subject;
+                a.raise("WeaponStart", weapon_subject, "AttackStart", std::move(wctx));
+            }
+            static const bool kWeaponStopOld = std::getenv("OMC_WEAPON_STOP_OLD") != nullptr;
+            if (!kWeaponStopOld) {
+                const bool attacking_now = u.alive && u.target != sim::kNoTarget;
+                if (s.attacking && !attacking_now && !s.last_weapon.empty()) a.raise("WeaponStop", s.last_weapon, "AttackStop");
+                s.attacking = attacking_now;
+            }
             if (u.flying)
                 a.set_air_activity(moving);
             else {
@@ -1471,7 +1779,8 @@ void ActorDriver::observe(const sim::World& world, float dt_ms, bool sim_ticked)
             }
 
             const double authored_walk =
-                a.rules && a.rules->walk_anim_move_speed > 0.0 ? a.rules->walk_anim_move_speed : 0.0;
+                a.walk_anim_bus > 0.0f ? double(a.walk_anim_bus)
+                : a.rules && a.rules->walk_anim_move_speed > 0.0 ? a.rules->walk_anim_move_speed : 0.0;
             float authored = float(authored_walk > 0.0 ? authored_walk : u.speed.to_double());
             float actual = float(u.speed.to_double());
             if (authored > 0.0f) {
@@ -1521,6 +1830,97 @@ void ActorDriver::observe(const sim::World& world, float dt_ms, bool sim_ticked)
                 s.burrow_finish_ms -= dt_ms;
                 if (s.burrow_finish_ms <= 0.0f) burrow_finish();
             }
+        }
+
+        static const bool kFidgetOld = std::getenv("OMC_UNIT_FIDGET_OLD") != nullptr;
+        if (!kFidgetOld && catalog && !u.catalog_id.empty()) {
+            auto sit = fidget_specs.find(u.catalog_id);
+            if (sit == fidget_specs.end()) sit = fidget_specs.emplace(u.catalog_id, read_fidget_spec(*catalog, u.catalog_id)).first;
+            const FidgetSpec& fs = sit->second;
+            bool slot_busy = false;
+            for (const AnimSlot& sl : a.slots)
+                if (!sl.global) slot_busy = true;
+            const bool idle = u.alive && !a.dead && !u.constructing && !u.loaded && !s.moving && !a.has_oneshot && !slot_busy &&
+                              u.cooldown.raw() == 0 && u.target == sim::kNoTarget && !u.burrowed && u.burrow_timer.raw() <= 0 &&
+                              u.morph_timer.raw() <= 0 && u.mine_cd.raw() <= 0 && (u.speed.raw() > 0 || u.flying) &&
+                              (a.baseline == AnimState::Stand || a.baseline == AnimState::FlyStand);
+            if (!idle || fs.delay_max <= 0.0) {
+                s.fidget_left_ms = -1.0f;
+                s.turn_active = false;
+            } else {
+                auto arm = [&]() {
+                    const float r = presentation_random(u.id, s.fidget_count, 0x1111ull);
+                    s.fidget_left_ms = float((fs.delay_min + (fs.delay_max - fs.delay_min) * double(r)) * 1000.0);
+                };
+                if (s.fidget_left_ms < 0.0f) {
+                    arm();
+                } else {
+                    s.fidget_left_ms -= dt_ms;
+                    if (s.fidget_left_ms <= 0.0f) {
+                        const double total = fs.w_anim + fs.w_idle + fs.w_turn + fs.w_move;
+                        const double pick = total > 0.0 ? double(presentation_random(u.id, s.fidget_count, 0x2222ull)) * total : 0.0;
+                        if (total > 0.0 && pick < fs.w_anim) {
+                            a.raise("UnitFidget", u.catalog_id);
+                        } else if (total > 0.0 && pick >= fs.w_anim + fs.w_idle && pick < fs.w_anim + fs.w_idle + fs.w_turn && a.facing_known) {
+                            const float swing = (presentation_random(u.id, s.fidget_count, 0x3333ull) * 2.0f - 1.0f) * float(fs.turn_angle) * 0.017453293f;
+                            s.turn_target = a.facing + swing;
+                            s.turn_active = true;
+                        }
+                        ++s.fidget_count;
+                        arm();
+                    }
+                }
+                if (s.turn_active) {
+                    const float rate = float(fs.turning_rate > 0.0 ? fs.turning_rate : 90.0) * 0.017453293f;
+                    const float step = rate * dt_ms / 1000.0f;
+                    const float diff = wrap_pi(s.turn_target - a.facing);
+                    if (std::fabs(diff) <= step) {
+                        a.facing = s.turn_target;
+                        s.turn_active = false;
+                    } else {
+                        a.facing += diff > 0.0f ? step : -step;
+                    }
+                }
+            }
+        }
+
+        static const bool kCargoOld = std::getenv("OMC_CARGO_ANIM_OLD") != nullptr;
+        if (!kCargoOld && sim_ticked && catalog && u.loaded != s.loaded) {
+            if (u.loaded) {
+                std::string ability;
+                if (u.transport_id != sim::kNoTarget && size_t(u.transport_id) < units.size()) {
+                    const std::string& tid = units[u.transport_id].catalog_id;
+                    auto tit = transport_abilities.find(tid);
+                    if (tit == transport_abilities.end()) tit = transport_abilities.emplace(tid, catalog->transport_ability(tid)).first;
+                    ability = tit->second;
+                }
+                s.cargo_ability = ability;
+                if (!ability.empty()) a.raise("AbilTransport", ability, "CargoLoad");
+            } else {
+                if (!s.cargo_ability.empty()) {
+                    a.raise("AbilTransport", s.cargo_ability, "CargoUnload");
+                    if (s.cargo_ability == "CommandCenterTransport")
+                        a.raise("Effect", "CCUnloadDummy", "Start", {{"ValidateEffect", "IsCasterCommandCenterOrPlanetaryFortress"}});
+                }
+                s.cargo_ability.clear();
+            }
+            s.loaded = u.loaded;
+        }
+
+        static const bool kCooldownOld = std::getenv("OMC_ABIL_COOLDOWN_ANIM_OLD") != nullptr;
+        if (!kCooldownOld && sim_ticked && cooldown_ability && (!u.ability_cd.empty() || !s.cooldown_live.empty())) {
+            std::vector<std::string> now;
+            for (const auto& e : u.ability_cd) {
+                if (e.second.raw() <= 0) continue;
+                const std::string name = cooldown_ability(u, int(e.first));
+                if (!name.empty()) now.push_back(name);
+            }
+            for (const std::string& n : now)
+                if (std::find(s.cooldown_live.begin(), s.cooldown_live.end(), n) == s.cooldown_live.end())
+                    a.raise("AbilCooldown", n, "Spend");
+            for (const std::string& n : s.cooldown_live)
+                if (std::find(now.begin(), now.end(), n) == now.end()) a.raise("AbilCooldown", n, "Regen");
+            s.cooldown_live = std::move(now);
         }
 
         a.advance(dt_ms);

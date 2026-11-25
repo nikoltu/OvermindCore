@@ -1,6 +1,7 @@
 #include "omc/app/screen_router.hpp"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 
 namespace omc::app {
@@ -18,8 +19,29 @@ const char* const kFlowIds[] = {
     "",
     "",
     "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
 };
-const char* const kEngineNames[] = {"hotkeys", "profile", "portraits", "data_setup", "starting", "widgets", "lan"};
+const char* const kEngineNames[] = {"hotkeys", "profile", "portraits", "data_setup", "starting", "widgets", "lan",
+                                    "versus_training", "versus_teams", "versus_tournaments", "custom_lobbies", "custom_arcade",
+                                    "custom_campaigns", "map_info", "collection", "coop", "coop_missions", "help", "tutorial",
+                                    "friends", "challenges", "archives", "achievements", "ladders", "match_history"};
 static_assert(sizeof(kEngineNames) / sizeof(kEngineNames[0]) == std::size_t(ScreenId::Count) - std::size_t(ScreenId::Hotkeys),
               "every engine-only ScreenId needs a boot name");
 static_assert(sizeof(kFlowIds) / sizeof(kFlowIds[0]) == std::size_t(ScreenId::Count),
@@ -30,6 +52,9 @@ const char* const kNames[] = {
     "Lobby", "Skirmish", "Options", "Load Game", "Save Replay", "Loading", "In Game",
     "Game Menu", "Game Result", "Score", "Replays", "Replay Controls", "Credits", "Hotkeys",
     "Profile", "Portraits", "Game Data", "Starting", "Widgets", "LAN Game",
+    "Versus Training", "Versus Teams", "Versus Tournaments", "Custom Lobbies", "Custom Arcade", "Custom Campaigns",
+    "Map Info", "Collection", "Co-op", "Co-op Missions", "Help", "Tutorial", "Friends", "Challenges", "Archives",
+    "Achievements", "Ladders", "Match History",
 };
 static_assert(sizeof(kNames) / sizeof(kNames[0]) == std::size_t(ScreenId::Count),
               "every ScreenId needs a display name");
@@ -82,9 +107,11 @@ const FlowEdge kEdges[] = {
     {S::VersusAI,          "BackButton",                                      S::GlueRoot,       K::Pop,     true,  true},
     {S::Custom,            "BackButton",                                      S::GlueRoot,       K::Pop,     true,  true},
     {S::Options,           "CancelButton",                                    S::GlueRoot,       K::Close,   true,  true},
+    {S::Options,           "OkButton",                                        S::GlueRoot,       K::Close,   true,  false},
     {S::LoadGame,          "CancelButton",                                    S::GlueRoot,       K::Pop,     true,  true},
     {S::SaveReplay,        "CancelButton",                                    S::Score,          K::Close,   true,  true},
     {S::ReplayBrowse,      "BackButton",                                      S::GlueRoot,       K::Pop,     true,  true},
+    {S::ReplayBrowse,      "SavedGamesButton",                                S::LoadGame,       K::Push,    true,  false},
     {S::Credits,           "CloseButton",                                     S::GlueRoot,       K::Pop,     true,  true},
     {S::SkirmishDebug,     "BackButton",                                      S::GlueRoot,       K::Pop,     true,  true},
     {S::GlueRoot,          "Esc / close client",                              S::Boot,           K::Replace, true,  true},
@@ -134,7 +161,7 @@ const char* const kLayoutCampaign[] = {"Glue/ScreenSingle.SC2Layout", "Glue/Camp
                                        "Glue/CampaignSelectionPanel.SC2Layout",
                                        "Glue/CampaignInfoDialog.SC2Layout", nullptr};
 const char* const kLayoutCampDiff[] = {"Glue/DifficultySelectionDialog.SC2Layout", nullptr};
-const char* const kLayoutVersusAI[] = {"Glue/MatchmakingVersusAIPanel.SC2Layout", nullptr};
+const char* const kLayoutVersusAI[] = {"Glue/MatchmakingVersusAIPanel.SC2Layout", "Glue/MatchmakingRaceTileList.SC2Layout", nullptr};
 const char* const kLayoutCustom[] = {"Glue/ScreenCustom.SC2Layout", "Glue/CustomGamesMelee.SC2Layout",
                                      "Glue/CustomGamesLobbies.SC2Layout",
                                      "Glue/CustomGamesArcade.SC2Layout",
@@ -191,6 +218,33 @@ const char* const kLayoutHotkeys[] = {"Glue/HotkeyDialog.SC2Layout", nullptr};
 const char* const kLayoutProfile[] = {nullptr};
 const char* const kLayoutNone[] = {nullptr};
 
+const char* const kLayoutVersusTraining[] = {"Glue/MatchmakingVersusAIPanel.SC2Layout", nullptr};
+const char* const kLayoutVersusTeams[] = {"Glue/MatchmakingLeaguePanel.SC2Layout",
+                                          "Glue/MatchmakingInvitePanel.SC2Layout", nullptr};
+const char* const kLayoutVersusTournaments[] = {"Glue/MultiplayerTournamentFrame.SC2Layout",
+                                                "Glue/TournamentPortalFrame.SC2Layout", nullptr};
+const char* const kLayoutCustomLobbies[] = {"Glue/ScreenCustom.SC2Layout", "Glue/CustomGamesLobbies.SC2Layout",
+                                            "Glue/BattleMapInfoPanel.SC2Layout", nullptr};
+const char* const kLayoutCustomArcade[] = {"Glue/ScreenCustom.SC2Layout", "Glue/CustomGamesArcade.SC2Layout",
+                                           "Glue/ScreenCustomFeatured.SC2Layout", nullptr};
+const char* const kLayoutCustomCampaigns[] = {"Glue/ScreenCustom.SC2Layout", "Glue/CustomGamesCustomCampaigns.SC2Layout", nullptr};
+const char* const kLayoutMapInfo[] = {"Glue/MapInfoPanel.SC2Layout", "Glue/BattleMapInfoPanel.SC2Layout", nullptr};
+const char* const kLayoutCollection[] = {"Glue/ScreenCollection.SC2Layout", "Glue/CollectionTemplates.SC2Layout",
+                                         "Glue/CollectionPreviewPane.SC2Layout", nullptr};
+const char* const kLayoutCoop[] = {"Glue/ScreenCoopCampaign.SC2Layout", "Glue/CommanderSelectionPanel.SC2Layout", nullptr};
+const char* const kLayoutCoopMissions[] = {"Glue/CoopCampaignMapSelectionPanel.SC2Layout",
+                                           "Glue/CoopCampaignStandardInfoPanel.SC2Layout",
+                                           "Glue/CoopCampaignDifficultySelectionPanel.SC2Layout", nullptr};
+const char* const kLayoutHelp[] = {"Glue/HelpMenuDialog.SC2Layout", "Glue/HelpPanel.SC2Layout", nullptr};
+const char* const kLayoutTutorial[] = {"Glue/ScreenNewUser.SC2Layout", nullptr};
+const char* const kLayoutFriends[] = {"Glue/SocialPanel.SC2Layout", nullptr};
+const char* const kLayoutChallenges[] = {"Glue/ChallengePanel.SC2Layout", nullptr};
+const char* const kLayoutAchievements[] = {"Glue/UserProfileAchievementsSummaryFrame.SC2Layout",
+                                           "Glue/UserProfileAchievementsFrame.SC2Layout", nullptr};
+const char* const kLayoutLadders[] = {"Glue/UserProfileLadderSummaryFrame.SC2Layout",
+                                      "Glue/UserProfileLadderCareerFrame.SC2Layout", nullptr};
+const char* const kLayoutMatchHistory[] = {"Glue/UserProfileMatchHistoryFrame.SC2Layout", nullptr};
+
 const char* const* const kLayouts[] = {
     kLayoutBoot,      kLayoutLogin,     kLayoutGlueRoot,   kLayoutHome,        kLayoutCampaign,
     kLayoutCampDiff,  kLayoutVersusAI,  kLayoutCustom,     kLayoutLobby,       kLayoutSkirmish,
@@ -198,6 +252,10 @@ const char* const* const kLayouts[] = {
     kLayoutPause,     kLayoutGameResult, kLayoutScore,     kLayoutReplayBrowse, kLayoutReplayCtl,
     kLayoutCredits,   kLayoutHotkeys,   kLayoutProfile,
     kLayoutNone,      kLayoutNone,      kLayoutNone,       kLayoutNone,       kLayoutNone,
+    kLayoutVersusTraining, kLayoutVersusTeams, kLayoutVersusTournaments, kLayoutCustomLobbies, kLayoutCustomArcade,
+    kLayoutCustomCampaigns, kLayoutMapInfo, kLayoutCollection, kLayoutCoop, kLayoutCoopMissions,
+    kLayoutHelp,      kLayoutTutorial,  kLayoutFriends,    kLayoutChallenges, kLayoutNone,
+    kLayoutAchievements, kLayoutLadders, kLayoutMatchHistory,
 };
 static_assert(sizeof(kLayouts) / sizeof(kLayouts[0]) == std::size_t(ScreenId::Count),
               "every ScreenId needs a document row");
@@ -230,30 +288,74 @@ const ControlAlias kAliases[] = {
     {S::PauseMenu, "OptionsButton", "Options"},
     {S::PauseMenu, "QuitButton", "Quit to Main Menu"},
     {S::PauseMenu, "ExitButton", "Exit (quit app)"},
+    {S::Options, "settings/ok", "OkButton"},
+    {S::Options, "settings/cancel", "CancelButton"},
 };
-
-const ScreenId kNavScreens[] = {S::GlueRoot, S::Campaign, S::Custom, S::Lobby, S::Options, S::ReplayBrowse,
-                                S::Credits, S::Profile, S::Portraits, S::Widgets, S::Lan};
 
 struct NavTarget {
     const char* trigger;
     ScreenId to;
 };
 
+const ScreenId kNavScreens[] = {S::GlueRoot, S::Campaign, S::Custom, S::Lobby, S::Options, S::ReplayBrowse,
+                                S::Credits, S::Profile, S::Portraits, S::Widgets, S::Lan, S::VersusAI,
+                                S::VersusTraining, S::VersusTeams, S::VersusTournaments, S::CustomLobbies,
+                                S::CustomArcade, S::CustomCampaigns, S::Collection, S::Coop, S::CoopMissions,
+                                S::Help, S::Tutorial, S::Friends, S::Challenges, S::Archives, S::Achievements,
+                                S::Ladders, S::MatchHistory};
+
+const ScreenId kVersusScreens[] = {S::VersusAI, S::VersusTraining, S::VersusTeams, S::VersusTournaments};
+const ScreenId kCustomScreens[] = {S::Custom, S::CustomLobbies, S::CustomArcade, S::CustomCampaigns};
+const NavTarget kVersusSubTargets[] = {{"sub/Training", S::VersusTraining}, {"sub/VersusAI", S::VersusAI},
+                                       {"sub/Teams", S::VersusTeams}, {"sub/Tournaments", S::VersusTournaments}};
+const NavTarget kCustomSubTargets[] = {{"sub/Lobbies", S::CustomLobbies}, {"sub/Melee", S::Custom},
+                                       {"sub/Arcade", S::CustomArcade}, {"sub/Campaigns", S::CustomCampaigns}};
+
+bool versus_nav_old() {
+    static const bool old = std::getenv("OMC_VERSUS_OLD") != nullptr;
+    return old;
+}
+
+bool collection_old() {
+    static const bool old = std::getenv("OMC_COLLECTION_OLD") != nullptr;
+    return old;
+}
+
 const NavTarget kNavTargets[] = {
-    {"nav/HomeButton", S::GlueRoot},     {"nav/CampaignButton", S::Campaign}, {"nav/MultiplayerButton", S::Lobby},
-    {"nav/CustomButton", S::Custom},     {"nav/CollectionButton", S::Profile}, {"nav/ReplayButton", S::ReplayBrowse},
+    {"nav/HomeButton", S::GlueRoot},     {"nav/CampaignButton", S::Campaign}, {"nav/MultiplayerButton", S::VersusAI},
+    {"nav/CustomButton", S::Custom},     {"nav/CollectionButton", S::Collection}, {"nav/CooperativeButton", S::Coop}, {"nav/ReplayButton", S::ReplayBrowse},
+    {"menu/Credits", S::Credits},        {"menu/Lan", S::Lan},
+    {"menu/Help", S::Help},              {"menu/Tutorial", S::Tutorial},
 };
 
 const std::vector<FlowEdge>& edges() {
     static const std::vector<FlowEdge> v = [] {
         std::vector<FlowEdge> out(std::begin(kEdges), std::end(kEdges));
         for (ScreenId from : kNavScreens) {
-            for (const NavTarget& t : kNavTargets) out.push_back({from, t.trigger, t.to, K::Pop, true, false});
+            for (const NavTarget& t : kNavTargets) {
+                if (std::string(t.trigger) == "nav/CooperativeButton" && std::getenv("OMC_COOP_UI_OLD")) continue;
+                out.push_back({from, t.trigger,
+                               collection_old() && t.to == S::Collection ? S::Profile : (versus_nav_old() && t.to == S::VersusAI ? S::Lobby : t.to), K::Pop, true,
+                               false});
+            }
             bool menu = false;
             for (const FlowEdge& e : out) menu = menu || (e.from == from && std::string(e.trigger) == "menu/Options");
             if (!menu && from != S::Options) out.push_back({from, "menu/Options", S::Options, K::Push, true, false});
         }
+        for (ScreenId from : kVersusScreens)
+            for (const NavTarget& t : kVersusSubTargets) out.push_back({from, t.trigger, t.to, K::Replace, true, false});
+        for (ScreenId from : kCustomScreens)
+            for (const NavTarget& t : kCustomSubTargets) out.push_back({from, t.trigger, t.to, K::Replace, true, false});
+        const ScreenId back_screens[] = {S::VersusTraining, S::VersusTeams, S::VersusTournaments, S::CustomLobbies,
+                                         S::CustomArcade, S::CustomCampaigns, S::Collection, S::Coop, S::CoopMissions,
+                                         S::Tutorial, S::Friends, S::Challenges, S::Archives, S::Achievements,
+                                         S::Ladders, S::MatchHistory};
+        for (ScreenId from : {S::VersusAI, S::VersusTraining}) out.push_back({from, "PlayNowButton", S::Loading, K::Replace, true, false});
+        for (ScreenId from : back_screens) out.push_back({from, "BackButton", S::GlueRoot, K::Pop, true, true});
+        if (!std::getenv("OMC_TUTORIAL_UI_OLD")) out.push_back({S::Tutorial, "PlayTutorialButton", S::Loading, K::Replace, true, false});
+        for (ScreenId from : {S::Help, S::MapInfo}) out.push_back({from, "CloseButton", S::GlueRoot, K::Close, true, true});
+        for (ScreenId from : {S::Custom, S::CustomLobbies, S::CustomArcade, S::Lobby, S::VersusAI})
+            out.push_back({from, "MapInfoButton", S::MapInfo, K::Push, true, false});
         return out;
     }();
     return v;
@@ -299,6 +401,18 @@ const std::vector<const char*>& screen_layouts(ScreenId id) {
     }();
     static const std::vector<const char*> none;
     return id < ScreenId::Count ? table[std::size_t(id)] : none;
+}
+
+std::string screen_root_template(ScreenId id) {
+    if (id == ScreenId::GlueRoot) return "ScreenHome/ScreenHome";
+    for (const char* f : screen_layouts(id)) {
+        std::string stem(f);
+        if (const std::size_t s = stem.find_last_of('/'); s != std::string::npos) stem = stem.substr(s + 1);
+        if (const std::size_t d = stem.find('.'); d != std::string::npos) stem = stem.substr(0, d);
+        if (stem.rfind("Screen", 0) != 0 || stem == "ScreenNavigationSC2" || stem == "ScreenBackgroundSC2" || stem == "ScreenForegroundSC2") continue;
+        return stem + "/" + stem;
+    }
+    return std::string();
 }
 
 std::string trigger_for_control(ScreenId screen, const std::string& control) {

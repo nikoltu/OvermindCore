@@ -30,6 +30,16 @@ bool GlueSkin::switched_off() {
     return off;
 }
 
+bool GlueSkin::background(Ui& ui) {
+    std::vector<std::uint8_t>* out = ui.canvas();
+    if (!out || !backdrop_ || GlueBackdrop::switched_off()) return false;
+    const std::uint32_t w = ui.view_w(), h = ui.view_h();
+    const GlueBackdrop::Frame* f = backdrop_(w, h);
+    if (!f || f->w != w || f->h != h || out->size() < f->rgba.size()) return false;
+    std::copy(f->rgba.begin(), f->rgba.end(), out->begin());
+    return true;
+}
+
 bool GlueSkin::panel(Ui& ui, Rect r) {
     std::vector<std::uint8_t>* out = ui.canvas();
     if (!out || r.empty()) return false;
@@ -74,6 +84,82 @@ int GlueSkin::button(Ui& ui, Rect r, const std::string& label, ButtonKind kind, 
         rg_.draw_label(*out, ui.view_w(), ui.view_h(), x0, r.y0, x0 + tw, r.y1, label, "BattlenetMediumButton", k, look, 1.0f);
     }
     return label.empty() ? 1 : 2;
+}
+
+bool GlueSkin::pulldown_old() {
+    static const bool old = std::getenv("OMC_GLUE_PULLDOWN_OLD") != nullptr;
+    return old;
+}
+
+constexpr const char* kLobbyPulldown = "LobbyAttributePulldown/LobbyAttributePulldownTemplate";
+
+bool GlueSkin::pulldown(Ui& ui, Rect r, const std::string& label, float hover, bool enabled) {
+    std::vector<std::uint8_t>* out = ui.canvas();
+    if (!out || r.empty() || pulldown_old()) return false;
+    const std::string tpl = ui.pulldown_template().empty() ? std::string(kLobbyPulldown) : ui.pulldown_template();
+    const RetailGlue::ListGeom lg = rg_.pulldown_list(tpl);
+    const RetailGlue::Scene* s = rg_.scene(tpl, ui.view_w(), ui.view_h());
+    const int ic = s ? rg_.find(*s, "ItemContainer") : -1;
+    if (ic < 0) return false;
+    const bool hov = enabled && hover > 0.5f;
+    ui::FrameLook look;
+    look.disabled = !enabled;
+    const auto skip = [hov](const ui::SolvedFrame& f) {
+        if (f.type == "ListBox") return true;
+        const bool hover_art = f.name == "PulldownBackgroundHover" || f.name == "PulldownArrowHover";
+        const bool normal_art = f.name == "PulldownBackground" || f.name == "PulldownArrow";
+        return hov ? normal_art : hover_art;
+    };
+    if (rg_.paint_template_at(tpl, to_ui(r), *out, ui.view_w(), ui.view_h(), std::vector<std::pair<std::string, std::string>>{}, look, skip) <= 0) return false;
+    const ui::Rect root = s->frames[0].rect, c = s->frames[std::size_t(ic)].rect;
+    const float k = s->scale();
+    const int x0 = r.x0 + int(std::lround((c.x - root.x) * k)), y0 = r.y0 + int(std::lround((c.y - root.y) * k));
+    const int x1 = r.x1 - int(std::lround((root.x + root.w - c.x - c.w) * k)), y1 = r.y1 - int(std::lround((root.y + root.h - c.y - c.h) * k));
+    rg_.set_warn_tint(ui.pulldown_warn());
+    if (!label.empty() && x1 > x0 && y1 > y0) rg_.draw_label(*out, ui.view_w(), ui.view_h(), x0, y0, x1, y1, label, lg.value_style.empty() ? std::string("BattlenetSmallPulldown") : lg.value_style, k, look, 1.0f);
+    rg_.set_warn_tint(false);
+    return true;
+}
+
+bool GlueSkin::pulldown_geom(Ui& ui, PulldownGeom& g) {
+    if (pulldown_old()) return false;
+    const std::string tpl = ui.pulldown_template().empty() ? std::string(kLobbyPulldown) : ui.pulldown_template();
+    const RetailGlue::ListGeom lg = rg_.pulldown_list(tpl);
+    if (!lg.ok) return false;
+    g.tpl = tpl;
+    const float k = float(ui.view_h()) / RetailGlue::kRefH;
+    const auto s = [k](float v) { return int(std::lround(v * k)); };
+    g.item_h = std::max(1, s(lg.item_h));
+    g.gap = s(lg.gap);
+    g.top = s(lg.top);
+    g.left = s(lg.left);
+    g.bottom = s(lg.bottom);
+    g.right = s(lg.right);
+    return true;
+}
+
+bool GlueSkin::pulldown_menu(Ui& ui, Rect lr, const std::vector<std::string>& rows, const PulldownGeom& g, int sel, int hot) {
+    std::vector<std::uint8_t>* out = ui.canvas();
+    if (!out || lr.empty() || pulldown_old()) return false;
+    const RetailGlue::ListGeom lg = rg_.pulldown_list(g.tpl.empty() ? std::string(kLobbyPulldown) : g.tpl);
+    const std::string bg = lg.background.empty() ? std::string("StandardBattlenetTemplates/BattlenetPulldownMenuBackground") : lg.background;
+    const std::string sel_art = lg.selected.empty() ? std::string("StandardBattlenetTemplates/BattlenetPulldownMenuSelected") : lg.selected;
+    const std::string hot_art = lg.hover.empty() ? std::string("StandardBattlenetTemplates/BattlenetPulldownMenuHover") : lg.hover;
+    const std::string row_style = lg.menu_style.empty() ? std::string("StandardPulldownMenu_Bnet") : lg.menu_style;
+    if (rg_.paint_template_at(bg, to_ui(lr), *out, ui.view_w(), ui.view_h(), std::string(),
+                              ui::FrameLook{}) <= 0)
+        return false;
+    const float k = float(ui.view_h()) / RetailGlue::kRefH;
+    const int inset = int(std::lround(10.0f * k));
+    for (int i = 0; i < int(rows.size()); ++i) {
+        const Rect row = g.row(lr, i);
+        if (i == sel || i == hot)
+            rg_.paint_template_at(i == sel ? sel_art : hot_art,
+                                  to_ui(row), *out, ui.view_w(), ui.view_h(), std::string(), ui::FrameLook{});
+        rg_.draw_label(*out, ui.view_w(), ui.view_h(), row.x0 + inset, row.y0, row.x1 - inset, row.y1, rows[std::size_t(i)], row_style, k,
+                       ui::FrameLook{}, 1.0f);
+    }
+    return true;
 }
 
 bool GlueSkin::item(Ui& ui, Rect r, bool selected, float hover) {

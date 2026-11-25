@@ -2,6 +2,10 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cmath>
+#include <cstdlib>
+#include <map>
+#include <set>
 #include <filesystem>
 
 namespace omc::app::shell {
@@ -24,8 +28,8 @@ std::string clock_text(long long ticks, int tps) {
 
 }
 
-bool screen_replays(Ui& ui, ShellCtx& ctx) {
-    chrome(ui, ctx, "REPLAYS AND SAVES", kChromeBack | kChromePlate, "ENTER Watch   ESC Back");
+static bool replays_old_look(Ui& ui, ShellCtx& ctx) {
+    chrome(ui, ctx, "REPLAYS AND SAVES", menu_chrome_flags(), "ENTER Watch   ESC Back");
     UiState& st = ui.state();
     int& tab = st.num["replays/tab"];
     {
@@ -141,6 +145,253 @@ bool screen_replays(Ui& ui, ShellCtx& ctx) {
         if (!ctx.delete_recording(cur->path)) ctx.fx.toast("The file could not be deleted.", true);
         if (saves) st.num["replays/save_sel"] = -1;
         else ctx.select_recording(-1);
+    }
+    toasts(ui, ctx);
+    return true;
+}
+
+
+namespace {
+
+bool replays_look_old() {
+    static const bool old = std::getenv("OMC_REPLAYS_OLD") != nullptr;
+    return old;
+}
+
+// Retail pixel boxes (view 1538 wide) turned into layout units.
+layout::R rp(float x, float y, float w, float h) {
+    constexpr float k = 2136.0f / 1538.0f;
+    return layout::R{x * k, y * k, w * k, h * k};
+}
+
+// "2026-11-21 20:44" -> "11/21/26 20:44", the way the list writes a date.
+std::string short_date(const std::string& d) {
+    if (d.size() >= 16 && d[4] == '-' && d[7] == '-')
+        return std::to_string(std::atoi(d.c_str() + 5)) + "/" + std::to_string(std::atoi(d.c_str() + 8)) + "/" + d.substr(2, 2) + d.substr(10);
+    return d;
+}
+
+void panel_look(Ui& ui, const Rect& r) {
+    ui.fill(r, theme::Rgb{2, 7, 16}, 215);
+    ui.edge(r, theme::Rgb{34, 70, 118}, 1.0f);
+}
+
+}
+
+bool screen_replays(Ui& ui, ShellCtx& ctx) {
+    if (replays_look_old()) return replays_old_look(ui, ctx);
+    chrome(ui, ctx, "REPLAYS AND SAVES", menu_chrome_flags());
+    UiState& st = ui.state();
+    const std::string& dir = ctx.replays_dir();
+    const std::vector<ShellCtx::RecordingRow> rows = ctx.recordings(false);
+    ui.fill(ui.view(), theme::Rgb{0, 8, 20}, 120);  // the planet sits darker and bluer behind this page
+
+    ui.text(ui.at(rp(82, 113, 120, 26)), "MY REPLAYS", v2::kSmall, v2::kTextHi);
+    {
+        std::error_code ec;
+        const bool can_open = !dir.empty() && ctx.has_folder_opener() && std::filesystem::is_directory(dir, ec);
+        struct Icon {
+            const char* id;
+            const char* glyph;
+            float x;
+            bool on;
+            const char* hint;
+        };
+        const Icon icons[] = {{"replays/folder_up", "^", 203, false, "Folders are not used here."},
+                              {"replays/new_folder", "+", 238, false, "Folders are not used here."},
+                              {"replays/open_folder", "[]", 273, can_open, "Show the replays folder in the file browser."}};
+        // The three folder icons are the layout's own buttons, moved to where the retail window has them.
+        RetailGlue* rg = ctx.retail();
+        const RetailGlue::Scene* base = rg ? rg->scene("ScreenReplay/ScreenReplay", ui.view_w(), ui.view_h()) : nullptr;
+        RetailGlue::Scene art;
+        std::map<std::string, ui::FrameLook> looks;
+        std::set<std::string> above;
+        if (base) {
+            art = *base;
+        }
+        const char* const kIconFrames[] = {"FolderUpButton", "NewFolderButton", "ExploreFileButton"};
+        int n = 0;
+        for (const Icon& ic : icons) {
+            Opts o;
+            o.enabled = ic.on;
+            o.hint = ic.hint;
+            o.why_disabled = ic.hint;
+            const int fi = base ? rg->find(art, kIconFrames[n]) : -1;
+            ++n;
+            if (fi >= 0) {
+                art.props[std::size_t(fi)].hidden = false;
+                int d = art.frames[std::size_t(fi)].depth;
+                for (std::size_t a = std::size_t(fi); a-- > 0 && d > 0;)
+                    if (art.frames[a].depth < d) {
+                        art.props[a].hidden = false;
+                        above.insert(art.frames[a].name);
+                        d = art.frames[a].depth;
+                    }
+            }
+            if (fi < 0) {
+                if (ui.button(ic.id, ui.at(rp(ic.x, 113, 26, 26)), ic.glyph, ButtonKind::Ghost, o) && !ctx.open_folder(dir)) ctx.fx.toast("The folder could not be opened.", true);
+                continue;
+            }
+            const Rect want = ui.at(rp(ic.x, 113, 26, 26));
+            const float k = art.scale();
+            const ui::Rect fr = art.frames[std::size_t(fi)].rect;
+            const float dx = float(want.x0 + want.x1) * 0.5f / k - (fr.x + fr.w * 0.5f), dy = float(want.y0 + want.y1) * 0.5f / k - (fr.y + fr.h * 0.5f);
+            const int depth = art.frames[std::size_t(fi)].depth;
+            art.frames[std::size_t(fi)].rect.x += dx;
+            art.frames[std::size_t(fi)].rect.y += dy;
+            for (std::size_t c = std::size_t(fi) + 1; c < art.frames.size() && art.frames[c].depth > depth; ++c) {
+                art.frames[c].rect.x += dx;
+                art.frames[c].rect.y += dy;
+            }
+            place_button_icon(*rg, art, kIconFrames[n - 1], n == 1 ? "@UI/Glues_Icons_UpOneFolder" : n == 2 ? "@UI/Glues_Icons_NewFolder" : "@UI/Glues_Icons_ViewInFolder");
+            const ui::Rect hr = rg->hit_rect(art, fi);
+            const Rect hit{int(std::lround(hr.x)), int(std::lround(hr.y)), int(std::lround(hr.x + hr.w)), int(std::lround(hr.y + hr.h))};
+            Ui::BareLook bl;
+            if (ui.bare_button(ic.id, hit, ic.glyph, o, &bl) && !ctx.open_folder(dir)) ctx.fx.toast("The folder could not be opened.", true);
+            ui::FrameLook lk;
+            lk.hover = bl.hover;
+            lk.pressed = bl.pressed;
+            lk.disabled = !ic.on;
+            looks[kIconFrames[n - 1]] = lk;
+        }
+        if (base)
+            if (std::vector<std::uint8_t>* out = ui.canvas())
+                rg->paint(art, *out, ui.view_w(), ui.view_h(),
+                          [&looks](const std::string& owner) {
+                              auto it = looks.find(owner);
+                              return it != looks.end() ? it->second : ui::FrameLook{};
+                          },
+                          [&above](const ui::SolvedFrame& f) {
+                              const auto icon = [](const std::string& n) { return n == "FolderUpButton" || n == "NewFolderButton" || n == "ExploreFileButton"; };
+                              return !icon(f.name) && !icon(f.parent) && !above.count(f.name);
+                          });
+    }
+
+    const Rect list_box = ui.at(rp(81, 165, 740, 525)), det_box = ui.at(rp(846, 165, 387, 525));
+    panel_look(ui, list_box);
+    panel_look(ui, det_box);
+    ui.text(ui.at(rp(139, 173, 120, 20)), "Name", v2::kLabel, v2::kTextHi);
+    ui.text(ui.at(rp(652, 173, 120, 20)), "Date", v2::kLabel, v2::kTextHi);
+    ui.text(ui.at(rp(862, 173, 120, 20)), "Details", v2::kLabel, v2::kTextHi);
+
+    int sel = ctx.selected_recording();
+    if (sel >= int(rows.size())) sel = -1;
+    if (sel < 0 && !rows.empty() && !st.num["replays/none"]) {  // the game opens with the first replay chosen
+        sel = 0;
+        ctx.select_recording(0);
+    }
+    long long total = 0;
+    for (const ShellCtx::RecordingRow& r : rows) {
+        std::error_code ec;
+        const auto sz = std::filesystem::file_size(r.path, ec);
+        if (!ec) total += static_cast<long long>(sz);
+    }
+    {
+        char buf[64];
+        std::snprintf(buf, sizeof buf, "%d files (%.2f KB)", int(rows.size()), double(total) / 1024.0);
+        ui.text(ui.at(rp(600, 672, 212, 16)), buf, v2::kSmall, v2::kTextMuted, Align::Right);
+    }
+    if (rows.empty()) {
+        ui.text(ui.at(rp(81, 340, 740, 30)), "No replays yet", v2::kH3, v2::kTextHi, Align::Centre);
+        ui.text(ui.at(rp(81, 372, 740, 24)), "Every finished match is recorded here.", v2::kBody, v2::kTextBody, Align::Centre);
+    } else {
+        const Rect vp = ui.at(rp(94, 202, 722, 466));
+        const int pitch = ui.px(rp(0, 0, 0, 36).h), row_h = ui.px(rp(0, 0, 0, 35).h);
+        int moved = sel;
+        const Ui::Range rg = ui.list("replays/list", vp, int(rows.size()), pitch, row_h, 1, moved);
+        if (moved != sel && moved >= 0 && moved < int(rows.size())) sel = moved;
+        bool open_now = false;
+        for (int i = rg.first; i < rg.first + rg.count; ++i) {
+            const ShellCtx::RecordingRow& r = rows[std::size_t(i)];
+            const Rect rr = ui.list_item_rect(i);
+            Opts o;
+            o.hint = r.path;
+            if (ui.item(r.name, rr, i == sel, "", o)) {
+                sel = i;
+                open_now = ui.double_clicked();
+            }
+            const theme::Rgb c = i == sel ? v2::kTextHi : v2::kTextBody;
+            const auto col = [&](float x0, float x1, const std::string& s, theme::Rgb cc) {
+                ui.text(Rect{ui.at(rp(x0, 0, 0, 0)).x0, rr.y0, ui.at(rp(x1, 0, 0, 0)).x0, rr.y1}, s, v2::kSmall, cc);
+            };
+            if (const IconAtlas::Icon* ic = file_row_icon(ctx, r, false)) ui.picture(Rect{ui.at(rp(104, 0, 0, 0)).x0, rr.y0 + ui.px(2.0f), ui.at(rp(134, 0, 0, 0)).x0, rr.y1 - ui.px(2.0f)}, ic);
+            col(139, 640, r.readable && !r.map.empty() ? r.map : r.name, r.readable ? c : v2::kErr);
+            col(652, 812, short_date(r.date), c);
+        }
+        ui.list_end();
+        ui.scrollbar("replays/list", ui.at(rp(814, 202, 6, 466)));
+        ctx.select_recording(sel);
+        if (open_now && sel >= 0 && rows[std::size_t(sel)].readable && !rows[std::size_t(sel)].map_missing && !rows[std::size_t(sel)].foreign) {
+            const std::string path = rows[std::size_t(sel)].path;
+            if (!ctx.watch_replay(path, "Watch replay")) ctx.fx.toast("That recording could not be read.", true);
+            return true;
+        }
+    }
+
+    const bool have = sel >= 0 && sel < int(rows.size());
+    const ShellCtx::RecordingRow* cur = have ? &rows[std::size_t(sel)] : nullptr;
+    if (cur) {
+        const int map_index = ctx.map_by_title(cur->map);
+        ui.image(ui.at(rp(862, 200, 355, 220)), map_index >= 0 ? ctx.map_preview(map_index) : nullptr, draw::Fit::Contain,
+                 cur->map_missing ? "Map not in the library" : "No preview in this map", 2.0f);
+        const auto line = [&](float y, const std::string& s, theme::Type t, theme::Rgb c) { ui.text(ui.at(rp(862, y, 355, 24)), s, t, c); };
+        line(432, cur->readable ? cur->map : cur->name, v2::kH3, v2::kTextHi);
+        line(464, cur->readable ? cur->matchup : std::string("This file does not read as a recording."), v2::kBody, cur->readable ? v2::kTextBody : v2::kErr);
+        line(494, short_date(cur->date) + (cur->readable ? "  -  " + clock_text(cur->ticks, ctx.ticks_per_second()) : std::string()), v2::kSmall, v2::kTextMuted);
+        if (cur->map_missing && cur->readable) line(520, "Its map is not in the map library.", v2::kSmall, v2::kWarn);
+    }
+
+    const bool can = cur && cur->readable && !cur->map_missing && !cur->foreign;
+    {
+        Opts o;
+        o.trigger = "Watch replay";
+        o.enabled = can;
+        o.hint = "Watch the recorded match.";
+        o.why_disabled = !cur ? "Select a replay first." : cur->foreign ? "This client cannot play the installed game's replays yet." : (!cur->readable ? "This file does not read as a recording." : "Its map is not in the map library.");
+        if (ui.button("replays/primary", ui.at(rp(85, 740, 216, 42)), "Watch solo", ButtonKind::Primary, o) && can && !ctx.watch_replay(cur->path, "Watch replay"))
+            ctx.fx.toast("That recording could not be read.", true);
+        Opts w;
+        w.enabled = false;
+        w.hint = "Watching together needs a connection.";
+        w.why_disabled = "Watching together needs a connection.";
+        ui.button("replays/with_others", ui.at(rp(314, 740, 217, 42)), "Watch with others", ButtonKind::Normal, w);
+    }
+    {
+        int& more = st.num["replays/more"];
+        Opts o;
+        o.hint = "Delete, show the file in its folder.";
+        if (ui.button("replays/more", ui.at(rp(543, 740, 217, 42)), "More", ButtonKind::Normal, o)) more = more ? 0 : 1;
+        if (more) {
+            const Rect pop = ui.at(rp(543, 786, 217, 94));
+            panel_look(ui, pop);
+            Opts d;
+            d.enabled = have && !cur->foreign;
+            d.danger = true;
+            d.why_disabled = "Select a replay first (files of the installed game are never changed).";
+            if (ui.item("replays/delete_item", ui.at(rp(545, 788, 213, 30)), false, "Delete", d)) {
+                more = 0;
+                ui.open_modal("replays/delete");
+            }
+            Opts f;
+            std::error_code ec;
+            f.enabled = !dir.empty() && ctx.has_folder_opener() && std::filesystem::is_directory(dir, ec);
+            f.why_disabled = "The folder does not exist yet.";
+            if (ui.item("replays/folder_item", ui.at(rp(545, 818, 213, 30)), false, "Show in folder", f)) {
+                more = 0;
+                if (!ctx.open_folder(dir)) ctx.fx.toast("The folder could not be opened.", true);
+            }
+            Opts sg;
+            sg.enabled = ctx.router.edge_for("SavedGamesButton") != nullptr;
+            sg.why_disabled = "The saved games window is not reachable from here.";
+            if (ui.item("replays/saved_games", ui.at(rp(545, 848, 213, 30)), false, "Saved games", sg)) {
+                more = 0;
+                ctx.router.follow("SavedGamesButton");
+            }
+        }
+    }
+    if (cur && confirm(ui, "replays/delete", "Delete this replay?", cur->name + "\nThe file is removed from the disk.", "Keep", "Delete", true) == Confirm::Yes) {
+        if (!ctx.delete_recording(cur->path)) ctx.fx.toast("The file could not be deleted.", true);
+        ctx.select_recording(-1);
     }
     toasts(ui, ctx);
     return true;

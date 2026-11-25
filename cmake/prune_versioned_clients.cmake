@@ -1,0 +1,12 @@
+if(NOT DEFINED DIR OR NOT DEFINED KEEP)
+  message(FATAL_ERROR "prune_versioned_clients: DIR and KEEP are required")
+endif()
+
+file(GLOB stale "${DIR}/overmindcore_v*.exe")
+foreach(f ${stale})
+  get_filename_component(name "${f}" NAME)
+  if(NOT name STREQUAL "${KEEP}")
+    file(REMOVE "${f}")
+    message(STATUS "pruned stale client ${name}")
+  endif()
+endforeach()

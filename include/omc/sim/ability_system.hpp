@@ -51,6 +51,23 @@ public:
         return ability >= 0 && std::size_t(ability) < specs_.size() ? &specs_[std::size_t(ability)] : nullptr;
     }
 
+    bool castable(const World& world, std::uint32_t caster, int32_t ability, std::uint32_t target) const {
+        if (ability < 0 || std::size_t(ability) >= specs_.size()) return false;
+        if (caster >= world.units().size() || !ready(world, caster, ability)) return false;
+        const AbilitySpec& s = specs_[ability];
+        if (target < world.units().size()) {
+            const Unit& t = world.units()[target];
+            if ((t.attributes & s.req_attr_mask) != s.req_attr_mask || (t.attributes & s.exc_attr_mask)) return false;
+            if (s.require_energy && t.energy.raw() <= 0) return false;
+            if (s.require_energy_pool && t.energy_max.raw() <= 0) return false;
+            for (const VitalGate& g : s.vital_gates)
+                if (!vital_gate_passes(g, t)) return false;
+        }
+        const Unit& c = world.units()[caster];
+        if (s.life_cost.raw() > 0 && c.hp <= s.life_cost) return false;
+        return s.energy_cost.raw() <= 0 || c.energy >= s.energy_cost;
+    }
+
     bool try_cast(World& world, std::uint32_t caster, int32_t ability, std::uint32_t target, bool queued = false,
                   const CastCost* extra = nullptr) {
         if (ability < 0 || std::size_t(ability) >= specs_.size()) return false;

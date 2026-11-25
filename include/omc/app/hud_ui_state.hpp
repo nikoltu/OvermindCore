@@ -29,6 +29,9 @@ struct HudTopbarUi {
 struct HudMenuUi {
     bool paused_by_key = false;
     bool message_log_open = false;
+    bool help_open = false;
+    bool social_open = false;
+    bool chat_panel_open = false;
     struct LogLine {
         std::string text;
         float game_seconds = 0.0f;
@@ -36,12 +39,19 @@ struct HudMenuUi {
     std::vector<LogLine> history;
 };
 
+enum class ChatRecipient { All, Allies };
+
 struct HudChatUi {
     bool open = false;
+    bool recipient_chosen = false;
+    ChatRecipient recipient = ChatRecipient::All;
     std::string buffer;
     struct Line {
+        int player = -1;
+        ChatRecipient recipient = ChatRecipient::All;
         std::string text;
         float ttl_s = 0.0f;
+        float ttl0_s = 0.0f;
     };
     std::vector<Line> lines;
 };

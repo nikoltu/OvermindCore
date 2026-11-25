@@ -16,7 +16,7 @@ struct InstallInfo {
     std::string message;
 };
 
-inline const char* supported_build() { return "98310"; }
+inline const char* supported_build() { return "98745"; }
 
 InstallInfo probe_install(const std::string& install_root);
 

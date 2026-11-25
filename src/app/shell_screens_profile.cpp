@@ -33,8 +33,9 @@ const char* race_word(char r) { return r == 'T' ? "Terran" : (r == 'Z' ? "Zerg" 
 }
 
 bool screen_profile(Ui& ui, ShellCtx& ctx) {
+    if (!profile_old()) return screen_profile_window(ui, ctx);
     namespace L = layout::s70_profile;
-    chrome(ui, ctx, "PROFILE", kChromeBack | kChromePlate, "C Change portrait   ESC Back");
+    chrome(ui, ctx, "PROFILE", menu_chrome_flags(), "C Change portrait   ESC Back");
     ui.fluid({FluidSpan{L::kRecord.x, L::kRecord.x + L::kRecord.w, 1.0f}});
 
     {
@@ -97,7 +98,7 @@ bool screen_profile(Ui& ui, ShellCtx& ctx) {
 
 bool screen_portraits(Ui& ui, ShellCtx& ctx) {
     namespace L = layout::s71_portraits;
-    chrome(ui, ctx, "PORTRAITS", kChromeBack | kChromePlate, "ENTER Select   ESC Back");
+    chrome(ui, ctx, "PORTRAITS", menu_chrome_flags(), "ENTER Select   ESC Back");
     ui.fluid({FluidSpan{L::kTile104x158.x, L::kTile104x158.x + 12 * 113, 1.0f}});
     const int grid_cols = ui.fluid_columns(12, 113.0f, 12 * 113);
     UiState& st = ui.state();

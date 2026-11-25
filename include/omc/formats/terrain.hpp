@@ -32,6 +32,7 @@ TerrainQuantize parse_terrain_quantize(const std::vector<uint8_t>& t3terrain_xml
 
 struct TerrainUvTiling {
     float u = 9.0f, v = 9.0f;
+    float off_u = 0.0f, off_v = 0.0f;
     bool found = false;
 };
 TerrainUvTiling parse_terrain_uvtiling(const std::vector<uint8_t>& t3terrain_xml);

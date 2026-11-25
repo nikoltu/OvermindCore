@@ -54,6 +54,8 @@ struct InstanceFX {
     float cloak_auv[4] = {1, 1, 0, 0};
     float cloak_env[4] = {0, 0, 0, 0};
     float cloak_env_f[4] = {0, 0, 0, 0};
+    float uv_clamp[4] = {0, 0, 0, 0};
+    float cloak_e_f[4] = {0, 0, 0, 0};
     float uv_src = 0.0f;
     bool is_default() const {
         return kind == FxKind::None && uv_angle == 0.0f && uv_tiling[0] == 1.0f && uv_tiling[1] == 1.0f &&
@@ -90,6 +92,8 @@ struct FxRecord {
     float cloak_auv[4];
     float cloak_env[4];
     float cloak_env_f[4];
+    float uv_clamp[4];
+    float cloak_e_f[4];
 };
 inline FxRecord fx_record_of(const InstanceFX& f) {
     FxRecord r{};
@@ -104,7 +108,7 @@ inline FxRecord fx_record_of(const InstanceFX& f) {
     for (int k = 0; k < 4; ++k) { r.fres_d[k] = f.fres_d[k]; r.fres_m[k] = f.fres_m[k]; r.fres_m2[k] = f.fres_m2[k]; }
     for (int k = 0; k < 4; ++k) { r.fres_s[k] = f.fres_s[k]; r.fres_e[k] = f.fres_e[k]; r.fres_em[k] = f.fres_em[k]; }
     for (int k = 0; k < 4; ++k) { r.mask_o[k] = f.mask_o[k]; r.emis2[k] = f.emis2[k]; r.emis2_t[k] = f.emis2_t[k]; r.emis_uv[k] = f.emis_uv[k]; r.cloak[k] = f.cloak[k]; r.fres_e2[k] = f.fres_e2[k]; r.cloak_e[k] = f.cloak_e[k]; r.cloak_m[k] = f.cloak_m[k]; r.cloak_uv[k] = f.cloak_uv[k]; }
-    for (int k = 0; k < 4; ++k) { r.cloak_b[k] = f.cloak_b[k]; r.cloak_buv[k] = f.cloak_buv[k]; r.cloak_a[k] = f.cloak_a[k]; r.cloak_auv[k] = f.cloak_auv[k]; r.cloak_env[k] = f.cloak_env[k]; r.cloak_env_f[k] = f.cloak_env_f[k]; }
+    for (int k = 0; k < 4; ++k) { r.cloak_b[k] = f.cloak_b[k]; r.cloak_buv[k] = f.cloak_buv[k]; r.cloak_a[k] = f.cloak_a[k]; r.cloak_auv[k] = f.cloak_auv[k]; r.cloak_env[k] = f.cloak_env[k]; r.cloak_env_f[k] = f.cloak_env_f[k]; r.cloak_e_f[k] = f.cloak_e_f[k]; r.uv_clamp[k] = f.uv_clamp[k]; }
     r.uv[0] = f.uv_tiling[0];
     r.uv[1] = f.uv_tiling[1];
     return r;
@@ -132,6 +136,7 @@ struct SceneInstance {
     ClipLayers global_layers;
     int turret_bone = -1;
     float turret_yaw = 0.0f;
+    LookAims look;
     InstanceFX fx;
     int beam_bone = -1;
     std::array<float, 3> beam_target = {0.0f, 0.0f, 0.0f};
@@ -144,8 +149,23 @@ struct SceneInstance {
     float path_speed = 0.0f;
     float path_ended_s = 0.0f;
     float emit_end_ms = -1.0f;
+    bool clip_tail = false;
     std::uint8_t pass_group = 0;
 };
+
+// Lights a caller places in the scene beside the models' own lights (a glue cutscene's spot lights); empty outside such a render.
+struct ExtraLight {
+    Vec3 pos{0, 0, 0}, col{0, 0, 0};
+    float att_near = 0.0f, att_far = 0.0f;
+    Vec3 spot_dir{0, 0, 0};
+    float cos_outer = 0.0f, cone_scale = 0.0f;
+    Vec3 spec{0, 0, 0};
+    float spec_scale = 0.0f;
+};
+inline std::vector<ExtraLight>& scene_extra_lights() {
+    static std::vector<ExtraLight> lights;
+    return lights;
+}
 
 struct Camera {
     Vec3 eye{0, 0, 0};

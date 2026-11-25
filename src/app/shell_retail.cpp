@@ -79,8 +79,15 @@ bool RetailGlue::ready() {
         const std::vector<std::uint8_t> b = read(f);
         if (!b.empty()) assets_.load(b);
     }
+    // The product strings come first: the shared strings after them win where both name a key.
+    static const bool product_old = std::getenv("OMC_PRODUCT_STRINGS_OLD") != nullptr;
+    if (!product_old) {
+        const std::vector<std::uint8_t> b = read("mods/core.sc2mod/enus.sc2data/LocalizedData/GameStringsProduct.txt");
+        if (!b.empty()) strings_.load(b);
+    }
     for (const char* f : {"mods/core.sc2mod/enus.sc2data/LocalizedData/GameStrings.txt",
-                          "mods/liberty.sc2mod/enus.sc2data/LocalizedData/GameStrings.txt"}) {
+                          "mods/liberty.sc2mod/enus.sc2data/LocalizedData/GameStrings.txt",
+                          "mods/core.sc2mod/enus.sc2data/LocalizedData/GameHotkeys.txt"}) {
         const std::vector<std::uint8_t> b = read(f);
         if (!b.empty()) strings_.load(b);
     }
@@ -173,7 +180,11 @@ void RetailGlue::draw_label(std::vector<std::uint8_t>& rgba, std::uint32_t w, st
     else if (st.vjustify == "Bottom") y = y1 - th;
     std::uint8_t r = st.has_color ? st.r : 255, g = st.has_color ? st.g : 255, b = st.has_color ? st.b : 255;
     const float hi = std::max(look.hover, look.toggled);
-    if (look.disabled && st.has_disabled) {
+    if (warn_tint_) {
+        r = 255;
+        g = 0;
+        b = 0;
+    } else if (look.disabled && st.has_disabled) {
         r = st.dr;
         g = st.dg;
         b = st.db;
@@ -199,6 +210,12 @@ void RetailGlue::draw_label(std::vector<std::uint8_t>& rgba, std::uint32_t w, st
     draw::text_em(rgba, w, h, x, y, s, em, 0.0f, r, g, b);
     draw::text_shadow_off() = prev_shadow;
     draw::set_active_font(prev);
+}
+
+std::string RetailGlue::asset_path(const std::string& ref) const {
+    if (ref.empty() || ref[0] != '@') return ref;
+    const std::string path = assets_.resolve(ref);
+    return !path.empty() && path[0] != '@' ? path : std::string();
 }
 
 ui::PaintImage RetailGlue::image(const std::string& ref) {
@@ -229,11 +246,110 @@ ui::PaintImage RetailGlue::image(const std::string& ref) {
     return out;
 }
 
+RetailGlue::Backdrop RetailGlue::backdrop(const std::string& template_path) {
+    Backdrop b;
+    if (!ready()) return b;
+    const ui::LayoutSet* set = layout_namespace(store_, kCoreLayoutRoot);
+    const ui::Frame* src = set ? set->find_template(template_path) : nullptr;
+    if (!src) return b;
+    b.found = true;
+    if (const core::XmlNode* d = src->prop("DisplayBackgroundModel")) {
+        std::string v = d->attr_or("val", "");
+        for (char& c : v) c = char(std::tolower(static_cast<unsigned char>(c)));
+        b.main_model = v != "false" && v != "0";
+    }
+    if (b.main_model) return b;
+    const std::function<bool(const ui::Frame&)> walk = [&](const ui::Frame& f) {
+        if (f.type == "CutsceneFrame")
+            if (const core::XmlNode* file = f.prop("File")) {
+                b.cutscene = file->attr_or("val", "");
+                for (char& c : b.cutscene)
+                    if (c == '\\') c = '/';
+                if (!b.cutscene.empty()) return true;
+            }
+        for (const ui::Frame& c : f.children)
+            if (walk(c)) return true;
+        return false;
+    };
+    static const bool hub_old = std::getenv("OMC_CAMPAIGN_HUB_OLD") != nullptr;
+    if (hub_old) {
+        walk(*src);
+        return b;
+    }
+    try {
+        const ui::Frame inst = set->instantiate(*src);
+        walk(inst);
+    } catch (const std::exception&) {
+        walk(*src);
+    }
+    return b;
+}
+
+RetailGlue::ListGeom RetailGlue::pulldown_list(const std::string& template_path) {
+    ListGeom g;
+    if (!ready()) return g;
+    const ui::LayoutSet* set = layout_namespace(store_, kCoreLayoutRoot);
+    const ui::Frame* src = set ? set->find_template(template_path) : nullptr;
+    if (!src) return g;
+    try {
+        const ui::Frame inst = set->instantiate(*src);
+        std::string menu = "PulldownMenu";
+        if (const core::XmlNode* m = inst.prop("Menu")) menu = m->attr_or("val", menu);
+        if (const core::XmlNode* st = inst.prop("Style")) g.value_style = st->attr_or("val", "");
+        const ui::Frame* lb = nullptr;
+        for (const ui::Frame& c : inst.children)
+            if (c.name == menu) lb = &c;
+        if (!lb) return g;
+        const auto num = [](const core::XmlNode* n, const char* key, float& out) {
+            if (!n) return;
+            if (const std::string* v = n->attr(key)) out = float(std::atof(v->c_str()));
+        };
+        num(lb->prop("ItemHeight"), "val", g.item_h);
+        num(lb->prop("ItemGap"), "val", g.gap);
+        const core::XmlNode* in = lb->prop("Insets");
+        num(in, "top", g.top);
+        num(in, "left", g.left);
+        num(in, "bottom", g.bottom);
+        num(in, "right", g.right);
+        if (const core::XmlNode* st = lb->prop("Style")) g.menu_style = st->attr_or("val", "");
+        const auto art = [lb](const char* key) {
+            const core::XmlNode* n = lb->prop(key);
+            const std::string child = n ? n->attr_or("val", "") : std::string();
+            for (const ui::Frame& c : lb->children)
+                if (!child.empty() && c.name == child) return c.tmpl;
+            return std::string();
+        };
+        g.background = art("BackgroundImage");
+        g.selected = art("SelectedImage");
+        g.hover = art("HoverImage");
+        g.ok = g.item_h > 0.0f;
+    } catch (const std::exception&) {
+        g = ListGeom{};
+    }
+    return g;
+}
+
+bool RetailGlue::native_size_old() {
+    static const bool old = std::getenv("OMC_LAYOUT_NATIVE_OLD") != nullptr;
+    return old;
+}
+
+const RetailGlue::Scene* RetailGlue::scene(const std::string& template_path, std::uint32_t view_w, std::uint32_t view_h,
+                                           const std::string& edit_tag, const Edit& edit) {
+    return build_scene(template_path, view_w, view_h, {}, edit_tag, edit);
+}
+
 const RetailGlue::Scene* RetailGlue::scene(const std::string& template_path, std::uint32_t view_w, std::uint32_t view_h,
                                            const std::vector<std::string>& show) {
+    return build_scene(template_path, view_w, view_h, show, std::string(), Edit{});
+}
+
+const RetailGlue::Scene* RetailGlue::build_scene(const std::string& template_path, std::uint32_t view_w, std::uint32_t view_h,
+                                                 const std::vector<std::string>& show, const std::string& edit_tag, const Edit& edit) {
     if (!view_w || !view_h || !ready()) return nullptr;
     std::string key = template_path + "|" + std::to_string(view_w) + "x" + std::to_string(view_h) + "|" + skin_;
     for (const std::string& n : show) key += "|" + n;
+    if (!edit_tag.empty()) key += "|#" + edit_tag;
     auto it = scenes_.find(key);
     if (it != scenes_.end()) return it->second.frames.empty() ? nullptr : &it->second;
     if (scenes_.size() > 48) scenes_.clear();
@@ -250,6 +366,7 @@ const RetailGlue::Scene* RetailGlue::scene(const std::string& template_path, std
     std::vector<bool> other_race;
     try {
         ui::Frame inst = set->instantiate(*src);
+        if (edit) edit(inst);
         if (!skin_.empty()) {
             const std::function<void(ui::Frame&)> walk = [&](ui::Frame& f) {
                 bool other = false;
@@ -266,6 +383,34 @@ const RetailGlue::Scene* RetailGlue::scene(const std::string& template_path, std
                     if (im.ok()) {
                         if (!f.prop("Width")) f.props.push_back(core::XmlNode{"Width", {{"val", std::to_string(im.w)}}, {}, {}});
                         if (!f.prop("Height")) f.props.push_back(core::XmlNode{"Height", {{"val", std::to_string(im.h)}}, {}, {}});
+                    }
+                }
+                for (ui::Frame& c : f.children) walk(c);
+            };
+            walk(inst);
+        } else if (!native_size_old()) {
+            const std::function<void(ui::Frame&)> walk = [&](ui::Frame& f) {
+                const core::XmlNode* tex = f.prop("Texture");
+                const core::XmlNode* tt = f.prop("TextureType");
+                const std::string ttv = tt ? tt->attr_or("val", "") : std::string();
+                if (f.type == "Image" && tex && (ttv.empty() || ttv == "Normal") && (!f.prop("Width") || !f.prop("Height"))) {
+                    bool l = false, r = false, t = false, b = false;
+                    for (const core::XmlNode& p : f.props) {
+                        if (p.name != "Anchor") continue;
+                        const std::string side = p.attr_or("side", "");
+                        if (side.empty()) l = r = t = b = true;
+                        else if (side == "Left") l = true;
+                        else if (side == "Right") r = true;
+                        else if (side == "Top") t = true;
+                        else if (side == "Bottom") b = true;
+                    }
+                    const bool need_w = !f.prop("Width") && !(l && r), need_h = !f.prop("Height") && !(t && b);
+                    if (need_w || need_h) {
+                        const ui::PaintImage im = image(tex->attr_or("val", ""));
+                        if (im.ok()) {
+                            if (need_w) f.props.push_back(core::XmlNode{"Width", {{"val", std::to_string(im.w)}}, {}, {}});
+                            if (need_h) f.props.push_back(core::XmlNode{"Height", {{"val", std::to_string(im.h)}}, {}, {}});
+                        }
                     }
                 }
                 for (ui::Frame& c : f.children) walk(c);
@@ -331,8 +476,9 @@ int RetailGlue::paint_template_at(const std::string& template_path, const ui::Re
 }
 
 int RetailGlue::paint_template_at(const std::string& template_path, const ui::Rect& px, std::vector<std::uint8_t>& rgba, std::uint32_t w,
-                                  std::uint32_t h, const std::vector<std::pair<std::string, std::string>>& texts, const ui::FrameLook& look) {
-    const Scene* base = scene(template_path, w, h);
+                                  std::uint32_t h, const std::vector<std::pair<std::string, std::string>>& texts, const ui::FrameLook& look,
+                                  const Skip& extra_skip, const std::vector<std::string>& show) {
+    const Scene* base = scene(template_path, w, h, show);
     if (!base || base->frames.empty() || px.w <= 0.0f || px.h <= 0.0f) return 0;
     Scene s = *base;
     const float k = s.scale();
@@ -361,7 +507,9 @@ int RetailGlue::paint_template_at(const std::string& template_path, const ui::Re
             }
     }
     return paint(s, rgba, w, h, [look](const std::string&) { return look; },
-                 [](const ui::SolvedFrame& f) { return f.type == "BlurFrame" || f.name == "BackgroundBlur" || f.name == "LowImage"; });
+                 [&extra_skip](const ui::SolvedFrame& f) {
+                     return f.type == "BlurFrame" || f.name == "BackgroundBlur" || f.name == "LowImage" || (extra_skip && extra_skip(f));
+                 });
 }
 
 int RetailGlue::paint(const Scene& s, std::vector<std::uint8_t>& rgba, std::uint32_t w, std::uint32_t h, const Look& look,

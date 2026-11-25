@@ -26,6 +26,7 @@ struct ActorDeath {
     std::string anim_props;
     std::string model_link;
     std::string sound_link;
+    std::string inherits;
 };
 
 struct CActorUnit {

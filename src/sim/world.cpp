@@ -184,10 +184,13 @@ void World::update_watchtowers() {
         }
         bool incumbent_present = false;
         int32_t first = -1;
+        const int tower_level = wt.same_cliff ? cliff_level_at(tower.x, tower.y) : -1;
         for (const Unit& u : units_) {
             if (!u.alive || u.flying || u.loaded || u.burrowed || u.player < 0 ||
                 u.speed.raw() <= 0)
                 continue;
+            if (wt.skip_uncommandable && uncommandable(u)) continue;
+            if (tower_level >= 0 && cliff_level_at(u.x, u.y) != tower_level) continue;
             const Fixed dx = u.x - tower.x, dy = u.y - tower.y;
             if (dx * dx + dy * dy > wt.capture_r2) continue;
             if (u.player == wt.owner) incumbent_present = true;
@@ -450,11 +453,18 @@ Fixed World::move_step(Unit& u, Fixed dt, Fixed brake_dist) {
     Fixed speed = top_speed(u);
     if (!acceleration_ || u.accel.raw() <= 0) return speed * dt;
     u.moving_now = true;
+    static const bool kFlyerBrakeOld = std::getenv("OMC_FLYER_BRAKE_OLD") != nullptr;
+    const bool step_brake = u.flying && !kFlyerBrakeOld;
+    bool braking = false;
     if (brake_dist.raw() >= 0) {
         Fixed d = u.decel.raw() > 0 ? u.decel : u.accel;
         if (!u.behaviors.empty()) d = (d + behavior_speed_bonus(u, 2)) * behavior_decel_mult(u);
-        const Fixed cap = isqrt(Fixed::from_int(2) * d * brake_dist) + d * dt;
-        if (cap < speed) speed = cap;
+        const Fixed root = isqrt(Fixed::from_int(2) * d * brake_dist);
+        const Fixed cap = step_brake ? root : root + d * dt;
+        if (cap < speed) {
+            speed = cap;
+            braking = step_brake;
+        }
     }
     if (u.cur_speed < speed) {
         const Fixed a = u.behaviors.empty() ? u.accel : (u.accel + behavior_speed_bonus(u, 1)) * behavior_accel_mult(u);
@@ -464,7 +474,7 @@ Fixed World::move_step(Unit& u, Fixed dt, Fixed brake_dist) {
         Fixed d = u.decel.raw() > 0 ? u.decel : u.accel;
         if (!u.behaviors.empty()) d = (d + behavior_speed_bonus(u, 2)) * behavior_decel_mult(u);
         u.cur_speed = u.cur_speed - d * dt;
-        if (u.cur_speed < speed) u.cur_speed = speed;
+        if (u.cur_speed < speed && (!braking || u.cur_speed.raw() <= 0)) u.cur_speed = speed;
     }
     return u.cur_speed * dt;
 }
@@ -480,7 +490,7 @@ bool World::advance_turret(Unit& u, Fixed tx, Fixed ty, Fixed fire_arc_deg) {
         return Fixed::from_raw(r);
     };
     if (!u.turret_set) {
-        u.turret_facing = u.facing;
+        u.turret_facing = wrap(u.facing + u.turret_start);
         u.turret_set = true;
     }
     const Fixed desired = fixed_atan2(dy, dx);
@@ -655,9 +665,43 @@ bool World::move_unit_toward_impl(Unit& u, Fixed gx, Fixed gy, Fixed step) {
     if (!nav_.has_blocked() || u.flying) {
         u.move_target_x = gx;
         u.move_target_y = gy;
-        if (!advance_turn(u, gx, gy)) {
-            u.cur_speed = Fixed();
+        static const bool kFlyerTurnOld = std::getenv("OMC_FLYER_TURN_MOVE_OLD") != nullptr;
+        const bool fly_rule = !kFlyerTurnOld && u.flying && !u.turn_before_move && acceleration_ && turn_limit_;
+        if (fly_rule && !u.from_rest && u.cur_speed.raw() > 0 && u.fly_hdg_set) {
+            const Fixed dgx = gx - u.x, dgy = gy - u.y;
+            const Fixed d = raw_length(dgx, dgy);
+            advance_turn(u, gx, gy);
+            if (d.raw() == 0) return true;
+            if (d <= step) {
+                u.fly_hdg = fixed_atan2(dgy, dgx);
+                u.x = gx;
+                u.y = gy;
+                return true;
+            }
+            Fixed c, s;
+            fixed_sincos(u.fly_hdg, c, s);
+            const Fixed w = Fixed::from_ratio(13, 25);
+            const Fixed k = Fixed::from_int(1) - w;
+            const Fixed bx = k * c + w * dgx / d, by = k * s + w * dgy / d;
+            u.fly_hdg = (bx.raw() == 0 && by.raw() == 0) ? fixed_atan2(dgy, dgx) : fixed_atan2(by, bx);
+            fixed_sincos(u.fly_hdg, c, s);
+            u.x = u.x + c * step;
+            u.y = u.y + s * step;
             return false;
+        }
+        if (!advance_turn(u, gx, gy)) {
+            if (!fly_rule && (kFlyerTurnOld || !u.flying || u.turn_before_move)) {
+                u.cur_speed = Fixed();
+                return false;
+            }
+        }
+        if (fly_rule) {
+            const Fixed dgx = gx - u.x, dgy = gy - u.y;
+            if (dgx.raw() != 0 || dgy.raw() != 0) {
+                u.fly_hdg = fixed_atan2(dgy, dgx);
+                u.fly_hdg_set = true;
+            }
+            return move_toward(u, gx, gy, step);
         }
         if (arc_movement_ && acceleration_ && !u.from_rest && u.cur_speed.raw() > 0 && u.lateral_accel.raw() > 0) {
             const Fixed dgx = gx - u.x, dgy = gy - u.y;
@@ -687,8 +731,12 @@ bool World::move_unit_toward_impl(Unit& u, Fixed gx, Fixed gy, Fixed step) {
         if (cliff_leap_ && u.can_jump && u.jump_range.raw() > 0 && nav_.cell_size().raw() > 0)
             leap = std::max(1, int(u.jump_range.raw() / nav_.cell_size().raw()));
         nav_.set_gap_slack(wall_gap_slack());
+        static const bool kJumpDataOld = std::getenv("OMC_REAPER_JUMP_DATA_OLD") != nullptr;
+        if (!kJumpDataOld && u.can_jump && u.jump_dh_max.raw() > 0 && !level_heights_.empty())
+            nav_.set_jump_window(u.jump_dh_min, u.jump_dh_max, &level_heights_);
         find_path(nav_, scx, scy, gcx, gcy, cells, u.can_jump, u.crushes_ff, u.walks_cliffs, &gx, &gy, wall_fit_radius(u), leap,
                   path_nearest_fallback_);
+        nav_.set_jump_window(Fixed(), Fixed(), nullptr);
         ++nav_plans_;
         if (cells.empty()) ++nav_plan_failures_;
         u.path.clear();
@@ -806,14 +854,23 @@ bool World::move_unit_toward_impl(Unit& u, Fixed gx, Fixed gy, Fixed step) {
             const bool crushable_here =
                 (u.crushes_ff && nav_.has_ff() && nav_.is_ff_cell(tcx, tcy)) ||
                 (cliff_leap_ && u.can_jump && nav_.is_cliff_cell(tcx, tcy));
+            static const bool kJumpDataGuardOld = std::getenv("OMC_REAPER_JUMP_DATA_OLD") != nullptr;
+            auto traverse = [&](int ax, int ay, int bx, int by) {
+                if (kJumpDataGuardOld || !u.can_jump || u.jump_dh_max.raw() <= 0 || level_heights_.empty())
+                    return nav_.can_traverse(ax, ay, bx, by, u.can_jump, u.walks_cliffs);
+                nav_.set_jump_window(u.jump_dh_min, u.jump_dh_max, &level_heights_);
+                const bool ok = nav_.can_traverse(ax, ay, bx, by, u.can_jump, u.walks_cliffs);
+                nav_.set_jump_window(Fixed(), Fixed(), nullptr);
+                return ok;
+            };
             auto closed_step = [&](int ax, int ay, int bx, int by) {
                 if (nav_.is_blocked_cell(bx, by)) return true;
                 if (!level_guard_ || (ax == bx && ay == by)) return false;
-                if (!nav_.can_traverse(ax, ay, bx, by, u.can_jump, u.walks_cliffs)) return true;
+                if (!traverse(ax, ay, bx, by)) return true;
                 if (ax != bx && ay != by) {
                     if (nav_.has_cuts() && nav_.corner_open(ax, ay, bx - ax, by - ay, fit_r)) return false;
-                    if (nav_.is_blocked_cell(bx, ay) || !nav_.can_traverse(ax, ay, bx, ay, u.can_jump, u.walks_cliffs)) return true;
-                    if (nav_.is_blocked_cell(ax, by) || !nav_.can_traverse(ax, ay, ax, by, u.can_jump, u.walks_cliffs)) return true;
+                    if (nav_.is_blocked_cell(bx, ay) || !traverse(ax, ay, bx, ay)) return true;
+                    if (nav_.is_blocked_cell(ax, by) || !traverse(ax, ay, ax, by)) return true;
                 }
                 return false;
             };
@@ -826,6 +883,18 @@ bool World::move_unit_toward_impl(Unit& u, Fixed gx, Fixed gy, Fixed step) {
                 if (!nav_.is_blocked_cell(bcx, bcy) && (bcx != fcx || bcy != fcy) && !closed_step(fcx, fcy, bcx, bcy)) {
                     tcx = bcx;
                     tcy = bcy;
+                }
+            }
+            if (wall_fit_tol_ && nav_.has_cuts() && nav_.is_blocked_cell(tcx, tcy)) {
+                int lx = 0, ly = 0;
+                nav_.to_cell(u.x - Fixed::from_raw(1), u.y - Fixed::from_raw(1), lx, ly);
+                const int cand[3][2] = {{lx, tcy}, {tcx, ly}, {lx, ly}};
+                for (const auto& c : cand) {
+                    if ((c[0] == tcx && c[1] == tcy) || nav_.is_blocked_cell(c[0], c[1])) continue;
+                    if ((c[0] != fcx || c[1] != fcy) && closed_step(fcx, fcy, c[0], c[1])) continue;
+                    tcx = c[0];
+                    tcy = c[1];
+                    break;
                 }
             }
             if (nav_.has_cuts() && nav_.is_blocked_cell(tcx, tcy) && nav_.in_wide_cut_open(tcx, tcy, u.x, u.y)) {
@@ -859,6 +928,7 @@ bool World::move_unit_toward_impl(Unit& u, Fixed gx, Fixed gy, Fixed step) {
             }
             const Fixed body_r = wall_fit_radius_old() ? (u.inner_radius.raw() > 0 ? u.inner_radius : u.radius) : fit_r;
             const Fixed gap_s = wall_gap_slack();
+            const Fixed fit_tol = wall_fit_tol_ ? Fixed::from_raw(8) : Fixed();
             if (body_r.raw() > 0) {
                 auto disc_overlaps = [&](Fixed cx, Fixed cy) {
                     int x0 = 0, y0 = 0, x1 = 0, y1 = 0;
@@ -875,7 +945,16 @@ bool World::move_unit_toward_impl(Unit& u, Fixed gx, Fixed gy, Fixed step) {
                             Fixed nx = cx < mx - half ? mx - half : (cx > mx + half ? mx + half : cx);
                             Fixed ny = cy < my - half ? my - half : (cy > my + half ? my + half : cy);
                             Fixed reach = body_r - gap_s;
-                            if (nav_.has_cuts() && nav_.nearest_solid(gx, gy, cx, cy, nx, ny)) reach = body_r - kContactSlack;
+                            bool cut_line = false;
+                            if (nav_.has_cuts() && nav_.nearest_solid(gx, gy, cx, cy, nx, ny)) {
+                                cut_line = true;
+                                if (fit_tol.raw() > 0) {
+                                    const Fixed ex0 = mx - half, ex1 = mx + half, ey0 = my - half, ey1 = my + half;
+                                    cut_line = !(nx == ex0 || nx == ex1 || ny == ey0 || ny == ey1);
+                                }
+                                if (cut_line) reach = body_r - kContactSlack;
+                            }
+                            if (!cut_line) reach = reach - fit_tol;
                             const Fixed dx = nx - cx, dy = ny - cy;
                             if (reach.raw() > 0 && dx * dx + dy * dy < reach * reach) return true;
                         }
@@ -1809,6 +1888,7 @@ int32_t World::add_ability(AbilityDef def) {
     n.beh_suppress_cloak = def.beh_suppress_cloak;
     n.beh_disable_abils = def.beh_disable_abils;
     n.beh_disable_production = def.beh_disable_production;
+    n.beh_disable_research = def.beh_disable_research;
     n.beh_disable_morph = def.beh_disable_morph;
     n.beh_disable_transport = def.beh_disable_transport;
     n.beh_weapon_range = def.beh_weapon_range;
@@ -1836,6 +1916,9 @@ int32_t World::add_ability(AbilityDef def) {
     n.beh_life_armor = def.beh_life_armor;
     n.beh_shield_armor = def.beh_shield_armor;
     n.beh_lift = def.beh_lift;
+    n.lift_height = def.lift_height;
+    n.lift_up = def.lift_up;
+    n.lift_down = def.lift_down;
     n.fx_hold = def.fx_hold;
     n.beh_control_transfer = def.beh_control_transfer;
     n.beh_dmg_per_tick = def.beh_dmg_per_tick;
@@ -1889,6 +1972,7 @@ BehaviorInstance World::behavior_from_node(const EffectNode& n, const EffectCont
     b.suppress_cloak = n.beh_suppress_cloak;
     b.disable_abils = n.beh_disable_abils;
     b.disable_production = n.beh_disable_production;
+    b.disable_research = n.beh_disable_research;
     b.disable_morph = n.beh_disable_morph;
     b.disable_transport = n.beh_disable_transport;
     b.weapon_range = n.beh_weapon_range;
@@ -1933,6 +2017,8 @@ BehaviorInstance World::behavior_from_node(const EffectNode& n, const EffectCont
     b.dmg_per_tick = n.beh_dmg_per_tick;
     b.dmg_period = n.beh_dmg_period;
     b.resp_amount = n.beh_resp_amount;
+    b.resp_fraction = n.beh_resp_fraction;
+    b.cloak = n.beh_cloak;
     b.resp_kinds = n.beh_resp_kinds;
     b.resp_min = n.beh_resp_min;
     b.resp_clamp_min = n.beh_resp_clamp_min;
@@ -2218,7 +2304,7 @@ bool World::pay_cast_cost(Unit& u, Order& o) {
         charge_pool_take(u.player, ch.link, ch.start, ch.max, ch.start_ticks, ch.use_ticks,
                          std::max<int32_t>(1, c.charge_use));
     }
-    if (c.cooldown.raw() > 0) arm_ability_cooldown(u.id, int32_t(o.ability), c.cooldown);
+    if (c.cooldown.raw() > 0) arm_cast_cooldown(u, o.ability, c.cooldown);
     return true;
 }
 
@@ -2266,7 +2352,7 @@ void World::step_cast(Unit& u, Fixed dt) {
                     return;
                 }
                 if (ab.cooldown.raw() > 0 && ability_cooldown_left(u.id, int32_t(abil_ix)).raw() <= 0)
-                    arm_ability_cooldown(u.id, int32_t(abil_ix), cast_cooldown(u, int32_t(abil_ix), ab.cooldown));
+                    arm_cast_cooldown(u, abil_ix, cast_cooldown(u, int32_t(abil_ix), ab.cooldown));
             }
             u.orders.erase(u.orders.begin());
             execute_effect(ab.root, ctx);
@@ -2332,7 +2418,7 @@ void World::step_cast(Unit& u, Fixed dt) {
             return;
         }
         if (ab.cooldown.raw() > 0 && ability_cooldown_left(u.id, int32_t(abil_ix)).raw() <= 0)
-            arm_ability_cooldown(u.id, int32_t(abil_ix), cast_cooldown(u, int32_t(abil_ix), ab.cooldown));
+            arm_cast_cooldown(u, abil_ix, cast_cooldown(u, int32_t(abil_ix), ab.cooldown));
         log_cast_start(u, ab, ctx);
         if (!kCastPhaseOld && ab.cast_intro.raw() > 0) {
             o.phase = 1;
@@ -2362,7 +2448,9 @@ void World::step_cast(Unit& u, Fixed dt) {
         u.orders.erase(u.orders.begin());
         return;
     }
+    static const bool kPrepLossOld = std::getenv("OMC_PREP_LOSS_OLD") != nullptr;
     if (tid >= units_.size() || !units_[tid].alive) {
+        if (!kPrepLossOld && u.cast_prep.raw() > 0 && u.cast_prep_ability == int32_t(o.ability)) cancel_cast_prep(u);
         u.orders.erase(u.orders.begin());
         return;
     }
@@ -2371,8 +2459,12 @@ void World::step_cast(Unit& u, Fixed dt) {
         if (ab.range.raw() > 0) {
             const Fixed slop_reach = ab.range + ab.range_slop + u.radius + tgt.radius;
             if (dist2(u, tgt) > slop_reach * slop_reach) {
-                u.cast_prep = Fixed();
-                u.cast_prep_ability = -1;
+                if (kPrepLossOld) {
+                    u.cast_prep = Fixed();
+                    u.cast_prep_ability = -1;
+                } else {
+                    cancel_cast_prep(u);
+                }
                 u.orders.erase(u.orders.begin());
                 return;
             }
@@ -2396,7 +2488,7 @@ void World::step_cast(Unit& u, Fixed dt) {
             return;
         }
         if (ab.cooldown.raw() > 0 && ability_cooldown_left(u.id, int32_t(abil_ix)).raw() <= 0)
-            arm_ability_cooldown(u.id, int32_t(abil_ix), cast_cooldown(u, int32_t(abil_ix), ab.cooldown));
+            arm_cast_cooldown(u, abil_ix, cast_cooldown(u, int32_t(abil_ix), ab.cooldown));
         if (!kCastPhaseOld && ab.cast_intro.raw() > 0) {
             o.phase = 1;
             o.phase_left = ab.cast_intro;
@@ -2445,7 +2537,7 @@ void World::step_cast(Unit& u, Fixed dt) {
         u.orders.erase(u.orders.begin());
         return;
     }
-    if (ab.cooldown.raw() > 0) arm_ability_cooldown(u.id, int32_t(abil_ix), cast_cooldown(u, int32_t(abil_ix), ab.cooldown));
+    if (ab.cooldown.raw() > 0) arm_cast_cooldown(u, abil_ix, cast_cooldown(u, int32_t(abil_ix), ab.cooldown));
     log_cast_start(u, ab, ctx);
     if (!kCastPhaseOld && ab.cast_intro.raw() > 0) {
         o.phase = 1;
@@ -2457,6 +2549,27 @@ void World::step_cast(Unit& u, Fixed dt) {
     execute_effect(ab.root, ctx);
     ++units_[caster].cast_count;
     hold_cast_after(caster, abil_ix, ab, 2);
+}
+
+void World::release_deferred_cooldowns(Unit& u) {
+    for (std::size_t i = 0; i < u.defer_cd.size();) {
+        Unit::DeferredCooldown& d = u.defer_cd[i];
+        if (d.wait > 0) {
+            --d.wait;
+            ++i;
+            continue;
+        }
+        const bool casting = !u.orders.empty() && u.orders.front().type == OrderType::Cast &&
+                             int32_t(u.orders.front().ability) == d.slot;
+        if (casting || is_channelling(u.id)) {
+            ++i;
+            continue;
+        }
+        const int32_t slot = d.slot;
+        const Fixed dur = d.duration;
+        u.defer_cd.erase(u.defer_cd.begin() + long(i));
+        arm_ability_cooldown(u.id, slot, dur);
+    }
 }
 
 void World::hold_cast_after(uint32_t id, uint32_t abil_ix, const AbilityDef& ab, std::uint8_t from) {
@@ -2650,12 +2763,42 @@ void World::execute_effect(EffectRef ref, const EffectContext& ctx_in, int depth
                     const Fixed dx = iu.x - cx, dy = iu.y - cy, reach = rad + iu.radius;
                     if (dx * dx + dy * dy <= reach * reach) ids.push_back(fr.unit);
                 }
+            static const bool kSortsOld = std::getenv("OMC_TARGET_SORTS_OLD") != nullptr;
+            const bool sorts = !n.search_sorts.empty() && !kSortsOld;
+            if (sorts && ids.size() > 1) {
+                auto d2 = [&](uint32_t id) {
+                    const Fixed dx = units_[id].x - cx, dy = units_[id].y - cy;
+                    return dx * dx + dy * dy;
+                };
+                auto passes = [&](const EffectNode::SearchSort& k, uint32_t id) {
+                    EffectContext sc = ctx;
+                    sc.target = id;
+                    sc.has_cast_point = false;
+                    return validator_passes(n.sort_ops, k.root, sc, false);
+                };
+                std::stable_sort(ids.begin(), ids.end(), [&](uint32_t a, uint32_t b) {
+                    for (const EffectNode::SearchSort& k : n.search_sorts) {
+                        if (k.kind == 0) {
+                            const bool pa = passes(k, a), pb = passes(k, b);
+                            if (pa != pb) return pa;
+                        } else if (k.kind == 1) {
+                            const int32_t qa = units_[a].target_priority, qb = units_[b].target_priority;
+                            if (qa != qb) return k.descending ? qa > qb : qa < qb;
+                        } else {
+                            const Fixed da = d2(a), db = d2(b);
+                            if (!(da == db)) return k.descending ? db < da : da < db;
+                        }
+                    }
+                    return false;
+                });
+            }
             if (n.search_max_count > 0 && ids.size() > size_t(n.search_max_count)) {
                 auto d2 = [&](uint32_t id) {
                     const Fixed dx = units_[id].x - cx, dy = units_[id].y - cy;
                     return dx * dx + dy * dy;
                 };
-                std::stable_sort(ids.begin(), ids.end(), [&](uint32_t a, uint32_t b) { return d2(a) < d2(b); });
+                if (!sorts)
+                    std::stable_sort(ids.begin(), ids.end(), [&](uint32_t a, uint32_t b) { return d2(a) < d2(b); });
                 ids.resize(size_t(n.search_max_count));
             }
             int32_t ridx = 0;
@@ -2710,6 +2853,10 @@ void World::execute_effect(EffectRef ref, const EffectContext& ctx_in, int depth
                                  : n.beh_on_caster                                ? ctx.source
                                                                                   : ctx.target;
             if (who >= units_.size() || !units_[who].alive) return;
+            if (!n.issue_autocast.empty()) {
+                if (order_autocast_) order_autocast_(who, n.issue_autocast, n.issue_autocast_on);
+                return;
+            }
             if (!n.issue_morph.empty()) {
                 static const bool kPreemptOld = std::getenv("OMC_MORPH_PREEMPT_OLD") != nullptr;
                 if (order_morph_ && !order_morph_(who, n.issue_morph)) ++order_morph_failures_;
@@ -2725,7 +2872,7 @@ void World::execute_effect(EffectRef ref, const EffectContext& ctx_in, int depth
                 oc.target = kNoTarget;
                 for (const EffectFrame& fr : ctx.frames)
                     if (fr.tag != 0 && fr.tag == n.issue_frame) {
-                        oc.target = fr.unit;
+                        oc.target = n.issue_frame_point ? kNoTarget : fr.unit;
                         oc.tx = fr.x;
                         oc.ty = fr.y;
                     }
@@ -2754,7 +2901,7 @@ void World::execute_effect(EffectRef ref, const EffectContext& ctx_in, int depth
                 if (n.issue_frame != 0 && fr.tag == n.issue_frame) {
                     o.tx = fr.x;
                     o.ty = fr.y;
-                    o.target = fr.unit < units_.size() && units_[fr.unit].alive && fr.unit != who ? fr.unit : kNoTarget;
+                    o.target = !n.issue_frame_point && fr.unit < units_.size() && units_[fr.unit].alive && fr.unit != who ? fr.unit : kNoTarget;
                     if (o.type == OrderType::Attack && o.target == kNoTarget) o.type = OrderType::AttackMove;
                 }
             issue(who, o, n.issue_queued);
@@ -2813,23 +2960,37 @@ void World::execute_effect(EffectRef ref, const EffectContext& ctx_in, int depth
                 } else {
                     teleport_unit(ctx.target, ctx.sx, ctx.sy);
                 }
+                if (n.teleport_clear_orders && ctx.target != ctx.source && ctx.target < units_.size())
+                    units_[ctx.target].orders.clear();
                 return;
             }
+            auto place_teleport = [&](uint32_t id, Fixed px, Fixed py) {
+                if (n.teleport_place_range.raw() > 0 && id < units_.size() && !units_[id].flying) {
+                    const Fixed ox = px, oy = py;
+                    nearest_open_spot(px, py, units_[id].radius, units_[id].mover_avoids_nospawn);
+                    const Fixed ex = px - ox, ey = py - oy;
+                    if (ex * ex + ey * ey > n.teleport_place_range * n.teleport_place_range) {
+                        px = ox;
+                        py = oy;
+                    }
+                }
+                teleport_unit(id, px, py);
+            };
             if (n.teleport_to_cast_point) {
-                if (ctx.has_cast_point) teleport_unit(ctx.source, ctx.cast_x, ctx.cast_y);
+                if (ctx.has_cast_point) place_teleport(ctx.source, ctx.cast_x, ctx.cast_y);
                 return;
             }
             const Fixed dx = ctx.tx - ctx.sx, dy = ctx.ty - ctx.sy;
             static const bool kClampOld = std::getenv("OMC_TELEPORT_CLAMP_OLD") != nullptr;
             const Fixed reach = !kClampOld && n.teleport_range.raw() > 0 ? n.teleport_range : ctx.range;
             if (reach.raw() <= 0 || dx * dx + dy * dy <= reach * reach) {
-                teleport_unit(ctx.source, ctx.tx, ctx.ty);
+                place_teleport(ctx.source, ctx.tx, ctx.ty);
                 return;
             }
             if (kClampOld || n.teleport_range.raw() <= 0) return;
             const Fixed d = isqrt(dx * dx + dy * dy);
             if (d.raw() <= 0) return;
-            teleport_unit(ctx.source, ctx.sx + dx * reach / d, ctx.sy + dy * reach / d);
+            place_teleport(ctx.source, ctx.sx + dx * reach / d, ctx.sy + dy * reach / d);
             return;
         }
         case EffectKind::LaunchMissile: {
@@ -2879,6 +3040,7 @@ void World::execute_effect(EffectRef ref, const EffectContext& ctx_in, int depth
                 const double ramp = (v - v0) / a, ramp_d = v0 * ramp + 0.5 * a * ramp * ramp;
                 flight = Fixed::from_double(d <= ramp_d ? (std::sqrt(v0 * v0 + 2.0 * a * d) - v0) / a : ramp + (d - ramp_d) / v);
             }
+            if (flight.raw() > 0) flight = flight + n.missile_pre;
             if (n.missile_flight.raw() > 0) flight = n.missile_flight;
             if (!kLaunchHeightOld && n.missile_drop && flight.raw() > 0)
                 flight = flight + Fixed::from_int(2) / Fixed::from_int(kTicksPerSecond);
@@ -3133,6 +3295,20 @@ void World::execute_effect(EffectRef ref, const EffectContext& ctx_in, int depth
             if (ctx.target >= units_.size() || !units_[ctx.target].alive) return;
             const Unit& t = units_[ctx.target];
             const Fixed dx = t.x - ctx.sx, dy = t.y - ctx.sy;
+            if (n.amount.raw() > 0) {
+                const Fixed len = isqrt(dx * dx + dy * dy);
+                Fixed ux = Fixed::from_int(1), uy;
+                if (len.raw() > 0) {
+                    ux = dx / len;
+                    uy = dy / len;
+                }
+                static const bool kPushByOld = std::getenv("OMC_KD8_PUSH_BY_OLD") != nullptr;
+                Fixed px = (kPushByOld ? ctx.sx : t.x) + ux * n.amount, py = (kPushByOld ? ctx.sy : t.y) + uy * n.amount;
+                if (!t.flying) nearest_open_spot(px, py, Fixed(), t.mover_avoids_nospawn);
+                const Fixed vx = px - t.x, vy = py - t.y;
+                add_knockback(ctx.target, vx, vy, isqrt(vx * vx + vy * vy), n.duration);
+                return;
+            }
             apply_knockback_to(ctx.target, ctx.sx, ctx.sy, isqrt(dx * dx + dy * dy), n.duration);
             return;
         }
@@ -3364,9 +3540,12 @@ void World::execute_effect(EffectRef ref, const EffectContext& ctx_in, int depth
                 if (cur.raw() < 0) cur = Fixed();
                 if (cur > max) cur = max;
             };
+            const Fixed hp_before = t.hp;
             apply(t.hp, t.hp_max, n.vit_life, n.vit_life_frac);
             apply(t.shields, t.shields_max, n.vit_shields, n.vit_shields_frac);
             apply(t.energy, t.energy_max, n.vit_energy, n.vit_energy_frac);
+            static const bool kVitalAlertOld = std::getenv("OMC_ALERT_VITAL_CHANGE_OLD") != nullptr;
+            if (!kVitalAlertOld && t.hp < hp_before) t.life_paid = t.life_paid + (hp_before - t.hp);
             if (t.hp.raw() <= 0) t.alive = false;
             if (n.salvage_mineral_frac.raw() > 0 || n.salvage_gas_frac.raw() > 0) {
                 if (t.player >= 0) {
@@ -3459,6 +3638,19 @@ void World::execute_effect(EffectRef ref, const EffectContext& ctx_in, int depth
                 !units_[ctx.target].flying) {
                 units_[ctx.target].flying = true;
                 units_[ctx.target].orders.clear();
+            }
+            if (n.beh_lift && n.lift_height.raw() > 0 && ctx.target < units_.size() && units_[ctx.target].alive) {
+                Unit& lt = units_[ctx.target];
+                if (lt.lift_h.raw() <= 0) lt.lift_hold_t = Fixed();
+                lt.lift_h = n.lift_height;
+                lt.lift_up = n.lift_up;
+                lt.lift_down = n.lift_down;
+            }
+            static const bool kChannelWeaponOld = std::getenv("OMC_CHANNEL_WEAPON_OLD") != nullptr;
+            if (!kChannelWeaponOld && n.beh_lift && n.fx_hold && n.duration.raw() > 0 && ctx.source < units_.size() &&
+                ctx.target < units_.size()) {
+                units_[ctx.source].channel_lock = n.duration;
+                units_[ctx.source].channel_target = ctx.target;
             }
             static const bool kAtkOld = std::getenv("OMC_BEHAVIOR_ATK_SPEED_OLD") != nullptr;
             if (kAtkOld && fresh && ctx.target < units_.size() && n.attack_speed_mult.raw() > 0 &&
@@ -3791,18 +3983,25 @@ bool World::validator_passes(const std::vector<ValidatorOp>& ops, std::uint16_t 
                 break;
             }
             case ValidatorOp::NoBehavior:
+                if (v.conjoined) {
+                    r = !(u.spawn_parent < units_.size() && units_[u.spawn_parent].alive);
+                    break;
+                }
                 for (const BehaviorInstance& b : u.behaviors)
                     if (b.src == v.behavior) { r = false; break; }
                 break;
             case ValidatorOp::BehaviorCount: {
                 std::int32_t n = 0;
-                for (const BehaviorInstance& b : u.behaviors) n += b.src == v.behavior;
+                if (v.conjoined) n = u.spawn_parent < units_.size() && units_[u.spawn_parent].alive ? 1 : 0;
+                else
+                    for (const BehaviorInstance& b : u.behaviors) n += b.src == v.behavior;
                 r = compare_token(v.cmp, Fixed::from_int(n), Fixed::from_int(v.count_value));
                 break;
             }
             case ValidatorOp::Compare: {
                 Fixed have;
-                if (v.field == 0) have = Fixed::from_int(cargo_used(u.id));
+                static const bool kCargoDeathOld = std::getenv("OMC_CARGO_AT_DEATH_OLD") != nullptr;
+                if (v.field == 0) have = Fixed::from_int(cargo_used(u.id) + (u.alive || kCargoDeathOld ? 0 : u.cargo_at_death));
                 else if (v.field == 1) have = Fixed::from_int(u.resource_left);
                 else if (v.field == 2) have = u.radius;
                 else if (v.field == 4) have = u.flying ? Fixed::from_int(1) : Fixed();
@@ -3931,6 +4130,7 @@ void World::apply_spell_damage(uint32_t target, Fixed dmg, uint32_t caster, Fixe
         (t.hp + t.shields) < vitals_before) {
         t.barrier = t.barrier_max;
         t.barrier_cd = t.barrier_cd_max;
+        t.barrier_t = t.barrier_dur;
     }
     if (t.hp.raw() <= 0 && t.alive) {
         t.alive = false;
@@ -3960,6 +4160,12 @@ void World::apply_weapon_hit(uint32_t target, Fixed base, uint32_t bonus_attr, F
     d.shield_armor = t.shield_armor + behavior_armor(t, true);
     d.attributes = t.attributes;
     d.dmg_fraction = t.dmg_fraction;
+    static const bool kRespFractionOld = std::getenv("OMC_RESP_FRACTION_OLD") != nullptr;
+    if (!kRespFractionOld)
+        for (const BehaviorInstance& bi : t.behaviors)
+            if (bi.resp_fraction.raw() != Fixed::from_int(1).raw() && (bi.resp_kinds & hit_kind_) &&
+                (bi.permanent || bi.timer.raw() > 0))
+                d.dmg_fraction = d.dmg_fraction * bi.resp_fraction;
     d.dmg_clamp_max = t.dmg_clamp_max;
     d.dmg_minimum = t.dmg_minimum;
     d.barrier = t.barrier;
@@ -3981,6 +4187,7 @@ void World::apply_weapon_hit(uint32_t target, Fixed base, uint32_t bonus_attr, F
         (t.hp + t.shields) < vitals_before) {
         t.barrier = t.barrier_max;
         t.barrier_cd = t.barrier_cd_max;
+        t.barrier_t = t.barrier_dur;
     }
     if (t.hp.raw() <= 0 && t.alive) {
         t.alive = false;
@@ -4042,7 +4249,20 @@ void World::apply_weapon_fire(uint32_t attacker, uint32_t target, Fixed w_dmg, u
         return;
     }
     const std::int16_t st = w_slot == 1 ? units_[attacker].wpn2_strikes : units_[attacker].wpn_strikes;
-    if (st >= 0 && hits > 1 && std::size_t(st) < strike_tables_.size() && strike_tables_[std::size_t(st)].size() == std::size_t(hits)) {
+    const Fixed delay = w_slot == 1 ? units_[attacker].wpn2_delay : units_[attacker].wpn_delay;
+    const bool table = st >= 0 && hits > 1 && std::size_t(st) < strike_tables_.size() &&
+                       strike_tables_[std::size_t(st)].size() == std::size_t(hits);
+    if (delay.raw() > 0) {
+        if (table) {
+            const std::vector<Fixed>& at = strike_tables_[std::size_t(st)];
+            const Fixed per = w_dmg / Fixed::from_int(hits);
+            for (int k = 0; k < hits; ++k)
+                pending_strikes_.push_back({attacker, target, k == hits - 1 ? w_dmg - per * Fixed::from_int(hits - 1) : per,
+                                            w_bamt, w_ar, delay + dt() + (k == 0 ? Fixed() : at[std::size_t(k)]), w_battr, w_slot, 1});
+        } else {
+            pending_strikes_.push_back({attacker, target, w_dmg, w_bamt, w_ar, delay + dt(), w_battr, w_slot, hits});
+        }
+    } else if (table) {
         const std::vector<Fixed>& at = strike_tables_[std::size_t(st)];
         const Fixed per = w_dmg / Fixed::from_int(hits);
         apply_weapon_fire_core(attacker, target, per, w_battr, w_bamt, 1, w_ar, w_slot);
@@ -4339,7 +4559,7 @@ void World::step_windup(Fixed dt) {
 void World::queue_projectile(std::uint32_t attacker, Fixed px, Fixed py, std::uint32_t target, Fixed speed,
                              Fixed dmg, std::uint32_t battr, Fixed bamt, Fixed ar, int hits,
                              std::uint8_t slot) {
-    Fixed accel, vmax;
+    Fixed accel, vmax, pre;
     Fixed dist;
     if (target < units_.size()) {
         const Fixed fdx = units_[target].x - px, fdy = units_[target].y - py;
@@ -4357,28 +4577,30 @@ void World::queue_projectile(std::uint32_t attacker, Fixed px, Fixed py, std::ui
                 speed = mv[pick].speed.raw() > 0 ? mv[pick].speed : mv[pick].max_speed;
                 accel = mv[pick].accel;
                 vmax = mv[pick].max_speed.raw() > 0 ? mv[pick].max_speed : speed;
+                pre = mv[pick].pre;
             }
         }
     }
     Fixed flife = Fixed::from_int(1);
-    if (target < units_.size()) flife = dist * Fixed::from_int(4) / speed + Fixed::from_int(1);
-    pending_hits_.push_back({attacker, target, px, py, speed, dmg, battr, bamt, flife, ar, hits, slot, px, py, accel, vmax, tick_});
+    if (target < units_.size()) flife = dist * Fixed::from_int(4) / speed + Fixed::from_int(1) + pre;
+    pending_hits_.push_back({attacker, target, px, py, speed, dmg, battr, bamt, flife, ar, hits, slot, px, py, accel, vmax, tick_, pre});
 }
 
 void World::step_strikes(Fixed dt) {
     if (pending_strikes_.empty()) return;
+    static const bool kFloor = std::getenv("OMC_STRIKE_FLOOR_OLD") == nullptr;
     std::vector<PendingStrike> due;
     std::size_t w = 0;
     for (std::size_t r = 0; r < pending_strikes_.size(); ++r) {
         PendingStrike p = pending_strikes_[r];
         if (p.attacker >= units_.size() || p.target >= units_.size() || !units_[p.target].alive) continue;
         p.wait = p.wait - dt;
-        if (p.wait.raw() <= 0) due.push_back(p);
+        if (p.wait.raw() <= 0 || (kFloor && p.wait < dt)) due.push_back(p);
         else pending_strikes_[w++] = p;
     }
     pending_strikes_.resize(w);
     for (const PendingStrike& p : due)
-        if (units_[p.target].alive) apply_weapon_fire_core(p.attacker, p.target, p.dmg, p.battr, p.bamt, 1, p.ar, p.slot);
+        if (units_[p.target].alive) apply_weapon_fire_core(p.attacker, p.target, p.dmg, p.battr, p.bamt, p.hits, p.ar, p.slot);
 }
 
 void World::step_projectiles(Fixed dt) {
@@ -4395,6 +4617,11 @@ void World::step_projectiles(Fixed dt) {
         }
         p.life = p.life - dt;
         if (p.life.raw() <= 0) continue;
+        if (p.pre.raw() > 0) {
+            p.pre = p.pre - dt;
+            pending_hits_[w++] = p;
+            continue;
+        }
         const Unit& t = units_[p.target];
         const Fixed step = p.speed * dt;
         const Fixed dx = t.x - p.px, dy = t.y - p.py;
@@ -6288,6 +6515,11 @@ void World::step_interceptors(Fixed dt) {
             }
         }
 
+        static const bool kLaunchOld = std::getenv("OMC_CARRIER_LAUNCH_OLD") != nullptr;
+        if (!kLaunchOld && !c.launch_periods.empty()) {
+            step_staggered_launch(c, host, target, dt);
+            continue;
+        }
         if (target != kNoTarget) {
             while (int32_t(c.wing.size()) < c.count && c.proto_idx >= 0 &&
                    c.proto_idx < int32_t(spawn_protos_.size())) {
@@ -6326,6 +6558,71 @@ void World::step_interceptors(Fixed dt) {
             }
         }
     }
+}
+
+void World::step_staggered_launch(Carrier& c, const Unit& host, uint32_t target, Fixed dt) {
+    while (int32_t(c.wing.size()) < c.count && c.proto_idx >= 0 && c.proto_idx < int32_t(spawn_protos_.size())) {
+        Unit ic = spawn_protos_[c.proto_idx];
+        ic.player = host.player;
+        ic.x = host.x;
+        ic.y = host.y;
+        ic.loaded = true;
+        ic.alive = true;
+        ic.orders.clear();
+        ic.target = kNoTarget;
+        c.wing.push_back(add_unit(ic));
+    }
+    if (target == kNoTarget) {
+        for (uint32_t id : c.wing) {
+            if (id >= units_.size()) continue;
+            Unit& ic = units_[id];
+            if (!ic.alive) continue;
+            ic.loaded = true;
+            ic.orders.clear();
+            ic.target = kNoTarget;
+        }
+        c.launch_idx = 0;
+        c.launch_timer = Fixed();
+        return;
+    }
+    uint32_t next = kNoTarget;
+    for (uint32_t id : c.wing)
+        if (id < units_.size() && units_[id].alive && units_[id].loaded) { next = id; break; }
+    for (uint32_t id : c.wing) {
+        if (id >= units_.size()) continue;
+        Unit& ic = units_[id];
+        if (!ic.alive || ic.loaded) continue;
+        if (ic.orders.empty() || ic.orders.front().type != OrderType::Attack || ic.orders.front().target != target) {
+            ic.orders.clear();
+            ic.orders.push_back(Order{OrderType::Attack, Fixed(), Fixed(), target});
+            ic.ever_ordered = true;
+        }
+    }
+    if (next == kNoTarget) {
+        c.launch_idx = 0;
+        c.launch_timer = Fixed();
+        return;
+    }
+    const std::vector<Fixed>& periods =
+        !c.launch_up.empty() && !c.launch_periods_up.empty() && has_upgrade(host.player, c.launch_up)
+            ? c.launch_periods_up : c.launch_periods;
+    if (c.launch_timer.raw() <= 0) {
+        const std::size_t i = std::size_t(c.launch_idx) < periods.size() ? std::size_t(c.launch_idx) : periods.size() - 1;
+        c.launch_timer = periods[i];
+    }
+    c.launch_timer = c.launch_timer - dt;
+    if (c.launch_timer.raw() > 0) return;
+    c.launch_timer = Fixed();
+    Unit& ic = units_[next];
+    ic.loaded = false;
+    ic.x = host.x;
+    ic.y = host.y;
+    grid_touch(ic);
+    ic.orders.clear();
+    ic.orders.push_back(Order{OrderType::Attack, Fixed(), Fixed(), target});
+    ic.ever_ordered = true;
+    ++c.launch_idx;
+    if (c.launch_count > 0 && c.launch_idx >= c.launch_count) c.launch_idx = 0;
 }
 
 void World::step_escorts(Carrier& c) {
@@ -6570,6 +6867,11 @@ void World::step_research(Fixed dt) {
                 continue;
             }
         }
+        if (research_pending_[i].producer != kNoTarget && research_pending_[i].producer < units_.size() &&
+            units_[research_pending_[i].producer].alive && research_disabled(units_[research_pending_[i].producer])) {
+            ++i;
+            continue;
+        }
         if (research_queue_ && research_pending_[i].producer != kNoTarget) {
             const uint32_t pr = research_pending_[i].producer;
             const bool host_gone = pr >= units_.size() || !units_[pr].alive;
@@ -6637,6 +6939,7 @@ void World::step() {
         stat_mods_.erase(stat_mods_.begin() + i);
     }
     for (Unit& u : units_) {
+        if (!u.defer_cd.empty()) release_deferred_cooldowns(u);
         if (u.ability_cd.empty()) continue;
         const Fixed cd_dt = chrono_dt(u, dt);
         for (size_t i = 0; i < u.ability_cd.size();) {
@@ -6661,6 +6964,11 @@ void World::step() {
         u.path_next = 0;
         u.path_gx = INT32_MIN;
         u.path_gy = INT32_MIN;
+        static const bool kKnockGuardOld = std::getenv("OMC_KD8_PUSH_OLD") != nullptr;
+        if (!kKnockGuardOld) {
+            u.guard_x = u.x;
+            u.guard_y = u.y;
+        }
         im.remaining = im.remaining - step;
         if (im.remaining.raw() <= 0) knockbacks_.erase(knockbacks_.begin() + i);
         else ++i;
@@ -6751,6 +7059,17 @@ void World::step() {
             }
             u.shield_last_total = u.hp + u.shields;
         }
+        if (u.barrier_t.raw() > 0) {
+            static const bool kBarrierExpireOld = std::getenv("OMC_BARRIER_EXPIRE_OLD") != nullptr;
+            if (!kBarrierExpireOld) {
+                u.barrier_t = u.barrier_t - dt;
+                if (u.barrier_t.raw() <= 0) {
+                    u.barrier_t = Fixed();
+                    u.barrier = Fixed();
+                }
+            }
+        }
+        if (u.barrier.raw() == 0 && u.barrier_t.raw() > 0) u.barrier_t = Fixed();
         if (u.barrier_cd.raw() > 0) {
             u.barrier_cd = u.barrier_cd - dt;
             if (u.barrier_cd.raw() < 0) u.barrier_cd = Fixed();
@@ -6909,10 +7228,14 @@ void World::step() {
             if (u.morph_delay.raw() > 0) {
                 if (u.morph_delay >= dt) {
                     u.morph_delay = u.morph_delay - dt;
-                    continue;
+                    if (!u.morph_delay_loops || u.morph_delay.raw() > 0) continue;
+                    u.morph_delay = Fixed();
+                    u.morph_delay_loops = false;
+                    run = Fixed();
+                } else {
+                    run = dt - u.morph_delay;
+                    u.morph_delay = Fixed();
                 }
-                run = dt - u.morph_delay;
-                u.morph_delay = Fixed();
             }
             u.morph_timer = u.morph_timer - run;
             const bool done = u.morph_timer.raw() <= 0;
@@ -6931,6 +7254,8 @@ void World::step() {
         if (u.loaded && u.transport_id != kNoTarget) {
             const uint32_t t = u.transport_id;
             if (t >= units_.size() || !units_[t].alive) {
+                static const bool kCargoDeathOld = std::getenv("OMC_CARGO_AT_DEATH_OLD") != nullptr;
+                if (!kCargoDeathOld && t < units_.size()) units_[t].cargo_at_death += u.cargo_size;
                 if ((t < units_.size() && units_[t].cargo_death) || u.magazine_ammo) u.alive = false;
                 else { u.loaded = false; u.transport_id = kNoTarget; }
                 continue;
@@ -7115,6 +7440,28 @@ void World::step() {
             }
         }
 
+        if (u.lift_h.raw() > 0) {
+            bool held = false;
+            for (const BehaviorInstance& lb : u.behaviors)
+                if (lb.lift && lb.timer.raw() > 0) held = true;
+            u.lift_held = held && u.alive;
+            if (held && u.alive) {
+                u.lift_hold_t = u.lift_hold_t + dt;
+                if (u.lift_up.raw() > 0) {
+                    u.lift_ramp = u.lift_ramp + dt / u.lift_up;
+                    if (u.lift_ramp > Fixed::from_int(1)) u.lift_ramp = Fixed::from_int(1);
+                } else {
+                    u.lift_ramp = Fixed::from_int(1);
+                }
+            } else if (u.lift_ramp.raw() > 0 && u.lift_down.raw() > 0) {
+                u.lift_ramp = u.lift_ramp - dt / u.lift_down;
+                if (u.lift_ramp.raw() < 0) u.lift_ramp = Fixed();
+            } else {
+                u.lift_ramp = Fixed();
+            }
+            if (u.lift_ramp.raw() <= 0 && !held) u.lift_h = Fixed();
+        }
+
         if (behavior_stunned(u) || u.script_paused) continue;
 
         if (!u.orders.empty() && u.orders.front().type == OrderType::Deferred) {
@@ -7176,6 +7523,9 @@ void World::step() {
         }
 
         if (!u.orders.empty() && u.orders.front().type == OrderType::Load) {
+            static const bool kLoadGuardOld = std::getenv("OMC_LOAD_GUARD_OLD") != nullptr;
+            static const bool kLoadBrakeOld = std::getenv("OMC_LOAD_BRAKE_OLD") != nullptr;
+            if (leash_ && !kLoadGuardOld) u.guarding = false;
             const uint32_t tid = u.orders.front().target;
             if (u.cargo_space > 0 && tid < units_.size() && units_[tid].alive && units_[tid].cargo_space <= 0) {
                 Unit& p = units_[tid];
@@ -7187,7 +7537,12 @@ void World::step() {
                     if (p.loaded) p.orders.clear();
                     u.orders.erase(u.orders.begin());
                 } else {
-                    move_unit_toward(u, p.x, p.y, move_step(u, dt));
+                    Fixed brake = Fixed::from_raw(-1);
+                    if (!kLoadBrakeOld) {
+                        const Fixed gap = isqrt(dist2(u, p)) - reach;
+                        brake = gap.raw() > 0 ? gap : Fixed();
+                    }
+                    move_unit_toward(u, p.x, p.y, move_step(u, dt, brake));
                 }
                 continue;
             }
@@ -7266,6 +7621,11 @@ void World::step() {
             u.lift_lock = u.lift_lock - dt;
             if (u.lift_lock.raw() < 0) u.lift_lock = Fixed();
         }
+        if (u.channel_lock.raw() > 0) {
+            u.channel_lock = u.channel_lock - dt;
+            if (u.channel_lock.raw() < 0 || !u.alive || u.channel_target >= units_.size() || !units_[u.channel_target].alive)
+                u.channel_lock = Fixed();
+        }
         if (u.relocate_addon != 0) step_relocate_addon(u);
         if (u.lift_t < u.lift_rise_delay + u.lift_rise) u.lift_t = u.lift_t + dt;
         if (u.wander_range.raw() > 0 && u.alive && u.orders.empty() && !u.constructing) {
@@ -7333,9 +7693,10 @@ void World::step() {
                 done = (o.target >= units_.size() || !units_[o.target].alive);
             else if (o.type == OrderType::Move || o.type == OrderType::AttackMove) {
                 Fixed dx = o.tx - u.x, dy = o.ty - u.y;
-                const bool lone = o.lone && o.type == OrderType::Move && !o.contact && !lone_arrival_old();
+                const bool lone = !o.on_point && o.lone && o.type == OrderType::Move && !o.contact && !lone_arrival_old();
                 const Fixed near = arrival_near(u);
-                done = lone ? (dx.raw() == 0 && dy.raw() == 0) : (dx * dx + dy * dy) <= near * near;
+                done = o.on_point ? (dx * dx + dy * dy) <= Fixed::from_ratio(1, 64) * Fixed::from_ratio(1, 64)
+                       : lone ? (dx.raw() == 0 && dy.raw() == 0) : (dx * dx + dy * dy) <= near * near;
                 if (lone && !done) {
                     const Fixed d = isqrt(dx * dx + dy * dy);
                     if (d > near) {
@@ -7527,7 +7888,8 @@ void World::step() {
             case OrderType::Idle:
             default:
                 if (u.is_worker || u.flees_when_attacked) break;
-                atk = acquire_target(u, u.acquire_range);
+                atk = u.target == kNoTarget && !scan_due(u.id, tick_) ? kNoTarget : acquire_target(u, u.acquire_range);
+                if (atk != kNoTarget && autocast_first_ && autocast_first_(u.id)) atk = kNoTarget;
                 if (leash_) {
                     if (!u.guarding) {
                         bool keep = false;
@@ -7538,6 +7900,10 @@ void World::step() {
                         if (!keep) { u.guard_x = u.x; u.guard_y = u.y; }
                         u.guard_set = true;
                         u.guarding = true;
+                    }
+                    if (u.stop_slide && u.cur_speed.raw() > 0 && !glide_guard_old()) {
+                        u.guard_x = u.x;
+                        u.guard_y = u.y;
                     }
                     if (atk != kNoTarget) {
                         const Fixed lx = units_[atk].x - u.guard_x, ly = units_[atk].y - u.guard_y;
@@ -7560,6 +7926,7 @@ void World::step() {
         if (leash_ && !u.orders.empty()) u.guarding = false;
 
         if (u.hold_fire) atk = kNoTarget;
+        if (u.channel_lock.raw() > 0) atk = kNoTarget;
 
         if (behavior_rooted(u)) can_move = false;
         if (backswing_ && u.backswing_timer.raw() > 0) can_move = false;
@@ -7674,17 +8041,18 @@ void World::step() {
             }
         } else if (has_dest && can_move) {
             const Fixed bx = dx_dest - u.x, by = dy_dest - u.y;
+            const bool on_point = !u.orders.empty() && u.orders.front().on_point;
             const bool lone_goal = !lone_arrival_old() && !u.orders.empty() && u.orders.front().lone &&
                                    (u.orders.front().type == OrderType::Move ||
                                     (u.orders.front().type == OrderType::Patrol && !lone_patrol_old())) &&
                                    !u.orders.front().contact && dx_dest == u.orders.front().tx &&
                                    dy_dest == u.orders.front().ty;
-            const Fixed left = isqrt(bx * bx + by * by) - (lone_goal ? Fixed() : arrival_near(u));
+            const Fixed left = isqrt(bx * bx + by * by) - ((lone_goal || on_point) ? Fixed() : arrival_near(u));
             static const bool kPatrolBrakeOld = std::getenv("OMC_PATROL_BRAKE_OLD") != nullptr;
             const bool patrol_leg = !kPatrolBrakeOld && !u.orders.empty() && u.orders.front().type == OrderType::Patrol;
             Fixed st = move_step(u, dt, patrol_leg ? Fixed::from_raw(-1) : (left.raw() > 0 ? left : Fixed()));
             static const bool kExactArrival = std::getenv("OMC_MOVE_EXACT_ARRIVAL") != nullptr;
-            const bool exact = kExactArrival || (lone_goal && patrol_leg) || (!u.orders.empty() && u.orders.front().exact_arrival);
+            const bool exact = kExactArrival || on_point || (lone_goal && patrol_leg) || (!u.orders.empty() && u.orders.front().exact_arrival);
             if (exact && left.raw() > 0 && st > left) st = left;
             move_unit_toward(u, dx_dest, dy_dest, st);
         }
@@ -7812,7 +8180,10 @@ void World::step() {
                     spawn_fx.push_back({ps.fx, ps.fx_source, sid, ps.owner, ps.cast_x, ps.cast_y, ps.has_cast_point, ps.frame0, ps.frame1});
                 if (is_shade && ps.phase_link < units_.size()) {
                     units_[ps.phase_link].phase_shade = sid;
-                    issue(sid, Order{OrderType::Move, ps.move_x, ps.move_y});
+                    Order shade_move{OrderType::Move, ps.move_x, ps.move_y};
+                    static const bool kShadePointOld = std::getenv("OMC_ISSUE_POINT_OLD") != nullptr;
+                    shade_move.on_point = !kShadePointOld;
+                    issue(sid, shade_move);
                 }
             }
         }
@@ -7972,6 +8343,10 @@ uint64_t World::state_hash() const {
         h = mix(h, uint32_t(u.push_dir_x.raw()));
         h = mix(h, uint32_t(u.push_dir_y.raw()));
         h = mix(h, uint32_t(u.ever_ordered));
+        if (u.fly_hdg_set) {
+            h = mix(h, 0xF1D6u);
+            h = mix(h, uint32_t(u.fly_hdg.raw()));
+        }
         for (const Order& o : u.orders) {
             h = mix(h, uint32_t(o.type));
             h = mix(h, uint32_t(o.tx.raw()));
@@ -8035,6 +8410,7 @@ uint64_t World::state_hash() const {
         if (u.barrier_max.raw() > 0) {
             h = mix(h, uint32_t(u.barrier.raw()));
             h = mix(h, uint32_t(u.barrier_cd.raw()));
+            if (u.barrier_t.raw() > 0) h = mix(h, uint32_t(u.barrier_t.raw()) ^ 0xBA11u);
         }
         if (u.buff_timer.raw() != 0) {
             h = mix(h, uint32_t(u.buff_timer.raw()));
@@ -8065,6 +8441,11 @@ uint64_t World::state_hash() const {
         if (u.cast_prep.raw() > 0) {
             h = mix(h, uint32_t(u.cast_prep.raw()));
             h = mix(h, uint32_t(u.cast_prep_ability));
+        }
+        for (const Unit::DeferredCooldown& d : u.defer_cd) {
+            h = mix(h, 0xDEFC0DEu);
+            h = mix(h, uint32_t(d.slot));
+            h = mix(h, uint32_t(d.duration.raw()));
         }
         if (u.windup_timer.raw() > 0) {
             h = mix(h, uint32_t(u.windup_timer.raw()));
@@ -8099,6 +8480,7 @@ uint64_t World::state_hash() const {
         }
         if (u.cloaked) h = mix(h, 0xC10Au);
         if (u.hold_fire) h = mix(h, 0x40F1u);
+        if (u.channel_lock.raw() > 0) h = mix(h, uint32_t(u.channel_lock.raw()) ^ 0x6C0Cu);
         if (u.chrono_timer.raw() != 0) h = mix(h, uint32_t(u.chrono_timer.raw()));
         if (u.shields_max.raw() != 0) h = mix(h, uint32_t(u.shields_max.raw()));
         if (u.shield_regen_rate.raw() > 0 && u.shields_max.raw() > 0)
@@ -8249,6 +8631,7 @@ uint64_t World::state_hash() const {
             h = mix(h, uint32_t(p.accel.raw()));
             h = mix(h, uint32_t(p.vmax.raw()));
         }
+        if (p.pre.raw() > 0) h = mix(h, uint32_t(p.pre.raw()));
     }
     h = mix(h, creep_.checksum());
     return h;
@@ -8284,11 +8667,28 @@ std::vector<World::ShotView> World::shots_in_flight() const {
 }
 
 bool World::begin_burrow(uint32_t id, bool down, Fixed flag_at, Fixed total) {
+    return begin_burrow(id, down, flag_at, total, Fixed(), Fixed());
+}
+
+bool World::begin_burrow(uint32_t id, bool down, Fixed flag_at, Fixed total, Fixed delay_min, Fixed delay_max) {
     if (id >= units_.size() || !units_[id].alive || units_[id].burrow_timer.raw() > 0) return false;
     Unit& u = units_[id];
     u.orders.clear();
+    static const bool kBurrowDelayOld = std::getenv("OMC_BURROW_DELAY_OLD") != nullptr;
+    Fixed delay;
+    if (!kBurrowDelayOld && delay_max > delay_min && flag_at.raw() > 0) {
+        Rng own(seed_ ^ ((uint64_t(id) + 1) * 0x9E3779B97F4A7C15ull) ^ ((uint64_t(tick_) + 1) * 0xC2B2AE3D27D4EB4Full));
+        const Fixed u01 = Fixed::from_ratio(int(own.below(4096)), 4096);
+        const Fixed drawn = delay_min + (delay_max - delay_min) * u01;
+        if (drawn.raw() >= 0) delay = Fixed::from_ratio((drawn * Fixed::from_int(kTicksPerSecond)).floor() + 1, kTicksPerSecond);
+    }
     if (flag_at.raw() <= 0) set_burrowed(*this, id, down);
     if (total.raw() <= 0 || total < flag_at) total = flag_at;
+    if (delay.raw() > 0) {
+        const Fixed tick = Fixed::from_ratio(1, kTicksPerSecond);
+        flag_at = delay + flag_at - tick;
+        total = delay + total;
+    }
     if (total.raw() <= 0) return true;
     u.burrow_to = down;
     u.burrow_flag_in = flag_at.raw() > 0 ? flag_at : Fixed();
@@ -8370,7 +8770,7 @@ void World::morph_become(Unit& u, int32_t proto, bool vitals) {
     }
     u.behaviors.insert(u.behaviors.end(), keep_perm.begin(), keep_perm.end());
     if (!innate_behaviors_.empty()) apply_innate_behaviors(u);
-    if (!weapon_side_fx_.empty() || !strike_index_.empty()) assign_weapon_side_fx(u);
+    if (!weapon_side_fx_.empty() || !strike_index_.empty() || !weapon_delay_.empty()) assign_weapon_side_fx(u);
     if (keep_mproto >= 0) u.morph_beh_off = std::move(keep_beh_off);
     if (keep_staged) {
         u.morph_timer = keep_mtimer;

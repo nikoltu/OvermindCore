@@ -16,6 +16,8 @@
 
 namespace omc::app {
 
+static constexpr int kHallCreepCellInterval_x64 = 362;
+
 int compile_unit_validator(const data::Catalog& cat, const std::string& vid, std::vector<sim::ValidatorOp>& ops);
 
 using sim::Fixed;
@@ -32,6 +34,16 @@ static Fixed field_or_class_default(const data::Catalog& cat, const char* fam, c
     if (const data::Catalog::Entry* e = cat.find(fam, id))
         if (auto d = cat.tag_default_scalar(e->tag, name); d && !d->empty()) return Fixed::parse(*d);
     return fallback;
+}
+
+static std::vector<data::Catalog::MissileMover> weapon_movers(const data::Catalog& cat, const std::string& w) {
+    auto movers = cat.effect_missile_movers(cat.weapon_effect_id(w));
+    static const bool kSwitchMoversOld = std::getenv("OMC_MISSILE_SWITCH_MOVERS_OLD") != nullptr;
+    if (movers.empty() && !kSwitchMoversOld) {
+        const std::string via = cat.weapon_missile_effect(w);
+        if (!via.empty()) movers = cat.effect_missile_movers(via);
+    }
+    return movers;
 }
 
 static bool truthy(const std::string& v) {
@@ -292,7 +304,14 @@ sim::Unit make_unit(const data::Catalog& cat, const std::string& unit_id,
     u.armor = field(cat, "CUnit", unit_id, "LifeArmor");
     u.speed = field(cat, "CUnit", unit_id, "Speed");
     u.accel = field(cat, "CUnit", unit_id, "Acceleration");
-    u.decel = field(cat, "CUnit", unit_id, "Deceleration", u.accel);
+    {
+        static const bool kDecelOld = std::getenv("OMC_DECEL_FIRST_OLD") != nullptr;
+        Fixed base = u.accel;
+        if (!kDecelOld)
+            if (const std::string* a = cat.first_own_value("CUnit", unit_id, "Acceleration"); a && !a->empty())
+                base = Fixed::parse(*a);
+        u.decel = field(cat, "CUnit", unit_id, "Deceleration", base);
+    }
     u.lateral_accel = field(cat, "CUnit", unit_id, "LateralAcceleration");
     u.radius = field(cat, "CUnit", unit_id, "Radius", Fixed::from_ratio(1, 2));
     u.radius = Fixed::from_double(cat.unit_body_radius(unit_id, u.radius.to_double()));
@@ -471,11 +490,12 @@ sim::Unit make_unit(const data::Catalog& cat, const std::string& unit_id,
             u.wpn_hits = cat.weapon_hit_count(w).value_or(1);
             if (auto ps = cat.missile_speed(w)) u.wpn_projectile_speed = Fixed::from_double(*ps);
             {
-                const auto movers = cat.effect_missile_movers(cat.weapon_effect_id(w));
+                const auto movers = weapon_movers(cat, w);
                 u.wpn_mover_count = std::uint8_t(std::min<std::size_t>(movers.size(), 2));
                 for (std::size_t k = 0; k < u.wpn_mover_count; ++k)
-                    u.wpn_movers[k] = {sim::Fixed::from_double(movers[k].range_lte), sim::Fixed::from_double(movers[k].speed),
-                                     sim::Fixed::from_double(movers[k].accel), sim::Fixed::from_double(movers[k].max_speed)};
+                    u.wpn_movers[k] = {sim::Fixed::from_double(movers[k].range_lte), sim::Fixed::from_double(movers[k].phased ? movers[k].g_speed : movers[k].speed),
+                                     sim::Fixed::from_double(movers[k].phased ? movers[k].g_accel : movers[k].accel), sim::Fixed::from_double(movers[k].phased ? movers[k].g_max : movers[k].max_speed),
+                                     sim::Fixed::from_double(movers[k].pre_time)};
             }
             if (auto am = cat.scalar("CWeapon", w, "AllowedMovement"); am && (*am == "Moving" || *am == "Slowing")) {
                 u.fire_slowing = *am == "Slowing";
@@ -526,11 +546,12 @@ sim::Unit make_unit(const data::Catalog& cat, const std::string& unit_id,
             u.wpn2_hits = cat.weapon_hit_count(w).value_or(1);
             if (auto ps = cat.missile_speed(w)) u.wpn2_projectile_speed = Fixed::from_double(*ps);
             {
-                const auto movers = cat.effect_missile_movers(cat.weapon_effect_id(w));
+                const auto movers = weapon_movers(cat, w);
                 u.wpn2_mover_count = std::uint8_t(std::min<std::size_t>(movers.size(), 2));
                 for (std::size_t k = 0; k < u.wpn2_mover_count; ++k)
-                    u.wpn2_movers[k] = {sim::Fixed::from_double(movers[k].range_lte), sim::Fixed::from_double(movers[k].speed),
-                                     sim::Fixed::from_double(movers[k].accel), sim::Fixed::from_double(movers[k].max_speed)};
+                    u.wpn2_movers[k] = {sim::Fixed::from_double(movers[k].range_lte), sim::Fixed::from_double(movers[k].phased ? movers[k].g_speed : movers[k].speed),
+                                     sim::Fixed::from_double(movers[k].phased ? movers[k].g_accel : movers[k].accel), sim::Fixed::from_double(movers[k].phased ? movers[k].g_max : movers[k].max_speed),
+                                     sim::Fixed::from_double(movers[k].pre_time)};
             }
             const Fixed scan2 = field(cat, "CWeapon", w, "MinScanRange");
             const Fixed sight_scan2 = u.sight - Fixed::from_double(3.5);
@@ -647,6 +668,8 @@ sim::Unit make_unit(const data::Catalog& cat, const std::string& unit_id,
             const data::Catalog::Entry* e = b.empty() ? nullptr : cat.find("CBehavior", b);
             if (!e || e->tag != "CBehaviorJump") continue;
             if (auto r = cat.scalar_num("CBehavior", b, "JumpRangeMax")) u.jump_range = Fixed::from_double(*r);
+            if (auto r = cat.scalar_num("CBehavior", b, "TriggerHeightDeltaMin")) u.jump_dh_min = Fixed::from_double(*r);
+            if (auto r = cat.scalar_num("CBehavior", b, "TriggerHeightDeltaMax")) u.jump_dh_max = Fixed::from_double(*r);
         }
     if (auto mv = cat.scalar("CUnit", unit_id, "Mover"); mv && !mv->empty())
         if (auto pm = cat.scalar("CMover", *mv, "PathMode"); pm && *pm == "Scaler") u.walks_cliffs = true;
@@ -658,6 +681,11 @@ sim::Unit make_unit(const data::Catalog& cat, const std::string& unit_id,
             period_s > 0 ? int(period_s * sim::World::kTicksPerSecond + 0.5) : 1;
         if (const std::string birth = cat.creep_source_footprint(unit_id, "Birth"); !birth.empty())
             u.creep_birth_radius = std::max(1, sim::mask_growth_radius(cat.footprint_place_offsets(birth)));
+        if (period_s > 0) {
+            const bool hall = !cat.creep_source_footprint(unit_id, "Build").empty();
+            u.creep_cell_interval_x64 = hall ? kHallCreepCellInterval_x64
+                                             : int(period_s * sim::World::kTicksPerSecond * 64.0 + 0.5);
+        }
         const std::string start = cat.creep_source_footprint(unit_id, "Start");
         u.creep_starts_grown = !start.empty() && start == cat.creep_source_footprint(unit_id, "Grown");
     }
@@ -722,6 +750,8 @@ sim::Unit make_unit(const data::Catalog& cat, const std::string& unit_id,
     u.stationary_turn_rate =
         field_or_class_default(cat, "CUnit", unit_id, "StationaryTurningRate");
     if (const double yr = cat.weapon_turret_yaw_rate(unit_id); yr > 0.0) u.turret_rate = Fixed::from_double(yr);
+    if (!OMC_ENV_ONCE("OMC_TURRET_START_OLD"))
+        u.turret_start = Fixed::from_double(cat.weapon_turret_yaw_start(unit_id) * 3.14159265358979 / 180.0);
     {
         Fixed sep_default;
         if (auto d = cat.tag_default_scalar("CUnit", "SeparationRadius"); d && !d->empty())
@@ -812,6 +842,18 @@ sim::Unit make_unit(const data::Catalog& cat, const std::string& unit_id,
         const auto dr = cat.behavior_damage_response(b);
         if (dr.modify_limit > 0) u.barrier_max = Fixed::from_double(dr.modify_limit);
         if (dr.cooldown > 0) u.barrier_cd_max = Fixed::from_double(dr.cooldown);
+        if (!dr.handled.empty() && dr.cooldown > 0)
+            for (const std::string& eff : cat.array_links("CEffect", dr.handled, "EffectArray")) {
+                std::string ab;
+                for (const core::XmlNode& en : cat.resolved("CEffect", eff))
+                    if (en.name == "Behavior")
+                        if (const std::string* bv = en.attr("value"); bv && !bv->empty()) ab = *bv;
+                const auto bb = ab.empty() ? std::nullopt : cat.behavior_buff(ab);
+                if (!bb || bb->duration <= 0) continue;
+                u.barrier_dur = Fixed::from_double(bb->duration);
+                u.barrier_beh_tag = behavior_id_hash(ab);
+                break;
+            }
         if (const data::Catalog::Entry* we = cat.find("CBehavior", b); we && we->tag == "CBehaviorWander") {
             if (auto r = cat.scalar_num("CBehavior", b, "Range"); r && *r > 0) u.wander_range = Fixed::from_double(*r);
             if (auto d = cat.scalar_num("CBehavior", b, "Delay"); d && *d > 0) u.wander_delay = Fixed::from_double(*d);

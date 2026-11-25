@@ -137,7 +137,7 @@ void ActorCatalog::build(const Catalog& cat) {
             for (auto& d : a.death_array)
                 if (d.index == idx) { row = &d; break; }
             if (!row) {
-                a.death_array.push_back(ActorDeath{idx, "", "", ""});
+                a.death_array.push_back(ActorDeath{idx, "", "", "", ""});
                 row = &a.death_array.back();
             }
             if (auto v = prop(c, "AnimProps"))
@@ -150,18 +150,31 @@ void ActorCatalog::build(const Catalog& cat) {
 
         for (const XmlNode& c : fields) {
             if (c.name != "DeathCustoms") continue;
-            const std::string nm = c.attr_or("Name", "");
+            const std::string nm = prop(c, "Name").value_or("");
             if (nm.empty()) continue;
             ActorDeath* row = nullptr;
             for (auto& d : a.death_customs)
                 if (d.index == nm) { row = &d; break; }
             if (!row) {
-                a.death_customs.push_back(ActorDeath{nm, "", "", ""});
+                a.death_customs.push_back(ActorDeath{nm, "", "", "", ""});
                 row = &a.death_customs.back();
             }
             if (auto v = prop(c, "ModelLink")) row->model_link = expand(cat, *v, a.unit_name, id);
             if (auto v = prop(c, "SoundLink")) row->sound_link = expand(cat, *v, a.unit_name, id);
+            if (auto v = prop(c, "AnimProps")) row->anim_props = expand(cat, *v, a.unit_name, id);
+            if (auto v = prop(c, "InheritsFrom")) row->inherits = *v;
         }
+        for (int pass = 0; pass < 4; ++pass)
+            for (auto& d : a.death_customs) {
+                if (d.inherits.empty()) continue;
+                for (const auto& p : a.death_customs) {
+                    if (p.index != d.inherits || &p == &d) continue;
+                    if (d.model_link.empty()) d.model_link = p.model_link;
+                    if (d.sound_link.empty()) d.sound_link = p.sound_link;
+                    if (d.anim_props.empty()) d.anim_props = p.anim_props;
+                    break;
+                }
+            }
 
         for (const XmlNode& c : fields) {
             if (c.name == "On") {
