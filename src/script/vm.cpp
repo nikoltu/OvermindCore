@@ -120,6 +120,26 @@ void Vm::kill(std::uint32_t id) {
     if (t && t->state != ThreadState::Failed) t->state = ThreadState::Done;
 }
 
+bool Vm::unwind(std::uint32_t id, std::size_t depth) {
+    Thread* t = thread(id);
+    if (!t || t->state == ThreadState::Done || t->state == ThreadState::Failed) return false;
+    if (depth >= t->frames.size()) return false;
+    if (depth == 0) {
+        t->state = ThreadState::Done;
+        ++stats_.threads_finished;
+        if (done_hook_) done_hook_(*t);
+        return true;
+    }
+    const Frame top = t->frames[depth];
+    t->stack.resize(top.base);
+    t->frames.resize(depth);
+    if (!top.discard && prog_->functions[std::size_t(top.fn)].ret != 0) t->stack.push_back(Value{});
+    t->state = ThreadState::Waiting;
+    t->wake_tick = now_;
+    t->seq = next_seq_++;
+    return true;
+}
+
 std::size_t Vm::live_threads() const {
     std::size_t n = 0;
     for (const auto& t : threads_)

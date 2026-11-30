@@ -27,6 +27,9 @@ sim::Unit make_unit(const data::Catalog& cat, const std::string& unit_id,
                     int player, sim::Fixed x = sim::Fixed(),
                     sim::Fixed y = sim::Fixed());
 
+bool arm_enabled_weapon(const data::Catalog& cat, sim::Unit& u, const std::string& weapon);
+bool apply_wander_behavior(const data::Catalog& cat, sim::Unit& u, const std::string& beh);
+
 inline constexpr float kPlacedStructureFacing = 3.9253f;
 inline constexpr float kUnauthoredFacing = 4.712389f;
 

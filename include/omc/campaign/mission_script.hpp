@@ -95,10 +95,15 @@ struct OrderObj : script::Object {
     int kind = 0;
     double x = 0, y = 0;
     std::int64_t target = 0;
+    int autocast = -1;
 };
 
 struct ActorObj : script::Object {
     std::string name;
+    std::int64_t unit = 0;
+    bool main = false;
+    bool scope = false;
+    std::int64_t created = 0;
 };
 
 struct UnitFilterObj : script::Object {
@@ -144,6 +149,11 @@ class MissionScript {
     std::size_t placed_not_created() const { return placed_not_created_; }
     void set_catalog(const data::Catalog* c) { cat_ = c; }
     void set_height_lookup(std::function<double(double, double)> f) { height_ = std::move(f); }
+    using AbilityOrder = std::function<bool(std::uint32_t unit, const std::string& abil, int cmd, std::uint32_t target,
+                                            bool has_point, double x, double y, bool queued)>;
+    void set_ability_order(AbilityOrder f) { ability_order_ = std::move(f); }
+    using ActorMessage = std::function<bool(std::uint32_t unit, const std::string& actor, const std::string& message)>;
+    void set_actor_message(ActorMessage f) { actor_message_ = std::move(f); }
     void set_player_offset(int offset) { player_offset_ = offset; }
     int world_player(int script_player) const { return script_player - player_offset_; }
     int script_player(int world_player) const { return world_player + player_offset_; }
@@ -158,12 +168,25 @@ class MissionScript {
         std::size_t units_from_data = 0;
         std::size_t orders_issued = 0;
         std::size_t orders_unmapped = 0;
+        std::size_t ability_orders = 0;
+        std::size_t ability_orders_refused = 0;
         std::size_t actor_calls = 0;
+        std::size_t actor_messages_applied = 0;
+        std::size_t actor_messages_dropped = 0;
         std::size_t behaviors_added = 0;
+        std::size_t behaviors_applied = 0;
+        std::size_t behaviors_removed = 0;
+        std::size_t weapons_enabled = 0;
+        std::size_t wanders_started = 0;
         std::size_t waves_formed = 0;
         std::size_t wave_units = 0;
         std::size_t wave_missing = 0;
+        std::size_t wave_trained = 0;
         std::size_t revealers_applied = 0;
+        std::size_t autocasts_set = 0;
+        std::size_t autocasts_refused = 0;
+        std::size_t autocasts_fired = 0;
+        std::size_t placed_burrowed = 0;
     };
     const WorldStats& world_stats() const { return wstats_; }
     struct OrderedUnit {
@@ -190,6 +213,19 @@ class MissionScript {
     void scan_deaths();
     void scan_regions();
     void scan_unit_events();
+    void scan_cargo();
+    void scan_autocast();
+    void convert_placed_burrowed();
+    struct Autocast {
+        std::string ability;
+        double range = 0.0;
+        std::uint32_t req_attr = 0, exc_attr = 0;
+        std::uint8_t req_plane = 0, exc_plane = 0;
+        bool visible = false;
+        std::vector<std::string> not_types;
+    };
+    std::map<std::uint32_t, Autocast> autocast_;
+    std::vector<std::uint32_t> cargo_holder_;
     std::map<std::string, std::size_t> unit_event_fires_;
     std::vector<std::vector<std::int8_t>> region_state_;
     std::size_t region_fires_ = 0;
@@ -295,7 +331,20 @@ class MissionScript {
         bool console_shown(std::int64_t tick) const;
     };
     const Presentation& presentation() const { return presentation_; }
+    struct Music {
+        std::string soundtrack;
+        std::string fallback;
+        bool paused = false;
+        int continuous = -1;
+        std::uint64_t seq = 0;
+        std::size_t plays = 0;
+        std::size_t stops = 0;
+    };
+    const Music& music() const { return music_; }
     std::size_t units_paused() const;
+    bool skippable() const;
+    bool skip_cinematic();
+    std::size_t cinematics_skipped() const { return skips_; }
     void observe_selection(int script_player, const std::vector<std::int64_t>& handles);
     const std::vector<std::int64_t>& selection(int script_player) const;
     std::uint64_t selection_seq() const { return selection_seq_; }
@@ -312,12 +361,17 @@ class MissionScript {
     int& behavior_count(std::int64_t handle, const std::string& name);
     const data::Catalog* cat_ = nullptr;
     std::function<double(double, double)> height_;
+    AbilityOrder ability_order_;
+    ActorMessage actor_message_;
+    std::int64_t last_actor_ = 0;
+    std::string last_site_;
     WorldStats wstats_;
     std::vector<OrderedUnit> ordered_;
     std::vector<Wave> waves_;
     std::map<std::string, std::size_t> actor_msgs_;
     std::unordered_map<std::string, std::vector<std::string>> default_behaviors_;
     std::map<std::pair<std::int64_t, std::string>, int> behaviors_;
+    std::unordered_map<std::string, sim::EffectRef> beh_refs_;
     std::unordered_map<std::string, sim::Unit> type_protos_;
     struct WaveAdd {
         int difficulty = 0;
@@ -335,6 +389,16 @@ class MissionScript {
     };
     std::map<int, WaveSetup> wave_setup_;
     std::set<std::int64_t> in_wave_;
+    struct PendingWave {
+        Wave w;
+        std::vector<std::pair<double, double>> legs;
+        std::map<std::string, int> need;
+        std::int64_t deadline = 0;
+    };
+    std::vector<PendingWave> pending_waves_;
+    void dispatch_wave(Wave w, const std::vector<std::pair<double, double>>& legs);
+    int train_for_wave(int player, const std::string& type, int n);
+    void step_waves();
     std::shared_ptr<const ConversationStates> conv_;
     std::unordered_map<std::string, int> conv_values_;
     std::set<std::string> tech_disallowed_;
@@ -353,10 +417,21 @@ class MissionScript {
     VictoryPanel victory_panel_;
     Transition transition_;
     Presentation presentation_;
+    Music music_;
+    void bind_music();
     std::map<int, std::vector<std::int64_t>> selections_;
     std::uint64_t selection_seq_ = 0;
     std::map<std::pair<std::uint32_t, int>, double> prop_seen_;
     void bind_cinematic();
+    struct Skippable {
+        std::uint32_t thread = 0;
+        std::size_t depth = 0;
+        int fn = -1;
+        std::int64_t on_skip = 0;
+        bool test_conds = false;
+    };
+    Skippable skippable_;
+    std::size_t skips_ = 0;
     void scan_properties();
     void fire_selected(int script_player, std::int64_t handle, bool state);
     std::map<std::int64_t, bool> alliances_;

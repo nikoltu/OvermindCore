@@ -1,5 +1,11 @@
 #pragma once
 
+#if defined(__ANDROID__)
+#include <android/native_window.h>
+#ifndef VK_USE_PLATFORM_ANDROID_KHR
+#define VK_USE_PLATFORM_ANDROID_KHR
+#endif
+#else
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -15,6 +21,7 @@
 #include <windows.h>
 
 #define VK_USE_PLATFORM_WIN32_KHR
+#endif
 #include <vulkan/vulkan.h>
 
 #include <cstdint>
@@ -69,7 +76,37 @@ struct WsiDevice {
     VkQueue side_queue = VK_NULL_HANDLE;
 };
 
-inline WsiDevice create_wsi_device(HINSTANCE hinst, HWND hwnd, const char* ctx,
+#if defined(__ANDROID__)
+struct NativeSurface {
+    ANativeWindow* window = nullptr;
+};
+inline const char* const kNativeSurfaceExtension = VK_KHR_ANDROID_SURFACE_EXTENSION_NAME;
+inline VkSurfaceKHR create_native_surface(VkInstance inst, const NativeSurface& ns) {
+    VkAndroidSurfaceCreateInfoKHR sci{};
+    sci.sType = VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR;
+    sci.window = ns.window;
+    VkSurfaceKHR s = VK_NULL_HANDLE;
+    if (vkCreateAndroidSurfaceKHR(inst, &sci, nullptr, &s) != VK_SUCCESS) return VK_NULL_HANDLE;
+    return s;
+}
+#else
+struct NativeSurface {
+    HINSTANCE hinst = nullptr;
+    HWND hwnd = nullptr;
+};
+inline const char* const kNativeSurfaceExtension = VK_KHR_WIN32_SURFACE_EXTENSION_NAME;
+inline VkSurfaceKHR create_native_surface(VkInstance inst, const NativeSurface& ns) {
+    VkWin32SurfaceCreateInfoKHR wsci{};
+    wsci.sType = VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR;
+    wsci.hinstance = ns.hinst;
+    wsci.hwnd = ns.hwnd;
+    VkSurfaceKHR s = VK_NULL_HANDLE;
+    if (vkCreateWin32SurfaceKHR(inst, &wsci, nullptr, &s) != VK_SUCCESS) return VK_NULL_HANDLE;
+    return s;
+}
+#endif
+
+inline WsiDevice create_wsi_device(const NativeSurface& native, const char* ctx,
                                    uint32_t* val_errors) {
     auto fail = [ctx](const char* what) {
         throw WindowUnavailable(std::string(ctx) + what);
@@ -87,11 +124,11 @@ inline WsiDevice create_wsi_device(HINSTANCE hinst, HWND hwnd, const char* ctx,
     if (niexts) vkEnumerateInstanceExtensionProperties(nullptr, &niexts, iexts.data());
 
     if (!wsi::has_ext(iexts, VK_KHR_SURFACE_EXTENSION_NAME) ||
-        !wsi::has_ext(iexts, VK_KHR_WIN32_SURFACE_EXTENSION_NAME))
-        fail("win32 surface instance extensions unavailable");
+        !wsi::has_ext(iexts, kNativeSurfaceExtension))
+        fail("native surface instance extensions unavailable");
 
     std::vector<const char*> want_ext = {VK_KHR_SURFACE_EXTENSION_NAME,
-                                         VK_KHR_WIN32_SURFACE_EXTENSION_NAME};
+                                         kNativeSurfaceExtension};
     std::vector<const char*> want_layer;
     const char* want_validation = std::getenv("OMC_VK_VALIDATION");
     const bool validation = want_validation && *want_validation && *want_validation != '0' &&
@@ -142,13 +179,9 @@ inline WsiDevice create_wsi_device(HINSTANCE hinst, HWND hwnd, const char* ctx,
         }
     }
 
-    VkWin32SurfaceCreateInfoKHR wsci{};
-    wsci.sType = VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR;
-    wsci.hinstance = hinst;
-    wsci.hwnd = hwnd;
-    VkSurfaceKHR rawSurf = VK_NULL_HANDLE;
-    if (vkCreateWin32SurfaceKHR(rawInst, &wsci, nullptr, &rawSurf) != VK_SUCCESS)
-        fail("vkCreateWin32SurfaceKHR failed");
+    VkSurfaceKHR rawSurf = create_native_surface(rawInst, native);
+    if (rawSurf == VK_NULL_HANDLE)
+        fail("native surface creation failed");
     w.surface = Unique<VkSurfaceKHR>(
         rawSurf, [rawInst](VkSurfaceKHR s) { vkDestroySurfaceKHR(rawInst, s, nullptr); });
 

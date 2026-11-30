@@ -5,6 +5,7 @@
 #include <vector>
 
 #include "omc/app/mission_text.hpp"
+#include "omc/campaign/flow.hpp"
 #include "omc/campaign/mission_load.hpp"
 #include "omc/campaign/mission_script.hpp"
 #include "omc/formats/map_archive.hpp"
@@ -26,6 +27,8 @@ MissionText mission_text_of(const campaign::MissionScript& ms);
 bool mission_match_old();
 std::string campaign_bank_dir();
 void set_campaign_bank_root(const std::string& profile_dir);
+campaign::CompletedSet load_campaign_progress();
+void save_campaign_progress(const campaign::CompletedSet& done);
 
 class MeleeGame;
 
@@ -48,6 +51,7 @@ class MissionMatch {
     std::unique_ptr<campaign::MissionScript> ms_;
     std::uint64_t camera_seq_ = 0;
     std::uint64_t selection_seq_ = 0;
+    std::uint64_t music_seq_ = ~std::uint64_t(0);
     bool ended_ = false;
 };
 

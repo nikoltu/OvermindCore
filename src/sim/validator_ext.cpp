@@ -237,8 +237,6 @@ bool World::validator_passes_ext(const std::vector<ValidatorOp>& ops, const Vali
 }
 
 void World::update_toggled_creep() {
-    static const bool kCreepOld = std::getenv("OMC_OVERLORD_CREEP_OLD") != nullptr;
-    if (kCreepOld) return;
     for (Unit& u : units_) {
         if (!u.alive || !u.has_toggle_creep) continue;
         if (!u.creep_gen_on) continue;

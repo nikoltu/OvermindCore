@@ -30,7 +30,7 @@ double ramp(std::int64_t tick, std::int64_t t0, std::int64_t t1) {
     return double(tick - t0) / double(t1 - t0);
 }
 
-constexpr int kModeFullscreen = 0, kModeLetterboxed = 1, kModeConsole = 2;
+constexpr int kModeLetterboxed = 1, kModeConsole = 2;
 
 }
 
@@ -54,6 +54,29 @@ std::size_t MissionScript::units_paused() const {
     for (const sim::Unit& u : world_.units())
         if (u.alive && u.script_paused) ++n;
     return n;
+}
+
+bool MissionScript::skippable() const {
+    if (!skippable_.thread) return false;
+    const script::Thread* t = const_cast<script::Vm&>(rt_.vm()).thread(skippable_.thread);
+    if (!t || t->state == script::ThreadState::Done || t->state == script::ThreadState::Failed) return false;
+    return skippable_.depth < t->frames.size() && t->frames[skippable_.depth].fn == skippable_.fn;
+}
+
+bool MissionScript::skip_cinematic() {
+    if (flag("OMC_CINEMATIC_SKIP_OLD") || !skippable()) return false;
+    const Skippable sk = skippable_;
+    skippable_ = Skippable{};
+    if (!rt_.vm().unwind(sk.thread, sk.depth)) return false;
+    ++skips_;
+    rt_.log("skip", "skippable section ended by the player");
+    if (sk.on_skip)
+        if (script::TriggerObj* t = rt_.trigger(sk.on_skip); t && t->function >= 0) {
+            const std::uint32_t id =
+                rt_.vm().spawn(t->function, {Value::of_bool(sk.test_conds), Value::of_bool(true)}, script::EventContext{}, sk.on_skip);
+            rt_.vm().run_thread_now(id);
+        }
+    return true;
 }
 
 const std::vector<std::int64_t>& MissionScript::selection(int script_player) const {
@@ -159,6 +182,26 @@ void MissionScript::bind_cinematic() {
         if (has_human(c.i(0))) presentation_.cinematic = c.b(1);
         return Value{};
     });
+    vm.bind("TriggerSkippableBegin", [this, has_human](NativeCall& c) {
+        if (flag("OMC_CINEMATIC_SKIP_OLD") || c.th.frames.empty() || !has_human(c.i(0))) return Value{};
+        const std::int64_t trig = c.th.frames.back().trigger;
+        std::size_t d = c.th.frames.size() - 1;
+        while (trig != 0 && d > 0 && c.th.frames[d - 1].trigger == trig) --d;
+        skippable_.thread = c.th.id;
+        skippable_.depth = d;
+        skippable_.fn = c.th.frames[d].fn;
+        skippable_.on_skip = c.i(2);
+        skippable_.test_conds = c.b(3);
+        rt_.log("skippable", "begin");
+        return Value{};
+    });
+    vm.bind("TriggerSkippableEnd", [this](NativeCall& c) {
+        if (skippable_.thread == c.th.id) {
+            skippable_ = Skippable{};
+            rt_.log("skippable", "end");
+        }
+        return Value{};
+    });
     vm.bind("UISetMode", [this, has_human, ticks](NativeCall& c) {
         if (!has_human(c.i(0))) return Value{};
         const std::int64_t now = rt_.vm().now();
@@ -245,6 +288,62 @@ void MissionScript::bind_cinematic() {
     vm.bind("EventUnitProperty", [](NativeCall& c) { return Value::of_int(c.th.ev.property); });
     vm.bind("EventUnitPropertyChangeFixed", [](NativeCall& c) { return Value::of_fixed(c.th.ev.amount); });
     vm.bind("EventUnitPropertyChangeInt", [](NativeCall& c) { return Value::of_int(std::int64_t(std::llround(c.th.ev.amount))); });
+}
+
+void MissionScript::bind_music() {
+    if (flag("OMC_MISSION_MUSIC_OLD")) return;
+    script::Vm& vm = rt_.vm();
+    auto for_music = [this](NativeCall& c) {
+        const script::PlayerGroupObj* g = rt_.vm().as<script::PlayerGroupObj>(c.i(0));
+        bool human = false;
+        if (g)
+            for (int p : g->players)
+                if (world_player(p) == 0) human = true;
+        const std::int64_t music = script_const("c_soundtrackCategoryMusic", -1);
+        return human && (music < 0 || c.i(1) == music);
+    };
+    vm.bind("SoundtrackPlay", [this, for_music](NativeCall& c) {
+        if (!for_music(c)) return Value{};
+        music_.soundtrack = c.s(2);
+        if (c.argc > 5 && c.b(5)) music_.fallback = c.s(2);
+        music_.paused = false;
+        ++music_.plays;
+        ++music_.seq;
+        rt_.log("soundtrack", c.s(2));
+        return Value{};
+    });
+    vm.bind("SoundtrackDefault", [this, for_music](NativeCall& c) {
+        if (!for_music(c)) return Value{};
+        music_.fallback = c.s(2);
+        if (music_.soundtrack.empty()) {
+            music_.soundtrack = music_.fallback;
+            ++music_.seq;
+        }
+        rt_.log("soundtrack_default", c.s(2));
+        return Value{};
+    });
+    auto stop = [this, for_music](NativeCall& c) {
+        if (!for_music(c)) return Value{};
+        music_.soundtrack.clear();
+        ++music_.stops;
+        ++music_.seq;
+        rt_.log("soundtrack", "stop");
+        return Value{};
+    };
+    vm.bind("SoundtrackStop", stop);
+    vm.bind("SoundtrackStopCurrent", stop);
+    vm.bind("SoundtrackPause", [this, for_music](NativeCall& c) {
+        if (!for_music(c)) return Value{};
+        if (music_.paused != c.b(2)) {
+            music_.paused = c.b(2);
+            ++music_.seq;
+        }
+        return Value{};
+    });
+    vm.bind("SoundtrackSetContinuous", [this, for_music](NativeCall& c) {
+        if (for_music(c)) music_.continuous = c.b(2) ? 1 : 0;
+        return Value{};
+    });
 }
 
 }

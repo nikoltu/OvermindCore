@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(overmindcore VERSION 0.2.0 LANGUAGES CXX)
+project(overmindcore VERSION 0.2.45 LANGUAGES CXX)
 
 set(OVERMINDCORE_STAGE "alpha")
 set(OMC_GENERATED_DIR ${CMAKE_CURRENT_BINARY_DIR}/generated)
@@ -25,6 +25,9 @@ endif()
 if(MINGW)
   add_link_options(-static -static-libgcc -static-libstdc++)
 endif()
+
+set(OMC_FP_CONTRACT "off" CACHE STRING "floating-point contraction for every compiler; off keeps the simulation identical across compilers and CPUs")
+add_compile_options(-ffp-contract=${OMC_FP_CONTRACT})
 
 find_program(OMC_PROTOC NAMES protoc)
 find_package(PkgConfig QUIET)
@@ -210,12 +213,16 @@ add_library(omc_core STATIC
   src/audio/vorbis.cpp
   src/audio/wasapi.cpp
   src/platform/file_desktop.cpp
+  src/platform/touch_gestures.cpp
 )
 add_library(omc::core ALIAS omc_core)
 target_include_directories(omc_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${OMC_GENERATED_DIR})
 target_compile_features(omc_core PUBLIC cxx_std_17)
 if(WIN32)
   target_link_libraries(omc_core PUBLIC ole32)
+endif()
+if(ANDROID)
+  target_link_libraries(omc_core PUBLIC aaudio log)
 endif()
 
 find_package(Vulkan COMPONENTS glslc QUIET)
@@ -243,12 +250,17 @@ if(Vulkan_FOUND AND Vulkan_GLSLC_EXECUTABLE)
       VERBATIM)
     list(APPEND OMC_SHADER_HEADERS ${SHADER_OUT}/terrain_splat_q${tq}.frag.spv.h)
   endforeach()
+  if(ANDROID)
+    set(OMC_DESKTOP_WINDOW_SOURCE "")
+  else()
+    set(OMC_DESKTOP_WINDOW_SOURCE src/render/window.cpp)
+  endif()
   add_library(omc_render STATIC
     src/render/vulkan_scene.cpp
     src/render/scene_renderer.cpp
     src/render/vulkan_offscreen.cpp
     src/render/cutscene_render.cpp
-    src/render/window.cpp
+    ${OMC_DESKTOP_WINDOW_SOURCE}
     src/render/game_window.cpp
     src/render/game_offscreen.cpp
     src/render/overlay_pass.cpp
@@ -280,7 +292,24 @@ if(OMC_API)
   endif()
 endif()
 
-if(OMC_HAVE_VULKAN)
+if(OMC_HAVE_VULKAN AND ANDROID)
+  enable_language(C)
+  add_library(overmindcore SHARED
+    tools/overmindcore.cpp
+    src/app/platform_android.cpp
+    src/platform/android_host.cpp
+    src/platform/android_main.cpp
+    ${ANDROID_NDK}/sources/android/native_app_glue/android_native_app_glue.c)
+  set_source_files_properties(${ANDROID_NDK}/sources/android/native_app_glue/android_native_app_glue.c
+                              PROPERTIES COMPILE_OPTIONS "-Wno-unused-parameter")
+  target_include_directories(omc_render PUBLIC ${ANDROID_NDK}/sources/android/native_app_glue)
+  target_compile_definitions(omc_render PUBLIC VK_USE_PLATFORM_ANDROID_KHR)
+  target_include_directories(omc_core PUBLIC ${ANDROID_NDK}/sources/android/native_app_glue)
+  set_source_files_properties(tools/overmindcore.cpp PROPERTIES COMPILE_DEFINITIONS main=omc_client_main)
+  target_compile_definitions(overmindcore PRIVATE OMC_HAVE_API=0)
+  target_link_libraries(overmindcore PRIVATE omc_render omc_core android log aaudio)
+  target_link_options(overmindcore PRIVATE -u ANativeActivity_onCreate)
+elseif(OMC_HAVE_VULKAN)
   set(OVERMINDCORE_SOURCES tools/overmindcore.cpp src/app/platform_win32.cpp)
   if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/assets/overmindcore.ico")
     enable_language(RC)

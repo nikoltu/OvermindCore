@@ -20,6 +20,8 @@ namespace omc::app {
 
 class MeleeGame;
 
+void apply_movement_rules(sim::World& w);
+
 void apply_shipping_wiring(MeleeGame& game, const data::Catalog& cat,
                            const data::UpgradeCatalog* up = nullptr,
                            const MeleeSetup* setup = nullptr,

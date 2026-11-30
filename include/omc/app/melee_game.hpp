@@ -137,6 +137,7 @@ public:
     int play_sound(const std::string& sound_id, float gain = 1.0f);
     int last_voice_id() const { return last_voice_id_; }
     bool voice_active(int id) const;
+    void stop_voice(int id);
     int last_voice_id_ = -1;
     const std::string& last_sound_id() const { return last_sound_id_; }
     std::string last_sound_id_;
@@ -642,6 +643,10 @@ public:
     std::vector<SubmenuCardEntry> selection_submenu_card();
 
     bool human_morph(std::uint32_t caster, const std::string& morph_abil);
+    bool script_ability_order(std::uint32_t id, const std::string& abil, int cmd, std::uint32_t target, bool has_point,
+                              sim::Fixed px, sim::Fixed py, bool queued);
+    bool script_actor_message(std::uint32_t id, const std::string& actor, const std::string& message);
+    std::size_t script_actor_messages_applied() const { return script_actor_applied_; }
     int human_morph_selection(const std::string& morph_abil);
     bool morph_command_allowed(std::uint32_t body, const std::string& morph_abil) const;
     int run_morph_autocast();
@@ -772,6 +777,7 @@ public:
     void set_mission_text(std::function<MissionText(int)> f) { mission_text_ = std::move(f); }
     void set_tick_hook(std::function<void(int)> f) { tick_hook_ = std::move(f); }
     void set_mission_presentation(const MissionPresentation& p) { presentation_ = p; }
+    void set_cinematic_skip(std::function<bool()> f) { cinematic_skip_ = std::move(f); }
     const MissionPresentation& mission_presentation() const { return presentation_; }
     const std::string& mission_caption_shown() const { return caption_shown_; }
     int human_player() const { return cfg_.human_player; }
@@ -894,7 +900,10 @@ public:
         bool continuous = true;
     };
     void start_music(const std::string& soundtrack_id);
+    bool set_script_music(const std::string& soundtrack_id, bool paused);
+    void start_race_music();
     const MusicState& music() const { return music_; }
+    bool script_music() const { return script_music_; }
     std::string race_music_id(int race_index) const;
     const std::string& last_alert_sound() const { return last_alert_sound_; }
     const std::string& last_effect_sound() const { return last_effect_sound_; }
@@ -972,6 +981,7 @@ public:
     std::function<MissionText(int)> mission_text_;
     std::function<void(int)> tick_hook_;
     MissionPresentation presentation_;
+    std::function<bool()> cinematic_skip_;
     std::string caption_text_, caption_shown_;
     int caption_tick_ = 0;
     bool presentation_draw(std::uint32_t view_w, std::uint32_t view_h, std::vector<std::uint8_t>& out, bool console);
@@ -1229,6 +1239,8 @@ private:
     std::vector<std::uint32_t> hud_group_pane_ids_;
     std::vector<HudPageButton> hud_page_buttons_;
     MusicState music_;
+    bool script_music_ = false;
+    bool music_paused_ = false;
     void music_tick(float dt_s);
     float listener_distance_to(const sim::Unit& u) const {
         const float dx = float(u.x.to_double()) - camctl_.focus.x, dy = float(u.y.to_double()) - camctl_.focus.y;
@@ -1667,6 +1679,14 @@ private:
     std::unordered_map<std::uint32_t, std::string> morph_abil_;
     std::unordered_map<std::uint32_t, std::pair<std::int32_t, std::int32_t>> morph_paid_;
     std::int32_t morph_as_player_ = -1;
+    struct ScriptActorMessage {
+        std::uint32_t unit = 0;
+        std::string actor;
+        std::vector<std::string> words;
+    };
+    std::vector<ScriptActorMessage> script_actor_pending_;
+    std::size_t script_actor_applied_ = 0;
+    void flush_script_actor_messages();
     std::unordered_map<std::uint32_t, bool> morph_autocast_was_morphing_;
     std::unordered_map<std::string, bool> morph_autocast_off_;
     struct MorphAutocast {

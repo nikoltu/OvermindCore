@@ -90,11 +90,7 @@ void World::step_hangar(Carrier& c, Fixed dt) {
         }
     }
     c.count = c.count > lost ? c.count - lost : 0;
-    static const bool kAutoBuildAllOld = std::getenv("OMC_HANGAR_AUTOBUILD_OLD") != nullptr;
-    if (c.auto_build && kAutoBuildAllOld)
-        while (c.queued < c.queue_size && c.count + c.queued < c.count_max)
-            if (!hangar_enqueue(c.carrier)) break;
-    if (c.auto_build && !kAutoBuildAllOld && c.queued == 0 && c.count < c.count_max) hangar_enqueue(c.carrier);
+    if (c.auto_build && c.queued == 0 && c.count < c.count_max) hangar_enqueue(c.carrier);
     if (c.queued <= 0 || c.build_time.raw() <= 0) return;
     c.build_timer = c.build_timer - dt;
     if (c.build_timer.raw() > 0) return;

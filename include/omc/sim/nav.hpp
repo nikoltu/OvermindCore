@@ -523,20 +523,13 @@ inline void find_path(const NavGrid& g, int sx, int sy, int gx, int gy,
                 const int64_t ddx = nx - sx, ddy = ny - sy;
                 cands.push_back(Cand{nx, ny, qx * qx + qy * qy, ddx * ddx + ddy * ddy});
             }
-        static const bool kFarGoalOld = std::getenv("OMC_NAV_FAR_GOAL_OLD") != nullptr;
-        if (cands.empty() && (kFarGoalOld || !nearest_fallback)) return;
+        if (cands.empty() && !nearest_fallback) return;
         if (!cands.empty()) {
             std::stable_sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) {
                 return a.dg != b.dg ? a.dg < b.dg : a.ds < b.ds;
             });
             constexpr std::size_t kMaxCandidates = 8;
-            if (kFarGoalOld) {
-                for (std::size_t c = 0; c < cands.size() && c < kMaxCandidates; ++c) {
-                    find_path(g, sx, sy, cands[c].x, cands[c].y, out, can_jump, crush_ff, can_walk_cliffs, nullptr,
-                              nullptr, radius, leap_cells, false);
-                    if (!out.empty()) return;
-                }
-            } else {
+            {
                 std::vector<uint8_t> reach;
                 find_path(g, sx, sy, cands[0].x, cands[0].y, out, can_jump, crush_ff, can_walk_cliffs, nullptr, nullptr,
                           radius, leap_cells, false, &reach);

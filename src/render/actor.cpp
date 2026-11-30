@@ -610,6 +610,35 @@ void ActorInstance::pump(float dt_ms) {
             } else if ((r.verb == "AnimGroupRemove" || r.verb == "AnimBracketStop") &&
                        !r.args.empty()) {
                 const std::string tgt = r.args[0];
+                static const bool kUnburrowReleaseOld = std::getenv("OMC_UNBURROW_RELEASE_OLD") != nullptr;
+                if (!kUnburrowReleaseOld && !host_owned && r.verb == "AnimGroupRemove") {
+                    bool instant = false;
+                    for (std::size_t ai = 1; ai < r.args.size(); ++ai) {
+                        std::string tok;
+                        for (char c : r.args[ai] + ",") {
+                            if (c == ',') {
+                                if (tok == "Instant") instant = true;
+                                tok.clear();
+                            } else {
+                                tok.push_back(c);
+                            }
+                        }
+                    }
+                    if (instant) {
+                        for (std::size_t k = 0; k < slots.size();) {
+                            if (slots[k].name == tgt || slots[k].group == tgt)
+                                slots.erase(slots.begin() + long(k));
+                            else
+                                ++k;
+                        }
+                        if (r.verb == "AnimGroupRemove")
+                            if (auto git = std::find(anim_groups.begin(), anim_groups.end(), tgt); git != anim_groups.end()) {
+                                anim_groups.erase(git);
+                                for (int& c : cached_seq) c = -2;
+                            }
+                        continue;
+                    }
+                }
                 if (host_owned && r.verb == "AnimBracketStop") {
                     bool deferred = false;
                     for (AnimSlot& sl : slots)

@@ -1911,17 +1911,17 @@ public:
         return true;
     }
 
-    bool issue(uint32_t id, const Order& o, bool queued = false, bool player_order = true) {
+    bool issue(uint32_t id, const Order& o, bool queued = false, bool player_order = true, bool trigger_order = false) {
         if (id >= units_.size()) return false;
         if (player_order && units_[id].lift_lock.raw() > 0) return false;
         if (player_order && units_[id].burrow_timer.raw() > 0) return false;
         if (!in_step_ && !units_[id].commandable && !units_[id].flying &&
             is_movement_order(o.type))
             return false;
-        if (!in_step_ && uncommandable(units_[id])) return false;
+        if (!in_step_ && !trigger_order && uncommandable(units_[id])) return false;
         if (!in_step_ && o.type == OrderType::Cast && abils_disabled(units_[id])) return false;
         if (!in_step_ && player_order && o.type == OrderType::Attack && o.target < units_.size() && units_[o.target].alive &&
-            !attack_refuse_old() && attack_too_close(units_[id], units_[o.target])) {
+            attack_too_close(units_[id], units_[o.target])) {
             refuse(units_[id].player, CmdError::TargetIsTooClose);
             return false;
         }
@@ -1934,11 +1934,9 @@ public:
                 units_[id].after_build.clear();
                 return true;
             }
-            if (!build_order_queue_old()) {
-                if (!queued) units_[id].after_build.clear();
-                units_[id].after_build.push_back(o);
-                return true;
-            }
+            if (!queued) units_[id].after_build.clear();
+            units_[id].after_build.push_back(o);
+            return true;
         }
         detach_builder(id);
         Unit& u = units_[id];
@@ -1946,7 +1944,7 @@ public:
             const Fixed elapsed = u.windup_total - u.windup_timer;
             if (u.windup_total.raw() <= 0 || elapsed < Fixed::from_double(0.0893)) cancel_windup(u);
         }
-        if (!queued && player_order && o.type == OrderType::Move && !backswing_origin_old())
+        if (!queued && player_order && o.type == OrderType::Move)
             u.backswing_timer = Fixed();
         static const bool kTransientOld = std::getenv("OMC_CAST_TRANSIENT_OLD") != nullptr;
         if (!kTransientOld && o.type == OrderType::Cast && o.ability < abilities_.size() &&
@@ -1977,7 +1975,7 @@ public:
         if (!in_step_ && !units_[id].commandable && !units_[id].flying) return;
         if (!in_step_ && uncommandable(units_[id])) return;
         if (order_sink_ && !in_step_) order_sink_->on_stop(tick_, id);
-        if (!in_step_ && !stop_halts_build_old() && is_building_now(id)) return;
+        if (!in_step_ && is_building_now(id)) return;
         static const bool kPrepStopOld = std::getenv("OMC_PREP_STOP_OLD") != nullptr;
         if (!kPrepStopOld && !in_step_ && (cast_prep_uninterruptible(units_[id]) || cast_phase_uninterruptible(units_[id]))) return;
         detach_builder(id);
@@ -1999,18 +1997,6 @@ public:
         static const bool kOld = std::getenv("OMC_HOLD_GLIDE_OLD") != nullptr;
         return kOld;
     }
-    static bool build_order_queue_old() {
-        static const bool kOld = std::getenv("OMC_BUILD_ORDER_QUEUE_OLD") != nullptr;
-        return kOld;
-    }
-    static bool builder_fidget_old() {
-        static const bool kOld = std::getenv("OMC_BUILDER_FIDGET_OLD") != nullptr;
-        return kOld;
-    }
-    static bool stop_halts_build_old() {
-        static const bool kOld = std::getenv("OMC_STOP_HALT_BUILD_OLD") != nullptr;
-        return kOld;
-    }
     bool is_building_now(uint32_t id) const {
         if (id >= units_.size()) return false;
         const uint32_t bld = units_[id].construct_target;
@@ -2018,27 +2004,8 @@ public:
                units_[bld].builder == id;
     }
 
-    static bool backswing_origin_old() {
-        static const bool kOld = std::getenv("OMC_BACKSWING_ORIGIN_OLD") != nullptr;
-        return kOld;
-    }
-
-    static bool lone_arrival_old() {
-        static const bool kOld = std::getenv("OMC_LONE_ARRIVAL_OLD") != nullptr;
-        return kOld;
-    }
-    static bool lone_patrol_old() {
-        static const bool kOld = std::getenv("OMC_LONE_PATROL_OLD") != nullptr;
-        return kOld;
-    }
-
     static bool leash_order_old() {
         static const bool kOld = std::getenv("OMC_LEASH_ORDER_OLD") != nullptr;
-        return kOld;
-    }
-
-    static bool attack_refuse_old() {
-        static const bool kOld = std::getenv("OMC_MIN_RANGE_FOOTPRINT_OLD") != nullptr;
         return kOld;
     }
 
@@ -2492,6 +2459,7 @@ public:
     void set_innate_behaviors(std::unordered_map<std::string, std::vector<EffectRef>> m) { innate_behaviors_ = std::move(m); }
     const std::unordered_map<std::string, std::vector<EffectRef>>& innate_behaviors() const { return innate_behaviors_; }
     void apply_innate_behaviors(Unit& u);
+    BehaviorInstance innate_instance(Unit& u, const EffectNode& n);
     BehaviorInstance behavior_from_node(const EffectNode& n, const EffectContext& ctx) const;
     int cliff_level_at(Fixed x, Fixed y) const;
     void set_weapon_side_fx(std::unordered_map<std::string, EffectRef> m) { weapon_side_fx_ = std::move(m); }
@@ -2551,9 +2519,8 @@ public:
     void attach_addon(uint32_t building, int32_t kind) {
         if (building >= units_.size()) return;
         units_[building].addon = kind;
-        static const bool kReactorSlotsOld = std::getenv("OMC_REACTOR_SLOTS_OLD") != nullptr;
         units_[building].train_slots =
-            (kind == kAddonReactor) ? (kReactorSlotsOld ? 2 : std::max<int32_t>(1, units_[building].reactor_slots)) : 1;
+            (kind == kAddonReactor) ? std::max<int32_t>(1, units_[building].reactor_slots) : 1;
         if (addon_body_factory_ && kind != kAddonNone && units_[building].addon_body == kNoTarget) {
             if (in_step_) pending_addon_bodies_.push_back(building);
             else spawn_addon_body(building);
@@ -2721,8 +2688,7 @@ public:
         u.hp = start_hp;
         u.build_hp_acc = Fixed();
         u.build_sh_acc = Fixed();
-        static const bool kShieldsOld = std::getenv("OMC_WARPIN_SHIELDS_OLD") != nullptr;
-        if (!kShieldsOld && u.shields_max.raw() > 0 && u.hp_max.raw() > 0) {
+        if (u.shields_max.raw() > 0 && u.hp_max.raw() > 0) {
             u.build_sh0 = Fixed::from_raw(int32_t(int64_t(u.shields_max.raw()) * start_hp.raw() / u.hp_max.raw()));
             u.shields = u.build_sh0;
             u.build_sh_grows = true;
@@ -2901,6 +2867,8 @@ public:
     }
 
     bool add_behavior(uint32_t id, const BehaviorInstance& b);
+    bool add_script_behavior(uint32_t id, EffectRef r);
+    int remove_script_behavior(uint32_t id, EffectRef r);
 
     bool spend_energy(uint32_t id, Fixed amount) {
         if (id >= units_.size()) return false;
@@ -2986,12 +2954,12 @@ public:
         return u.cloaked;
     }
 
-    bool set_weapon_toggle(uint32_t id, bool engage) {
+    bool set_weapon_toggle(uint32_t id, bool engage, bool needs_energy = true) {
         if (id >= units_.size()) return false;
         Unit& u = units_[id];
         if (!u.has_toggle_wpn) return false;
         if (engage == u.toggle_wpn_on) return u.toggle_wpn_on;
-        if (engage && u.energy.raw() <= 0) return false;
+        if (engage && needs_energy && u.energy.raw() <= 0) return false;
         u.swap_weapon_block(u.toggle_wpn);
         u.toggle_wpn_on = engage;
         return u.toggle_wpn_on;
@@ -3002,16 +2970,8 @@ public:
         Unit& u = units_[id];
         if (!u.has_toggle_creep) return false;
         if (engage == u.creep_gen_on) return u.creep_gen_on;
-        static const bool kCreepOld = std::getenv("OMC_OVERLORD_CREEP_OLD") != nullptr;
-        if (engage && !kCreepOld) {
+        if (engage) {
             u.toggle_creep_wait = u.toggle_creep_delay;
-        } else if (engage) {
-            const int period = u.toggle_creep_period > 0 ? u.toggle_creep_period : 1;
-            auto mit = creep_masks_.find(u.catalog_id);
-            u.creep_source_idx = (mit != creep_masks_.end() && !mit->second.empty())
-                                     ? creep_.add_source(u.x, u.y, u.toggle_creep_radius, period,
-                                                         mit->second)
-                                     : creep_.add_source(u.x, u.y, u.toggle_creep_radius, period);
         } else if (u.creep_source_idx >= 0) {
             creep_.kill_source(u.creep_source_idx);
             u.creep_source_idx = -1;
@@ -3327,8 +3287,7 @@ public:
         if (!powered_at(tx, ty, owner)) return false;
         Player& pl = player(owner);
         if (pl.minerals < mineral_cost || pl.gas < gas_cost) return false;
-        static const bool kWarpFoodOld = std::getenv("OMC_WARP_FOOD_OLD") != nullptr;
-        if (!kWarpFoodOld && !supply_room(owner, proto.supply_uses)) {
+        if (!supply_room(owner, proto.supply_uses)) {
             refuse(owner, CmdError::NotEnoughFood);
             return false;
         }
@@ -3475,8 +3434,7 @@ public:
             if (!u.alive || !u.loaded || !holds(transport, u)) continue;
             u.loaded = false;
             u.transport_id = kNoTarget;
-            static const bool kSpotOld = std::getenv("OMC_UNLOAD_SPOT_OLD") != nullptr;
-            const bool under = !kSpotOld && ring == 0;
+            const bool under = ring == 0;
             u.x = units_[transport].x + (under ? Fixed() : Fixed::from_int(DX[ring & 7]));
             u.y = units_[transport].y + (under ? Fixed() : Fixed::from_int(DY[ring & 7]));
             grid_touch(u);
@@ -3486,8 +3444,7 @@ public:
     }
     int unload_all(uint32_t transport) {
         if (transport >= units_.size()) return 0;
-        static const bool kSpotOld = std::getenv("OMC_UNLOAD_SPOT_OLD") != nullptr;
-        if (!kSpotOld && units_[transport].alive && units_[transport].speed.raw() <= 0 &&
+        if (units_[transport].alive && units_[transport].speed.raw() <= 0 &&
             !transport_disabled(units_[transport])) {
             int n = 0;
             for (Unit& u : units_) {
@@ -3668,6 +3625,8 @@ public:
     void set_level_heights(std::vector<Fixed> h) { level_heights_ = std::move(h); }
     const std::vector<Fixed>& level_heights() const { return level_heights_; }
     void set_closed_step_replan(bool on) { closed_step_replan_ = on; }
+    void set_path_lookahead(bool on) { path_lookahead_ = on; }
+    void set_wall_minor_slide(bool on) { wall_minor_slide_ = on; }
     void set_gather_even(bool on) { gather_even_ = on; }
     void set_builder_orphan_cancel(bool on) { builder_orphan_cancel_ = on; }
     bool separation_respects_nav() const { return sep_respects_nav_; }
@@ -3695,6 +3654,8 @@ public:
     static bool default_path_nearest_fallback();
     void set_path_nearest_fallback(bool on) { path_nearest_fallback_ = on; }
     void set_stall_unreachable(bool on) { stall_unreachable_ = on; }
+    void set_stall_path_progress(bool on) { stall_path_progress_ = on; }
+    void set_stall_engaged_hold(bool on) { stall_engaged_hold_ = on; }
     void set_smart_structure_contact(bool on) { smart_structure_contact_ = on; }
     void set_smart_lowered_open(bool on) { smart_lowered_open_ = on; }
     Fixed footprint_gap(const Unit& t, Fixed x, Fixed y) const;
@@ -3863,10 +3824,6 @@ public:
     }
     void update_watchtowers();
 
-    static bool block_claims_old() {
-        static const bool kOld = std::getenv("OMC_NAV_BLOCK_CLAIMS_OLD") != nullptr;
-        return kOld;
-    }
     std::uint16_t* nav_claim_slot(int x, int y) {
         if (!nav_.in_bounds(x, y)) return nullptr;
         const std::size_t n = std::size_t(nav_.width()) * std::size_t(nav_.height());
@@ -3875,11 +3832,6 @@ public:
     }
     bool claim_nav_cell(int x, int y, bool over_ff = false) {
         if (!nav_.in_bounds(x, y)) return false;
-        if (block_claims_old()) {
-            if (nav_.is_blocked_cell(x, y)) return false;
-            nav_.set_blocked(x, y, true);
-            return true;
-        }
         std::uint16_t* c = nav_claim_slot(x, y);
         if (*c == 0) {
             if (nav_.is_blocked_cell(x, y)) return false;
@@ -3894,14 +3846,12 @@ public:
     }
     bool release_nav_cell(int x, int y) {
         if (!nav_.in_bounds(x, y)) return false;
-        if (!block_claims_old()) {
-            std::uint16_t* c = nav_claim_slot(x, y);
-            if (*c > 1) {
-                --*c;
-                return false;
-            }
-            *c = 0;
+        std::uint16_t* c = nav_claim_slot(x, y);
+        if (*c > 1) {
+            --*c;
+            return false;
         }
+        *c = 0;
         nav_.set_blocked(x, y, false);
         if (nav_.has_cuts()) nav_.set_corner_cut(x, y, 0, Fixed());
         return true;
@@ -4164,8 +4114,7 @@ private:
         u.spawner_cap = t.cap;
         u.spawner_hard_cap = t.hard_cap;
         u.spawner_period = t.period;
-        static const bool kFirstOld = std::getenv("OMC_LARVA_FIRST_OLD") != nullptr;
-        u.spawner_timer = kFirstOld ? t.period : Fixed();
+        u.spawner_timer = Fixed();
     }
     std::vector<Carrier> carriers_;
 
@@ -4326,7 +4275,6 @@ private:
     std::vector<PendingSpawn> pending_spawns_;
     std::vector<PendingSpawn> delayed_spawns_;
     Fixed inject_release_{};
-    bool inject_release_old_ = std::getenv("OMC_INJECT_RELEASE_OLD") != nullptr;
     bool gas_arrive_old_ = std::getenv("OMC_GAS_ARRIVE_OLD") != nullptr;
     std::vector<SelectionHandoff> selection_handoffs_;
     std::vector<Fixed> sep_budget_, sep_allowance_, sep_x0_, sep_y0_;
@@ -4355,6 +4303,8 @@ private:
     bool sep_push_rules_ = false;
     bool level_guard_ = false;
     bool closed_step_replan_ = false;
+    bool path_lookahead_ = false;
+    bool wall_minor_slide_ = false;
     bool gather_even_ = false;
     bool builder_orphan_cancel_ = false;
     std::vector<std::uint8_t> sep_held_;
@@ -4501,6 +4451,8 @@ private:
     bool morph_vital_fraction_ = default_morph_vital_fraction();
     bool path_nearest_fallback_ = default_path_nearest_fallback();
     bool stall_unreachable_ = false;
+    bool stall_path_progress_ = false;
+    bool stall_engaged_hold_ = false;
     bool smart_structure_contact_ = false;
     bool smart_lowered_open_ = false;
     bool research_queue_ = false;

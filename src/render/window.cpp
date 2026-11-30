@@ -117,7 +117,7 @@ WindowResult render_window(const std::vector<SceneInstance>& instances,
     ShowWindow(rawWin, SW_SHOWNA);
 
     uint32_t val_errors = 0;
-    WsiDevice wsi = create_wsi_device(hinst, rawWin, "render_window: ", &val_errors);
+    WsiDevice wsi = create_wsi_device(NativeSurface{hinst, rawWin}, "render_window: ", &val_errors);
     VkSurfaceKHR rawSurf = wsi.surface.get();
     VkPhysicalDevice pd = wsi.pd;
     uint32_t gfx = wsi.gfx_family;

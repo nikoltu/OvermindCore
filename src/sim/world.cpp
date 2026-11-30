@@ -336,8 +336,7 @@ uint32_t World::acquire_target(const Unit& u, Fixed max_range) const {
         }
         Fixed d2 = dist2(u, o);
         {
-            static const bool kMinRangeOld = std::getenv("OMC_MIN_RANGE_CENTRE_OLD") != nullptr;
-            const Fixed edges = kMinRangeOld ? Fixed() : u.radius + o.radius;
+            const Fixed edges = u.radius + o.radius;
             const Fixed m1 = u.wpn_min_range + edges, m2 = u.wpn2_min_range + edges;
             const bool by_foot = min_range_by_footprint(o);
             const bool w1_fire = w1 && (u.wpn_min_range.raw() <= 0 ||
@@ -596,7 +595,6 @@ void World::release_after_build() {
 }
 
 void World::step_builder_fidget(Fixed dt) {
-    if (builder_fidget_old()) return;
     static const int8_t kOx[8] = {-1, 0, 1, -1, 1, -1, 0, 1};
     static const int8_t kOy[8] = {-1, -1, -1, 0, 0, 1, 1, 1};
     for (Unit& u : units_) {
@@ -834,6 +832,19 @@ bool World::move_unit_toward_impl(Unit& u, Fixed gx, Fixed gy, Fixed step) {
         nav_.set_gap_slack(Fixed());
     }
 
+    if (path_lookahead_) {
+        const Fixed near = u.radius * Fixed::from_int(4) + Fixed::from_int(1);
+        const Fixed fit_r = wall_fit_radius(u);
+        const Fixed look_r = u.radius > fit_r ? u.radius : fit_r;
+        while (u.path_next + 1 < u.path.size()) {
+            const Waypoint& cw = u.path[u.path_next];
+            const Fixed ex = cw.x - u.x, ey = cw.y - u.y;
+            if (ex * ex + ey * ey > near * near) break;
+            const Waypoint& nw = u.path[u.path_next + 1];
+            if (!nav_.segment_walkable(u.x, u.y, nw.x, nw.y, u.walks_cliffs, look_r)) break;
+            ++u.path_next;
+        }
+    }
     if (u.path_next < u.path.size()) {
         const Waypoint wp = u.path[u.path_next];
         u.move_target_x = wp.x;
@@ -964,9 +975,15 @@ bool World::move_unit_toward_impl(Unit& u, Fixed gx, Fixed gy, Fixed step) {
                     const Fixed full_x = u.x, full_y = u.y;
                     u.x = prev_x;
                     u.y = prev_y;
-                    if (full_x.raw() != prev_x.raw() && !disc_overlaps(full_x, prev_y)) {
+                    const Fixed adx = full_x > prev_x ? full_x - prev_x : prev_x - full_x;
+                    const Fixed ady = full_y > prev_y ? full_y - prev_y : prev_y - full_y;
+                    const bool x_ok = full_x.raw() != prev_x.raw() && !disc_overlaps(full_x, prev_y) &&
+                                      (!wall_minor_slide_ || !disc_slide_ || adx + adx >= ady);
+                    const bool y_ok = !x_ok && full_y.raw() != prev_y.raw() && !disc_overlaps(prev_x, full_y) &&
+                                      (!wall_minor_slide_ || !disc_slide_ || ady + ady >= adx);
+                    if (x_ok) {
                         u.x = full_x;
-                    } else if (full_y.raw() != prev_y.raw() && !disc_overlaps(prev_x, full_y)) {
+                    } else if (y_ok) {
                         u.y = full_y;
                     } else {
                         if (disc_slide_) {
@@ -1008,6 +1025,11 @@ bool World::move_unit_toward_impl(Unit& u, Fixed gx, Fixed gy, Fixed step) {
                                 u.path_next = 0;
                             }
                         }
+                    }
+                    static const bool kMinorFallbackOld = std::getenv("OMC_WALL_MINOR_FALLBACK_OLD") != nullptr;
+                    if (!kMinorFallbackOld && wall_minor_slide_ && disc_slide_ && u.x.raw() == prev_x.raw() && u.y.raw() == prev_y.raw()) {
+                        if (full_x.raw() != prev_x.raw() && !disc_overlaps(full_x, prev_y)) u.x = full_x;
+                        else if (full_y.raw() != prev_y.raw() && !disc_overlaps(prev_x, full_y)) u.y = full_y;
                     }
                     if (u.x.raw() != prev_x.raw() || u.y.raw() != prev_y.raw()) u.wall_replanned = false;
                     if (closed_step_replan_ && !u.can_jump && !u.path_partial && !nav_.segment_walkable(u.x, u.y, wp.x, wp.y, u.walks_cliffs)) {
@@ -1168,9 +1190,8 @@ void World::apply_separation() {
     std::vector<Fixed>& pass_y0 = sep_y0_;
     for (size_t i = 0; i < n; ++i) {
         const Unit& u = units_[i];
-        static const bool kSepSpeedOld = std::getenv("OMC_SEP_TOP_SPEED_OLD") != nullptr;
         const Fixed step = u.speed * dt();
-        allowance[i] = (kSepSpeedOld || u.speed.raw() == 0) ? step : top_speed(u) * dt();
+        allowance[i] = u.speed.raw() == 0 ? step : top_speed(u) * dt();
         budget[i] = step;
         const bool walked = u.loco_moved.raw() > 0;
         pass_x0[i] = walked ? u.loco_x0 : u.x;
@@ -1546,8 +1567,6 @@ void World::apply_separation() {
                 Fixed d = raw_length(dx, dy);
                 if (d >= sum) continue;
                 if (d.raw() <= 0) {
-                    static const bool kAirStackOld = std::getenv("OMC_AIR_STACK_OLD") != nullptr;
-                    if (kAirStackOld) continue;
                     dx = Fixed::from_raw(1);
                     dy = Fixed();
                     d = raw_length(dx, dy);
@@ -1801,8 +1820,7 @@ Order World::smart_order(uint32_t actor, uint32_t target, Fixed tx, Fixed ty) co
 }
 
 bool World::min_range_by_footprint(const Unit& t) const {
-    static const bool kOld = std::getenv("OMC_MIN_RANGE_FOOTPRINT_OLD") != nullptr;
-    return !kOld && !t.flying && (t.attributes & kAttrStructure) && !t.footprint_offsets.empty() && nav_.configured();
+    return !t.flying && (t.attributes & kAttrStructure) && !t.footprint_offsets.empty() && nav_.configured();
 }
 
 bool World::attack_too_close(const Unit& u, const Unit& t) const {
@@ -2060,6 +2078,12 @@ void World::apply_innate_behaviors(Unit& u) {
         for (const BehaviorInstance& e : u.behaviors)
             if (e.src == n.behavior_tag) { held = true; break; }
         if (held) continue;
+        u.behaviors.push_back(innate_instance(u, n));
+    }
+}
+
+BehaviorInstance World::innate_instance(Unit& u, const EffectNode& n) {
+    {
         BehaviorInstance b;
         if (n.beh_innate_full) {
             EffectContext c;
@@ -2101,8 +2125,38 @@ void World::apply_innate_behaviors(Unit& u) {
             b.dis_roots = n.beh_disable_roots;
         }
         if (b.innate_full) b.disabled = !innate_enabled(u, b);
-        u.behaviors.push_back(std::move(b));
+        return b;
     }
+}
+
+bool World::add_script_behavior(uint32_t id, EffectRef r) {
+    if (id >= units_.size() || r < 0 || std::size_t(r) >= effects_.size()) return false;
+    Unit& u = units_[id];
+    if (!u.alive) return false;
+    const EffectNode& n = effects_[std::size_t(r)];
+    for (const BehaviorInstance& e : u.behaviors)
+        if (e.src == n.behavior_tag && !e.innate) return true;
+    BehaviorInstance b = innate_instance(u, n);
+    b.innate = false;
+    return add_behavior(id, b);
+}
+
+int World::remove_script_behavior(uint32_t id, EffectRef r) {
+    if (id >= units_.size() || r < 0 || std::size_t(r) >= effects_.size()) return 0;
+    const uint32_t tag = effects_[std::size_t(r)].behavior_tag;
+    Unit& u = units_[id];
+    int removed = 0;
+    for (BehaviorInstance& bi : u.behaviors) {
+        if (bi.src != tag || bi.innate) continue;
+        ++removed;
+        behavior_stats_end(u, bi);
+        if (bi.atk_speed_mult.raw() > 0 && bi.atk_speed_mult.raw() != Fixed::from_int(1).raw())
+            u.atk_speed_mult = u.atk_speed_mult / bi.atk_speed_mult;
+    }
+    u.behaviors.erase(std::remove_if(u.behaviors.begin(), u.behaviors.end(),
+                                     [tag](const BehaviorInstance& bi) { return bi.src == tag && !bi.innate; }),
+                      u.behaviors.end());
+    return removed;
 }
 
 bool World::innate_enabled(const Unit& u, const BehaviorInstance& b) const {
@@ -2916,8 +2970,7 @@ void World::execute_effect(EffectRef ref, const EffectContext& ctx_in, int depth
                 PendingEffect pe;
                 pe.impact = n.children[0];
                 pe.ctx = ctx;
-                static const bool kPlaceOld = std::getenv("OMC_RECALL_PLACE_OLD") != nullptr;
-                pe.remaining = kPlaceOld ? n.teleport_delay : n.teleport_delay - Fixed::from_ratio(1, kTicksPerSecond);
+                pe.remaining = n.teleport_delay - Fixed::from_ratio(1, kTicksPerSecond);
                 pending_effects_.push_back(pe);
                 return;
             }
@@ -2925,10 +2978,9 @@ void World::execute_effect(EffectRef ref, const EffectContext& ctx_in, int depth
                 static const int DX[8] = {1, 1, 0, -1, -1, -1, 0, 1};
                 static const int DY[8] = {0, 1, 1, 1, 0, -1, -1, -1};
                 static const bool kRecallOld = std::getenv("OMC_RECALL_DELAY_OLD") != nullptr;
-                static const bool kPlaceOld = std::getenv("OMC_RECALL_PLACE_OLD") != nullptr;
                 const bool by_caster = ctx.source < units_.size() && units_[ctx.source].alive && ctx.source != ctx.target &&
                                        ctx.target < units_.size() && units_[ctx.source].flying == units_[ctx.target].flying;
-                if (ctx.recall_index >= 0 && !kRecallOld && !kPlaceOld && by_caster) {
+                if (ctx.recall_index >= 0 && !kRecallOld && by_caster) {
                     static const int RX[8] = {1, 0, -1, 0, 1, -1, -1, 1};
                     static const int RY[8] = {0, 1, 0, -1, 1, 1, -1, -1};
                     static const Fixed kDiag = Fixed::from_double(0.70710678);
@@ -3190,8 +3242,7 @@ void World::execute_effect(EffectRef ref, const EffectContext& ctx_in, int depth
                     ps.select_groups = n.spawn_select_groups;
                 }
                 ps.range = n.spawn_range;
-                static const bool kObstacleSpawnOld = std::getenv("OMC_FORCEFIELD_PLACE_OLD") != nullptr;
-                if (n.spawn_blocks_ground && !kObstacleSpawnOld) ps.exact_point = true;
+                if (n.spawn_blocks_ground) ps.exact_point = true;
                 if (n.spawn_exact) {
                     ps.exact_point = true;
                     ps.fx = n.initial;
@@ -3339,8 +3390,7 @@ void World::execute_effect(EffectRef ref, const EffectContext& ctx_in, int depth
             if (ctx.target >= units_.size() || !units_[ctx.target].alive) return;
             Unit& hall = units_[ctx.target];
             if (hall.spawner_proto < 0 || n.spawn_count <= 0 || n.duration.raw() <= 0) return;
-            static const bool kInjectStackOld = std::getenv("OMC_INJECT_STACK_OLD") != nullptr;
-            if (!kInjectStackOld && n.inject_stack_max > 0 && hall.inject_proto >= 0 && hall.inject_count > 0) {
+            if (n.inject_stack_max > 0 && hall.inject_proto >= 0 && hall.inject_count > 0) {
                 if (hall.inject_stack < n.inject_stack_max) ++hall.inject_stack;
                 hall.inject_stack_count = n.spawn_count;
                 hall.inject_stack_period = n.duration + n.inject_stack_delay;
@@ -3826,10 +3876,7 @@ void World::execute_effect(EffectRef ref, const EffectContext& ctx_in, int depth
             if (ctx.target >= units_.size()) return;
             Unit& tgt = units_[ctx.target];
             const Fixed dmg = tgt.energy * n.energy_fraction;
-            static const bool kModifyEnergyOld = std::getenv("OMC_MODIFY_ENERGY_OLD") != nullptr;
-            if (kModifyEnergyOld) {
-                tgt.energy = Fixed();
-            } else {
+            {
                 Fixed e = tgt.energy + n.vit_energy + tgt.energy_max * n.vit_energy_frac;
                 if (e.raw() < 0) e = Fixed();
                 if (e > tgt.energy_max) e = tgt.energy_max;
@@ -4090,8 +4137,7 @@ void World::apply_spell_damage(uint32_t target, Fixed dmg, uint32_t caster, Fixe
     note_combat(t.player);
     if (caster < units_.size()) note_combat(units_[caster].player);
     if (is_invulnerable(t)) return;
-    static const bool armor_old = std::getenv("OMC_EFFECT_DAMAGE_ARMOR_OLD") != nullptr;
-    if (!armor_old && damage_kind != kDamageKindSpell && dmg.raw() > 0) {
+    if (damage_kind != kDamageKindSpell && dmg.raw() > 0) {
         const std::uint8_t sk = hit_kind_;
         hit_kind_ = damage_kind;
         const std::uint8_t sd = firing_death_;
@@ -4134,7 +4180,7 @@ void World::apply_spell_damage(uint32_t target, Fixed dmg, uint32_t caster, Fixe
     }
     if (t.hp.raw() <= 0 && t.alive) {
         t.alive = false;
-        if (!armor_old && death_code != 0) t.death_code = death_code;
+        if (death_code != 0) t.death_code = death_code;
         if (caster < units_.size() && units_[caster].alive) award_kill_xp(units_[caster], t.kill_xp);
         emit_death_reveal(t, caster);
     }
@@ -4356,9 +4402,7 @@ void World::apply_weapon_fire_core(uint32_t attacker, uint32_t target, Fixed w_d
             if (o.loaded || o.burrowed || o.in_gas_structure) continue;
             const Fixed dx = o.x - tx, dy = o.y - ty;
             const Fixed d2 = dx * dx + dy * dy;
-            static const bool kEdgeOld = std::getenv("OMC_SPLASH_EDGE_OLD") != nullptr;
-            const Fixed slack = (area.splash_offset_by_radius || !kEdgeOld) ? o.radius : Fixed();
-            const Fixed ri = area.splash_inner + slack, rm = area.splash_mid + slack, ro = area.splash_outer + slack;
+            const Fixed ri = area.splash_inner + o.radius, rm = area.splash_mid + o.radius, ro = area.splash_outer + o.radius;
             Fixed frac;
             if (d2 <= ri * ri) frac = area.splash_inner_frac;
             else if (d2 <= rm * rm) frac = area.splash_mid_frac;
@@ -4487,22 +4531,19 @@ void World::step_landing(Fixed dt) {
                 }
                 continue;
             }
-            static const bool kLandGlideOld = std::getenv("OMC_LAND_GLIDE_OLD") != nullptr;
-            if (!kLandGlideOld) {
-                const Fixed gx = u.land_x - u.x, gy = u.land_y - u.y;
-                const Fixed d = isqrt(gx * gx + gy * gy);
-                if (d.raw() > 0) {
-                    const Fixed st = (u.speed.raw() > 0 ? u.speed : u.speed_air) * dt;
-                    if (st.raw() <= 0 || st >= d) {
-                        u.x = u.land_x;
-                        u.y = u.land_y;
-                    } else {
-                        u.x = u.x + gx * st / d;
-                        u.y = u.y + gy * st / d;
-                    }
-                    grid_touch(u);
-                    continue;
+            const Fixed gx = u.land_x - u.x, gy = u.land_y - u.y;
+            const Fixed d = isqrt(gx * gx + gy * gy);
+            if (d.raw() > 0) {
+                const Fixed st = (u.speed.raw() > 0 ? u.speed : u.speed_air) * dt;
+                if (st.raw() <= 0 || st >= d) {
+                    u.x = u.land_x;
+                    u.y = u.land_y;
+                } else {
+                    u.x = u.x + gx * st / d;
+                    u.y = u.y + gy * st / d;
                 }
+                grid_touch(u);
+                continue;
             }
             u.land_timer = u.land_time;
             u.lift_lock = u.land_time;
@@ -4549,7 +4590,7 @@ void World::step_windup(Fixed dt) {
             else
                 apply_weapon_fire(i, t, u.windup_dmg, u.windup_battr, u.windup_bamt, u.windup_hits,
                                   u.windup_ar, u.windup_slot);
-            if (backswing_ && !backswing_origin_old() &&
+            if (backswing_ &&
                 (u.orders.empty() || u.orders.front().type != OrderType::Move))
                 u.backswing_timer = u.windup_bs + dt;
         }
@@ -4897,9 +4938,8 @@ bool World::cancel_construction(uint32_t building, int32_t mineral_cost, int32_t
     Unit& u = units_[building];
     if (!u.alive || !u.constructing) return false;
     Player& pp = player(u.player);
-    static const bool kRoundOld = std::getenv("OMC_CANCEL_ROUND_OLD") != nullptr;
     const int64_t one = Fixed::from_int(1).raw();
-    const int64_t up = kRoundOld ? 0 : one - 1 - one / 8;
+    const int64_t up = one - 1 - one / 8;
     pp.minerals += int32_t((int64_t(mineral_cost) * refund.raw() + up) / one);
     pp.gas += int32_t((int64_t(gas_cost) * refund.raw() + up) / one);
     const Fixed bx = u.x, by = u.y;
@@ -5493,7 +5533,7 @@ void World::step_construction(Unit& u, Fixed dt) {
         const Fixed reach = u.radius + b.radius + Fixed::from_int(2);
         if (dx * dx + dy * dy > reach * reach) return;
         if (!b.orders.empty()) b.orders.clear();
-        if (builder_fidget_old() || b.fidget_max.raw() <= 0 || u.requires_vespene) {
+        if (b.fidget_max.raw() <= 0 || u.requires_vespene) {
             const Fixed h = site_half_extent(u);
             Fixed ring = h - b.radius;
             if (ring.raw() < 0) ring = Fixed();
@@ -5539,10 +5579,8 @@ void World::step_construction(Unit& u, Fixed dt) {
         if (u.shields > u.shields_max) u.shields = u.shields_max;
     }
     if (u.build_progress >= Fixed::from_int(1)) {
-        static const bool kSnapOld = std::getenv("OMC_BURNDOWN_BUILD_OLD") != nullptr;
         u.build_progress = Fixed::from_int(1);
-        if (kSnapOld) u.hp = u.hp_max;
-        else u.hp = u.hp + (u.hp_max - u.build_hp0 - u.build_hp_acc);
+        u.hp = u.hp + (u.hp_max - u.build_hp0 - u.build_hp_acc);
         if (u.hp > u.hp_max) u.hp = u.hp_max;
         if (u.build_sh_grows) {
             u.shields = u.shields + (u.shields_max - u.build_sh0 - u.build_sh_acc);
@@ -6988,8 +7026,7 @@ void World::step() {
         if (crushed || ff.timer.raw() <= 0) {
             for (const auto& c : ff.cells)
                 if (release_nav_cell(c.first, c.second)) nav_.mark_ff(c.first, c.second, false);
-            static const bool kFieldBodyOld = std::getenv("OMC_FORCEFIELD_UNIT_OLD") != nullptr;
-            if (!kFieldBodyOld && ff.unit_tag != 0) {
+            if (ff.unit_tag != 0) {
                 const Fixed eps = Fixed::from_ratio(1, 8);
                 for (Unit& b : units_) {
                     if (!b.alive || b.catalog_id.empty() || type_identity(b.catalog_id) != ff.unit_tag) continue;
@@ -7041,8 +7078,7 @@ void World::step() {
                 regen_held = true;
             }
         }
-        static const bool kMorphRegenOld = std::getenv("OMC_MORPH_REGEN_OLD") != nullptr;
-        if (!kMorphRegenOld && u.constructing) regen_held = true;
+        if (u.constructing) regen_held = true;
         if (!regen_held && regen.raw() > 0 && u.hp.raw() > 0 && u.hp < u.hp_max && !regen_off(u, &BehaviorInstance::no_life_regen)) {
             u.hp = u.hp + regen * dt;
             if (u.hp > u.hp_max) u.hp = u.hp_max;
@@ -7083,9 +7119,8 @@ void World::step() {
             }
         }
         if (building_burndown_enabled_ && u.burns_down && u.hp.raw() > 0) {
-            static const bool kBurnOld = std::getenv("OMC_BURNDOWN_BUILD_OLD") != nullptr;
             bool burning = u.hp * Fixed::from_int(3) < u.hp_max;
-            if (!kBurnOld) {
+            {
                 const BehaviorInstance* fire = nullptr;
                 for (const BehaviorInstance& b : u.behaviors)
                     if (b.innate && b.src == u.burn_src) { fire = &b; break; }
@@ -7202,8 +7237,7 @@ void World::step() {
             continue;
         }
         if (u.morph_proto >= 0) {
-            static const bool kMorphBehOld = std::getenv("OMC_MORPH_BEHAVIOR_CLOCK_OLD") != nullptr;
-            if (!kMorphBehOld && !u.behaviors.empty()) {
+            if (!u.behaviors.empty()) {
                 for (BehaviorInstance& b : u.behaviors) {
                     if (b.permanent || (b.disabled && !b.update_disabled) || b.ctrl_orig_owner != -2) continue;
                     b.timer = b.timer - dt;
@@ -7335,7 +7369,7 @@ void World::step() {
                     const int room = u.spawner_hard_cap - larva_total(u.id);
                     n = room < n ? room : n;
                 }
-                if (n > 0 && !inject_release_old_ && inject_release_.raw() > 0) {
+                if (n > 0 && inject_release_.raw() > 0) {
                     for (int i = 0; i < n; ++i) {
                         PendingSpawn ps{u.inject_proto, 1, u.x, u.y, u.player, u.id, true};
                         ps.delay = inject_release_ * Fixed::from_int(i + 1) + kLarvaReleaseFlight + dt;
@@ -7390,8 +7424,7 @@ void World::step() {
                         apply_spell_damage(u.id, b.dmg_per_tick, kNoTarget, Fixed::from_int(1));
                     }
                 }
-                static const bool kPeriodicOld = std::getenv("OMC_PERIODIC_TICK_OLD") != nullptr;
-                const bool expiry_tick = !kPeriodicOld && !b.permanent && b.ctrl_orig_owner == -2;
+                const bool expiry_tick = !b.permanent && b.ctrl_orig_owner == -2;
                 static const bool kBlindTickOld = std::getenv("OMC_BLIND_EFFECTS_OLD") != nullptr;
                 if (!b.disabled && b.fx_periodic != kNoEffect && b.fx_period.raw() > 0 && u.alive &&
                     (b.timer.raw() > 0 || expiry_tick || (b.permanent && !kBlindTickOld))) {
@@ -7487,8 +7520,7 @@ void World::step() {
         }
 
         if (!u.orders.empty() && u.orders.front().type == OrderType::Unload) {
-            static const bool kSpotOld = std::getenv("OMC_UNLOAD_SPOT_OLD") != nullptr;
-            if (!kSpotOld && u.speed.raw() > 0 && u.unload_ring < 0) {
+            if (u.speed.raw() > 0 && u.unload_ring < 0) {
                 const Order& uo = u.orders.front();
                 const Fixed ux = uo.tx - u.x, uy = uo.ty - u.y;
                 if (ux * ux + uy * uy > Fixed::from_ratio(1, 64) && !move_unit_toward(u, uo.tx, uo.ty, move_step(u, dt)))
@@ -7693,10 +7725,13 @@ void World::step() {
                 done = (o.target >= units_.size() || !units_[o.target].alive);
             else if (o.type == OrderType::Move || o.type == OrderType::AttackMove) {
                 Fixed dx = o.tx - u.x, dy = o.ty - u.y;
-                const bool lone = !o.on_point && o.lone && o.type == OrderType::Move && !o.contact && !lone_arrival_old();
+                const bool lone = !o.on_point && o.lone && o.type == OrderType::Move && !o.contact;
                 const Fixed near = arrival_near(u);
                 done = o.on_point ? (dx * dx + dy * dy) <= Fixed::from_ratio(1, 64) * Fixed::from_ratio(1, 64)
                        : lone ? (dx.raw() == 0 && dy.raw() == 0) : (dx * dx + dy * dy) <= near * near;
+                static const bool kExactUnderflowOld = std::getenv("OMC_EXACT_ARRIVAL_UNDERFLOW_OLD") != nullptr;
+                if (!done && !kExactUnderflowOld && o.exact_arrival && !o.on_point && !lone)
+                    done = isqrt(dx * dx + dy * dy) - near < Fixed::from_raw(3);
                 if (lone && !done) {
                     const Fixed d = isqrt(dx * dx + dy * dy);
                     if (d > near) {
@@ -7714,8 +7749,24 @@ void World::step() {
                            ((!smart_lowered_open_ || !units_[o.target].lowered) &&
                             footprint_gap(units_[o.target], u.x, u.y) <= u.radius);
                 static const bool kStallAnyGrid = std::getenv("OMC_STALL_ANY_GRID_OLD") != nullptr;
-                if (!done && nav_.configured() && (kStallAnyGrid || nav_.has_blocked())) {
-                    const Fixed d = isqrt(dx * dx + dy * dy);
+                int ocx = 0, ocy = 0;
+                if (stall_path_progress_) nav_.to_cell(o.tx, o.ty, ocx, ocy);
+                const bool planned = u.path_rev == nav_.revision() && u.path_gx == ocx && u.path_gy == ocy;
+                const bool engaged = stall_engaged_hold_ && o.type == OrderType::AttackMove &&
+                                     (u.target != kNoTarget || u.cooldown.raw() > 0 || u.backswing_timer.raw() > 0);
+                if (engaged) u.stall_ticks = 0;
+                if (!done && !engaged && nav_.configured() && (kStallAnyGrid || nav_.has_blocked()) && (!stall_path_progress_ || planned)) {
+                    Fixed d = isqrt(dx * dx + dy * dy);
+                    if (stall_path_progress_ && u.path_next < u.path.size()) {
+                        Fixed px = u.x, py = u.y, left;
+                        for (std::size_t k = u.path_next; k < u.path.size(); ++k) {
+                            const Fixed sx = u.path[k].x - px, sy = u.path[k].y - py;
+                            left = left + isqrt(sx * sx + sy * sy);
+                            px = u.path[k].x;
+                            py = u.path[k].y;
+                        }
+                        d = left;
+                    }
                     if (u.stall_ticks == 0 || u.stall_gx != o.tx || u.stall_gy != o.ty) {
                         u.stall_gx = o.tx;
                         u.stall_gy = o.ty;
@@ -7860,7 +7911,7 @@ void World::step() {
                 if (atk == kNoTarget) {
                     Order& o = u.orders.front();
                     const Fixed ddx = o.tx - u.x, ddy = o.ty - u.y;
-                    const bool lone_turn = o.lone && !lone_arrival_old() && !lone_patrol_old();
+                    const bool lone_turn = o.lone;
                     Fixed near = lone_turn ? Fixed::from_raw(Fixed::kOne / 64) : u.radius + Fixed::from_ratio(1, 8);
                     bool skip = false;
                     static const bool kPatrolSkipOld = std::getenv("OMC_PATROL_SKIP_OLD") != nullptr;
@@ -7930,7 +7981,7 @@ void World::step() {
 
         if (behavior_rooted(u)) can_move = false;
         if (backswing_ && u.backswing_timer.raw() > 0) can_move = false;
-        if (backswing_ && !backswing_origin_old() && u.windup_timer.raw() > 0 && !(fwm_ && u.fire_while_moving)) can_move = false;
+        if (backswing_ && u.windup_timer.raw() > 0 && !(fwm_ && u.fire_while_moving)) can_move = false;
         if (u.burrowed) can_move = false;
 
         u.target = atk;
@@ -7983,8 +8034,7 @@ void World::step() {
                 (!tgt.flying && (tgt.x - u.zone_x) * (tgt.x - u.zone_x) +
                                         (tgt.y - u.zone_y) * (tgt.y - u.zone_y) <=
                                     u.zone_radius * u.zone_radius);
-            static const bool kMinRangeOld = std::getenv("OMC_MIN_RANGE_CENTRE_OLD") != nullptr;
-            const Fixed w_min_reach = kMinRangeOld ? w_min : w_min + u.radius + tgt.radius;
+            const Fixed w_min_reach = w_min + u.radius + tgt.radius;
             const bool min_ok = w_min.raw() <= 0 ||
                                 (min_range_by_footprint(tgt) ? footprint_gap(tgt, u.x, u.y) >= w_min + u.radius
                                                              : d2 >= w_min_reach * w_min_reach);
@@ -8029,7 +8079,7 @@ void World::step() {
                     if (u.cooldown.raw() < 0) u.cooldown = Fixed();
                     u.cd_carry = Fixed();
                     const bool shot_pending = attack_windup_ && w_dp.raw() > 0;
-                    if (backswing_ && (backswing_origin_old() || !shot_pending)) u.backswing_timer = w_bs;
+                    if (backswing_ && !shot_pending) u.backswing_timer = w_bs;
                 }
                 if (fwm_ && u.fire_while_moving && has_dest && can_move)
                     move_unit_toward(u, dx_dest, dy_dest, move_step(u, dt));
@@ -8042,9 +8092,9 @@ void World::step() {
         } else if (has_dest && can_move) {
             const Fixed bx = dx_dest - u.x, by = dy_dest - u.y;
             const bool on_point = !u.orders.empty() && u.orders.front().on_point;
-            const bool lone_goal = !lone_arrival_old() && !u.orders.empty() && u.orders.front().lone &&
+            const bool lone_goal = !u.orders.empty() && u.orders.front().lone &&
                                    (u.orders.front().type == OrderType::Move ||
-                                    (u.orders.front().type == OrderType::Patrol && !lone_patrol_old())) &&
+                                    u.orders.front().type == OrderType::Patrol) &&
                                    !u.orders.front().contact && dx_dest == u.orders.front().tx &&
                                    dy_dest == u.orders.front().ty;
             const Fixed left = isqrt(bx * bx + by * by) - ((lone_goal || on_point) ? Fixed() : arrival_near(u));

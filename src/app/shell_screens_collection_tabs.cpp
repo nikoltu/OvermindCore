@@ -25,7 +25,6 @@ ui::Rect to_ui(const Rect& r) { return ui::Rect{float(r.x0), float(r.y0), float(
 
 const theme::Rgb kEdge{22, 58, 108};
 const theme::Rgb kPale{140, 200, 255};
-const theme::Rgb kGreen{120, 205, 60};
 const theme::Rgb kMuted{92, 118, 150};
 const theme::Rgb kNavy{7, 16, 36};
 const theme::Type kBig{26, 0.04f, theme::Face::HeaderExtended};

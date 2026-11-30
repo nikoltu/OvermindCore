@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <exception>
 #include <filesystem>
+#include <fstream>
 
 #include "omc/app/map_world.hpp"
 #include "omc/app/melee_game.hpp"
@@ -129,6 +130,40 @@ std::string campaign_bank_dir() {
     return ec ? std::string() : dir.generic_string();
 }
 
+static std::string campaign_progress_file() {
+    const char* old = std::getenv("OMC_CAMPAIGN_PROGRESS_OLD");
+    if (old && *old && *old != '0') return std::string();
+    const std::string dir = campaign_bank_dir();
+    return dir.empty() ? std::string() : dir + "/CampaignProgress.txt";
+}
+
+campaign::CompletedSet load_campaign_progress() {
+    campaign::CompletedSet done;
+    const std::string path = campaign_progress_file();
+    if (path.empty()) return done;
+    std::ifstream in(path);
+    std::string line;
+    while (std::getline(in, line)) {
+        while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
+        if (!line.empty()) done.insert(line);
+    }
+    return done;
+}
+
+void save_campaign_progress(const campaign::CompletedSet& done) {
+    const std::string path = campaign_progress_file();
+    if (path.empty()) return;
+    const std::string tmp = path + ".tmp";
+    {
+        std::ofstream out(tmp, std::ios::trunc);
+        if (!out) return;
+        for (const std::string& id : done) out << id << "\n";
+        if (!out) return;
+    }
+    std::error_code ec;
+    std::filesystem::rename(tmp, path, ec);
+}
+
 std::shared_ptr<MissionMatch> MissionMatch::open(const casc::Storage& store, const data::Catalog& cat,
                                                  const std::string& map_path, const formats::PlacedObjects& objects,
                                                  MeleeGame& game, int difficulty) {
@@ -149,6 +184,19 @@ std::shared_ptr<MissionMatch> MissionMatch::open(const casc::Storage& store, con
         mm->ms_->set_bank_dir(campaign_bank_dir());
         MeleeGame* g = &game;
         mm->ms_->set_height_lookup([g](double x, double y) { return double(g->ground_z_at(float(x), float(y))); });
+        mm->ms_->set_ability_order([g](std::uint32_t id, const std::string& abil, int cmd, std::uint32_t target, bool has_point,
+                                       double x, double y, bool queued) {
+            return g->script_ability_order(id, abil, cmd, target, has_point, sim::Fixed::from_double(x),
+                                           sim::Fixed::from_double(y), queued);
+        });
+        mm->ms_->set_actor_message([g](std::uint32_t id, const std::string& actor, const std::string& message) {
+            return g->script_actor_message(id, actor, message);
+        });
+        std::weak_ptr<MissionMatch> weak = mm;
+        game.set_cinematic_skip([weak] {
+            const std::shared_ptr<MissionMatch> live = weak.lock();
+            return live && live->ms_ && live->ms_->skip_cinematic();
+        });
         if (!mm->ms_->start()) return nullptr;
         mm->camera_seq_ = 0;
         mm->on_tick(game.world().tick());
@@ -189,6 +237,12 @@ void MissionMatch::on_tick(int tick) {
         mp.world_hidden = !p.world_visible;
         game_->set_mission_presentation(mp);
     }
+    static const bool music_old = [] {
+        const char* e = std::getenv("OMC_MISSION_MUSIC_OLD");
+        return e && *e && *e != '0';
+    }();
+    if (!music_old && ms_->music().seq != music_seq_ && game_->set_script_music(ms_->music().soundtrack, ms_->music().paused))
+        music_seq_ = ms_->music().seq;
     const campaign::MissionScript::CameraRequest& cr = ms_->camera_request();
     if (cr.seq != camera_seq_) {
         camera_seq_ = cr.seq;
@@ -204,6 +258,7 @@ void MissionMatch::on_tick(int tick) {
 }
 
 static constexpr float kLetterboxAspect = 2.35f;
+static constexpr float kLetterboxInner = 28.0f / 30.0f;
 
 bool MeleeGame::presentation_draw(std::uint32_t view_w, std::uint32_t view_h, std::vector<std::uint8_t>& out,
                                   bool under_console) {
@@ -216,7 +271,8 @@ bool MeleeGame::presentation_draw(std::uint32_t view_w, std::uint32_t view_h, st
     if (under_console) return true;
     if (p.console_hidden) mission_text_draw(view_w, view_h, out, false);
     if (p.letterbox > 0.0f) {
-        const float world_h = std::min(float(h), float(w) / kLetterboxAspect);
+        static const bool aspect_old = std::getenv("OMC_LETTERBOX_ASPECT_OLD") != nullptr;
+        const float world_h = aspect_old ? std::min(float(h), float(w) / kLetterboxAspect) : float(h) * kLetterboxInner;
         const int bar = int((float(h) - world_h) * 0.5f * std::clamp(p.letterbox, 0.0f, 1.0f) + 0.5f);
         if (bar > 0) {
             draw::fill_a(out, view_w, view_h, 0, 0, w, bar, 0, 0, 0, 255);

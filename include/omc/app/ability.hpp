@@ -129,6 +129,7 @@ int32_t build_effect(const data::Catalog& cat, const std::string& effect_id, Abi
 int32_t register_ability(sim::World& world, const AbilityBuild& b);
 
 std::vector<std::string> innate_behavior_gaps(const data::Catalog& cat, const std::string& beh);
+sim::EffectRef behavior_effect(const data::Catalog& cat, sim::World& world, const std::string& beh);
 std::vector<std::string> weapon_side_gaps(const data::Catalog& cat, const std::string& weapon);
 std::unordered_map<std::string, sim::EffectRef> build_weapon_side_effects(const data::Catalog& cat, sim::World& world);
 std::unordered_map<std::string, std::vector<sim::Fixed>> build_weapon_strikes(const data::Catalog& cat);

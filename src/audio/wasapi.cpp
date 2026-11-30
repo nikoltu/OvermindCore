@@ -226,6 +226,81 @@ std::uint32_t WasapiSink::rate() const {
 
 }
 
+#elif defined(__ANDROID__)
+
+#include <aaudio/AAudio.h>
+
+#include <cstring>
+
+#include "omc/platform/app_host.hpp"
+
+namespace omc::audio {
+
+struct WasapiSink::Impl {
+    WasapiSink::FillFn fill;
+    AAudioStream* stream = nullptr;
+    std::uint32_t rate = 0;
+
+    static aaudio_data_callback_result_t on_data(AAudioStream*, void* user, void* audio, int32_t frames) {
+        auto* self = static_cast<Impl*>(user);
+        auto* out = static_cast<std::int16_t*>(audio);
+        if (platform::host_paused() || !self->fill)
+            std::memset(out, 0, std::size_t(frames) * 4);
+        else
+            self->fill(out, std::size_t(frames));
+        return AAUDIO_CALLBACK_RESULT_CONTINUE;
+    }
+
+    void close() {
+        if (stream) {
+            AAudioStream_requestStop(stream);
+            AAudioStream_close(stream);
+            stream = nullptr;
+        }
+    }
+};
+
+WasapiSink::WasapiSink() : impl_(new Impl()) {}
+WasapiSink::~WasapiSink() { stop(); }
+
+bool WasapiSink::start(FillFn fill) {
+    if (!impl_) return false;
+    if (impl_->stream) return true;
+    impl_->fill = std::move(fill);
+    AAudioStreamBuilder* b = nullptr;
+    if (AAudio_createStreamBuilder(&b) != AAUDIO_OK) return false;
+    AAudioStreamBuilder_setFormat(b, AAUDIO_FORMAT_PCM_I16);
+    AAudioStreamBuilder_setChannelCount(b, 2);
+    AAudioStreamBuilder_setPerformanceMode(b, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY);
+    AAudioStreamBuilder_setDataCallback(b, &Impl::on_data, impl_.get());
+    const aaudio_result_t r = AAudioStreamBuilder_openStream(b, &impl_->stream);
+    AAudioStreamBuilder_delete(b);
+    if (r != AAUDIO_OK || !impl_->stream) {
+        impl_->stream = nullptr;
+        return false;
+    }
+    impl_->rate = std::uint32_t(AAudioStream_getSampleRate(impl_->stream));
+    if (AAudioStream_requestStart(impl_->stream) != AAUDIO_OK) {
+        impl_->close();
+        return false;
+    }
+    return true;
+}
+
+void WasapiSink::stop() {
+    if (impl_) impl_->close();
+}
+
+bool WasapiSink::active() const {
+    return impl_ && impl_->stream;
+}
+
+std::uint32_t WasapiSink::rate() const {
+    return impl_ ? impl_->rate : 0;
+}
+
+}
+
 #else
 
 namespace omc::audio {

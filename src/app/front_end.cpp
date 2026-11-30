@@ -2923,7 +2923,10 @@ bool FrontEnd::step(const render::InputState& in, float dt_ms,
                 }
             std::stable_sort(last_mission_objectives_.begin(), last_mission_objectives_.end(),
                              [](const MissionObjectiveRow& a, const MissionObjectiveRow& b) { return a.primary && !b.primary; });
-            if (camp_active_ && last_outcome_ == MatchResult::Outcome::Victory && !camp_pick_.empty()) camp_done_.insert(camp_pick_);
+            if (camp_active_ && last_outcome_ == MatchResult::Outcome::Victory && !camp_pick_.empty()) {
+                camp_done_.insert(camp_pick_);
+                save_campaign_progress(camp_done_);
+            }
             record_match_replay();
             if (!skirmish_->replay_active()) settings_.record_match(last_outcome_ == MatchResult::Outcome::Victory);
             remember_last_match();
@@ -4196,6 +4199,7 @@ const std::vector<campaign::CampaignFlow>& ShellCtx::campaign_flows() {
         fe.camp_flows_read_ = true;
         try {
             fe.camp_flows_ = campaign::load_campaign_flow(fe.store_);
+            for (const std::string& id : load_campaign_progress()) fe.camp_done_.insert(id);
         } catch (const std::exception&) {
             fe.camp_flows_.clear();
         }

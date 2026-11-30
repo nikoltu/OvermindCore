@@ -394,7 +394,7 @@ const std::vector<FlowEdge>& screen_flow_edges() { return edges(); }
 
 const std::vector<const char*>& screen_layouts(ScreenId id) {
     static const std::vector<std::vector<const char*>> table = [] {
-        std::vector<std::vector<const char*>> t(std::size_t(ScreenId::Count));
+        std::vector<std::vector<const char*>> t(static_cast<std::size_t>(ScreenId::Count));
         for (std::size_t i = 0; i < t.size(); ++i)
             for (const char* const* p = kLayouts[i]; *p; ++p) t[i].push_back(*p);
         return t;

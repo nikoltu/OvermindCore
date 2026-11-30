@@ -132,6 +132,7 @@ class Vm {
         if (tick > now_) now_ = tick;
     }
     void kill(std::uint32_t id);
+    bool unwind(std::uint32_t id, std::size_t depth);
     bool run_now(int fn, std::vector<Value> args, Value* result = nullptr);
     void run_thread_now(std::uint32_t id);
 

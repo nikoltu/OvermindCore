@@ -5,6 +5,13 @@
 #include "omc/core/client_identity.hpp"
 #include "omc/core/version.hpp"
 
+#if defined(__ANDROID__)
+#include <android/keycodes.h>
+#include <time.h>
+#include <thread>
+#include <chrono>
+#include "omc/platform/app_host.hpp"
+#else
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -21,6 +28,7 @@
 #include <windowsx.h>
 
 #define VK_USE_PLATFORM_WIN32_KHR
+#endif
 #include <vulkan/vulkan.h>
 
 #include <algorithm>
@@ -84,6 +92,119 @@ struct InputAccum {
 };
 
 std::atomic<bool> g_os_cursor_hidden{false};
+
+#if defined(__ANDROID__)
+
+double mono_ms() {
+    timespec ts{};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return double(ts.tv_sec) * 1000.0 + double(ts.tv_nsec) / 1e6;
+}
+
+void sleep_ms(int ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); }
+
+struct FrameClock {
+    double prev = mono_ms();
+    void reset() { prev = mono_ms(); }
+    float tick() {
+        const double now = mono_ms();
+        const float dt = float(now - prev);
+        prev = now;
+        return dt;
+    }
+};
+
+void apply_host_key(InputAccum& in, const platform::HostKey& k) {
+    in.shift = k.shift;
+    in.ctrl = k.ctrl;
+    in.alt = k.alt;
+    const bool down = k.down;
+    const int c = k.code;
+    if (down && !k.repeat) {
+        const char* tok = nullptr;
+        char fbuf[4] = {};
+        if (c >= AKEYCODE_F1 && c <= AKEYCODE_F12) {
+            const int n = c - AKEYCODE_F1 + 1;
+            fbuf[0] = 'F';
+            if (n >= 10) { fbuf[1] = '1'; fbuf[2] = char('0' + n - 10); }
+            else fbuf[1] = char('0' + n);
+            tok = fbuf;
+        } else switch (c) {
+            case AKEYCODE_TAB: tok = "Tab"; break;
+            case AKEYCODE_DEL: tok = "Backspace"; break;
+            case AKEYCODE_SPACE: tok = "Space"; break;
+            case AKEYCODE_INSERT: tok = "Insert"; break;
+            case AKEYCODE_FORWARD_DEL: tok = "Delete"; break;
+            case AKEYCODE_MOVE_HOME: tok = "Home"; break;
+            case AKEYCODE_MOVE_END: tok = "End"; break;
+            case AKEYCODE_PAGE_UP: tok = "PageUp"; break;
+            case AKEYCODE_PAGE_DOWN: tok = "PageDown"; break;
+            case AKEYCODE_NUMPAD_ADD: tok = "NumPadPlus"; break;
+            case AKEYCODE_NUMPAD_SUBTRACT: tok = "NumPadMinus"; break;
+            case AKEYCODE_BREAK: tok = "Pause"; break;
+            case AKEYCODE_ENTER: tok = "Enter"; break;
+            case AKEYCODE_SLASH: tok = "Slash"; break;
+            case AKEYCODE_BACKSLASH: tok = "BackSlash"; break;
+            case AKEYCODE_LEFT_BRACKET: tok = "BracketOpen"; break;
+            case AKEYCODE_RIGHT_BRACKET: tok = "BracketClose"; break;
+            case AKEYCODE_APOSTROPHE: tok = "Apostrophe"; break;
+            default: break;
+        }
+        if (tok) in.key_tokens.emplace_back(tok);
+    }
+    if (c >= AKEYCODE_A && c <= AKEYCODE_Z) {
+        const char up = char('A' + (c - AKEYCODE_A));
+        if (down) {
+            in.key_char = up;
+            in.text += k.shift ? up : char(up - 'A' + 'a');
+        }
+        switch (up) {
+            case 'T': in.train = down; break;
+            case 'B': in.build = down; break;
+            case 'H': in.hold = down; break;
+            case 'X': in.stop = down; break;
+            case 'P': in.patrol = down; break;
+            default: break;
+        }
+    }
+    if (c >= AKEYCODE_0 && c <= AKEYCODE_9) {
+        in.num[c - AKEYCODE_0] = down;
+        if (down) in.text += char('0' + (c - AKEYCODE_0));
+    }
+    if (down && c == AKEYCODE_SPACE) in.text += ' ';
+    switch (c) {
+        case AKEYCODE_DPAD_UP: in.pan_up = down; break;
+        case AKEYCODE_DPAD_DOWN: in.pan_down = down; break;
+        case AKEYCODE_DPAD_LEFT: in.pan_left = down; break;
+        case AKEYCODE_DPAD_RIGHT: in.pan_right = down; break;
+        case AKEYCODE_INSERT: in.orbit_left = down; break;
+        case AKEYCODE_FORWARD_DEL: in.orbit_right = down; break;
+        case AKEYCODE_F4: in.debug = down; break;
+        case AKEYCODE_ESCAPE:
+        case AKEYCODE_BACK: if (down) in.esc = true; break;
+        default: break;
+    }
+}
+
+#else
+
+void sleep_ms(int ms) { Sleep(DWORD(ms)); }
+
+struct FrameClock {
+    LARGE_INTEGER freq, prev;
+    FrameClock() {
+        QueryPerformanceFrequency(&freq);
+        QueryPerformanceCounter(&prev);
+    }
+    void reset() { QueryPerformanceCounter(&prev); }
+    float tick() {
+        LARGE_INTEGER now;
+        QueryPerformanceCounter(&now);
+        const float dt = float(double(now.QuadPart - prev.QuadPart) * 1000.0 / double(freq.QuadPart));
+        prev = now;
+        return dt;
+    }
+};
 
 LRESULT CALLBACK game_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     auto* in = reinterpret_cast<InputAccum*>(GetWindowLongPtrW(h, GWLP_USERDATA));
@@ -232,6 +353,8 @@ const wchar_t* game_window_class(HINSTANCE hinst) {
     return kName;
 }
 
+#endif
+
 }
 
 void set_os_cursor_hidden(bool hidden) { g_os_cursor_hidden.store(hidden); }
@@ -240,6 +363,12 @@ WindowResult run_game_window(const GameFrameFn& frame, const casc::Storage* stor
                              uint32_t width, uint32_t height,
                              const std::string& texture_root, uint32_t max_frames,
                              const std::function<data::EnvLight()>& env_provider, float shadow_clip, const std::function<const FogField*()>& fog_provider) {
+#if defined(__ANDROID__)
+    if (!platform::host_wait_for_surface()) return WindowResult{};
+    InputAccum accum;
+    uint32_t val_errors = 0;
+    WsiDevice wsi = create_wsi_device(NativeSurface{static_cast<ANativeWindow*>(platform::host_window())}, "run_game_window: ", &val_errors);
+#else
     HINSTANCE hinst = GetModuleHandleW(nullptr);
     const wchar_t* cls = game_window_class(hinst);
     RECT rc{0, 0, LONG(width), LONG(height)};
@@ -258,7 +387,8 @@ WindowResult run_game_window(const GameFrameFn& frame, const casc::Storage* stor
     ShowWindow(rawWin, SW_SHOWNA);
 
     uint32_t val_errors = 0;
-    WsiDevice wsi = create_wsi_device(hinst, rawWin, "run_game_window: ", &val_errors);
+    WsiDevice wsi = create_wsi_device(NativeSurface{hinst, rawWin}, "run_game_window: ", &val_errors);
+#endif
     VkSurfaceKHR rawSurf = wsi.surface.get();
     VkPhysicalDevice pd = wsi.pd;
     uint32_t gfx = wsi.gfx_family;
@@ -625,9 +755,22 @@ WindowResult run_game_window(const GameFrameFn& frame, const casc::Storage* stor
 
     if (!recreate_swapchain()) unavailable("surface extent is zero (minimized)");
 
-    LARGE_INTEGER freq, prev_t;
-    QueryPerformanceFrequency(&freq);
-    QueryPerformanceCounter(&prev_t);
+#if defined(__ANDROID__)
+    platform::host_on_surface_lost([&] {
+        vkDeviceWaitIdle(dev);
+        framebuffers.clear();
+        swap_views.clear();
+        submitSem.clear();
+        swap_images.clear();
+        swapchain.reset();
+        wsi.surface.reset();
+        rawSurf = VK_NULL_HANDLE;
+    });
+    struct LostGuard { ~LostGuard() { platform::host_on_surface_lost(nullptr); } } lost_guard;
+    (void)lost_guard;
+#endif
+
+    FrameClock frame_clock;
     InputAccum prev = accum;
 
     WindowResult result;
@@ -643,6 +786,33 @@ WindowResult run_game_window(const GameFrameFn& frame, const casc::Storage* stor
 
     while (running) {
         OMC_PROF_SCOPE("loop_iter");
+#if defined(__ANDROID__)
+        platform::host_pump(platform::host_paused() ? 50 : 0);
+        if (platform::host_quit_requested()) accum.quit = true;
+        for (const platform::HostKey& k : platform::host_take_keys()) apply_host_key(accum, k);
+        if (accum.quit) running = false;
+        if (platform::host_paused() || !platform::host_window()) {
+            if (!running) break;
+            frame_clock.reset();
+            continue;
+        }
+        if (rawSurf == VK_NULL_HANDLE) {
+            VkInstance raw_inst = wsi.instance.get();
+            rawSurf = create_native_surface(raw_inst, NativeSurface{static_cast<ANativeWindow*>(platform::host_window())});
+            if (rawSurf == VK_NULL_HANDLE) unavailable("surface re-creation failed");
+            wsi.surface = Unique<VkSurfaceKHR>(rawSurf, [raw_inst](VkSurfaceKHR s) { vkDestroySurfaceKHR(raw_inst, s, nullptr); });
+            if (!recreate_swapchain()) { sleep_ms(10); continue; }
+        }
+        {
+            const platform::TouchFrame tf = platform::host_touch_frame(mono_ms());
+            accum.mouse_x = tf.x;
+            accum.mouse_y = tf.y;
+            accum.left = tf.left;
+            accum.right = tf.right;
+            accum.middle = tf.middle;
+            accum.wheel += tf.wheel;
+        }
+#else
         MSG m;
         while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) {
             TranslateMessage(&m);
@@ -650,6 +820,7 @@ WindowResult run_game_window(const GameFrameFn& frame, const casc::Storage* stor
             if (m.message == WM_QUIT) accum.quit = true;
         }
         if (accum.quit) running = false;
+#endif
 
         VkSurfaceCapabilitiesKHR cur_caps{};
         vkGetPhysicalDeviceSurfaceCapabilitiesKHR(pd, rawSurf, &cur_caps);
@@ -658,29 +829,35 @@ WindowResult run_game_window(const GameFrameFn& frame, const casc::Storage* stor
             (cur_ext.width == 0 || cur_ext.height == 0) && cur_ext.width != 0xFFFFFFFFu;
         if (accum.minimized || zero_surface) {
             if (!running) break;
-            Sleep(10);
-            QueryPerformanceCounter(&prev_t);
+            sleep_ms(10);
+            frame_clock.reset();
             continue;
         }
 
         if (accum.resized ||
             (cur_ext.width != 0xFFFFFFFFu && (cur_ext.width != sc_w || cur_ext.height != sc_h))) {
             accum.resized = false;
-            if (!recreate_swapchain()) { Sleep(10); continue; }
+            if (!recreate_swapchain()) { sleep_ms(10); continue; }
         }
 
-        LARGE_INTEGER now;
-        QueryPerformanceCounter(&now);
-        float dt_ms = float(double(now.QuadPart - prev_t.QuadPart) * 1000.0 / double(freq.QuadPart));
-        prev_t = now;
+        float dt_ms = frame_clock.tick();
         if (dt_ms > 250.0f) dt_ms = 250.0f;
 
         float msx = 1.0f, msy = 1.0f;
+#if defined(__ANDROID__)
+        {
+            int cw = 0, ch = 0;
+            platform::host_window_size(cw, ch);
+            if (cw > 0) msx = float(sc_w) / float(cw);
+            if (ch > 0) msy = float(sc_h) / float(ch);
+        }
+#else
         if (RECT crc; GetClientRect(window.get(), &crc)) {
             const LONG cw = crc.right - crc.left, ch = crc.bottom - crc.top;
             if (cw > 0) msx = float(sc_w) / float(cw);
             if (ch > 0) msy = float(sc_h) / float(ch);
         }
+#endif
 
         InputState in;
         in.view_w = sc_w;
@@ -905,6 +1082,9 @@ WindowResult run_game_window(const GameFrameFn& frame, const casc::Storage* stor
             mem_mark("first frame: record + submit + present");
         }
         frame_prof_tick();
+#if defined(__ANDROID__)
+        if (pr == VK_SUBOPTIMAL_KHR) pr = VK_SUCCESS;
+#endif
         if (pr == VK_ERROR_OUT_OF_DATE_KHR || pr == VK_SUBOPTIMAL_KHR || accum.resized) {
             accum.resized = false;
             recreate_swapchain();

@@ -28,28 +28,6 @@
 #include "omc/render/vk_raii.hpp"
 #include "mesh_build.hpp"
 
-static const uint32_t kMeshVertSpv[] =
-#include "scene.vert.spv.h"
-    ;
-static const uint32_t kMeshFragSpv[] =
-#include "scene.frag.spv.h"
-    ;
-static const uint32_t kShadowVertSpv[] =
-#include "shadow.vert.spv.h"
-    ;
-static const uint32_t kParticleVertSpv[] =
-#include "particle.vert.spv.h"
-    ;
-static const uint32_t kParticleFragSpv[] =
-#include "particle.frag.spv.h"
-    ;
-static const uint32_t kOverlayVertSpv[] =
-#include "overlay.vert.spv.h"
-    ;
-static const uint32_t kTonemapFragSpv[] =
-#include "tonemap.frag.spv.h"
-    ;
-
 namespace omc::render {
 
 namespace {

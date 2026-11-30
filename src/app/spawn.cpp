@@ -259,8 +259,8 @@ static sim::Unit::WeaponArea read_weapon_area(const data::Catalog& cat, const st
     return out;
 }
 
-sim::Unit make_unit(const data::Catalog& cat, const std::string& unit_id,
-                    int player, Fixed x, Fixed y) {
+static sim::Unit make_unit_with(const data::Catalog& cat, const std::string& unit_id, int player, Fixed x, Fixed y,
+                                const std::string& forced_toggle) {
     sim::Unit u;
     u.player = player;
     u.x = x;
@@ -439,7 +439,7 @@ sim::Unit make_unit(const data::Catalog& cat, const std::string& unit_id,
     u.build_progress = Fixed::from_int(1);
 
     int filled = 0;
-    const std::string toggled_w = cat.unit_toggled_weapon(unit_id);
+    const std::string toggled_w = forced_toggle.empty() ? cat.unit_toggled_weapon(unit_id) : forced_toggle;
     for (const std::string& w : cat.equipped_weapons(unit_id,  !toggled_w.empty())) {
         auto dmg = cat.weapon_damage(w);
         if (!dmg) continue;
@@ -723,10 +723,8 @@ sim::Unit make_unit(const data::Catalog& cat, const std::string& unit_id,
     if (!OMC_ENV_ONCE("OMC_MOVER_NAME_OLD"))
         for (const auto& [dx, dy] : cat.placement_nospawn_offsets(unit_id))
             u.nospawn_offsets.emplace_back(int16_t(dx), int16_t(dy));
-    static const bool kNoBuildOld = std::getenv("OMC_FORCEFIELD_PLACE_OLD") != nullptr;
-    if (!kNoBuildOld)
-        for (const auto& [dx, dy] : cat.placement_nobuild_offsets(unit_id))
-            u.nobuild_offsets.emplace_back(int16_t(dx), int16_t(dy));
+    for (const auto& [dx, dy] : cat.placement_nobuild_offsets(unit_id))
+        u.nobuild_offsets.emplace_back(int16_t(dx), int16_t(dy));
     for (const auto& [dx, dy] : cat.near_resources_offsets(unit_id)) u.near_resources_offsets.emplace_back(int16_t(dx), int16_t(dy));
     for (const auto& [dx, dy] : cat.near_resources_check_offsets(unit_id))
         u.near_resources_check_offsets.emplace_back(int16_t(dx), int16_t(dy));
@@ -854,12 +852,7 @@ sim::Unit make_unit(const data::Catalog& cat, const std::string& unit_id,
                 u.barrier_beh_tag = behavior_id_hash(ab);
                 break;
             }
-        if (const data::Catalog::Entry* we = cat.find("CBehavior", b); we && we->tag == "CBehaviorWander") {
-            if (auto r = cat.scalar_num("CBehavior", b, "Range"); r && *r > 0) u.wander_range = Fixed::from_double(*r);
-            if (auto d = cat.scalar_num("CBehavior", b, "Delay"); d && *d > 0) u.wander_delay = Fixed::from_double(*d);
-            u.wander_leash = cat.scalar("CBehavior", b, "Leash").value_or("0") == "1";
-            u.wander_timer = u.wander_delay;
-        }
+        apply_wander_behavior(cat, u, b);
         if (b == "TerranBuildingBurnDown") {
             u.burns_down = true;
             u.burn_src = behavior_id_hash(b);
@@ -869,6 +862,43 @@ sim::Unit make_unit(const data::Catalog& cat, const std::string& unit_id,
         }
     }
     return u;
+}
+
+sim::Unit make_unit(const data::Catalog& cat, const std::string& unit_id, int player, Fixed x, Fixed y) {
+    return make_unit_with(cat, unit_id, player, x, y, std::string());
+}
+
+bool apply_wander_behavior(const data::Catalog& cat, sim::Unit& u, const std::string& beh) {
+    const data::Catalog::Entry* we = cat.find("CBehavior", beh);
+    if (!we || we->tag != "CBehaviorWander") return false;
+    if (auto r = cat.scalar_num("CBehavior", beh, "Range"); r && *r > 0) u.wander_range = Fixed::from_double(*r);
+    if (auto d = cat.scalar_num("CBehavior", beh, "Delay"); d && *d > 0) u.wander_delay = Fixed::from_double(*d);
+    u.wander_leash = cat.scalar("CBehavior", beh, "Leash").value_or("0") == "1";
+    u.wander_timer = u.wander_delay;
+    return true;
+}
+
+bool arm_enabled_weapon(const data::Catalog& cat, sim::Unit& u, const std::string& weapon) {
+    if (weapon.empty() || !cat.weapon_disabled(weapon)) return false;
+    bool listed = false;
+    for (const std::string& w : cat.array_links("CUnit", u.catalog_id, "WeaponArray"))
+        if (w == weapon) listed = true;
+    if (!listed) return false;
+    if (u.has_toggle_wpn) return true;
+    sim::Unit probe = make_unit_with(cat, u.catalog_id, u.player, u.x, u.y, weapon);
+    if (!probe.has_toggle_wpn || probe.toggle_wpn.damage.raw() <= 0) return false;
+    u.has_toggle_wpn = true;
+    u.toggle_wpn_on = false;
+    u.toggle_wpn = probe.toggle_wpn;
+    u.toggle_wpn_drain = probe.toggle_wpn_drain;
+    if (u.wpn_id.empty()) {
+        u.wpn_id = probe.wpn_id;
+        u.wpn_kind = probe.wpn_kind;
+        u.wpn_death = probe.wpn_death;
+        u.wpn_tag = probe.wpn_tag;
+        u.wpn_melee = probe.wpn_melee;
+    }
+    return true;
 }
 
 sim::BuildVerb worker_build_verb(const data::Catalog& cat, const std::string& worker_unit_id) {

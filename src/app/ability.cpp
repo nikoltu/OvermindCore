@@ -1887,6 +1887,32 @@ int compile_validator(const data::Catalog& cat, const std::string& vid, std::vec
         if (rows.empty()) return -1;
         op.kind = sim::ValidatorOp::And;
         op.kids = rows;
+    } else if (!g_autocast_validators && tag == "CValidatorUnitAbil" && !OMC_ENV_ONCE("OMC_UNIT_ABIL_CLASS_OLD") &&
+               !cat.scalar("CValidator", vid, "AbilClass").value_or("").empty()) {
+        const std::string klass = cat.scalar("CValidator", vid, "AbilClass").value_or("");
+        sim::ValidatorOp any;
+        any.kind = sim::ValidatorOp::Or;
+        any.negate = op.negate;
+        if (cat.scalar("CValidator", vid, "Find").value_or("1") == "0") any.negate = !any.negate;
+        any.on_caster = op.on_caster;
+        any.on_source = op.on_source;
+        for (const std::string& id : cat.ids("CUnit")) {
+            bool has = false;
+            for (const std::string& ab : cat.array_links("CUnit", id, "AbilArray")) {
+                const data::Catalog::Entry* ae = cat.find("CAbil", ab);
+                if (ae && ae->tag == klass) { has = true; break; }
+            }
+            if (!has) continue;
+            sim::ValidatorOp k;
+            k.kind = sim::ValidatorOp::UnitType;
+            k.unit_type = id;
+            k.on_caster = op.on_caster;
+            k.on_source = op.on_source;
+            ops.push_back(std::move(k));
+            any.kids.push_back(std::uint16_t(ops.size() - 1));
+        }
+        if (any.kids.empty()) return -1;
+        op = std::move(any);
     } else if (g_autocast_validators && tag == "CValidatorUnitAbil") {
         op.kind = sim::ValidatorOp::Compare;
         op.field = 5;
@@ -1959,7 +1985,7 @@ int compile_validator(const data::Catalog& cat, const std::string& vid, std::vec
                 return;
             }
             if (g_autocast_validators && t == "Hidden") { op.exc_hidden = true; modelled = true; return; }
-            if (t == "UnderConstruction" && !OMC_ENV_ONCE("OMC_BURNDOWN_BUILD_OLD")) {
+            if (t == "UnderConstruction") {
                 op.exc_constructing = true;
                 modelled = true;
                 return;
@@ -3229,8 +3255,7 @@ int32_t build_effect_node(const data::Catalog& cat, const std::string& eff, Abil
         n.behavior_tag = behavior_id_hash(*beh);
         n.gates = parse_effect_vital_gates(cat, eff);
         if (!bb->initial_effect.empty()) n.initial = build_effect_rec(cat, bb->initial_effect, b, depth + 1);
-        static const bool kPeriodicOld = std::getenv("OMC_PERIODIC_TICK_OLD") != nullptr;
-        if (!bb->periodic_effect.empty() && (!kPeriodicOld || bb->dmg_per_tick <= 0.0) && bb->dmg_period > 0.0) {
+        if (!bb->periodic_effect.empty() && bb->dmg_period > 0.0) {
             n.periodic = build_effect_rec(cat, bb->periodic_effect, b, depth + 1);
             n.period = sim::Fixed::from_double(bb->dmg_period);
         }
@@ -3897,6 +3922,11 @@ std::vector<std::string> innate_behavior_gaps(const data::Catalog& cat, const st
     std::vector<std::string> gaps;
     innate_behavior_node(cat, scratch, beh, &gaps);
     return gaps;
+}
+
+sim::EffectRef behavior_effect(const data::Catalog& cat, sim::World& world, const std::string& beh) {
+    if (beh.empty() || !cat.find("CBehavior", beh)) return sim::kNoEffect;
+    return innate_behavior_node(cat, world, beh);
 }
 
 std::unordered_map<std::string, std::vector<sim::EffectRef>> build_innate_behaviors(const data::Catalog& cat,

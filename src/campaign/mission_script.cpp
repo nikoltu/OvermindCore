@@ -236,6 +236,7 @@ std::int64_t MissionScript::new_group(std::vector<std::int64_t> units) {
 }
 
 bool MissionScript::start() {
+    convert_placed_burrowed();
     const bool ok = rt_.start("InitMap");
     scan_deaths();
     scan_regions();
@@ -421,13 +422,50 @@ void MissionScript::scan_unit_events() {
     }
 }
 
+void MissionScript::scan_cargo() {
+    static const bool old = env_flag("OMC_SCRIPT_CARGO_EVENT_OLD");
+    if (old) return;
+    const std::size_t n = world_.units().size();
+    const std::size_t seen = cargo_holder_.size();
+    cargo_holder_.resize(n, 0);
+    for (std::size_t id = 0; id < n; ++id) {
+        const sim::Unit& u = world_.units()[id];
+        const std::uint32_t cur = u.alive && u.loaded && u.transport_id != sim::kNoTarget ? u.transport_id + 1 : 0;
+        const std::uint32_t prev = cargo_holder_[id];
+        cargo_holder_[id] = cur;
+        if (id >= seen || prev == cur) continue;
+        const std::int64_t ch = unit_handle(std::uint32_t(id));
+        auto fire = [&](std::uint32_t holder, bool loaded) {
+            if (holder >= n) return;
+            const std::int64_t th = unit_handle(holder);
+            script::EventContext ev;
+            ev.unit = th;
+            ev.player = script_player(world_.units()[holder].player);
+            ev.other_unit = ch;
+            ev.target = ch;
+            unit_event_fires_["UnitCargo"] += rt_.fire(
+                "UnitCargo",
+                [this, th, loaded](const script::EventReg& r) {
+                    if (r.args.size() > 1 && r.args[1].i != 0 && rt_.resolve_unitref(r.args[1].i) != th) return false;
+                    return r.args.size() < 3 || (r.args[2].i != 0) == loaded;
+                },
+                ev);
+        };
+        if (prev != 0 && u.alive) fire(prev - 1, false);
+        if (cur != 0) fire(cur - 1, true);
+    }
+}
+
 void MissionScript::step_to(std::int64_t tick) {
     for (std::int64_t k = rt_.vm().now() + 1; k <= tick; ++k) {
         rt_.vm().set_now(k - 1);
         scan_deaths();
         scan_regions();
         scan_unit_events();
+        scan_cargo();
+        scan_autocast();
         scan_properties();
+        step_waves();
         rt_.step_to(k);
     }
     scan_deaths();
@@ -610,9 +648,42 @@ void MissionScript::bind() {
         if (max_count > 0 && int(out.size()) > max_count) out.resize(std::size_t(max_count));
         return out;
     };
+    if (!env_flag("OMC_FILTER_MATCH_OLD"))
+        vm.bind("UnitFilterMatch", [this, passes](NativeCall& c) {
+            sim::Unit* u = unit(c.i(0));
+            if (!u) return Value::of_bool(false);
+            return Value::of_bool(passes(*u, rt_.vm().as<UnitFilterObj>(c.i(2))));
+        });
     vm.bind("UnitGroup", [this, query](NativeCall& c) {
         return Value::of_handle(new_group(query(c.s(0), int(c.i(1)), c.i(2), int(c.i(4)), nullptr, c.i(3))));
     });
+    if (!env_flag("OMC_SCRIPT_GROUP_ALLIANCE_OLD"))
+        vm.bind("UnitGroupAlliance", [this, query](NativeCall& c) {
+            const int player = int(c.i(0));
+            const int alliance = int(c.i(1));
+            const std::vector<std::int64_t> all = query("", kPlayerAny, c.i(2), 0, nullptr, c.i(3));
+            std::vector<std::int64_t> out;
+            for (std::int64_t h : all) {
+                const sim::Unit* u = unit(h);
+                if (!u) continue;
+                const int owner = script_player(u->player);
+                const bool self = owner == player;
+                const bool ally = self || (owner > 0 && world_.are_allied(world_player(owner), world_player(player)));
+                bool keep = false;
+                switch (alliance) {
+                    case 0: keep = true; break;
+                    case 1: keep = ally; break;
+                    case 2: keep = !ally && owner > 0; break;
+                    case 3: keep = ally && !self; break;
+                    case 4: keep = !self; break;
+                    default: keep = false; break;
+                }
+                if (keep) out.push_back(h);
+            }
+            const int max_count = int(c.i(4));
+            if (max_count > 0 && int(out.size()) > max_count) out.resize(std::size_t(max_count));
+            return Value::of_handle(new_group(std::move(out)));
+        });
     vm.bind("UnitGroupFilter", [this, query](NativeCall& c) {
         const script::UnitGroupObj* g = rt_.vm().as<script::UnitGroupObj>(c.i(2));
         std::vector<std::int64_t> none;
@@ -726,6 +797,7 @@ void MissionScript::bind() {
     bind_data();
     bind_world();
     bind_cinematic();
+    bind_music();
 }
 
 double MissionScript::sound_seconds(std::int64_t soundlink) {

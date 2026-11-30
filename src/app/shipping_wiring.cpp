@@ -82,11 +82,31 @@ std::vector<std::string> techlab_gated_units(const data::Catalog& cat,
     return std::vector<std::string>(out.begin(), out.end());
 }
 
+void apply_movement_rules(sim::World& w) {
+    w.set_separation_respects_nav(std::getenv("OMC_SEPARATION_IGNORES_NAV") == nullptr);
+    w.set_pull_with_radius(std::getenv("OMC_PATH_PULL_CENTRE_LINE") == nullptr);
+    w.set_unstick_bodies(std::getenv("OMC_BODY_UNSTICK_OLD") == nullptr);
+    w.set_disc_slide(std::getenv("OMC_DISC_SLIDE_OLD") == nullptr);
+    w.set_rest_push_collide(std::getenv("OMC_REST_PUSH_COLLIDE_OLD") == nullptr);
+    w.set_level_guard(std::getenv("OMC_MOVE_LEVEL_GUARD_OLD") == nullptr);
+    w.set_closed_step_replan(std::getenv("OMC_CLOSED_STEP_REPLAN_OLD") == nullptr);
+    w.set_path_lookahead(std::getenv("OMC_PATH_LOOKAHEAD_OLD") == nullptr);
+    w.set_wall_minor_slide(std::getenv("OMC_WALL_MINOR_SLIDE_OLD") == nullptr);
+    w.set_wall_rules(std::getenv("OMC_WALL_CORNER_OLD") == nullptr, std::getenv("OMC_WALL_FIT_RADIUS_OLD") == nullptr);
+    w.set_wall_gap_slack(std::getenv("OMC_WALL_GAP_SLACK_OLD") == nullptr);
+    w.set_wall_fit_tol(std::getenv("OMC_WALL_FIT_TOL_OLD") == nullptr);
+    w.set_crowd_chain_wait(std::getenv("OMC_CROWD_CHAIN_OLD") == nullptr ? 4 : 0);
+    w.set_sep_push_rules(std::getenv("OMC_SEP_PUSH_RULES_OLD") == nullptr);
+    w.set_stall_path_progress(std::getenv("OMC_STALL_PATH_PROGRESS_OLD") == nullptr);
+    w.set_stall_engaged_hold(std::getenv("OMC_STALL_ENGAGED_HOLD_OLD") == nullptr);
+}
+
 void apply_shipping_wiring(MeleeGame& game, const data::Catalog& cat,
                            const data::UpgradeCatalog* up, const MeleeSetup* setup,
                            const std::vector<Race>* races) {
 
     game.bind_catalog(cat);
+    if (!std::getenv("OMC_RACE_MUSIC_START_OLD")) game.start_race_music();
 
     {
         data::Production tech_prod;
@@ -119,23 +139,13 @@ void apply_shipping_wiring(MeleeGame& game, const data::Catalog& cat,
     game.world().set_stall_unreachable(std::getenv("OMC_MOVE_UNREACHABLE_OLD") == nullptr);
     console_race_assets() = std::getenv("OMC_CONSOLE_RACE_OLD") == nullptr;
     ai::focus_skips_neutral() = std::getenv("OMC_AI_FOCUS_NEUTRAL") == nullptr;
-    game.world().set_separation_respects_nav(std::getenv("OMC_SEPARATION_IGNORES_NAV") == nullptr);
-    game.world().set_pull_with_radius(std::getenv("OMC_PATH_PULL_CENTRE_LINE") == nullptr);
+    apply_movement_rules(game.world());
     game.world().set_acquire_skips_neutral(std::getenv("OMC_ACQUIRE_NEUTRAL") == nullptr);
     game.world().set_raise_evicts(std::getenv("OMC_DEPOT_RAISE_WAITS") == nullptr);
     game.world().set_gather_bounce(std::getenv("OMC_GATHER_WAIT_OLD") == nullptr);
     game.world().set_exit_open_spot(std::getenv("OMC_TRAIN_EXIT_OLD") == nullptr);
     game.world().set_spawn_open_spot(std::getenv("OMC_LARVA_SPAWN_OLD") == nullptr);
     game.world().set_return_dock_footprint(std::getenv("OMC_RETURN_DOCK_OLD") == nullptr);
-    game.world().set_unstick_bodies(std::getenv("OMC_BODY_UNSTICK_OLD") == nullptr);
-    game.world().set_disc_slide(std::getenv("OMC_DISC_SLIDE_OLD") == nullptr);
-    game.world().set_rest_push_collide(std::getenv("OMC_REST_PUSH_COLLIDE_OLD") == nullptr);
-    game.world().set_level_guard(std::getenv("OMC_MOVE_LEVEL_GUARD_OLD") == nullptr);
-    game.world().set_closed_step_replan(std::getenv("OMC_CLOSED_STEP_REPLAN_OLD") == nullptr);
-    game.world().set_wall_rules(std::getenv("OMC_WALL_CORNER_OLD") == nullptr, std::getenv("OMC_WALL_FIT_RADIUS_OLD") == nullptr);
-    game.world().set_wall_gap_slack(std::getenv("OMC_WALL_GAP_SLACK_OLD") == nullptr);
-    game.world().set_wall_fit_tol(std::getenv("OMC_WALL_FIT_TOL_OLD") == nullptr);
-    game.world().set_crowd_chain_wait(std::getenv("OMC_CROWD_CHAIN_OLD") == nullptr ? 4 : 0);
     game.world().set_gather_even(std::getenv("OMC_GATHER_EVEN_OLD") == nullptr);
     game.world().set_builder_orphan_cancel(std::getenv("OMC_BUILDER_ORPHAN_OLD") == nullptr);
     if (std::getenv("OMC_INNATE_BEHAVIOR_OLD") == nullptr) {
@@ -148,7 +158,6 @@ void apply_shipping_wiring(MeleeGame& game, const data::Catalog& cat,
     if (std::getenv("OMC_WEAPON_SIDE_FX_OLD") == nullptr) game.world().set_weapon_side_fx(build_weapon_side_effects(cat, game.world()));
     for (std::size_t i = 0; i < game.world().units().size(); ++i)
         game.world().assign_weapon_side_fx(game.world().unit(std::uint32_t(i)));
-    game.world().set_sep_push_rules(std::getenv("OMC_SEP_PUSH_RULES_OLD") == nullptr);
 
     if (up && setup) {
         std::vector<MeleeResearchDriver::ProtoNames> names(setup->players.size());

@@ -2352,7 +2352,7 @@ static const char* const kCampaignFiles[] = {
     "UnitData.xml",     "WeaponData.xml",   "EffectData.xml",  "AbilData.xml",
     "BehaviorData.xml", "UpgradeData.xml",  "ValidatorData.xml", "MoverData.xml",
     "FootprintData.xml", "ButtonData.xml",  "RequirementData.xml", "RequirementNodeData.xml",
-    "ActorData.xml",    "ModelData.xml",    "SoundData.xml"};
+    "ActorData.xml",    "ModelData.xml",    "SoundData.xml",   "SoundtrackData.xml"};
 
 void Catalog::load_root_files(const casc::Storage& store,
                               const std::vector<std::string>& roots,
