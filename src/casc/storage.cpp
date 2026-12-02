@@ -41,13 +41,13 @@ static std::string nth_hex(const std::string& text, const std::string& key,
 
 void Storage::load_build_config(const std::string& install_root) {
     std::error_code ec;
-    for (auto it = fs::recursive_directory_iterator(install_root, ec);
+    for (auto it = fs::recursive_directory_iterator(omc::platform::u8path(install_root), ec);
          it != fs::recursive_directory_iterator(); it.increment(ec)) {
         if (ec) break;
         if (!it->is_regular_file(ec)) continue;
         auto sz = it->file_size(ec);
         if (ec || sz == 0 || sz > 8192) continue;
-        std::string name = it->path().filename().string();
+        std::string name = omc::platform::u8string(it->path().filename());
         if (name.size() != 32) continue;
         std::ifstream f(it->path(), std::ios::binary);
         std::string text((std::istreambuf_iterator<char>(f)), {});
@@ -65,7 +65,7 @@ void Storage::open(const std::string& data_dir, const std::string& install_root)
     idx_.build(data_dir);
 
     std::string root = install_root;
-    if (root.empty()) root = fs::path(data_dir).parent_path().string();
+    if (root.empty()) root = omc::platform::u8string(omc::platform::u8path(data_dir).parent_path());
     load_build_config(root);
 
     if (!encoding_ekey_hex_.empty()) {

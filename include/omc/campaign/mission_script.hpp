@@ -152,11 +152,18 @@ class MissionScript {
     using AbilityOrder = std::function<bool(std::uint32_t unit, const std::string& abil, int cmd, std::uint32_t target,
                                             bool has_point, double x, double y, bool queued)>;
     void set_ability_order(AbilityOrder f) { ability_order_ = std::move(f); }
+    using OrderReleased = std::function<void(std::uint32_t unit)>;
+    void set_order_released(OrderReleased f) { order_released_ = std::move(f); }
+    void release_orders(std::uint32_t unit) { if (order_released_) order_released_(unit); }
     using ActorMessage = std::function<bool(std::uint32_t unit, const std::string& actor, const std::string& message)>;
     void set_actor_message(ActorMessage f) { actor_message_ = std::move(f); }
     void set_player_offset(int offset) { player_offset_ = offset; }
     int world_player(int script_player) const { return script_player - player_offset_; }
     int script_player(int world_player) const { return world_player + player_offset_; }
+    const formats::MapRegion* map_region(int id) const {
+        const auto it = regions_.find(id);
+        return it == regions_.end() ? nullptr : &it->second;
+    }
     struct CameraRequest {
         double x = 0, y = 0;
         std::uint64_t seq = 0;
@@ -170,6 +177,7 @@ class MissionScript {
         std::size_t orders_unmapped = 0;
         std::size_t ability_orders = 0;
         std::size_t ability_orders_refused = 0;
+        std::size_t orders_not_carried = 0;
         std::size_t actor_calls = 0;
         std::size_t actor_messages_applied = 0;
         std::size_t actor_messages_dropped = 0;
@@ -215,7 +223,15 @@ class MissionScript {
     void scan_unit_events();
     void scan_cargo();
     void scan_autocast();
+    void scan_handicap();
     void convert_placed_burrowed();
+    struct HandicapSeen {
+        bool init = false;
+        std::int32_t type_id = -1;
+        sim::Fixed base_hp{}, base_sh{}, set_hp{}, set_sh{};
+    };
+    std::map<int, int> handicap_;
+    std::vector<HandicapSeen> handicap_seen_;
     struct Autocast {
         std::string ability;
         double range = 0.0;
@@ -232,6 +248,10 @@ class MissionScript {
 
   public:
     std::size_t region_events_fired() const { return region_fires_; }
+    int handicap(int world_player) const {
+        auto it = handicap_.find(world_player);
+        return it == handicap_.end() ? 100 : it->second;
+    }
     std::size_t unit_events_fired(const std::string& event) const {
         auto it = unit_event_fires_.find(event);
         return it == unit_event_fires_.end() ? 0 : it->second;
@@ -362,6 +382,7 @@ class MissionScript {
     const data::Catalog* cat_ = nullptr;
     std::function<double(double, double)> height_;
     AbilityOrder ability_order_;
+    OrderReleased order_released_;
     ActorMessage actor_message_;
     std::int64_t last_actor_ = 0;
     std::string last_site_;

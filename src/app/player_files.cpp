@@ -217,21 +217,50 @@ std::vector<PlayerFile> scan(bool saves) {
                 }
                 pf.kind = kind;
                 pf.date = stamp(fs::last_write_time(it->path(), ec));
-                if (!saves) read_replay(pf.path, pf);
-                else if (!std::getenv("OMC_SAVE_DETAILS_OLD")) read_save(pf.path, pf);
                 out.push_back(std::move(pf));
             }
         }
     }
     std::sort(out.begin(), out.end(), [](const PlayerFile& a, const PlayerFile& b) { return a.date != b.date ? a.date > b.date : a.name < b.name; });
+    static const bool lazy_old = std::getenv("OMC_PLAYER_FILES_LAZY_OLD") != nullptr;
+    constexpr std::size_t kDetailed = 100;
+    for (std::size_t i = 0; i < out.size(); ++i) {
+        if (!lazy_old && i >= kDetailed) break;
+        if (!saves) read_replay(out[i].path, out[i]);
+        else if (!std::getenv("OMC_SAVE_DETAILS_OLD")) read_save(out[i].path, out[i]);
+    }
     return out;
 }
 
 }  // namespace
 
-const std::vector<PlayerFile>& player_files(bool saves) {
-    static const std::vector<PlayerFile> replays = scan(false), saved = scan(true);
-    return saves ? saved : replays;
+namespace {
+std::vector<PlayerFile>& cached(bool saves) {
+    static const bool lazy_old = std::getenv("OMC_PLAYER_FILES_LAZY_OLD") != nullptr;
+    static std::vector<PlayerFile> replays, saved;
+    static bool have_replays = false, have_saved = false;
+    if (lazy_old && !have_replays && !have_saved) {
+        replays = scan(false);
+        saved = scan(true);
+        have_replays = have_saved = true;
+    }
+    bool& have = saves ? have_saved : have_replays;
+    std::vector<PlayerFile>& v = saves ? saved : replays;
+    if (!have) {
+        v = scan(saves);
+        have = true;
+    }
+    return v;
 }
+}
+
+const std::vector<PlayerFile>& player_files(bool saves) { return cached(saves); }
+
+void rescan_player_files() {
+    cached(false) = scan(false);
+    cached(true) = scan(true);
+}
+
+void rescan_player_files(bool saves) { cached(saves) = scan(saves); }
 
 }  // namespace omc::app

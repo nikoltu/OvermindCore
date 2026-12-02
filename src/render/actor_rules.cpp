@@ -77,12 +77,7 @@ AnimArgs anim_args_of(const std::vector<std::string>& args) {
     }
     out.looping = non_looping ? false : (looping ? true : true);
     out.loop_flagged = non_looping || looping;
-    static const bool kSplitOld = std::getenv("OMC_ANIM_PROPS_SPLIT_OLD") != nullptr;
     for (std::size_t i = 1; i < end; ++i) {
-        if (kSplitOld) {
-            out.props.push_back(args[i]);
-            continue;
-        }
         for (std::string& p : split_props(args[i])) out.props.push_back(std::move(p));
     }
     return out;

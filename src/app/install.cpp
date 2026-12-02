@@ -1,6 +1,7 @@
 #include "omc/app/install.hpp"
 
 #include <filesystem>
+#include <cstdlib>
 #include <fstream>
 #include <map>
 #include <sstream>
@@ -12,11 +13,33 @@ namespace fs = std::filesystem;
 
 namespace omc::app {
 
+static bool folder_prompt_old() {
+    const char* e = std::getenv("OMC_FOLDER_PROMPT_OLD");
+    return e && *e && *e != '0';
+}
+
+std::string install_folder_prompt(const std::string& saved_root, const std::string& reason) {
+    if (folder_prompt_old()) return std::string();
+    std::string text;
+    if (saved_root.empty())
+        text = "The game installation folder is not set yet.";
+    else
+        text = "The saved game installation folder\n" + saved_root + "\nis no longer usable: " + reason + ".";
+    text += "\n\nNext you will be asked to pick the folder that contains SC2Data. "
+            "If you cancel, the client closes and asks again the next time it starts.";
+    return text;
+}
+
+std::string install_folder_cancelled() {
+    if (folder_prompt_old()) return std::string();
+    return "No game installation folder was chosen, so the client closes. Start it again to choose the folder.";
+}
+
 static std::string build_config_field(const std::string& install_root,
                                       const std::string& key) {
     std::error_code ec;
     std::string cfg = install_root + "/" + install_ids::kConfigDir;
-    for (auto it = fs::recursive_directory_iterator(cfg, ec);
+    for (auto it = fs::recursive_directory_iterator(omc::platform::u8path(cfg), ec);
          it != fs::recursive_directory_iterator(); it.increment(ec)) {
         if (ec) break;
         if (!it->is_regular_file(ec)) continue;

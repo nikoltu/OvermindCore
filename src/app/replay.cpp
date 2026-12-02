@@ -339,14 +339,133 @@ sim::Command get_command(Reader& r, uint32_t version) {
     return c;
 }
 
+void put_session(std::vector<uint8_t>& o, const SessionIdentity& s) {
+    put_u32(o, s.protocol);
+    put_str(o, s.engine_version);
+    put_str(o, s.commit);
+    put_u8(o, s.dirty ? 1 : 0);
+    put_str(o, s.diff_hash);
+    put_str(o, s.install_build);
+    put_u64(o, s.data_hash);
+    put_u64(o, s.ruleset_hash);
+    put_str(o, s.map_id);
+    o.insert(o.end(), s.map_sha256.begin(), s.map_sha256.end());
+    put_str(o, s.platform);
+    put_u32(o, uint32_t(s.slots.size()));
+    for (const SessionSlot& sl : s.slots) {
+        put_str(o, sl.name);
+        put_i32(o, sl.race);
+        put_i32(o, sl.team);
+        put_i32(o, sl.controller);
+    }
+    put_i32(o, s.turn_ticks);
+    put_u8(o, s.network ? 1 : 0);
+    put_u64(o, uint64_t(s.start_time));
+    put_i32(o, s.local_slot);
+}
+
+SessionIdentity get_session(Reader& r) {
+    SessionIdentity s;
+    s.protocol = r.u32();
+    s.engine_version = r.str();
+    s.commit = r.str();
+    s.dirty = r.u8() != 0;
+    s.diff_hash = r.str();
+    s.install_build = r.str();
+    s.data_hash = r.u64();
+    s.ruleset_hash = r.u64();
+    s.map_id = r.str();
+    for (uint8_t& b : s.map_sha256) b = r.u8();
+    s.platform = r.str();
+    const uint32_t n = r.u32();
+    for (uint32_t i = 0; i < n && r.ok; ++i) {
+        SessionSlot sl;
+        sl.name = r.str();
+        sl.race = r.i32();
+        sl.team = r.i32();
+        sl.controller = r.i32();
+        s.slots.push_back(sl);
+    }
+    s.turn_ticks = r.i32();
+    s.network = r.u8() != 0;
+    s.start_time = int64_t(r.u64());
+    s.local_slot = r.i32();
+    return s;
+}
+
+void put_timed(std::vector<uint8_t>& out, const TimedOrder& t, uint32_t version) {
+    put_i32(out, t.tick);
+    put_u32(out, t.unit_id);
+    put_u8(out, t.queued ? 1 : 0);
+    put_u8(out, t.is_stop ? 1 : 0);
+    put_u8(out, t.is_command ? 1 : 0);
+    put_order(out, t.order);
+    if (version >= kOrderLogVersion) {
+        put_u8(out, t.order.pay_due ? 1 : 0);
+        if (t.order.pay_due) {
+            put_fx(out, t.order.pay.energy);
+            put_fx(out, t.order.pay.life);
+            put_fx(out, t.order.pay.cooldown);
+            put_i32(out, t.order.pay.charge);
+            put_i32(out, t.order.pay.charge_use);
+            put_u8(out, t.order.pay.wait ? 1 : 0);
+        }
+    }
+    if (t.is_command) put_command(out, t.command);
+    if (version >= kOrderLogVersionSession) put_i32(out, t.player);
+}
+
+TimedOrder get_timed(Reader& r, uint32_t version) {
+    TimedOrder t;
+    t.tick = r.i32();
+    t.unit_id = r.u32();
+    t.queued = r.u8() != 0;
+    t.is_stop = r.u8() != 0;
+    if (version >= 3) t.is_command = r.u8() != 0;
+    t.order = get_order(r);
+    if (version >= kOrderLogVersion && r.u8() != 0) {
+        t.order.pay_due = true;
+        t.order.pay.energy = r.fx();
+        t.order.pay.life = r.fx();
+        t.order.pay.cooldown = r.fx();
+        t.order.pay.charge = r.i32();
+        t.order.pay.charge_use = r.i32();
+        t.order.pay.wait = r.u8() != 0;
+    }
+    if (t.is_command) t.command = get_command(r, version);
+    if (version >= kOrderLogVersionSession) t.player = r.i32();
+    return t;
+}
+
+}
+
+uint32_t order_log_write_version(const OrderLog& log) {
+    static const bool kCostOld = std::getenv("OMC_REPLAY_COST_OLD") != nullptr;
+    static const bool kSessionOld = std::getenv("OMC_ORDER_LOG_SESSION_OLD") != nullptr;
+    if (!kSessionOld && log.has_session) return kOrderLogVersionSession;
+    if (!kCostOld && log.needs_v7_cost()) return kOrderLogVersion;
+    if (log.needs_v6_header()) return kOrderLogVersionNoCost;
+    return kOrderLogVersionTeamless;
+}
+
+void encode_timed_order(const TimedOrder& t, uint32_t version, std::vector<uint8_t>& out) {
+    put_timed(out, t, version);
+}
+
+bool decode_timed_order(const uint8_t*& p, const uint8_t* end, uint32_t version, TimedOrder& out) {
+    Reader r{p, end};
+    TimedOrder t = get_timed(r, version);
+    if (!r.ok) return false;
+    p = r.p;
+    out = std::move(t);
+    return true;
 }
 
 void write_order_log(const OrderLog& log, std::vector<uint8_t>& out) {
     out.insert(out.end(), kOrderLogMagic, kOrderLogMagic + 8);
-    static const bool kCostOld = std::getenv("OMC_REPLAY_COST_OLD") != nullptr;
-    const bool v7 = !kCostOld && log.needs_v7_cost();
-    const bool v6 = v7 || log.needs_v6_header();
-    put_u32(out, v7 ? kOrderLogVersion : v6 ? kOrderLogVersionNoCost : kOrderLogVersionTeamless);
+    const uint32_t version = order_log_write_version(log);
+    const bool v6 = version >= kOrderLogVersionNoCost;
+    put_u32(out, version);
     put_u64(out, log.seed);
     put_str(out, log.map_id);
     put_u32(out, uint32_t(log.player_races.size()));
@@ -357,38 +476,19 @@ void write_order_log(const OrderLog& log, std::vector<uint8_t>& out) {
         put_u32(out, uint32_t(log.player_controllers.size()));
         for (int32_t c : log.player_controllers) put_i32(out, c);
     }
+    if (version >= kOrderLogVersionSession) put_session(out, log.session);
     put_i32(out, log.total_ticks);
     put_u32(out, uint32_t(log.initial_units.size()));
     for (const sim::Unit& u : log.initial_units) put_unit(out, u);
     put_u32(out, uint32_t(log.orders.size()));
-    for (const TimedOrder& t : log.orders) {
-        put_i32(out, t.tick);
-        put_u32(out, t.unit_id);
-        put_u8(out, t.queued ? 1 : 0);
-        put_u8(out, t.is_stop ? 1 : 0);
-        put_u8(out, t.is_command ? 1 : 0);
-        put_order(out, t.order);
-        if (v7) {
-            put_u8(out, t.order.pay_due ? 1 : 0);
-            if (t.order.pay_due) {
-                put_fx(out, t.order.pay.energy);
-                put_fx(out, t.order.pay.life);
-                put_fx(out, t.order.pay.cooldown);
-                put_i32(out, t.order.pay.charge);
-                put_i32(out, t.order.pay.charge_use);
-                put_u8(out, t.order.pay.wait ? 1 : 0);
-            }
-        }
-        if (t.is_command) put_command(out, t.command);
-    }
-    return;
+    for (const TimedOrder& t : log.orders) put_timed(out, t, version);
 }
 
 bool read_order_log(const uint8_t* data, size_t len, OrderLog& out) {
     if (len < 12 || std::memcmp(data, kOrderLogMagic, 8) != 0) return false;
     Reader r{data + 8, data + len};
     uint32_t version = r.u32();
-    if (version < 1 || version > kOrderLogVersion) return false;
+    if (version < 1 || version > kOrderLogVersionSession) return false;
     OrderLog log;
     log.seed = r.u64();
     if (version >= 2) {
@@ -403,30 +503,15 @@ bool read_order_log(const uint8_t* data, size_t len, OrderLog& out) {
         uint32_t nc = r.u32();
         for (uint32_t i = 0; i < nc && r.ok; ++i) log.player_controllers.push_back(r.i32());
     }
+    if (version >= kOrderLogVersionSession) {
+        log.has_session = true;
+        log.session = get_session(r);
+    }
     log.total_ticks = r.i32();
     uint32_t nu = r.u32();
     for (uint32_t i = 0; i < nu && r.ok; ++i) log.initial_units.push_back(get_unit(r, version));
     uint32_t no = r.u32();
-    for (uint32_t i = 0; i < no && r.ok; ++i) {
-        TimedOrder t;
-        t.tick = r.i32();
-        t.unit_id = r.u32();
-        t.queued = r.u8() != 0;
-        t.is_stop = r.u8() != 0;
-        if (version >= 3) t.is_command = r.u8() != 0;
-        t.order = get_order(r);
-        if (version >= 7 && r.u8() != 0) {
-            t.order.pay_due = true;
-            t.order.pay.energy = r.fx();
-            t.order.pay.life = r.fx();
-            t.order.pay.cooldown = r.fx();
-            t.order.pay.charge = r.i32();
-            t.order.pay.charge_use = r.i32();
-            t.order.pay.wait = r.u8() != 0;
-        }
-        if (t.is_command) t.command = get_command(r, version);
-        log.orders.push_back(t);
-    }
+    for (uint32_t i = 0; i < no && r.ok; ++i) log.orders.push_back(get_timed(r, version));
     if (!r.ok) return false;
     out = std::move(log);
     return true;

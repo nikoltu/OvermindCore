@@ -84,8 +84,7 @@ inline std::vector<uint32_t> resolve_indices(const formats::Model& m,
                 if (!ch.resolved || ch.type != 1 || ch.index >= m.materials.size()) continue;
                 if (first) {
                     first = false;
-                    static const bool kFirstAlphaOld = std::getenv("OMC_COMPOSITE_FIRST_ALPHA_OLD") != nullptr;
-                    if (!kFirstAlphaOld && !composite_alpha_old() && ri < draws.size() && ch.alpha < 1.0f && composite_child_has_track(m, ch)) {
+                    if (!composite_alpha_old() && ri < draws.size() && ch.alpha < 1.0f && composite_child_has_track(m, ch)) {
                         draws[ri].composite = ci;
                         draws[ri].child = child_no;
                     }

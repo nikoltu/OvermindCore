@@ -1004,6 +1004,8 @@ bool settings_glue(Ui& ui, ShellCtx& ctx) {
     };
     const DialogButton kButtons[] = {{"OkButton", "@UI/OptionsDialogOk_Control", "OK", true},
                                      {"CancelButton", "@UI/OptionsDialogCancel_Control", "Cancel", false}};
+    Rect dialog_buttons{};
+    bool have_dialog_buttons = false;
     for (const DialogButton& b : kButtons) {
         const int i = rg->find(s, b.frame, "OptionsPanel");
         if (i < 0) continue;
@@ -1014,6 +1016,13 @@ bool settings_glue(Ui& ui, ShellCtx& ctx) {
         o.hint = b.ok ? "Keep the changes and close (Enter)." : "Put back the values from when the options opened and close (Esc).";
         Ui::BareLook bl;
         const Rect r = glue_rect(rg->hit_rect(s, i));
+        if (!have_dialog_buttons) {
+            dialog_buttons = r;
+            have_dialog_buttons = true;
+        } else {
+            dialog_buttons.x0 = std::min(dialog_buttons.x0, r.x0);
+            dialog_buttons.x1 = std::max(dialog_buttons.x1, r.x1);
+        }
         if (ui.bare_button(b.ok ? "settings/ok" : "settings/cancel", r, label, o, &bl)) {
             leave = true;
             cancel = !b.ok;
@@ -1586,6 +1595,25 @@ bool settings_glue(Ui& ui, ShellCtx& ctx) {
         }
         st.num["settings/glue_open"] = 0;
         ctx.router.cancel();
+    }
+    if (!in_match && !folder_buttons_old() && have_dialog_buttons && (ctx.has_game_folder_picker() || ctx.has_replays_folder_picker())) {
+        const int gap = ui.px(16.0f);
+        const int bw = std::max(ui.px(150.0f), dialog_buttons.w() / 2);
+        int x1 = dialog_buttons.x0 - gap;
+        const auto folder_button = [&](const char* id, const char* label, const std::string& hint, bool game) {
+            const Rect r{x1 - bw, dialog_buttons.y0, x1, dialog_buttons.y1};
+            Opts o;
+            o.hint = hint;
+            if (ui.button(id, r, label, ButtonKind::Normal, o)) {
+                const std::string note = game ? ctx.pick_game_folder() : ctx.pick_replays_folder();
+                if (!note.empty()) ctx.fx.toast(note, false);
+            }
+            x1 = r.x0 - gap;
+        };
+        if (ctx.has_game_folder_picker())
+            folder_button("settings/game_folder", "Game folder...", "Pick the folder the game data is read from: " + ctx.settings.get("install_root"), true);
+        if (ctx.has_replays_folder_picker())
+            folder_button("settings/replays_folder", "Replays folder...", "Pick the folder match recordings are written to.", false);
     }
     toasts(ui, ctx);
     return true;

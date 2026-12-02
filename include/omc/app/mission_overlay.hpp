@@ -53,6 +53,16 @@ class MissionMatch {
     std::uint64_t selection_seq_ = 0;
     std::uint64_t music_seq_ = ~std::uint64_t(0);
     bool ended_ = false;
+    struct PendingOrder {
+        std::uint32_t id = 0;
+        std::string ability;
+        int cmd = 0;
+        std::uint32_t target = 0;
+        bool has_point = false;
+        double x = 0.0, y = 0.0;
+        bool queued = false;
+    };
+    std::shared_ptr<std::vector<PendingOrder>> pending_orders_ = std::make_shared<std::vector<PendingOrder>>();
 };
 
 class MissionOverlay {

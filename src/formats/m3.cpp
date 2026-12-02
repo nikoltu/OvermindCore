@@ -1568,10 +1568,7 @@ std::vector<M3Particle> M3::decode_particles() const {
             if (base + rec <= data.size())
                 p.raw.assign(data.begin() + long(base), data.begin() + long(base + rec));
             static const bool kBurst = std::getenv("OMC_NO_PAR_BURST") == nullptr;
-            static const bool kBurstV12Old = std::getenv("OMC_PAR_BURST_V12_OLD") != nullptr;
-            static const bool kBurstVerOld = std::getenv("OMC_PAR_BURST_VER_OLD") != nullptr;
-            const uint32_t burst_at = kBurstVerOld ? (s.version == 21 ? 700u : (s.version == 12 && !kBurstV12Old) ? 684u : 0u)
-                                      : (s.version == 12 && kBurstV12Old) || f.flip < 24u ? 0u : f.flip - 24u;
+            const uint32_t burst_at = f.flip < 24u ? 0u : f.flip - 24u;
             if (kBurst && burst_at && rec >= burst_at + 12 && base + burst_at + 12 <= data.size()) {
                 p.burst_interp = rd16(&data[base + burst_at]);
                 p.burst_flags = rd16(&data[base + burst_at + 2]);
@@ -1652,8 +1649,7 @@ std::vector<M3Particle> M3::decode_particles() const {
                         if (std::isfinite(lw) && lw > 0.0f && lw < 1000.0f) p.length_width = lw;
                     }
                 }
-                static const bool kNoFlipTypeOld = std::getenv("OMC_PAR_NOFLIP_TYPE_OLD") != nullptr;
-                if (!kNoFlipTypeOld && cols == 0 && rows == 0 && f.flip + 52 <= rec && base + f.flip + 52 <= data.size()) {
+                if (cols == 0 && rows == 0 && f.flip + 52 <= rec && base + f.flip + 52 <= data.size()) {
                     const uint32_t ty = rd32(&data[base + f.flip + 44]);
                     const float lw = rd_f32(&data[base + f.flip + 48]);
                     if (ty <= 12) p.ptype = ty;

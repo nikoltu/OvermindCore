@@ -171,6 +171,21 @@ std::string short_date(const std::string& d) {
     return d;
 }
 
+bool replays_keys_old() {
+    static const bool old = std::getenv("OMC_REPLAYS_KEYS_OLD") != nullptr;
+    return old;
+}
+
+bool replays_play_old() {
+    static const bool old = std::getenv("OMC_REPLAYS_PLAY_OLD") != nullptr;
+    return old;
+}
+
+bool replays_folder_link_old() {
+    static const bool old = std::getenv("OMC_REPLAYS_FOLDER_LINK_OLD") != nullptr;
+    return old;
+}
+
 void panel_look(Ui& ui, const Rect& r) {
     ui.fill(r, theme::Rgb{2, 7, 16}, 215);
     ui.edge(r, theme::Rgb{34, 70, 118}, 1.0f);
@@ -183,10 +198,20 @@ bool screen_replays(Ui& ui, ShellCtx& ctx) {
     chrome(ui, ctx, "REPLAYS AND SAVES", menu_chrome_flags());
     UiState& st = ui.state();
     const std::string& dir = ctx.replays_dir();
+    if (!replays_keys_old() && ui.keys().ctrl_r && st.modal.empty()) ctx.rescan_recordings();
     const std::vector<ShellCtx::RecordingRow> rows = ctx.recordings(false);
     ui.fill(ui.view(), theme::Rgb{0, 8, 20}, 120);  // the planet sits darker and bluer behind this page
 
     ui.text(ui.at(rp(82, 113, 120, 26)), "MY REPLAYS", v2::kSmall, v2::kTextHi);
+    if (dir.empty() && !replays_folder_link_old()) {
+        ui.banner(ui.at(rp(310, 106, 330, 46)), State::Warn, "No folder", "No replays folder is configured.");
+        Opts cf;
+        cf.hint = "Open the settings.";
+        cf.trigger = "ReplaysChangeFolderButton";
+        cf.enabled = ctx.router.edge_for("ReplaysChangeFolderButton") != nullptr;
+        cf.why_disabled = "The settings are not reachable from here.";
+        if (ui.button("replays/change_folder", ui.at(rp(650, 114, 170, 30)), "Change folder", ButtonKind::Normal, cf)) ctx.router.follow("ReplaysChangeFolderButton");
+    }
     {
         std::error_code ec;
         const bool can_open = !dir.empty() && ctx.has_folder_opener() && std::filesystem::is_directory(dir, ec);
@@ -294,6 +319,15 @@ bool screen_replays(Ui& ui, ShellCtx& ctx) {
     if (rows.empty()) {
         ui.text(ui.at(rp(81, 340, 740, 30)), "No replays yet", v2::kH3, v2::kTextHi, Align::Centre);
         ui.text(ui.at(rp(81, 372, 740, 24)), "Every finished match is recorded here.", v2::kBody, v2::kTextBody, Align::Centre);
+        if (!replays_play_old()) {
+            if (!dir.empty()) ui.text(ui.at(rp(81, 400, 740, 22)), dir, v2::kSmall, v2::kTextMuted, Align::Centre);
+            Opts pl;
+            pl.hint = "Play a match against the computer.";
+            pl.trigger = "ReplaysPlayButton";
+            pl.enabled = ctx.router.edge_for("ReplaysPlayButton") != nullptr;
+            pl.why_disabled = "Playing is not reachable from here.";
+            if (ui.button("replays/empty_play", ui.at(rp(361, 436, 180, 42)), "Play", ButtonKind::Primary, pl)) ctx.router.follow("ReplaysPlayButton");
+        }
     } else {
         const Rect vp = ui.at(rp(94, 202, 722, 466));
         const int pitch = ui.px(rp(0, 0, 0, 36).h), row_h = ui.px(rp(0, 0, 0, 35).h);
@@ -341,6 +375,7 @@ bool screen_replays(Ui& ui, ShellCtx& ctx) {
         if (cur->map_missing && cur->readable) line(520, "Its map is not in the map library.", v2::kSmall, v2::kWarn);
     }
 
+    if (!replays_keys_old() && ui.keys().del && st.modal.empty() && cur && !cur->foreign) ui.open_modal("replays/delete");
     const bool can = cur && cur->readable && !cur->map_missing && !cur->foreign;
     {
         Opts o;

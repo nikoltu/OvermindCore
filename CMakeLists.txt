@@ -1,8 +1,18 @@
 cmake_minimum_required(VERSION 3.16)
-project(overmindcore VERSION 0.2.45 LANGUAGES CXX)
+project(overmindcore VERSION 0.2.80 LANGUAGES CXX)
 
 set(OVERMINDCORE_STAGE "alpha")
 set(OMC_GENERATED_DIR ${CMAKE_CURRENT_BINARY_DIR}/generated)
+find_package(Git QUIET)
+set(OMC_BUILD_ID_CPP ${OMC_GENERATED_DIR}/build_id.cpp)
+set(OMC_BUILD_ID_ARGS -DSRC=${CMAKE_CURRENT_SOURCE_DIR} -DOUT=${OMC_BUILD_ID_CPP} -DGIT_EXECUTABLE=${GIT_EXECUTABLE}
+    -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/git_identity.cmake)
+file(MAKE_DIRECTORY ${OMC_GENERATED_DIR})
+execute_process(COMMAND ${CMAKE_COMMAND} ${OMC_BUILD_ID_ARGS})
+add_custom_target(omc_build_id
+                  COMMAND ${CMAKE_COMMAND} ${OMC_BUILD_ID_ARGS}
+                  BYPRODUCTS ${OMC_BUILD_ID_CPP}
+                  VERBATIM)
 configure_file(include/omc/core/version.hpp.in
                ${OMC_GENERATED_DIR}/omc/core/version.hpp @ONLY)
 
@@ -83,6 +93,7 @@ add_library(omc_core STATIC
   src/app/shell_screens_lobby_glue.cpp
   src/app/shell_screens_settings.cpp
   src/app/player_variables.cpp
+  src/app/config_store.cpp
   src/app/player_files.cpp
   src/app/shell_screens_profile.cpp
   src/app/profile_data.cpp
@@ -96,6 +107,7 @@ add_library(omc_core STATIC
   src/app/shell_screens_replays.cpp
   src/app/shell_screens_loadgame.cpp
   src/app/shell_screens_about.cpp
+  src/app/shell_screens_data.cpp
   src/app/shell_screens_custom.cpp
   src/app/shell_screens_campaign.cpp
   src/app/shell_screens_lan.cpp
@@ -170,6 +182,11 @@ add_library(omc_core STATIC
   src/app/melee_hangar.cpp
   src/app/match_result.cpp
   src/app/replay.cpp
+  src/app/session_identity.cpp
+  src/core/sha256.cpp
+  src/data/catalog_hash.cpp
+  src/sim/ruleset.cpp
+  ${OMC_BUILD_ID_CPP}
   src/app/replay_orders.cpp
   src/app/control.cpp
   src/app/melee.cpp
@@ -216,6 +233,7 @@ add_library(omc_core STATIC
   src/platform/touch_gestures.cpp
 )
 add_library(omc::core ALIAS omc_core)
+add_dependencies(omc_core omc_build_id)
 target_include_directories(omc_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${OMC_GENERATED_DIR})
 target_compile_features(omc_core PUBLIC cxx_std_17)
 if(WIN32)
@@ -223,6 +241,23 @@ if(WIN32)
 endif()
 if(ANDROID)
   target_link_libraries(omc_core PUBLIC aaudio log)
+endif()
+
+if(WIN32)
+  set(OMC_SOCKET_SOURCE src/platform/socket_win32.cpp)
+else()
+  set(OMC_SOCKET_SOURCE src/platform/socket_posix.cpp)
+endif()
+add_library(omc_net STATIC
+  src/net/turn_scheduler.cpp
+  src/net/loopback.cpp
+  src/net/wire.cpp
+  src/net/tcp_link.cpp
+  ${OMC_SOCKET_SOURCE})
+add_library(omc::net ALIAS omc_net)
+target_link_libraries(omc_net PUBLIC omc_core)
+if(WIN32)
+  target_link_libraries(omc_net PUBLIC ws2_32)
 endif()
 
 find_package(Vulkan COMPONENTS glslc QUIET)

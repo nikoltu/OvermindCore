@@ -4,6 +4,7 @@
 #include <string>
 #include <vector>
 
+#include "omc/app/session_identity.hpp"
 #include "omc/sim/world.hpp"
 
 namespace omc::app {
@@ -16,6 +17,7 @@ struct TimedOrder {
     bool is_stop = false;
     bool is_command = false;
     sim::Command command;
+    int32_t player = -1;
 };
 
 enum class RecordKind : uint8_t { Order, Stop, Command };
@@ -36,6 +38,8 @@ struct OrderLog {
     std::vector<sim::Unit> initial_units;
     std::vector<TimedOrder> orders;
     int total_ticks = 0;
+    bool has_session = false;
+    SessionIdentity session;
 
     int32_t team_of(std::size_t p) const { return p < player_teams.size() ? player_teams[p] : -1; }
     int32_t controller_of(std::size_t p) const { return p < player_controllers.size() ? player_controllers[p] : (p == 0 ? 0 : 1); }
@@ -142,10 +146,14 @@ private:
 };
 
 inline constexpr char kOrderLogMagic[8] = {'S', 'C', '2', 'R', 'L', 'O', 'G', '\0'};
+inline constexpr uint32_t kOrderLogVersionSession = 8;
 inline constexpr uint32_t kOrderLogVersion = 7;
 inline constexpr uint32_t kOrderLogVersionNoCost = 6;
 inline constexpr uint32_t kOrderLogVersionTeamless = 5;
 
+uint32_t order_log_write_version(const OrderLog& log);
+void encode_timed_order(const TimedOrder& t, uint32_t version, std::vector<uint8_t>& out);
+bool decode_timed_order(const uint8_t*& p, const uint8_t* end, uint32_t version, TimedOrder& out);
 void write_order_log(const OrderLog& log, std::vector<uint8_t>& out);
 bool read_order_log(const uint8_t* data, size_t len, OrderLog& out);
 bool write_order_log_file(const OrderLog& log, const std::string& path);

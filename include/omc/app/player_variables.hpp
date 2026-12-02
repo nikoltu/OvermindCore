@@ -9,6 +9,7 @@ namespace omc::app {
 // OMC_SC2_VARIABLES names another file; OMC_OPTIONS_VARIABLES_OLD turns the lookup off.
 class PlayerVariables {
 public:
+    static void set_install_name(const std::string& name);
     static bool switched_off();
     static std::string game_folder();
     static std::string get(const std::string& key);

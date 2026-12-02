@@ -24,8 +24,10 @@
 #include "omc/app/melee_models.hpp"
 #include "omc/app/mission_overlay.hpp"
 #include "omc/app/platform.hpp"
+#include "omc/app/player_variables.hpp"
 #include "omc/core/client_identity.hpp"
 #include "omc/core/version.hpp"
+#include "omc/platform/file.hpp"
 #include "omc/casc/storage.hpp"
 #include "omc/data/catalog.hpp"
 #include "omc/data/melee_mods.hpp"
@@ -44,7 +46,7 @@
 #include "omc/render/vk_helpers.hpp"
 
 using namespace omc;
-namespace platform = omc::app::platform;
+namespace plat = omc::app::platform;
 
 namespace {
 
@@ -71,20 +73,33 @@ const char kLicenceNotice[] =
     "Everything else in this binary was written for this project.\n";
 
 app::InstallInfo resolve_install() {
-    app::set_campaign_bank_root(std::filesystem::path(platform::config_path()).parent_path().string());
-    std::string root = platform::get_config("install_root");
+    app::set_campaign_bank_root(omc::platform::u8string(omc::platform::u8path(plat::config_path()).parent_path()));
+    std::string root = plat::get_config("install_root");
     app::InstallInfo info = root.empty() ? app::InstallInfo{} : app::probe_install(root);
+    if (!info.valid) {
+        const std::string why = app::install_folder_prompt(root, info.message);
+        if (!why.empty()) plat::alert(omc::identity::kName, why);
+    }
     while (!info.valid) {
-        std::string picked = platform::pick_folder("Select your game installation folder");
-        if (picked.empty()) return {};
+        std::string picked = plat::pick_folder("Select your game installation folder");
+        if (picked.empty()) {
+            const std::string bye = app::install_folder_cancelled();
+            if (!bye.empty()) plat::alert(omc::identity::kName, bye);
+            return {};
+        }
         info = app::probe_install(picked);
         if (info.valid) {
-            platform::set_config("install_root", picked);
+            plat::set_config("install_root", picked);
         } else {
-            platform::alert(omc::identity::kName,
+            plat::alert(omc::identity::kName,
                             "That folder is not a valid game installation:\n" + info.message +
                                 "\n\nPick the folder that contains SC2Data.");
         }
+    }
+    {
+        std::filesystem::path root_path = omc::platform::u8path(info.install_root);
+        if (root_path.filename().empty() && root_path.has_parent_path()) root_path = root_path.parent_path();
+        app::PlayerVariables::set_install_name(omc::platform::u8string(root_path.filename()));
     }
     return info;
 }
@@ -127,7 +142,7 @@ public:
 
     bool read_map_file(const std::string& path, std::vector<std::uint8_t>& bytes,
                        std::string& error) override {
-        std::ifstream in(path, std::ios::binary);
+        std::ifstream in(omc::platform::u8path(path), std::ios::binary);
         if (!in) {
             error = "cannot open " + path;
             return false;
@@ -260,12 +275,12 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--version" || arg == "-v") {
-            platform::attach_parent_console();
+            plat::attach_parent_console();
             std::printf("overmindcore %s\n", omc::kVersion);
             return 0;
         }
         if (arg == "--help" || arg == "-h") {
-            platform::attach_parent_console();
+            plat::attach_parent_console();
             std::printf("overmindcore %s\n\n"
                         "  (no arguments)  launch the client\n"
 #if OMC_HAVE_API
@@ -287,17 +302,17 @@ int main(int argc, char** argv) {
             return 0;
         }
         if (arg == "--licences" || arg == "--licenses") {
-            platform::attach_parent_console();
+            plat::attach_parent_console();
             std::printf("%s", kLicenceNotice);
             return 0;
         }
         if (arg == "--replay-event-table") {
-            platform::attach_parent_console();
+            plat::attach_parent_console();
             print_replay_event_table();
             return 0;
         }
         if (arg == "--replay-events" && i + 1 < argc) {
-            platform::attach_parent_console();
+            plat::attach_parent_console();
             return print_replay_events(argv[i + 1]);
         }
     }
@@ -471,7 +486,7 @@ int main(int argc, char** argv) {
     auto mem_mark = [&](const std::string& stage) {
         if (!std::getenv("OMC_MEM_TRACE")) return;
         double ws = 0.0, pv = 0.0;
-        platform::process_memory_mb(ws, pv);
+        plat::process_memory_mb(ws, pv);
         std::printf("overmindcore: mem stage %-28s private %7.1f MB (+%6.1f)  working set %7.1f MB\n", stage.c_str(), pv, pv - mem_prev, ws);
         std::fflush(stdout);
         mem_prev = pv;
@@ -485,7 +500,7 @@ int main(int argc, char** argv) {
         const std::vector<app::StartupStep> plan = app::plan_startup(
             {"AbilData.xml", "RequirementData.xml", "RequirementNodeData.xml", "LightData.xml",
              "TerrainData.xml", "TerrainTexData.xml"});
-        platform::LoadingScreen splash(omc::identity::kName);
+        plat::LoadingScreen splash(omc::identity::kName);
         for (std::size_t i = 0; i < plan.size(); ++i) {
             splash.progress(float(i) / float(plan.size()), plan[i].label);
             app::run_startup_step(plan[i], info.data_dir, store, cat, models);
@@ -509,22 +524,22 @@ int main(int argc, char** argv) {
         }
         splash.progress(1.0f, "Preparing menu");
     } catch (const std::exception& e) {
-        platform::alert(omc::identity::kName, std::string("Failed to load game data:\n") + e.what());
+        plat::alert(omc::identity::kName, std::string("Failed to load game data:\n") + e.what());
         return 1;
     }
 
     app::FrontEnd fe(cat, models, store);
     mem_mark("front end");
-    fe.set_config_io(platform::get_config, platform::set_config);
+    fe.set_config_io(plat::get_config, plat::set_config);
     fe.set_menu_data_dir(info.data_dir);
 
-    std::vector<platform::MapEntry> casc_entries;
+    std::vector<plat::MapEntry> casc_entries;
     for (const app::CascMap& cm : app::discover_casc_maps(store)) {
         try {
             std::vector<std::uint8_t> mb = store.read_by_name(cm.path);
             std::string title = app::read_casc_map_name(mb);
             formats::LoadedMap lm = formats::load_map_terrain(std::move(mb));
-            platform::MapEntry e;
+            plat::MapEntry e;
             e.path = cm.path;
             e.casc = true;
             const std::string sz = std::to_string(lm.width) + "x" + std::to_string(lm.height);
@@ -537,30 +552,45 @@ int main(int argc, char** argv) {
 
     if (!std::getenv("OMC_MISSION_MATCH_OLD"))
         for (const app::CascMap& cm : app::discover_folder_maps(store)) {
-            platform::MapEntry e;
+            plat::MapEntry e;
             e.path = cm.path;
             e.casc = true;
             e.folder = true;
             e.name = "Campaign: " + cm.name;
             casc_entries.push_back(std::move(e));
         }
-    auto with_casc = [&](std::vector<platform::MapEntry> folder) {
+    auto with_casc = [&](std::vector<plat::MapEntry> folder) {
         folder.insert(folder.end(), casc_entries.begin(), casc_entries.end());
         return folder;
     };
-    std::string maps_dir = platform::get_config("maps_dir");
-    fe.set_double_click_ms(platform::double_click_ms());
-    fe.set_clipboard_callback(platform::clipboard_text);
+    std::string maps_dir = plat::get_config("maps_dir");
+    fe.set_double_click_ms(plat::double_click_ms());
+    fe.set_clipboard_callback(plat::clipboard_text);
     fe.set_wall_clock([] { return std::time(nullptr); });
-    fe.set_open_folder_callback(platform::open_folder);
-    fe.set_about(kLicenceNotice, platform::config_path());
-    fe.set_maps(with_casc(!maps_dir.empty() ? platform::list_maps(maps_dir)
-                                            : platform::list_maps(info.install_root)));
+    fe.set_open_folder_callback(plat::open_folder);
+    fe.set_about(kLicenceNotice, plat::config_path());
+    fe.set_maps(with_casc(!maps_dir.empty() ? plat::list_maps(maps_dir)
+                                            : plat::list_maps(info.install_root)));
     fe.set_maps_folder_callback([&] {
-        std::string d = platform::pick_folder("Select a folder that contains .SC2Map files");
+        std::string d = plat::pick_folder("Select a folder that contains .SC2Map files");
         if (d.empty()) return;
-        platform::set_config("maps_dir", d);
-        fe.set_maps(with_casc(platform::list_maps(d)));
+        plat::set_config("maps_dir", d);
+        fe.set_maps(with_casc(plat::list_maps(d)));
+    });
+    fe.set_game_folder_callback([]() -> std::string {
+        const std::string d = plat::pick_folder("Select your game installation folder");
+        if (d.empty()) return std::string();
+        const app::InstallInfo probe = app::probe_install(d);
+        if (!probe.valid) return "That folder is not a valid game installation: " + probe.message;
+        plat::set_config("install_root", d);
+        return "Game folder saved. It is used the next time the client starts.";
+    });
+    fe.set_replays_folder_callback([&fe]() -> std::string {
+        const std::string d = plat::pick_folder("Select the folder for match recordings");
+        if (d.empty()) return std::string();
+        plat::set_config("replays_dir", d);
+        fe.set_replays_dir(d);
+        return "Replays folder set.";
     });
     fe.set_console_renderer([&fe](casc::Storage& st, const data::Catalog& c, const std::string& skin, std::uint32_t w, std::uint32_t h) {
         app::ConsoleView cv;
@@ -610,16 +640,16 @@ int main(int argc, char** argv) {
         return render_ss(st, pm, fov_rad, cam_bone, znear, zfar, w, h, &pl);
     });
     {
-        std::string rd = platform::get_config("replays_dir");
+        std::string rd = plat::get_config("replays_dir");
         if (rd.empty()) {
-            const std::string cfgp = platform::config_path();
+            const std::string cfgp = plat::config_path();
             const std::size_t cut = cfgp.find_last_of("/\\");
             rd = (cut == std::string::npos ? std::string(".") : cfgp.substr(0, cut)) + "/replays";
         }
         fe.set_replays_dir(rd);
-        std::string sd = platform::get_config("saves_dir");
+        std::string sd = plat::get_config("saves_dir");
         if (sd.empty()) {
-            const std::string cfgp = platform::config_path();
+            const std::string cfgp = plat::config_path();
             const std::size_t cut = cfgp.find_last_of("/\\");
             sd = (cut == std::string::npos ? std::string(".") : cfgp.substr(0, cut)) + "/saves";
         }
@@ -634,22 +664,22 @@ int main(int argc, char** argv) {
     if (want_listen) {
         std::string err;
         if (!server.start(api_port, err)) {
-            platform::attach_parent_console();
+            plat::attach_parent_console();
             std::fprintf(stderr, "overmindcore: --listen failed on port %d: %s\n", api_port,
                          err.c_str());
-            platform::alert(omc::identity::kName,
+            plat::alert(omc::identity::kName,
                             "Could not open the API port " + std::to_string(api_port) + ":\n" +
                                 err);
             return 1;
         }
-        platform::attach_parent_console();
+        plat::attach_parent_console();
         std::printf("overmindcore: API listening on ws://127.0.0.1:%d/sc2api\n", api_port);
         std::fflush(stdout);
         fe.enter_lobby();
     }
 #else
     if (want_listen) {
-        platform::attach_parent_console();
+        plat::attach_parent_console();
         std::fprintf(stderr, "overmindcore: --listen: this build has no API server (configure with -DOMC_API=ON)\n");
         return 1;
     }
@@ -759,7 +789,7 @@ int main(int argc, char** argv) {
             }
             if (cam_frame == 2 || cam_frame % 60 == 0) {
                 double ws = 0.0, pv = 0.0;
-                platform::process_memory_mb(ws, pv);
+                plat::process_memory_mb(ws, pv);
                 const double gl = double(render::gpu_alloc_bytes()[0].load()) / 1048576.0, gh = double(render::gpu_alloc_bytes()[1].load()) / 1048576.0;
                 const render::TextureDecodePool* dp = render::TextureDecodePool::existing();
                 const double pool_mb = dp ? double(dp->bytes()) / 1048576.0 : 0.0;
@@ -1027,11 +1057,11 @@ int main(int argc, char** argv) {
             app::melee_shadow_clip(cat),
             [&]() -> const render::FogField* { return fe.ground_fog(); });
         if (!r.created) {
-            platform::alert(omc::identity::kName, "Could not open a display window (Vulkan/WSI unavailable).");
+            plat::alert(omc::identity::kName, "Could not open a display window (Vulkan/WSI unavailable).");
             return 1;
         }
     } catch (const std::exception& e) {
-        platform::alert(omc::identity::kName, std::string("Renderer error:\n") + e.what());
+        plat::alert(omc::identity::kName, std::string("Renderer error:\n") + e.what());
         return 1;
     }
     return 0;

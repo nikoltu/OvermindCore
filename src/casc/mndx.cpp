@@ -1,5 +1,7 @@
 #include "omc/casc/mndx.hpp"
 
+#include "omc/platform/file.hpp"
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -847,28 +849,28 @@ bool Mndx::save_cache(const std::string& path, const std::string& key) const {
     static std::atomic<std::uint32_t> serial{0};
     const std::string tmp = path + "." + std::to_string(std::random_device{}()) + "." + std::to_string(serial.fetch_add(1)) + ".tmp";
     std::error_code ec;
-    std::filesystem::create_directories(std::filesystem::path(path).parent_path(), ec);
+    std::filesystem::create_directories(omc::platform::u8path(path).parent_path(), ec);
     {
-        std::ofstream f(tmp, std::ios::binary);
+        std::ofstream f(omc::platform::u8path(tmp), std::ios::binary);
         if (!f) return false;
         f.write(reinterpret_cast<const char*>(out.data()), std::streamsize(out.size()));
         if (!f) {
             f.close();
-            std::filesystem::remove(tmp, ec);
+            std::filesystem::remove(omc::platform::u8path(tmp), ec);
             return false;
         }
     }
-    std::filesystem::rename(tmp, path, ec);
+    std::filesystem::rename(omc::platform::u8path(tmp), omc::platform::u8path(path), ec);
     if (ec) {
         std::error_code ignored;
-        std::filesystem::remove(tmp, ignored);
+        std::filesystem::remove(omc::platform::u8path(tmp), ignored);
         return false;
     }
     return true;
 }
 
 bool Mndx::load_cache(const std::string& path, const std::string& key) {
-    std::ifstream f(path, std::ios::binary | std::ios::ate);
+    std::ifstream f(omc::platform::u8path(path), std::ios::binary | std::ios::ate);
     if (!f) return false;
     const std::streamoff size = f.tellg();
     if (size < 8 + 8) return false;

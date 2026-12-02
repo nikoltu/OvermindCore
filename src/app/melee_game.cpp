@@ -4459,7 +4459,6 @@ bool MeleeGame::human_morph(std::uint32_t caster, const std::string& morph_abil)
 
 bool MeleeGame::script_ability_order(std::uint32_t id, const std::string& abil, int cmd, std::uint32_t target,
                                      bool has_point, sim::Fixed px, sim::Fixed py, bool queued) {
-    (void)cmd;
     if (!cat_ || abil.empty() || id >= world_.units().size()) return false;
     const sim::Unit& u = world_.units()[id];
     if (!u.alive) return false;
@@ -4476,6 +4475,148 @@ bool MeleeGame::script_ability_order(std::uint32_t id, const std::string& abil, 
         morph_as_player_ = prev;
         return ok;
     }
+    static const bool kScriptCloakOld = std::getenv("OMC_SCRIPT_CLOAK_OLD") != nullptr;
+    if (e->tag == "CAbilBehavior" && !kScriptCloakOld && u.cloak_drain.raw() > 0) {
+        bool is_cloak = false;
+        for (const std::string& beh : cat_->array_links("CAbil", abil, "BehaviorArray"))
+            if (cat_->cloak_drain(beh)) is_cloak = true;
+        if (is_cloak) {
+            sim::Unit& w = world_.unit(id);
+            if (cmd == 1) {
+                if (w.cloaked) world_.set_cloak(id, false);
+                return true;
+            }
+            if (w.cloaked) return true;
+            const sim::Fixed cost = ability_energy_cost(*cat_, abil);
+            if (w.energy < cost || !world_.set_cloak(id, true)) return false;
+            w.energy = w.energy - cost;
+            return true;
+        }
+    }
+    static const bool kScriptLandOld = std::getenv("OMC_SCRIPT_LAND_OLD") != nullptr;
+    if (e->tag == "CAbilMorphPlacement" && !kScriptLandOld && has_point && u.flying) {
+        sim::Fixed x = px, y = py;
+        if (!land_site(id, x, y)) return false;
+        return world_.order_land(id, x, y);
+    }
+    static const bool kScriptTrainOld = std::getenv("OMC_SCRIPT_TRAIN_OLD") != nullptr;
+    static const bool kScriptAbilCostOld = std::getenv("OMC_SCRIPT_ABIL_COST_OLD") != nullptr;
+    if ((e->tag == "CAbilTrain" || e->tag == "CAbilArmMagazine") && !kScriptTrainOld && cmd >= 0) {
+        bool carries = false;
+        for (const std::string& ab : cat_->array_links("CUnit", u.catalog_id, "AbilArray"))
+            if (ab == abil) carries = true;
+        if (!carries || u.constructing || morph_blocks_queue(id)) return false;
+        const std::string index = std::string(e->tag == "CAbilTrain" ? "Train" : "Ammo") + std::to_string(cmd + 1);
+        const auto row = cat_->ability_info_row(abil, index);
+        if (!row || row->unit.empty()) return false;
+        const double ft = folded_train_time(abil, index, row->time);
+        data::UnitCost c = data::unit_cost(*cat_, row->unit);
+        if (!kScriptAbilCostOld) {
+            c.minerals = std::max(0, c.minerals + row->minerals);
+            c.gas = std::max(0, c.gas + row->gas);
+        }
+        const sim::Unit proto = make_unit(*cat_, row->unit, u.player);
+        return MeleeCommands::train(world_, id, proto, c.minerals, c.gas, ft > 0 ? sim::Fixed::from_double(ft) : sim::Fixed(),
+                                    MeleeCommands::kPendingCap, std::max(1, row->unit_count));
+    }
+    static const bool kScriptWarpOld = std::getenv("OMC_SCRIPT_WARP_TRAIN_OLD") != nullptr;
+    if (e->tag == "CAbilWarpTrain" && !kScriptWarpOld && cmd >= 0 && has_point) {
+        bool carries = false;
+        for (const std::string& ab : cat_->array_links("CUnit", u.catalog_id, "AbilArray"))
+            if (ab == abil) carries = true;
+        if (!carries || u.constructing) return false;
+        const auto row = cat_->ability_info_row(abil, "Train" + std::to_string(cmd + 1));
+        if (!row || row->unit.empty() || !cat_->find("CUnit", row->unit)) return false;
+        data::UnitCost c = data::unit_cost(*cat_, row->unit);
+        if (!kScriptAbilCostOld) {
+            c.minerals = std::max(0, c.minerals + row->minerals);
+            c.gas = std::max(0, c.gas + row->gas);
+        }
+        const sim::Unit proto = make_unit(*cat_, row->unit, u.player);
+        const double rate = cat_->warp_progress_rate(row->unit, world_.power_level_at(px, py, u.player));
+        const sim::Fixed forming =
+            row->time > 0 ? sim::Fixed::from_double(row->time / (rate > 0 ? rate : 1.0)) : sim::Fixed();
+        const sim::Fixed charge = row->warp_charge > 0 ? sim::Fixed::from_double(row->warp_charge) : sim::Fixed();
+        return world_.warp_train(id, proto, px, py, forming, charge, c.minerals, c.gas);
+    }
+    static const bool kScriptLoadOld = std::getenv("OMC_SCRIPT_LOAD_OLD") != nullptr;
+    if (e->tag == "CAbilTransport" && !kScriptLoadOld && (cmd == 0 || cmd == 4)) {
+        if (u.cargo_space <= 0 || u.constructing) return false;
+        static const bool kScriptLoadAllOld = std::getenv("OMC_SCRIPT_LOAD_ALL_OLD") != nullptr;
+        static const bool kScriptLoadCheckOld = std::getenv("OMC_SCRIPT_LOAD_CHECK_OLD") != nullptr;
+        if (cmd == 4) {
+            const double radius = std::atof(cat_->scalar("CAbil", abil, "SearchRadius").value_or("0").c_str());
+            return radius > 0.0 && load_all_into(id, radius, u.player, !kScriptLoadAllOld, !kScriptLoadAllOld && queued) > 0;
+        }
+        if (target >= world_.units().size() || target == id) return false;
+        const sim::Unit& pu = world_.units()[target];
+        if (!pu.alive || pu.loaded || pu.player != u.player || pu.cargo_size <= 0 || pu.cargo_space > 0) return false;
+        if (!kScriptLoadCheckOld) {
+            const sim::Unit& tr = u;
+            const sim::Unit& cg = pu;
+            if (cg.flying) return false;
+            if (tr.max_cargo_size > 0 && cg.cargo_size > tr.max_cargo_size) return false;
+            if (tr.load_require_race >= 0 && cg.race_index != tr.load_require_race) return false;
+            if (!tr.load_require_types.empty() &&
+                std::find(tr.load_require_types.begin(), tr.load_require_types.end(), cg.catalog_id) == tr.load_require_types.end())
+                return false;
+            if (std::find(tr.load_exclude_types.begin(), tr.load_exclude_types.end(), cg.catalog_id) != tr.load_exclude_types.end())
+                return false;
+            if (tr.cargo_space - world_.cargo_used(tr.id) < cg.cargo_size) return false;
+        }
+        if (u.speed.raw() > 0)
+            return world_.issue(id, sim::Order{sim::OrderType::Load, sim::Fixed(), sim::Fixed(), target}, queued, true, true);
+        return world_.issue(target, sim::Order{sim::OrderType::Load, sim::Fixed(), sim::Fixed(), id}, queued, true, true);
+    }
+    static const bool kScriptQueueOld = std::getenv("OMC_SCRIPT_QUEUE_CANCEL_OLD") != nullptr;
+    if (e->tag == "CAbilQueue" && !kScriptQueueOld && cmd == 0) {
+        static const bool kScriptQueueAbilOld = std::getenv("OMC_SCRIPT_QUEUE_ABIL_OLD") != nullptr;
+        if (!kScriptQueueAbilOld) {
+            bool carries = false;
+            for (const std::string& ab : cat_->array_links("CUnit", u.catalog_id, "AbilArray"))
+                if (ab == abil) carries = true;
+            if (!carries) return false;
+        }
+        return world_.cancel_train(id);
+    }
+    static const bool kScriptBuildOld = std::getenv("OMC_SCRIPT_BUILD_OLD") != nullptr;
+    if (e->tag == "CAbilBuild" && !kScriptBuildOld && cmd >= 0 && has_point) {
+        bool carries = false;
+        for (const std::string& ab : cat_->array_links("CUnit", u.catalog_id, "AbilArray"))
+            if (ab == abil) carries = true;
+        if (!carries || u.constructing) return false;
+        const auto row = cat_->ability_info_row(abil, "Build" + std::to_string(cmd + 1));
+        if (!row || row->unit.empty() || !cat_->find("CUnit", row->unit)) return false;
+        ScriptBuild b;
+        b.worker = id;
+        b.x = px;
+        b.y = py;
+        double sfx = 0.5, sfy = 0.5;
+        if (cat_->unit_placement_grid_phase(row->unit, sfx, sfy)) {
+            b.x = sim::Fixed::from_double(std::floor(px.to_double() - sfx + 0.5) + sfx);
+            b.y = sim::Fixed::from_double(std::floor(py.to_double() - sfy + 0.5) + sfy);
+        }
+        b.unit = row->unit;
+        b.abil = abil;
+        b.time = row->time;
+        if (!queued) {
+            script_builds_.erase(std::remove_if(script_builds_.begin(), script_builds_.end(),
+                                                [&](const ScriptBuild& s) { return s.worker == id; }),
+                                 script_builds_.end());
+            static const bool kBuildReplaceOld = std::getenv("OMC_SCRIPT_BUILD_REPLACE_OLD") != nullptr;
+            if (!kBuildReplaceOld) {
+                const auto paid = script_paid_.find(id);
+                if (paid != script_paid_.end()) {
+                    world_.cancel_worker_build(id, paid->second.first, paid->second.second);
+                    script_paid_.erase(paid);
+                }
+                return start_script_build(b);
+            }
+            if (!world_.worker_committed(id)) return start_script_build(b);
+        }
+        script_builds_.push_back(std::move(b));
+        return true;
+    }
     if (e->tag == "CAbilHarvest") {
         if (target >= world_.units().size() || !world_.units()[target].alive) return false;
         sim::Unit& w = world_.unit(id);
@@ -4489,6 +4630,62 @@ bool MeleeGame::script_ability_order(std::uint32_t id, const std::string& abil, 
         return cast_policy_->cast_now(world_, id, abil, id, queued);
     }
     return false;
+}
+
+bool MeleeGame::start_script_build(const ScriptBuild& b) {
+    if (!cat_ || b.worker >= world_.units().size()) return false;
+    const sim::Unit& w = world_.units()[b.worker];
+    if (!w.alive) return false;
+    sim::Unit proto = make_unit(*cat_, b.unit, w.player);
+    proto.speed = sim::Fixed();
+    const data::UnitCost c = data::build_charge(*cat_, b.unit, w.catalog_id, b.abil);
+    const sim::Player& pp = world_.player(w.player);
+    if (pp.minerals < c.minerals || pp.gas < c.gas) return false;
+    const bool started = world_.issue_worker_build(b.worker, b.x, b.y, proto, c.minerals, c.gas,
+                                                   b.time > 0 ? sim::Fixed::from_double(b.time) : sim::Fixed(),
+                                                   sim::Fixed::from_int(2), build_verb_for(b.worker));
+    if (started) script_paid_[b.worker] = {c.minerals, c.gas};
+    return started;
+}
+
+void MeleeGame::script_order_released(std::uint32_t id) {
+    static const bool kBuildClearOld = std::getenv("OMC_SCRIPT_BUILD_CLEAR_OLD") != nullptr;
+    if (kBuildClearOld || script_builds_.empty()) return;
+    script_builds_.erase(std::remove_if(script_builds_.begin(), script_builds_.end(),
+                                        [&](const ScriptBuild& s) { return s.worker == id; }),
+                         script_builds_.end());
+}
+
+void MeleeGame::run_script_builds() {
+    std::vector<std::uint32_t> busy;
+    for (std::size_t i = 0; i < script_builds_.size();) {
+        const ScriptBuild& b = script_builds_[i];
+        if (b.worker >= world_.units().size() || !world_.units()[b.worker].alive) {
+            script_builds_.erase(script_builds_.begin() + long(i));
+            continue;
+        }
+        if (world_.worker_committed(b.worker) ||
+            std::find(busy.begin(), busy.end(), b.worker) != busy.end()) {
+            busy.push_back(b.worker);
+            ++i;
+            continue;
+        }
+        busy.push_back(b.worker);
+        const sim::Unit& w = world_.units()[b.worker];
+        const data::UnitCost c = data::build_charge(*cat_, b.unit, w.catalog_id, b.abil);
+        const sim::Player& pp = world_.player(w.player);
+        if (pp.minerals < c.minerals || pp.gas < c.gas) {
+            static const bool kBuildPayOld = std::getenv("OMC_SCRIPT_BUILD_PAY_OLD") != nullptr;
+            if (kBuildPayOld) {
+                ++i;
+            } else {
+                script_builds_.erase(script_builds_.begin() + long(i));
+            }
+            continue;
+        }
+        start_script_build(b);
+        script_builds_.erase(script_builds_.begin() + long(i));
+    }
 }
 
 bool MeleeGame::script_actor_message(std::uint32_t id, const std::string& actor, const std::string& message) {
@@ -6286,15 +6483,20 @@ bool MeleeGame::human_load_all(const std::string& abil_id) {
     if (!ce || ce->tag != "CAbilTransport") return false;
     const double radius = std::atof(cat_->scalar("CAbil", abil_id, "SearchRadius").value_or("0").c_str());
     if (radius <= 0.0) return false;
-    bool any = false;
-    for (std::uint32_t tid : selection_) {
-        if (tid >= world_.units().size()) continue;
+    for (std::uint32_t tid : selection_) load_all_into(tid, radius, cfg_.human_player);
+    return true;
+}
+
+int MeleeGame::load_all_into(std::uint32_t tid, double radius, std::int32_t player, bool trigger, bool queued) {
+    int issued = 0;
+    {
+        if (tid >= world_.units().size()) return 0;
         const Unit& t = world_.unit(tid);
-        if (!t.alive || t.player != cfg_.human_player || t.cargo_space <= 0) continue;
+        if (!t.alive || t.player != player || t.cargo_space <= 0) return 0;
         int room = t.cargo_space - world_.cargo_used(tid);
         for (const Unit& u : world_.units()) {
             if (room <= 0) break;
-            if (!u.alive || u.player != cfg_.human_player || u.id == tid || u.loaded || u.cargo_size <= 0 ||
+            if (!u.alive || u.player != player || u.id == tid || u.loaded || u.cargo_size <= 0 ||
                 u.cargo_space > 0 || u.flying)
                 continue;
             if (t.load_require_race >= 0 && u.race_index != t.load_require_race) continue;
@@ -6308,13 +6510,12 @@ bool MeleeGame::human_load_all(const std::string& abil_id) {
             const double dx = u.x.to_double() - t.x.to_double(), dy = u.y.to_double() - t.y.to_double();
             const double reach = radius + t.radius.to_double() + u.radius.to_double();
             if (dx * dx + dy * dy > reach * reach) continue;
-            world_.issue(u.id, sim::Order{sim::OrderType::Load, sim::Fixed(), sim::Fixed(), tid});
+            world_.issue(u.id, sim::Order{sim::OrderType::Load, sim::Fixed(), sim::Fixed(), tid}, queued, true, trigger);
             room -= u.cargo_size;
-            any = true;
+            ++issued;
         }
     }
-    (void)any;
-    return true;
+    return issued;
 }
 
 bool MeleeGame::consume_modal_target(sim::Fixed wx, sim::Fixed wy, bool queued) {
@@ -9144,16 +9345,23 @@ void MeleeGame::emit_scene(std::vector<render::SceneInstance>& scene) {
                             const std::vector<std::string> opening = props_of(r.args[1]);
                             const std::vector<std::string> content = props_of(r.args[2]);
                             const bool has_open = !opening.empty() && render::select_sequence(*sm, opening, ch.rig->seed) >= 0;
+                            float once_len = 0.0f;
                             if (has_open) {
                                 ch.rig->anim_play(r.args[0], opening, false, 2);
                                 for (render::AnimSlot& sl : ch.rig->slots)
                                     if (sl.name == r.args[0]) sl.content = content;
                             } else if (!content.empty()) {
-                                ch.rig->anim_play(r.args[0], content, true, 2);
+                                static const bool kChildOnceOld = std::getenv("OMC_CHILD_CONTENT_ONCE_OLD") != nullptr;
+                                bool once = false;
+                                for (std::size_t q = 3; q < r.args.size() && !kChildOnceOld; ++q)
+                                    if (r.args[q].find("ContentPlayOnce") != std::string::npos) once = true;
+                                ch.rig->anim_play(r.args[0], content, !once, 2);
+                                const int oseq = ch.rig->current_sequence();
+                                if (once && oseq >= 0 && std::size_t(oseq) < sm->sequences.size()) once_len = float(sm->sequences[std::size_t(oseq)].length_ms());
                             } else {
                                 continue;
                             }
-                            ch.finish_len_ms = 1e30f;
+                            ch.finish_len_ms = once_len > 0.0f ? once_len : 1e30f;
                             ch.finishing = true;
                             break;
                         }
@@ -9981,9 +10189,8 @@ void MeleeGame::emit_scene(std::vector<render::SceneInstance>& scene) {
         scene.push_back(inst);
     }
 
-    static const bool kMissileAnimOld = std::getenv("OMC_MISSILE_ANIM_OLD") != nullptr;
     auto missile_look = [&](render::SceneInstance& shot, const formats::Model* mm, const std::string& id, float flown_ms) {
-        if (kMissileAnimOld || !cat_ || !mm) return;
+        if (!cat_ || !mm) return;
         struct MissileLook { int seq = -1; bool forever = false; int then_seq = -1; std::array<float, 3> scale = {1.0f, 1.0f, 1.0f}; };
         static std::map<std::pair<const formats::Model*, std::string>, MissileLook> looks;
         auto lk = looks.find({mm, id});
@@ -11085,6 +11292,7 @@ bool MeleeGame::step(const render::InputState& in_arg, float dt_ms,
             apply_start_rally();
         }
         if (!defender_approach_.empty()) step_defender_approach();
+        if (!script_builds_.empty()) run_script_builds();
         static const bool kAutocastFirstOld = std::getenv("OMC_AUTOCAST_FIRST_OLD") != nullptr;
         if (!kAutocastFirstOld && !replay_drive_ && cast_policy_ && cfg_.human_player >= 0)
             cast_policy_->prime_autocast(world_, cfg_.human_player, autocast_primed_);
@@ -11670,11 +11878,10 @@ bool MeleeGame::step(const render::InputState& in_arg, float dt_ms,
             const formats::Model* m = models_->cmodel(*ui_store_, lk->bus.bus_model_swap);
             if (m && (u.id >= driver_.models.size() || driver_.models[u.id] != m)) driver_.set_model(u.id, m);
         }
-    static const bool kPointBeamOld = std::getenv("OMC_POINT_BEAM_OLD") != nullptr;
     for (const EffectActor& a : fx_host_.actors()) {
         if (!a.beam() || a.closing() || a.caster >= world_.units().size()) continue;
         if (a.target >= world_.units().size()) {
-            if (kPointBeamOld || (a.tx == 0.0f && a.ty == 0.0f)) continue;
+            if (a.tx == 0.0f && a.ty == 0.0f) continue;
             beam_refresh(a.caster, 0xFFFFFFFFu, 2, a.actor, true, 250.0f);
             for (BeamFx& b : beams_)
                 if (b.attacker == a.caster && b.slot == 2 && b.heal && b.phase < 2) {

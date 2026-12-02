@@ -912,6 +912,31 @@ bool World::move_unit_toward_impl(Unit& u, Fixed gx, Fixed gy, Fixed step) {
                 tcx = fcx;
                 tcy = fcy;
             }
+            static const bool kCutGapOld = std::getenv("OMC_CORNER_GAP_ENTER_OLD") != nullptr;
+            if (!kCutGapOld && nav_.has_cuts() && nav_.is_blocked_cell(tcx, tcy)) {
+                int wcx = 0, wcy = 0;
+                nav_.to_cell(wp.x, wp.y, wcx, wcy);
+                if (wcx == tcx && wcy == tcy) {
+                    Fixed mx, my;
+                    nav_.cell_center(tcx, tcy, mx, my);
+                    const Fixed cs = nav_.cell_size();
+                    const Fixed x0 = mx - cs / Fixed::from_int(2), y0 = my - cs / Fixed::from_int(2);
+                    for (int k = 0; k < 4; ++k) {
+                        const bool right = (k & 1) != 0, top = (k & 2) != 0;
+                        const Fixed c = nav_.corner_cut(tcx, tcy, right, top);
+                        if (c.raw() <= 0) continue;
+                        const Fixed a = right ? x0 + cs - u.x : u.x - x0;
+                        const Fixed b = top ? y0 + cs - u.y : u.y - y0;
+                        const Fixed wa = right ? x0 + cs - wp.x : wp.x - x0;
+                        const Fixed wb = top ? y0 + cs - wp.y : wp.y - y0;
+                        if (a + b < c && wa + wb < c) {
+                            tcx = fcx;
+                            tcy = fcy;
+                            break;
+                        }
+                    }
+                }
+            }
             if ((tcx != fcx || tcy != fcy) && !crushable_here && closed_step(fcx, fcy, tcx, tcy)) {
                 const Fixed full_x = u.x, full_y = u.y;
                 u.x = prev_x;
@@ -1016,7 +1041,28 @@ bool World::move_unit_toward_impl(Unit& u, Fixed gx, Fixed gy, Fixed step) {
                             const Fixed ox = wp.x - prev_x, oy = wp.y - prev_y, nx = wp.x - sx, ny = wp.y - sy;
                             int qx = 0, qy = 0;
                             nav_.to_cell(sx, sy, qx, qy);
-                            if (!disc_overlaps(sx, sy) && !nav_.is_blocked_cell(qx, qy) && nx * nx + ny * ny < ox * ox + oy * oy) {
+                            static const bool kEdgeGoalOld = std::getenv("OMC_WALL_EDGE_GOAL_OLD") != nullptr;
+                            bool side_slid = false;
+                            const Fixed mvx = full_x - prev_x, mvy = full_y - prev_y;
+                            const Fixed mvl = raw_length(mvx, mvy);
+                            if (!kEdgeGoalOld && u.wall_replanned && mvl.raw() > 0 &&
+                                (disc_overlaps(sx, sy) || nav_.is_blocked_cell(qx, qy) || nx * nx + ny * ny >= ox * ox + oy * oy)) {
+                                const Fixed inc = Fixed::from_ratio(1, 64);
+                                for (int n = 1; !side_slid && inc * Fixed::from_int(n) <= body_r; ++n)
+                                    for (int side = 0; side < 2 && !side_slid; ++side) {
+                                        const Fixed t = inc * Fixed::from_int(side == 0 ? n : -n);
+                                        const Fixed cx = full_x - mvy * t / mvl, cy = full_y + mvx * t / mvl;
+                                        int lx = 0, ly = 0;
+                                        nav_.to_cell(cx, cy, lx, ly);
+                                        if (nav_.is_blocked_cell(lx, ly) || closed_step(fcx, fcy, lx, ly) || disc_overlaps(cx, cy)) continue;
+                                        const Fixed ex = wp.x - cx, ey = wp.y - cy;
+                                        if (ex * ex + ey * ey >= ox * ox + oy * oy) continue;
+                                        u.x = cx;
+                                        u.y = cy;
+                                        side_slid = true;
+                                    }
+                            }
+                            if (!side_slid && !disc_overlaps(sx, sy) && !nav_.is_blocked_cell(qx, qy) && nx * nx + ny * ny < ox * ox + oy * oy) {
                                 u.x = sx;
                                 u.y = sy;
                             } else if (!u.wall_replanned) {

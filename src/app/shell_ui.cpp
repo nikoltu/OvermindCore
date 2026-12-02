@@ -368,7 +368,10 @@ void ShellSettings::log_match(const MatchRecord& m) {
     const int n = get_int("match.count", 0);
     set("match." + std::to_string(n), std::to_string(m.when) + "|" + clean(m.type) + "|" + clean(m.result) + "|" + clean(m.map) + "|" + clean(m.players));
     set("match.count", std::to_string(n + 1));
-    if (n >= 200) set("match." + std::to_string(n - 200), "-");
+    if (n >= 200) {
+        const char* old = std::getenv("OMC_SETTINGS_CACHE_OLD");
+        set("match." + std::to_string(n - 200), old && *old && *old != '0' ? "-" : "");
+    }
 }
 std::vector<MatchRecord> ShellSettings::match_log() const {
     std::vector<MatchRecord> out;
@@ -513,6 +516,7 @@ ShellKeys ShellKeys::read(const render::InputState& in) {
     k.escape = in.quit;
     k.shift = in.shift;
     k.ctrl_v = in.key_ctrl && (in.key_char == 'V' || in.key_char == 'v');
+    k.ctrl_r = in.key_ctrl && (in.key_char == 'R' || in.key_char == 'r');
     for (char ch : in.text)
         if (ch >= 0x20 && ch < 0x7F) k.text.push_back(ch);
     k.left = in.key_pan_left;
@@ -526,7 +530,7 @@ ShellKeys ShellKeys::read(const render::InputState& in) {
 }
 
 bool ShellKeys::any() const {
-    return tab || shift_tab || enter || space || backspace || page_up || page_down || home || end || del || f5 || ctrl_v ||
+    return tab || shift_tab || enter || space || backspace || page_up || page_down || home || end || del || f5 || ctrl_v || ctrl_r ||
            letter != 0 || !text.empty();
 }
 

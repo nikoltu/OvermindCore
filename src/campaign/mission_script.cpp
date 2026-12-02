@@ -456,6 +456,47 @@ void MissionScript::scan_cargo() {
     }
 }
 
+void MissionScript::scan_handicap() {
+    if (handicap_.empty()) return;
+    const std::size_t n = world_.units().size();
+    handicap_seen_.resize(n);
+    auto scaled = [](sim::Fixed base, int pct) { return sim::Fixed::from_raw(std::int32_t(std::int64_t(base.raw()) * pct / 100)); };
+    auto rescale = [](sim::Fixed cur, sim::Fixed to, sim::Fixed from) {
+        if (from.raw() <= 0) return cur;
+        const std::int64_t r = std::int64_t(cur.raw()) * to.raw() / from.raw();
+        return sim::Fixed::from_raw(std::int32_t(cur.raw() > 0 && r < 1 ? 1 : r));
+    };
+    for (std::size_t id = 0; id < n; ++id) {
+        sim::Unit& u = world_.unit(std::uint32_t(id));
+        if (!u.alive) continue;
+        HandicapSeen& s = handicap_seen_[id];
+        if (!s.init || s.type_id != u.type_id) {
+            s.init = true;
+            s.type_id = u.type_id;
+            s.base_hp = u.hp_max;
+            s.base_sh = u.shields_max;
+        } else {
+            if (u.hp_max != s.set_hp) s.base_hp = s.base_hp + (u.hp_max - s.set_hp);
+            if (u.shields_max != s.set_sh) s.base_sh = s.base_sh + (u.shields_max - s.set_sh);
+        }
+        const auto it = handicap_.find(u.player);
+        const int pct = it == handicap_.end() ? 100 : it->second;
+        const sim::Fixed hp_to = scaled(s.base_hp, pct), sh_to = scaled(s.base_sh, pct);
+        if (u.hp_max != hp_to) {
+            u.hp = rescale(u.hp, hp_to, u.hp_max);
+            u.hp_max = hp_to;
+        }
+        if (u.shields_max != sh_to) {
+            u.shields = rescale(u.shields, sh_to, u.shields_max);
+            u.shields_max = sh_to;
+        }
+        if (u.hp > u.hp_max) u.hp = u.hp_max;
+        if (u.shields > u.shields_max) u.shields = u.shields_max;
+        s.set_hp = u.hp_max;
+        s.set_sh = u.shields_max;
+    }
+}
+
 void MissionScript::step_to(std::int64_t tick) {
     for (std::int64_t k = rt_.vm().now() + 1; k <= tick; ++k) {
         rt_.vm().set_now(k - 1);
@@ -465,6 +506,7 @@ void MissionScript::step_to(std::int64_t tick) {
         scan_cargo();
         scan_autocast();
         scan_properties();
+        scan_handicap();
         step_waves();
         rt_.step_to(k);
     }
@@ -758,6 +800,12 @@ void MissionScript::bind() {
         if (!g || k < 1 || k > std::int64_t(g->units.size())) return Value{};
         return Value::of_handle(g->units[g->units.size() - std::size_t(k)]);
     });
+    if (!env_flag("OMC_SCRIPT_GROUP_RANDOM_OLD"))
+        vm.bind("UnitGroupRandomUnit", [this, filtered](NativeCall& c) {
+            const std::vector<std::int64_t> pool = filtered(rt_.vm().as<script::UnitGroupObj>(c.i(0)), int(c.i(1)));
+            if (pool.empty()) return Value{};
+            return Value::of_handle(pool[std::size_t(rt_.random_next() % pool.size())]);
+        });
     vm.bind("UnitGroupLoopBegin", [this](NativeCall& c) {
         const auto* g = rt_.vm().as<script::UnitGroupObj>(c.i(0));
         GroupLoop l;

@@ -15,6 +15,7 @@
 #include "omc/campaign/mission_load.hpp"
 #include "omc/casc/storage.hpp"
 #include "omc/data/catalog.hpp"
+#include "omc/platform/file.hpp"
 #include "omc/ui/font.hpp"
 
 namespace omc::app {
@@ -123,11 +124,15 @@ std::string campaign_bank_dir() {
     if (old && *old && *old != '0') return std::string();
     std::filesystem::path dir;
     if (const char* e = std::getenv("OMC_BANK_DIR"); e && *e) dir = e;
-    else if (!bank_root().empty()) dir = std::filesystem::path(bank_root()) / "Banks";
+    else if (!bank_root().empty()) dir = omc::platform::u8path(bank_root()) / "Banks";
     else return std::string();
     std::error_code ec;
     std::filesystem::create_directories(dir, ec);
-    return ec ? std::string() : dir.generic_string();
+    if (ec) return std::string();
+    std::string out = omc::platform::u8string(dir);
+    for (char& c : out)
+        if (c == 92) c = 47;
+    return out;
 }
 
 static std::string campaign_progress_file() {
@@ -141,7 +146,7 @@ campaign::CompletedSet load_campaign_progress() {
     campaign::CompletedSet done;
     const std::string path = campaign_progress_file();
     if (path.empty()) return done;
-    std::ifstream in(path);
+    std::ifstream in(omc::platform::u8path(path));
     std::string line;
     while (std::getline(in, line)) {
         while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
@@ -155,13 +160,13 @@ void save_campaign_progress(const campaign::CompletedSet& done) {
     if (path.empty()) return;
     const std::string tmp = path + ".tmp";
     {
-        std::ofstream out(tmp, std::ios::trunc);
+        std::ofstream out(omc::platform::u8path(tmp), std::ios::trunc);
         if (!out) return;
         for (const std::string& id : done) out << id << "\n";
         if (!out) return;
     }
     std::error_code ec;
-    std::filesystem::rename(tmp, path, ec);
+    std::filesystem::rename(omc::platform::u8path(tmp), omc::platform::u8path(path), ec);
 }
 
 std::shared_ptr<MissionMatch> MissionMatch::open(const casc::Storage& store, const data::Catalog& cat,
@@ -184,11 +189,18 @@ std::shared_ptr<MissionMatch> MissionMatch::open(const casc::Storage& store, con
         mm->ms_->set_bank_dir(campaign_bank_dir());
         MeleeGame* g = &game;
         mm->ms_->set_height_lookup([g](double x, double y) { return double(g->ground_z_at(float(x), float(y))); });
-        mm->ms_->set_ability_order([g](std::uint32_t id, const std::string& abil, int cmd, std::uint32_t target, bool has_point,
-                                       double x, double y, bool queued) {
+        std::shared_ptr<std::vector<PendingOrder>> pending = mm->pending_orders_;
+        static const bool kEarlyOld = std::getenv("OMC_SCRIPT_EARLY_ORDER_OLD") != nullptr;
+        mm->ms_->set_ability_order([g, pending](std::uint32_t id, const std::string& abil, int cmd, std::uint32_t target, bool has_point,
+                                                double x, double y, bool queued) {
+            if (!g->catalog() && !kEarlyOld) {
+                pending->push_back({id, abil, cmd, target, has_point, x, y, queued});
+                return true;
+            }
             return g->script_ability_order(id, abil, cmd, target, has_point, sim::Fixed::from_double(x),
                                            sim::Fixed::from_double(y), queued);
         });
+        mm->ms_->set_order_released([g](std::uint32_t id) { g->script_order_released(id); });
         mm->ms_->set_actor_message([g](std::uint32_t id, const std::string& actor, const std::string& message) {
             return g->script_actor_message(id, actor, message);
         });
@@ -213,6 +225,13 @@ void MissionMatch::on_tick(int tick) {
         std::vector<std::int64_t> handles;
         for (std::uint32_t id : game_->selection()) handles.push_back(ms_->unit_handle(id));
         ms_->observe_selection(sp, handles);
+    }
+    if (!pending_orders_->empty() && game_->catalog()) {
+        std::vector<PendingOrder> due;
+        due.swap(*pending_orders_);
+        for (const PendingOrder& p : due)
+            game_->script_ability_order(p.id, p.ability, p.cmd, p.target, p.has_point, sim::Fixed::from_double(p.x), sim::Fixed::from_double(p.y),
+                                        p.queued);
     }
     ms_->step_to(tick);
     if (ms_->selection_seq() != selection_seq_) {

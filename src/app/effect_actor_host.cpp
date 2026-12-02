@@ -517,8 +517,7 @@ void EffectActorHost::create(const sim::World& w, const Edge& e, const std::stri
     else if (e.on_unit != sim::kNoTarget) unit = e.on_unit;
     else if (host_subject) unit = e.target;
     if (!unit_ok(w, unit)) unit = sim::kNoTarget;
-    static const bool kCapOld = std::getenv("OMC_ACTOR_CAP_OLD") != nullptr;
-    if (!kCapOld) {
+    {
         const std::string terms = cat_->scalar(family, actor, "Terms").value_or("");
         if (terms.rfind("Cap ", 0) == 0) {
             const int cap = std::atoi(terms.c_str() + 4);

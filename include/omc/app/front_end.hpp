@@ -133,6 +133,8 @@ public:
     void set_maps(std::vector<platform::MapEntry> maps);
 
     void set_maps_folder_callback(std::function<void()> cb) { maps_folder_cb_ = std::move(cb); }
+    void set_game_folder_callback(std::function<std::string()> cb) { game_folder_cb_ = std::move(cb); }
+    void set_replays_folder_callback(std::function<std::string()> cb) { replays_folder_cb_ = std::move(cb); }
     void set_double_click_ms(double ms) { double_click_ms_ = ms; }
 
     void set_console_renderer(MeleeGame::ConsoleRenderer fn) { console_renderer_ = std::move(fn); }
@@ -504,6 +506,8 @@ private:
     CliffField real_cliffs_;
 
     std::function<void()> maps_folder_cb_;
+    std::function<std::string()> game_folder_cb_;
+    std::function<std::string()> replays_folder_cb_;
     double double_click_ms_ = 0.0;
     std::function<void(formats::Model&, const formats::LoadedMap&)> texture_cb_;
 

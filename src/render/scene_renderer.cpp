@@ -3273,8 +3273,7 @@ static float cutout_threshold(const formats::M3Material& mm, const SceneInstance
             if (std::tolower(static_cast<unsigned char>(mask->image_path[i])) != std::tolower(static_cast<unsigned char>(diff->image_path[i]))) return t;
     }
     float mul = mask->anim.bright_mult, add = mask->anim.midtone_offset;
-    static const bool kCutAnimOld = std::getenv("OMC_CUTOUT_MASK_ANIM_OLD") != nullptr;
-    if (!kCutAnimOld && inst && inst->model && inst->seq >= 0) {
+    if (inst && inst->model && inst->seq >= 0) {
         const formats::M3Layer::AnimRefs& a = mask->anim;
         animated_layer_field(*inst->model, std::uint32_t(inst->seq), a.bright_mult_interp, a.bright_mult_flags, a.bright_mult_id, inst->time_ms, 1, &a.bright_mult, &mul, &inst->global_layers);
         animated_layer_field(*inst->model, std::uint32_t(inst->seq), a.midtone_interp, a.midtone_flags, a.midtone_id, inst->time_ms, 1, &a.midtone_offset, &add, &inst->global_layers);
@@ -3284,8 +3283,7 @@ static float cutout_threshold(const formats::M3Material& mm, const SceneInstance
 }
 
 static bool material_cutout_without_team(const formats::M3Material& mm) {
-    static const bool kOld = std::getenv("OMC_CUTOUT_TEAM_OLD") != nullptr;
-    if (kOld || mm.cutout_thresh == 0 || mm.blend_mode != formats::kBlendOpaque) return false;
+    if (mm.cutout_thresh == 0 || mm.blend_mode != formats::kBlendOpaque) return false;
     const formats::M3Layer* diff = nullptr;
     for (const formats::M3Layer& ly : mm.layers)
         if (ly.usage == "Diffuse") { diff = &ly; break; }
@@ -4788,8 +4786,6 @@ void SceneRenderer::record(VkCommandBuffer cmd, const std::vector<const SceneIns
             }
             if (bd.lit_body) std::memcpy(mpc, bd.body_mpc, sizeof(mpc));
             if (child_alpha < 1.0f && mat.displace <= 0.0f) mpc[3] = mpc[3] > 0.0f ? mpc[3] * child_alpha : child_alpha;
-            static const bool kAddOpacityOld = std::getenv("OMC_ADD_OPACITY_OLD") != nullptr;
-            if (kAddOpacityOld && mat.displace <= 0.0f && mat.blend_mode == formats::kBlendAdd) mpc[3] = 0.0f;
             if (const char* dt = env_draw_trace; dt && mat.name.find(dt) != std::string::npos) {
                 static int printed = 0;
                 if (printed++ < 4)
@@ -5122,8 +5118,7 @@ void build_particles(SceneRenderer& sr, const std::vector<const SceneInstance*>&
             ++emitter_uid;
             if (pe.lifetime <= 0.0f) continue;
             if (inst.clip_tail && !pe.rate_anim_flags && !pe.burst_flags) continue;
-            static const bool kParRealTimeOld = std::getenv("OMC_PAR_REAL_TIME_OLD") != nullptr;
-            const float prate = (!kParRealTimeOld && inst.clip_rate > 0.0f && (pe.flags & formats::kParScaleTimeByParent) == 0) ? inst.clip_rate : 1.0f;
+            const float prate = (inst.clip_rate > 0.0f && (pe.flags & formats::kParScaleTimeByParent) == 0) ? inst.clip_rate : 1.0f;
             const float ptsec = tsec / prate;
             if (material_hidden(m, formats::particle_material(m, pe))) continue;
             const int pdm = formats::fx_displace_material(m, pe.material_ref_index);
@@ -5136,9 +5131,7 @@ void build_particles(SceneRenderer& sr, const std::vector<const SceneInstance*>&
             float pmask2_mul = 1.0f, pmask2_add = 0.0f;
             float pmask_mul = 1.0f, pmask_add = 0.0f;
             float ptile[6] = {1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
-            static const bool kTileOld = OMC_ENV_ONCE("OMC_PAR_UV_TILING_OLD") != nullptr;
             auto take_tile = [&](const formats::M3Layer& L, float* out) {
-                if (kTileOld) return;
                 const float tu = L.anim.uv_tiling[0], tv = L.anim.uv_tiling[1];
                 if (!(tu > 0.0f) || !(tv > 0.0f) || !std::isfinite(tu) || !std::isfinite(tv)) return;
                 out[0] = tu;
@@ -5157,10 +5150,9 @@ void build_particles(SceneRenderer& sr, const std::vector<const SceneInstance*>&
                 if (ptex < 0) { ptex = sr.resolve_texture(m, pm, "Emissive2", sr.default_white()); used = "Emissive2"; }
                 for (const formats::M3Layer& L : m.materials[size_t(pm)].layers)
                     if (L.usage == used) { take_tile(L, ptile); break; }
-                static const bool kBrightStaticOld = std::getenv("OMC_PAR_BRIGHT_STATIC_OLD") != nullptr;
                 auto layer_bright = [&](const formats::M3Layer& L) {
                     float v = L.anim.bright_mult;
-                    if (!kBrightStaticOld && inst.seq >= 0 && L.anim.bright_mult_flags != 0)
+                    if (inst.seq >= 0 && L.anim.bright_mult_flags != 0)
                         animated_layer_field(m, pseq, L.anim.bright_mult_interp, L.anim.bright_mult_flags, L.anim.bright_mult_id, ptime, 1,
                                              &L.anim.bright_mult, &v, glayers(inst));
                     return v;
@@ -5605,8 +5597,7 @@ void build_particles(SceneRenderer& sr, const std::vector<const SceneInstance*>&
                 if (is_burst) {
                     age = (inst.time_ms - burst_t) * 0.001f / prate;
                     if (age < 0.0f || age >= p_life) continue;
-                    static const bool kPrewarmBurstOld = std::getenv("OMC_PAR_PREWARM_BURST_OLD") != nullptr;
-                    if (!kPrewarmBurstOld && (pe.flags & formats::kParSimulateOnInit) != 0 && inst.alive_ms >= 0.0f) {
+                    if ((pe.flags & formats::kParSimulateOnInit) != 0 && inst.alive_ms >= 0.0f) {
                         const float born_alive_ms = inst.alive_ms - (inst.time_ms - burst_t) / std::max(inst.clip_rate, 1e-3f);
                         const float prewarm_ms = std::max(pe.lifetime, pe.lifetime2) * 1000.0f;
                         if (born_alive_ms < prewarm_ms) continue;
@@ -6022,10 +6013,9 @@ void build_particles(SceneRenderer& sr, const std::vector<const SceneInstance*>&
                 if (g < 0.0f && g > -100.0f && life > 0.0f && life < 30.0f) hang_len = 0.5f * -g * life * life;
             }
             const bool hang = hang_len > 0.0f;
-            static const bool kPlanarOld = std::getenv("OMC_RIBBON_PLANAR_OLD") != nullptr;
             std::uint32_t rtype = 0;
             if (rb.version == 6 && rb.raw.size() >= 396) std::memcpy(&rtype, &rb.raw[392], 4);
-            const bool planar_hang = hang && !kPlanarOld && rtype == 1;
+            const bool planar_hang = hang && rtype == 1;
             if (!rb.has_fields || (rb.end_bone < 0 && !hang)) continue;
             if (!formats::fx_material_drawable(m, rb.material_ref_index)) continue;
             if (rb.bone >= bw.size() || (!hang && size_t(rb.end_bone) >= bw.size())) continue;
@@ -6188,8 +6178,7 @@ void build_particles(SceneRenderer& sr, const std::vector<const SceneInstance*>&
                     tube_prev = ring;
                     continue;
                 }
-                static const bool kCylOld = std::getenv("OMC_RIBBON_V6_CYLINDER_OLD") != nullptr;
-                if (!kCylOld && rb.version == 6 && rtype == 2 && rb.sides > 1 && !hang) {
+                if (rb.version == 6 && rtype == 2 && rb.sides > 1 && !hang) {
                     const int n = std::min(32, int(rb.sides));
                     const Vec3 tn = normalize(along);
                     Vec3 bn = cross(tn, Vec3{1.0f, 0.0f, 0.0f});

@@ -1,10 +1,14 @@
 #pragma once
 
 #include <cstdint>
+#include <filesystem>
 #include <string>
 #include <vector>
 
 namespace omc::platform {
+
+std::filesystem::path u8path(const std::string& utf8);
+std::string u8string(const std::filesystem::path& p);
 
 std::vector<uint8_t> read_file(const std::string& path);
 

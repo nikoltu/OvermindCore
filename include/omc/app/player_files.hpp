@@ -26,4 +26,7 @@ struct PlayerFile {
 // Newest first. The result is read once per run.
 const std::vector<PlayerFile>& player_files(bool saves);
 
+void rescan_player_files();
+void rescan_player_files(bool saves);
+
 }  // namespace omc::app

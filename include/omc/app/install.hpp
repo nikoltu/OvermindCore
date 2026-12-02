@@ -19,5 +19,7 @@ struct InstallInfo {
 inline const char* supported_build() { return "98745"; }
 
 InstallInfo probe_install(const std::string& install_root);
+std::string install_folder_prompt(const std::string& saved_root, const std::string& reason);
+std::string install_folder_cancelled();
 
 }

@@ -146,6 +146,8 @@ const FlowEdge kEdges[] = {
     {S::GlueRoot,          "LanButton",                                       S::Lan,            K::Replace, true,  false},
     {S::Lan,               "BackButton",                                      S::GlueRoot,       K::Pop,     true,  true},
     {S::ReplayBrowse,      "ResumeButton",                                    S::Loading,        K::Replace, true,  false},
+    {S::ReplayBrowse,      "ReplaysPlayButton",                               S::VersusAI,       K::Replace, true,  false},
+    {S::ReplayBrowse,      "ReplaysChangeFolderButton",                       S::Options,        K::Push,    true,  false},
 };
 
 const char* const kLayoutBoot[] = {nullptr};

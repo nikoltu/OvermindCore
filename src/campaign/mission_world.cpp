@@ -2,6 +2,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstdlib>
+#include <map>
 #include <memory>
 #include <string>
 
@@ -162,6 +163,69 @@ void MissionScript::bind_world() {
     if (env_on("OMC_SCRIPT_UNIT_NATIVES_OLD")) return;
     script::Vm& vm = rt_.vm();
     bind_cargo();
+
+    if (!env_on("OMC_SCRIPT_PLAYER_PROP_OLD")) {
+        auto limits = std::make_shared<std::map<int, std::int64_t>>();
+        auto modify = [this, limits](std::int64_t player, std::int64_t prop, std::int64_t oper, std::int64_t val) {
+            if (player < 0 || player >= 16) return;
+            const int wp = world_player(int(player));
+            if (wp < 0) return;
+            auto apply = [&](std::int64_t cur) {
+                const std::int64_t r = oper == 1 ? cur + val : oper == 2 ? cur - val : val;
+                return r < 0 ? std::int64_t(0) : r;
+            };
+            sim::Player& pl = world_.player(wp);
+            if (prop == 0) {
+                pl.minerals = std::int32_t(apply(pl.minerals));
+            } else if (prop == 1) {
+                pl.gas = std::int32_t(apply(pl.gas));
+            } else if (prop == 6) {
+                const auto it = limits->find(wp);
+                const std::int64_t lim = apply(it == limits->end() ? 200 : it->second);
+                (*limits)[wp] = lim;
+                world_.set_supply_ceiling(wp, sim::Fixed::from_int(std::int32_t(lim)));
+            } else if (prop == 11 && !env_on("OMC_PLAYER_HANDICAP_OLD")) {
+                const auto it = handicap_.find(wp);
+                const std::int64_t h = std::max<std::int64_t>(1, apply(it == handicap_.end() ? 100 : it->second));
+                handicap_[wp] = int(h);
+                scan_handicap();
+            } else {
+                return;
+            }
+            rt_.log("player_prop", "p" + std::to_string(player) + " prop " + std::to_string(prop) + " oper " + std::to_string(oper) + " " +
+                                       std::to_string(val));
+        };
+        vm.bind("PlayerModifyPropertyInt", [modify](NativeCall& c) {
+            modify(c.i(0), c.i(1), c.i(2), c.i(3));
+            return Value{};
+        });
+        vm.bind("PlayerModifyPropertyFixed", [modify](NativeCall& c) {
+            modify(c.i(0), c.i(1), c.i(2), std::int64_t(std::floor(c.f(3))));
+            return Value{};
+        });
+        vm.bind("PlayerGetPropertyInt", [this, limits](NativeCall& c) {
+            const std::int64_t player = c.i(0), prop = c.i(1);
+            if (player < 0 || player >= 16) return Value::of_int(0);
+            const int wp = world_player(int(player));
+            if (wp < 0) return Value::of_int(0);
+            const sim::Player& pl = world_.player(wp);
+            switch (prop) {
+                case 0: return Value::of_int(pl.minerals);
+                case 1: return Value::of_int(pl.gas);
+                case 4: return Value::of_int(std::int64_t(world_.supply_used(wp).to_double()));
+                case 5: return Value::of_int(std::int64_t(world_.supply_max(wp).to_double()));
+                case 6: {
+                    const auto it = limits->find(wp);
+                    return Value::of_int(it == limits->end() ? 200 : it->second);
+                }
+                case 11: {
+                    const auto it = handicap_.find(wp);
+                    return Value::of_int(it == handicap_.end() ? 100 : it->second);
+                }
+                default: return Value::of_int(0);
+            }
+        });
+    }
 
     vm.bind("UnitCreate", [this](NativeCall& c) {
         const script::PointObj* p = rt_.vm().as<script::PointObj>(c.i(4));
@@ -431,6 +495,7 @@ void MissionScript::bind_world() {
         }
         const std::string a = lower(o->ability);
         const int queue = int(c.i(2));
+        if (queue == 0) release_orders(id);
         double tx = o->x, ty = o->y;
         if (o->kind == 3) {
             tx += su->x.to_double();
@@ -477,6 +542,22 @@ void MissionScript::bind_world() {
         } else {
             mapped = false;
         }
+        if (!mapped && !a.empty() && cat_ && !env_on("OMC_SCRIPT_NOT_CARRIED_OLD")) {
+            bool carried = false;
+            const std::string var = su->burrowed ? cat_->burrowed_variant(su->catalog_id) : std::string();
+            const std::string lifted = su->flying ? cat_->liftoff_target(su->catalog_id) : std::string();
+            for (const std::string& id_of : {su->catalog_id, su->burrow_catalog_id, var, lifted}) {
+                if (id_of.empty()) continue;
+                for (const std::string& ab : cat_->array_links("CUnit", id_of, "AbilArray"))
+                    if (lower(ab) == a) carried = true;
+            }
+            if (!carried && cat_->find("CUnit", su->catalog_id)) {
+                ++wstats_.orders_not_carried;
+                rt_.log("order_not_carried", o->ability + "," + std::to_string(o->cmd) + " " + su->catalog_id + " p" + std::to_string(su->player) +
+                                                 (su->burrowed ? " burrowed" : ""));
+                return Value::of_bool(false);
+            }
+        }
         if (!mapped && ability_order_ && !env_on("OMC_SCRIPT_ABIL_ORDER_OLD")) {
             const std::uint32_t tid = tu ? std::uint32_t(o->target - 1) : sim::kNoTarget;
             const bool done = ability_order_(id, o->ability, int(o->cmd), tid, o->kind == 1 || o->kind == 3, tx, ty, queue == 1);
@@ -489,7 +570,8 @@ void MissionScript::bind_world() {
                 return Value::of_bool(true);
             }
             ++wstats_.ability_orders_refused;
-            rt_.log("order_ability_refused", o->ability + "," + std::to_string(o->cmd));
+            rt_.log("order_ability_refused", o->ability + "," + std::to_string(o->cmd) + " " + su->catalog_id + " p" + std::to_string(su->player) +
+                                                 (su->burrowed ? " burrowed" : "") + (world_.is_burrowing(id) ? " burrowing" : ""));
         }
         if (!mapped || (o->kind == 0 && so.type != sim::OrderType::HoldPosition && so.type != sim::OrderType::Unload)) {
             ++wstats_.orders_unmapped;
@@ -572,7 +654,7 @@ void MissionScript::bind_world() {
             return;
         }
         ++wstats_.actor_messages_dropped;
-        rt_.log("actor_message_dropped", (name.empty() ? std::string("::Main") : name) + " " + msg);
+        rt_.log("actor_message_dropped", (name.empty() ? std::string("::Main") : name) + " " + msg + (this->unit(unit)->alive ? "" : " (dead unit)"));
     };
     vm.bind("ActorCreate", [this, actor, unit_of, deliver](NativeCall& c) {
         const std::int64_t u = unit_of(c.i(0));
@@ -756,8 +838,10 @@ void MissionScript::bind_waves() {
                 const int queued = train_for_wave(player, type, n - got);
                 if (queued > 0) left[type] = queued;
                 wstats_.wave_missing += std::size_t(n - got - queued);
+                if (n - got - queued > 0) rt_.log("wave_missing", type + " p" + std::to_string(player) + " x" + std::to_string(n - got - queued));
             } else {
                 wstats_.wave_missing += std::size_t(n - got);
+                if (n - got > 0) rt_.log("wave_missing", type + " p" + std::to_string(player) + " x" + std::to_string(n - got));
             }
         }
 
@@ -888,6 +972,34 @@ void MissionScript::convert_placed_burrowed() {
         const std::string& type = types_[wid];
         sim::Unit& u = world_.unit(wid);
         if (!u.alive || u.burrowed || u.catalog_id != type) continue;
+        static const bool kLiftedOld = env_on("OMC_PLACED_LIFTED_OLD");
+        if (!kLiftedOld && (u.attributes & sim::kAttrStructure) != 0) {
+            std::string ground;
+            for (const std::string& ab : cat_->array_links("CUnit", type, "AbilArray")) {
+                const data::Catalog::Entry* ae = cat_->find("CAbil", ab);
+                if (!ae || ae->tag != "CAbilMorphPlacement") continue;
+                const auto lm = cat_->morph_spec(ab);
+                if (lm && !lm->target.empty() && lm->target != type) ground = lm->target;
+                break;
+            }
+            if (!ground.empty()) {
+                sim::Unit n;
+                try {
+                    n = app::make_unit(*cat_, ground, u.player, u.x, u.y);
+                } catch (const std::exception&) {
+                    continue;
+                }
+                n.id = u.id;
+                n.alive = true;
+                n.hidden = u.hidden;
+                n.facing = u.facing;
+                if (u.hp_max.raw() > 0 && u.hp < u.hp_max) n.hp = n.hp_max * u.hp / u.hp_max;
+                u = n;
+                world_.lift_off(u.id);
+                rt_.log("placed_lifted", type + " " + ground);
+                continue;
+            }
+        }
         const std::string up = cat_->unburrow_ability(type);
         if (up.empty()) continue;
         const auto ms = cat_->morph_spec(up);

@@ -28,6 +28,7 @@ ScreenFn screen_fn(ScreenId id) {
         case ScreenId::GameResult: return &screen_result;
         case ScreenId::Score: return &screen_score;
         case ScreenId::Options: return &screen_settings;
+        case ScreenId::DataSetup: return data_setup_old() ? nullptr : &screen_data_setup;
         case ScreenId::Profile: return &screen_profile;
         case ScreenId::Portraits: return &screen_portraits;
         case ScreenId::ReplayBrowse: return &screen_replays;

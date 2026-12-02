@@ -645,6 +645,7 @@ public:
     bool human_morph(std::uint32_t caster, const std::string& morph_abil);
     bool script_ability_order(std::uint32_t id, const std::string& abil, int cmd, std::uint32_t target, bool has_point,
                               sim::Fixed px, sim::Fixed py, bool queued);
+    void script_order_released(std::uint32_t id);
     bool script_actor_message(std::uint32_t id, const std::string& actor, const std::string& message);
     std::size_t script_actor_messages_applied() const { return script_actor_applied_; }
     int human_morph_selection(const std::string& morph_abil);
@@ -1631,6 +1632,7 @@ private:
     bool modal_shift_kept_ = false;
     bool card_smart_click(const std::string& tag, const Control& ctrl, const ScreenPoint& p, bool queued);
     bool human_load_all(const std::string& abil_id);
+    int load_all_into(std::uint32_t tid, double radius, std::int32_t player, bool trigger = false, bool queued = false);
     bool pending_defender_ = false;
     std::uint32_t pending_liberator_ = sim::kNoTarget;
     bool pending_land_ = false;
@@ -1687,6 +1689,17 @@ private:
     std::vector<ScriptActorMessage> script_actor_pending_;
     std::size_t script_actor_applied_ = 0;
     void flush_script_actor_messages();
+    struct ScriptBuild {
+        std::uint32_t worker = 0;
+        sim::Fixed x, y;
+        std::string unit;
+        std::string abil;
+        double time = 0;
+    };
+    std::vector<ScriptBuild> script_builds_;
+    std::unordered_map<std::uint32_t, std::pair<int, int>> script_paid_;
+    bool start_script_build(const ScriptBuild& b);
+    void run_script_builds();
     std::unordered_map<std::uint32_t, bool> morph_autocast_was_morphing_;
     std::unordered_map<std::string, bool> morph_autocast_off_;
     struct MorphAutocast {

@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <map>
@@ -22,50 +23,30 @@ fs::path config_dir() {
     return fs::path(base.empty() ? std::string(".") : base) / identity::kConfigFolder;
 }
 
-std::map<std::string, std::string> read_config() {
-    std::map<std::string, std::string> kv;
-    std::ifstream in(config_path());
-    std::string line;
-    while (std::getline(in, line)) {
-        if (line.empty() || line[0] == '#') continue;
-        auto eq = line.find('=');
-        if (eq == std::string::npos) continue;
-        std::string k = line.substr(0, eq);
-        std::string v = line.substr(eq + 1);
-        while (!v.empty() && (v.back() == '\r' || v.back() == '\n')) v.pop_back();
-        kv[k] = v;
-    }
-    return kv;
-}
-
 }
 
 std::string config_path() {
+    static bool made = false;
+    const char* old = std::getenv("OMC_SETTINGS_CACHE_OLD");
     std::error_code ec;
-    fs::create_directories(config_dir(), ec);
+    if (!made || !fs::is_directory(config_dir(), ec) || (old && *old && *old != '0')) {
+        fs::create_directories(config_dir(), ec);
+        made = true;
+    }
     return (config_dir() / "config.txt").string();
-}
-
-std::string get_config(const std::string& key) {
-    auto kv = read_config();
-    auto it = kv.find(key);
-    return it == kv.end() ? std::string() : it->second;
-}
-
-bool set_config(const std::string& key, const std::string& value) {
-    auto kv = read_config();
-    kv[key] = value;
-    std::ofstream out(config_path(), std::ios::trunc);
-    if (!out) return false;
-    out << "# " << identity::kName << " config\n";
-    for (const auto& [k, v] : kv) out << k << "=" << v << "\n";
-    return bool(out);
 }
 
 std::string pick_folder(const std::string& title) {
     const std::string dir = omc::platform::host_external_dir();
     const std::string msg = "Copy the game data folder to:\n" + dir;
-    omc::platform::host_dialog(title, msg, "OK", "");
+    const char* old = std::getenv("OMC_ANDROID_QUIT_OLD");
+    if (old && *old && *old != '0') {
+        omc::platform::host_dialog(title, msg, "OK", "");
+        return dir;
+    }
+    if (omc::platform::host_quit_requested()) return std::string();
+    const int answer = omc::platform::host_dialog(title, msg, "Retry", "Quit");
+    if (answer != 1 || omc::platform::host_quit_requested()) return std::string();
     return dir;
 }
 

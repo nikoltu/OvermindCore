@@ -219,7 +219,7 @@ struct ShellKeys {
     bool left = false, right = false, up = false, down = false;
     bool page_up = false, page_down = false, home = false, end = false;
     char letter = 0;
-    bool del = false, f5 = false, ctrl_v = false, escape = false, shift = false;
+    bool del = false, f5 = false, ctrl_v = false, ctrl_r = false, escape = false, shift = false;
     std::string text;
     bool any() const;
     static ShellKeys read(const render::InputState& in);

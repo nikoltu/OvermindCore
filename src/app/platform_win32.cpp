@@ -1,5 +1,6 @@
 #include "omc/app/platform.hpp"
 #include "omc/core/client_identity.hpp"
+#include "omc/platform/file.hpp"
 
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -21,6 +22,7 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <mutex>
 #include <sstream>
 #include <vector>
 
@@ -45,58 +47,46 @@ std::wstring widen(const std::string& s) {
     return w;
 }
 
+bool utf8_old() {
+    const char* e = std::getenv("OMC_UTF8_PATH_OLD");
+    return e && *e && *e != '0';
+}
+
 fs::path config_dir() {
-    const char* appdata = std::getenv("APPDATA");
-    fs::path base = appdata && *appdata ? fs::path(appdata) : fs::temp_directory_path();
+    fs::path base;
+    if (utf8_old()) {
+        const char* appdata = std::getenv("APPDATA");
+        if (appdata && *appdata) base = fs::path(appdata);
+    } else {
+        wchar_t buf[32768];
+        const DWORD n = ::GetEnvironmentVariableW(L"APPDATA", buf, DWORD(sizeof(buf) / sizeof(buf[0])));
+        if (n > 0 && n < sizeof(buf) / sizeof(buf[0])) base = fs::path(std::wstring(buf, n));
+    }
+    if (base.empty()) base = fs::temp_directory_path();
     const fs::path dir = base / identity::kConfigFolder;
-    static bool migrated = false;
-    if (!migrated) {
-        migrated = true;
+    static std::once_flag migrated;
+    std::call_once(migrated, [&] {
         std::error_code ec;
         const fs::path legacy = base / identity::kLegacyConfigFolder;
         if (!fs::exists(dir, ec) && fs::is_directory(legacy, ec)) fs::copy(legacy, dir, fs::copy_options::recursive, ec);
-    }
+    });
     return dir;
-}
-
-std::map<std::string, std::string> read_config() {
-    std::map<std::string, std::string> kv;
-    std::ifstream in(config_path());
-    std::string line;
-    while (std::getline(in, line)) {
-        if (line.empty() || line[0] == '#') continue;
-        auto eq = line.find('=');
-        if (eq == std::string::npos) continue;
-        std::string k = line.substr(0, eq);
-        std::string v = line.substr(eq + 1);
-        while (!v.empty() && (v.back() == '\r' || v.back() == '\n')) v.pop_back();
-        kv[k] = v;
-    }
-    return kv;
 }
 
 }
 
 std::string config_path() {
+    const fs::path dir = config_dir();
+    static std::mutex made_mutex;
+    static std::string made;
+    std::lock_guard<std::mutex> lock(made_mutex);
+    const std::string key = omc::platform::u8string(dir);
     std::error_code ec;
-    fs::create_directories(config_dir(), ec);
-    return (config_dir() / "config.txt").string();
-}
-
-std::string get_config(const std::string& key) {
-    auto kv = read_config();
-    auto it = kv.find(key);
-    return it == kv.end() ? std::string() : it->second;
-}
-
-bool set_config(const std::string& key, const std::string& value) {
-    auto kv = read_config();
-    kv[key] = value;
-    std::ofstream out(config_path(), std::ios::trunc);
-    if (!out) return false;
-    out << "# " << identity::kName << " config\n";
-    for (const auto& [k, v] : kv) out << k << "=" << v << "\n";
-    return bool(out);
+    if (utf8_old() || made != key || !fs::is_directory(dir, ec)) {
+        fs::create_directories(dir, ec);
+        made = key;
+    }
+    return omc::platform::u8string(dir / "config.txt");
 }
 
 std::string pick_folder(const std::string& title) {
@@ -135,16 +125,16 @@ void process_memory_mb(double& working_set, double& private_bytes) {
 std::vector<MapEntry> list_maps(const std::string& root, int max_depth) {
     std::vector<MapEntry> out;
     std::error_code ec;
-    if (root.empty() || !fs::exists(root, ec)) return out;
-    fs::recursive_directory_iterator it(root, fs::directory_options::skip_permission_denied, ec), end;
+    if (root.empty() || !fs::exists(omc::platform::u8path(root), ec)) return out;
+    fs::recursive_directory_iterator it(omc::platform::u8path(root), fs::directory_options::skip_permission_denied, ec), end;
     for (; it != end; it.increment(ec)) {
         if (ec) { ec.clear(); continue; }
         if (it.depth() > max_depth) { it.disable_recursion_pending(); continue; }
         const fs::path& p = it->path();
-        std::string ext = p.extension().string();
+        std::string ext = omc::platform::u8string(p.extension());
         std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
         if (ext == ".sc2map") {
-            out.push_back({p.string(), p.stem().string()});
+            out.push_back({omc::platform::u8string(p), omc::platform::u8string(p.stem())});
             it.disable_recursion_pending();
         }
     }

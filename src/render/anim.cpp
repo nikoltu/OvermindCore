@@ -602,8 +602,7 @@ float emissive_uv_spin(const formats::Model& model, int material, int seq, float
 
 LayerBurst layer_burst(const formats::Model& model, const formats::M3Particle& p, const ClipLayers& layers, float life_ms) {
     LayerBurst out;
-    static const bool kOld = std::getenv("OMC_PAR_LAYER_BURST_OLD") != nullptr;
-    if (kOld || !p.burst_flags) return out;
+    if (!p.burst_flags) return out;
     formats::M3AnimRef ref;
     ref.interp = p.burst_interp;
     ref.anim_flags = p.burst_flags;

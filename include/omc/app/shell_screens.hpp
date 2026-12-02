@@ -58,6 +58,10 @@ struct ShellCtx {
     const IconAtlas::Icon* map_thumb(int index);
     void warm_map_thumbs(int budget);
     void pick_maps_folder();
+    bool has_game_folder_picker() const;
+    bool has_replays_folder_picker() const;
+    std::string pick_game_folder();
+    std::string pick_replays_folder();
     bool team_color(int slot, theme::Rgb& out);
     int first_real_map() const;
     int setup_map() const;
@@ -139,6 +143,7 @@ struct ShellCtx {
     const std::string& replays_dir() const;
     const std::string& saves_dir() const;
     bool delete_recording(const std::string& path);
+    void rescan_recordings();
     bool resume_save(const std::string& path, const char* via);
     const std::string& about_notice() const;
     const std::string& config_file() const;
@@ -229,6 +234,9 @@ enum class Confirm { None, Yes, No };
 Confirm confirm(Ui& ui, const std::string& id, const std::string& title, const std::string& body, const std::string& no_label,
                 const std::string& yes_label, bool danger = false);
 
+bool data_setup_old();
+bool folder_buttons_old();
+bool screen_data_setup(Ui&, ShellCtx&);
 bool screen_home(Ui&, ShellCtx&);
 bool screen_setup(Ui&, ShellCtx&);
 bool screen_loading(Ui&, ShellCtx&);

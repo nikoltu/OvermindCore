@@ -27,6 +27,18 @@ public:
         }
         return steps;
     }
+    enum class Overflow { Drop, Carry };
+    int advance(double real_dt, int max_steps, Overflow overflow) {
+        if (overflow == Overflow::Drop) return advance(real_dt, max_steps);
+        if (paused_ || real_dt <= 0.0) return 0;
+        accum_ += real_dt * rate();
+        int steps = int(accum_);
+        if (steps < 0) steps = 0;
+        if (steps > max_steps) steps = max_steps;
+        accum_ -= steps;
+        return steps;
+    }
+    double carried() const { return accum_; }
     void reset() { accum_ = 0.0; }
 
     double rate() const {

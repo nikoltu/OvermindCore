@@ -148,8 +148,7 @@ bool filters_match(const ActorEventRule& r, const ActorEvent& ev, std::size_t* u
             if (truth == negated) return false;
             continue;
         }
-        static const bool kOptionOld = std::getenv("OMC_ACTOR_OPTION_EFFECTS_OLD") != nullptr;
-        if (!kOptionOld && fkey == "Option" && f.second.rfind("Effects ", 0) == 0) {
+        if (fkey == "Option" && f.second.rfind("Effects ", 0) == 0) {
             const bool truth = f.second.substr(8) == "Ultra";
             if (truth == negated) return false;
             continue;
@@ -176,11 +175,6 @@ bool filters_match(const ActorEventRule& r, const ActorEvent& ev, std::size_t* u
         if (same) return false;
     }
     return true;
-}
-
-bool clip_loop_old() {
-    static const bool k = std::getenv("OMC_ANIM_CLIP_LOOP_OLD") != nullptr;
-    return k;
 }
 
 float timer_delay_ms(const std::string& arg) {
@@ -491,11 +485,9 @@ void ActorInstance::pump(float dt_ms) {
                 const AnimArgs a2 = anim_args_of(r.args);
                 anim_play(r.args[0], a2.props, a2.looping,   1);
                 fit_slot_to_event(r.args[0], ev);
-                static const bool kPlayOnceOld = std::getenv("OMC_ANIM_PLAY_ONCE_OLD") != nullptr;
-                if (!clip_loop_old() && !a2.loop_flagged && model)
+                if (!a2.loop_flagged && model)
                     for (AnimSlot& sl : slots)
-                        if (sl.name == r.args[0] && sl.sequence >= 0 && std::size_t(sl.sequence) < model->sequences.size() &&
-                            (!kPlayOnceOld || (model->sequences[std::size_t(sl.sequence)].flags & 0x1u) != 0)) {
+                        if (sl.name == r.args[0] && sl.sequence >= 0 && std::size_t(sl.sequence) < model->sequences.size()) {
                             sl.looping = false;
                             sl.clip_once = true;
                         }
@@ -509,7 +501,7 @@ void ActorInstance::pump(float dt_ms) {
                             break;
                         }
                 }
-            } else if ((r.verb == "AnimBaselineStop" || r.verb == "AnimBaselineStart") && !clip_loop_old()) {
+            } else if (r.verb == "AnimBaselineStop" || r.verb == "AnimBaselineStart") {
                 baseline_stopped = r.verb == "AnimBaselineStop";
             } else if (r.verb == "AnimClear" && !r.args.empty()) {
                 anim_clear(r.args[0]);
@@ -567,8 +559,7 @@ void ActorInstance::pump(float dt_ms) {
                                     if (sl.name == slot_name && sl.sequence >= 0 && std::size_t(sl.sequence) < model->sequences.size())
                                         sl.time_ms = float(model->sequences[std::size_t(sl.sequence)].length_ms());
                 float open_rate = 1.0f, all_rate = 1.0f;
-                static const bool kBracketTimeOld = std::getenv("OMC_ANIM_BRACKET_TIME_OLD") != nullptr;
-                if (!kBracketTimeOld && host_owned && r.verb == "AnimBracketStart" && model && r.args.size() >= 7) {
+                if (host_owned && r.verb == "AnimBracketStart" && model && r.args.size() >= 7) {
                     const std::string& kind = r.args[6];
                     const float t = float(std::atof(r.args[5].c_str()));
                     if (t > 0.0f && kind == "AsTimeScale") {
@@ -868,15 +859,13 @@ void ActorInstance::anim_play(const std::string& name, const std::vector<std::st
     s.priority = priority;
     s.time_ms = 0;
     s.sequence = -1;
-    static const bool kPlayGroupOld = std::getenv("OMC_ANIM_PLAY_GROUP_OLD") != nullptr;
-    if (model && !kPlayGroupOld && !anim_groups.empty()) {
+    if (model && !anim_groups.empty()) {
         std::vector<std::string> grouped = props;
         grouped.insert(grouped.end(), anim_groups.begin(), anim_groups.end());
         s.sequence = select_sequence(*model, grouped, seed);
     }
     if (model && s.sequence < 0) s.sequence = select_sequence(*model, props, seed);
-    static const bool kVariantOld = std::getenv("OMC_ANIM_VARIANT_FALLBACK_OLD") != nullptr;
-    if (model && s.sequence < 0 && !kVariantOld) {
+    if (model && s.sequence < 0) {
         std::vector<std::string> plain;
         for (const std::string& p : props)
             if (!(p.size() == 1 && p[0] >= 'A' && p[0] <= 'Z')) plain.push_back(p);
@@ -994,7 +983,6 @@ void ActorInstance::note_pose(int seq, float time_ms) {
 }
 
 void ActorInstance::close_bracket_now(const std::string& name) {
-    static const bool kCloseRateOld = std::getenv("OMC_BRACKET_CLOSE_RATE_OLD") != nullptr;
     std::vector<std::string> closing;
     bool release = false;
     float close_rate = 1.0f;
@@ -1016,10 +1004,8 @@ void ActorInstance::close_bracket_now(const std::string& name) {
             s2.group = name;
             s2.closing_phase = true;
             s2.release_on_close = release;
-            if (!kCloseRateOld) {
-                s2.rate = close_rate;
-                s2.phase_rate = close_rate;
-            }
+            s2.rate = close_rate;
+            s2.phase_rate = close_rate;
             if (s2.sequence < 0) {
                 closed = true;
                 slots.erase(slots.begin() + long(k));
@@ -1433,16 +1419,14 @@ void ActorDriver::observe(const sim::World& world, float dt_ms, bool sim_ticked)
                 h ^= h >> 29; h *= 0xBF58476D1CE4E5B9ull; h ^= h >> 32;
                 a.clock = float(h & 0xFFFFFFu) / float(0x1000000u) * len;
             }
-            static const bool kSpawnFacingOld = std::getenv("OMC_SPAWN_DRAW_FACING_OLD") != nullptr;
             if (u.id < spawn_facing_set.size() && spawn_facing_set[u.id]) {
                 a.facing = spawn_facing[u.id];
                 a.facing_known = true;
-            } else if (!kSpawnFacingOld && !(u.attributes & sim::kAttrStructure)) {
+            } else if (!(u.attributes & sim::kAttrStructure)) {
                 a.facing = float(u.facing.to_double());
                 a.facing_known = true;
             }
-            static const bool kBirthNormalOld = std::getenv("OMC_UNIT_BIRTH_NORMAL_OLD") != nullptr;
-            if (!kBirthNormalOld && !s.created_raised && u.alive && !u.constructing && world.tick() > 0)
+            if (!s.created_raised && u.alive && !u.constructing && world.tick() > 0)
                 a.raise("UnitBirth", u.catalog_id, placed_unit ? "Suppressed" : "Normal", {{"ExactSub", "1"}});
             if (!s.created_raised) {
                 a.raise("ActorCreation", u.catalog_id, std::string(), creation_ctx(a, u.player, validate_player));

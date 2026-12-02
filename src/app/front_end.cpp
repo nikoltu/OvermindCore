@@ -53,6 +53,7 @@
 #include "omc/formats/map_archive.hpp"
 #include "omc/formats/mpq.hpp"
 #include "omc/formats/tga.hpp"
+#include "omc/platform/file.hpp"
 
 namespace omc::app {
 
@@ -1590,7 +1591,7 @@ const IconAtlas::Icon* FrontEnd::map_preview(int index) {
         std::vector<std::uint8_t> bytes;
         if (e.casc) bytes = store_.read_by_name(e.path);
         else {
-            std::ifstream in(e.path, std::ios::binary);
+            std::ifstream in(omc::platform::u8path(e.path), std::ios::binary);
             bytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
         }
         formats::Mpq arc = formats::Mpq::open(std::move(bytes));
@@ -2066,7 +2067,7 @@ int FrontEnd::map_start_count(int index) {
         std::vector<std::uint8_t> bytes;
         if (e.casc) bytes = store_.read_by_name(e.path);
         else {
-            std::ifstream in(e.path, std::ios::binary);
+            std::ifstream in(omc::platform::u8path(e.path), std::ios::binary);
             bytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
         }
         formats::Mpq arc = formats::Mpq::open(std::move(bytes));
@@ -2256,7 +2257,7 @@ bool FrontEnd::build_real_map_phase(int phase) {
             } else if (maps_[std::size_t(sel_map_)].casc) {
                 pending_map_bytes_ = store_.read_by_name(maps_[std::size_t(sel_map_)].path);
             } else {
-                std::ifstream in(maps_[std::size_t(sel_map_)].path, std::ios::binary);
+                std::ifstream in(omc::platform::u8path(maps_[std::size_t(sel_map_)].path), std::ios::binary);
                 pending_map_bytes_.assign(std::istreambuf_iterator<char>(in),
                                           std::istreambuf_iterator<char>());
             }
@@ -3540,6 +3541,12 @@ bool FrontEnd::settings_over_match() const {
 }
 
 bool FrontEnd::enter_screen(const std::string& boot_name) {
+    if (boot_name == "options/data_setup") {
+        router_.unwind_to(ScreenId::GlueRoot);
+        router_.push(ScreenId::Options);
+        router_.push(ScreenId::DataSetup);
+        return true;
+    }
     const ScreenId id = screen_from_boot_name(boot_name);
     switch (id) {
         case ScreenId::Count:
@@ -3744,7 +3751,7 @@ void ShellCtx::warm_map_thumbs(int budget) {
             std::vector<std::uint8_t> bytes;
             if (e.casc) bytes = fe.store_.read_by_name(e.path);
             else {
-                std::ifstream in(e.path, std::ios::binary);
+                std::ifstream in(omc::platform::u8path(e.path), std::ios::binary);
                 bytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
             }
             formats::Mpq arc = formats::Mpq::open(std::move(bytes));
@@ -3767,6 +3774,11 @@ void ShellCtx::warm_map_thumbs(int budget) {
 void ShellCtx::pick_maps_folder() {
     if (fe.maps_folder_cb_) fe.maps_folder_cb_();
 }
+
+bool ShellCtx::has_game_folder_picker() const { return bool(fe.game_folder_cb_); }
+bool ShellCtx::has_replays_folder_picker() const { return bool(fe.replays_folder_cb_); }
+std::string ShellCtx::pick_game_folder() { return fe.game_folder_cb_ ? fe.game_folder_cb_() : std::string(); }
+std::string ShellCtx::pick_replays_folder() { return fe.replays_folder_cb_ ? fe.replays_folder_cb_() : std::string(); }
 
 bool ShellCtx::team_color(int slot, theme::Rgb& out) {
     if (!fe.team_colors_read_) {
@@ -3813,7 +3825,7 @@ std::string ShellCtx::map_display_name(int index) {
     if (it != fe.map_names_.end()) return it->second;
     std::string name = e.name;
     try {
-        std::ifstream in(e.path, std::ios::binary);
+        std::ifstream in(omc::platform::u8path(e.path), std::ios::binary);
         std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
         const formats::Mpq arc = formats::Mpq::open(std::move(bytes));
         for (const char* f : {"enUS.SC2Data\\LocalizedData\\GameStrings.txt", "enus.sc2data\\LocalizedData\\GameStrings.txt"}) {
@@ -3842,7 +3854,7 @@ std::string ShellCtx::map_doc_info(int index, const std::string& key) {
     if (it != fe.map_docs_.end()) return it->second;
     std::string value;
     try {
-        std::ifstream in(e.path, std::ios::binary);
+        std::ifstream in(omc::platform::u8path(e.path), std::ios::binary);
         std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
         const formats::Mpq arc = formats::Mpq::open(std::move(bytes));
         const std::string needle = "DocInfo/" + key + "=";
@@ -4133,6 +4145,13 @@ bool ShellCtx::delete_recording(const std::string& path) {
     fe.scan_replays();
     fe.scan_saves();
     return gone;
+}
+
+void ShellCtx::rescan_recordings() {
+    fe.recording_meta_.clear();
+    fe.scan_replays();
+    fe.scan_saves();
+    rescan_player_files();
 }
 
 bool ShellCtx::resume_save(const std::string& path, const char* via) {
