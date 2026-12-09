@@ -1,4 +1,5 @@
 #include "omc/app/replay_orders.hpp"
+#include "omc/platform/file.hpp"
 
 #include <cstring>
 #include <fstream>
@@ -464,14 +465,14 @@ bool read_replay_commands(const uint8_t* data, size_t len, std::vector<ReplayCom
 bool write_replay_command_file(const std::vector<ReplayCommand>& commands, const std::string& path) {
     std::vector<uint8_t> bytes;
     write_replay_commands(commands, bytes);
-    std::ofstream f(path, std::ios::binary | std::ios::trunc);
+    std::ofstream f(omc::platform::u8path(path), std::ios::binary | std::ios::trunc);
     if (!f) return false;
     if (!bytes.empty()) f.write(reinterpret_cast<const char*>(bytes.data()), std::streamsize(bytes.size()));
     return bool(f);
 }
 
 bool read_replay_command_file(const std::string& path, std::vector<ReplayCommand>& out) {
-    std::ifstream f(path, std::ios::binary);
+    std::ifstream f(omc::platform::u8path(path), std::ios::binary);
     if (!f) return false;
     std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
     if (!f && !f.eof()) return false;

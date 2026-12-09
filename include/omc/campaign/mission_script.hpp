@@ -104,6 +104,9 @@ struct ActorObj : script::Object {
     bool main = false;
     bool scope = false;
     std::int64_t created = 0;
+    std::uint64_t point = 0;
+    int doodad = 0;
+    std::int64_t region = 0;
 };
 
 struct UnitFilterObj : script::Object {
@@ -157,6 +160,14 @@ class MissionScript {
     void release_orders(std::uint32_t unit) { if (order_released_) order_released_(unit); }
     using ActorMessage = std::function<bool(std::uint32_t unit, const std::string& actor, const std::string& message)>;
     void set_actor_message(ActorMessage f) { actor_message_ = std::move(f); }
+    using PointModelCreate = std::function<std::uint64_t(const std::string& model)>;
+    using PointModelSend = std::function<bool(std::uint64_t id, const std::string& message)>;
+    using DoodadMessage = std::function<std::size_t(const std::vector<int>& ids, const std::string& message)>;
+    void set_point_model(PointModelCreate create, PointModelSend send) {
+        point_create_ = std::move(create);
+        point_send_ = std::move(send);
+    }
+    void set_doodad_message(DoodadMessage f) { doodad_message_ = std::move(f); }
     void set_player_offset(int offset) { player_offset_ = offset; }
     int world_player(int script_player) const { return script_player - player_offset_; }
     int script_player(int world_player) const { return world_player + player_offset_; }
@@ -181,6 +192,11 @@ class MissionScript {
         std::size_t actor_calls = 0;
         std::size_t actor_messages_applied = 0;
         std::size_t actor_messages_dropped = 0;
+        std::size_t point_models_created = 0;
+        std::size_t point_messages_sent = 0;
+        std::size_t doodad_messages_sent = 0;
+        std::size_t doodad_targets = 0;
+        std::size_t named_actor_unresolved = 0;
         std::size_t behaviors_added = 0;
         std::size_t behaviors_applied = 0;
         std::size_t behaviors_removed = 0;
@@ -190,6 +206,7 @@ class MissionScript {
         std::size_t wave_units = 0;
         std::size_t wave_missing = 0;
         std::size_t wave_trained = 0;
+        std::size_t larva_halls = 0;
         std::size_t revealers_applied = 0;
         std::size_t autocasts_set = 0;
         std::size_t autocasts_refused = 0;
@@ -225,6 +242,7 @@ class MissionScript {
     void scan_autocast();
     void scan_handicap();
     void convert_placed_burrowed();
+    void enable_placed_larvae();
     struct HandicapSeen {
         bool init = false;
         std::int32_t type_id = -1;
@@ -287,6 +305,10 @@ class MissionScript {
     std::unordered_map<std::uint32_t, std::vector<GroupLoop>> loops_;
     std::unordered_map<int, formats::PlacedCamera> cameras_;
     std::unordered_map<int, std::string> doodads_;
+    std::unordered_map<int, std::array<float, 2>> doodad_pos_;
+    PointModelCreate point_create_;
+    PointModelSend point_send_;
+    DoodadMessage doodad_message_;
     std::set<std::int64_t> hidden_;
     std::size_t placed_not_created_ = 0;
     int difficulty_ = 2;

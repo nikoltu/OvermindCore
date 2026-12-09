@@ -113,8 +113,8 @@ void MeleeGame::refresh_hud_buttons(std::uint32_t view_w, std::uint32_t view_h) 
     if (cfg_.human_player < 0 || !view_w || !view_h) return;
     const ConsolePanel console = console_view();
     const ConsolePanel* cp = console_tex_.ok() ? &console : nullptr;
-    const double sc = double(view_h) / double(kRefHeight);
-    const double canvas_w = double(kRefHeight) * double(view_w) / double(view_h);
+    const double sc = double(view_h) / double(ref_height());
+    const double canvas_w = double(ref_height()) * double(view_w) / double(view_h);
     auto px = [&](double pt) { return int(pt * sc + 0.5); };
     auto rect = [&](double x0, double y0, double w, double h) { return HudRect{px(x0), px(y0), px(x0 + w), px(y0 + h)}; };
     auto add = [&](HudButtonId id, const HudRect& r, const char* tip, const char* hotkey = "", bool enabled = true,

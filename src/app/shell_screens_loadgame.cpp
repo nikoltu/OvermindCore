@@ -1,4 +1,5 @@
 #include "omc/app/shell_screens.hpp"
+#include "omc/platform/file.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -220,7 +221,7 @@ bool screen_load_game(Ui& ui, ShellCtx& ctx) {
     bool can_open_dir = false;
     {
         std::error_code ec;
-        can_open_dir = !dir.empty() && ctx.has_folder_opener() && std::filesystem::is_directory(dir, ec);
+        can_open_dir = !dir.empty() && ctx.has_folder_opener() && std::filesystem::is_directory(omc::platform::u8path(dir), ec);
     }
     const bool art = dialog_art(ui, ctx, tab, st.num["loadgame/can"] != 0, act, can_open_dir);
     if (!art) {

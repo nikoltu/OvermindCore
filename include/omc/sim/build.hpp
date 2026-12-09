@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <cstdlib>
 
 #include "omc/sim/terrain_map.hpp"
 #include "omc/sim/world.hpp"
@@ -8,6 +9,11 @@
 namespace omc::sim {
 
 enum class BuildStyle { TerranStructure, ProtossWarp, ZergMorph };
+
+inline bool hidden_footprint_free(const Unit& u) {
+    static const bool kHiddenFootprintOld = std::getenv("OMC_HIDDEN_FOOTPRINT_OLD") != nullptr;
+    return !kHiddenFootprintOld && u.hidden && u.speed.raw() == 0 && !u.flying && !u.footprint_offsets.empty();
+}
 
 inline bool footprint_clear_of_nobuild(const World& world, const TerrainMap& terrain, int cx0, int cy0, int fw,
                                        int fh) {
@@ -32,6 +38,7 @@ inline bool footprint_clear_of_blockers(const World& world, const TerrainMap& te
     for (const Unit& u : world.units()) {
         if (!u.alive) continue;
         if (u.id == builder) continue;
+        if (hidden_footprint_free(u)) continue;
         int ucx, ucy;
         terrain.to_cell(u.x, u.y, ucx, ucy);
         bool inside = ucx >= cx0 && ucx < cx0 + fw && ucy >= cy0 && ucy < cy0 + fh;
@@ -55,7 +62,7 @@ inline bool footprint_clear_of_blockers(const World& world, const TerrainMap& te
 inline bool can_place_structure(const World& world, const TerrainMap& terrain, int cx0,
                                 int cy0, int fw, int fh, std::uint32_t builder = kNoTarget,
                                 bool requires_vespene = false) {
-    if (!terrain.can_place(cx0, cy0, fw, fh,  requires_vespene)) return false;
+    if (!world.can_place_past_hidden(terrain, cx0, cy0, fw, fh, requires_vespene)) return false;
     bool found_gas = false;
     if (!footprint_clear_of_blockers(world, terrain, cx0, cy0, fw, fh, builder, requires_vespene,
                                      &found_gas))

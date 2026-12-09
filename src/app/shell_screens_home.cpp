@@ -1,4 +1,5 @@
 #include "omc/app/shell_screens.hpp"
+#include "omc/platform/file.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -321,7 +322,7 @@ bool screen_home(Ui& ui, ShellCtx& ctx) {
             ui.text(Rect{tr.x0, top + lh, tr.x1, top + lh * 2}, line, v2::kBody, v2::kTextBody);
             ui.text(Rect{tr.x0, top + lh * 2, tr.x1, top + lh * 2 + ui.px(28.0f)}, stamp_text(last.time), v2::kSmall, v2::kTextMuted);
             std::error_code ec;
-            if (!last.replay.empty() && std::filesystem::exists(last.replay, ec)) {
+            if (!last.replay.empty() && std::filesystem::exists(omc::platform::u8path(last.replay), ec)) {
                 Opts o;
                 o.trigger = "WatchReplayButton";
                 o.hotkey = 'W';

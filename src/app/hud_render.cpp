@@ -271,7 +271,7 @@ bool hud_covers_point(std::uint32_t out_w, std::uint32_t out_h, const ConsolePan
 bool authored_rect(const ConsolePanel* c, const HudAuthoredRects::R& pr, std::uint32_t out_h,
                    HudRect& out) {
     if (!c || !c->authored || !c->authored->ok || !pr.ok() || out_h == 0) return false;
-    const double s = double(out_h) / double(kRefHeight);
+    const double s = double(out_h) / double(ref_height());
     out.x0 = int(pr.x0 * s + 0.5);
     out.y0 = int(pr.y0 * s + 0.5);
     out.x1 = int(pr.x1 * s + 0.5);
@@ -304,7 +304,7 @@ HudRect hud_equipment_cell(std::uint32_t out_w, std::uint32_t out_h, int index,
     if (index < 0 || !console || !console->authored) return HudRect{0, 0, 0, 0};
     if (count > 0 && index < count && console->authored->ok && console->authored->info.ok() && out_h > 0 &&
         !(console->authored->equipment.ok() && console->authored->equipment.x1 - console->authored->equipment.x0 > 8.0f)) {
-        const double s = double(out_h) / double(kRefHeight);
+        const double s = double(out_h) / double(ref_height());
         const double mid = double(console->authored->info.x1) - 201.0;
         const double top = double(console->authored->info.y0) + 108.0;
         const double x0 = mid - 32.0 * double(count) + 64.0 * double(index);
@@ -312,7 +312,7 @@ HudRect hud_equipment_cell(std::uint32_t out_w, std::uint32_t out_h, int index,
     }
     if (!authored_rect(console, console->authored->equipment, out_h, ep) || ep.w() <= 8 || ep.h() <= 8)
         return HudRect{0, 0, 0, 0};
-    const int cell = std::min(ep.h(), 64 * int(out_h) / int(kRefHeight) > 8 ? 64 * int(out_h) / int(kRefHeight) : ep.h());
+    const int cell = std::min(ep.h(), 64 * int(out_h) / int(ref_height()) > 8 ? 64 * int(out_h) / int(ref_height()) : ep.h());
     const int x = ep.x0 + index * (cell + 2);
     if (x + cell > ep.x1) return HudRect{0, 0, 0, 0};
     return HudRect{x, ep.y0, x + cell, ep.y0 + cell};
@@ -330,7 +330,7 @@ HudRect hud_queue_slot(std::uint32_t out_w, std::uint32_t out_h, int slot, const
     (void)out_w;
     if (slot >= 0 && slot < 8 && console && console->authored && console->authored->ok && console->authored->info.ok() &&
         out_h > 0 && !std::getenv("OMC_QUEUE_SLOTS_SOLVED")) {
-        const double s = double(out_h) / double(kRefHeight);
+        const double s = double(out_h) / double(ref_height());
         const double left = double(console->authored->info.x1) - 201.0 - (4.0 * 64.0 + 3.0 * 2.0) * 0.5;
         const double top = double(console->authored->info.y0) + 63.0;
         const double x0 = slot == 0 ? left : left + double(slot - 1) * 66.0;
@@ -523,7 +523,7 @@ void HudRender::render_into(std::vector<std::uint8_t>& img, const HudContent& co
         } else {
             img.assign(img_bytes, 0);
             {
-                constexpr double kInfoStubTopFrac = (double(kRefHeight) - 232.0) / double(kRefHeight);
+                const double kInfoStubTopFrac = (double(ref_height()) - 232.0) / double(ref_height());
                 const int band_y0 = int(double(H) * kInfoStubTopFrac + 0.5);
                 if (band_y0 >= 0 && band_y0 < H) fill_rect(img, out_w, out_h, 0, band_y0, W, H, 14, 16, 22, 1.0f);
             }
@@ -543,7 +543,7 @@ void HudRender::render_into(std::vector<std::uint8_t>& img, const HudContent& co
 
     const std::string clock = hud_clock_text(content.game_seconds);
     if (!clock.empty() && console && console->ok() && !content.widget_art) {
-        const double pt = double(out_h) / double(kRefHeight);
+        const double pt = double(out_h) / double(ref_height());
         const int cx = int(306.3 * pt + 0.5), cy = int(867.4 * pt + 0.5);
         const int scale = std::max(1, int(35.4 * pt / double(ui::kFontH) + 0.5));
         const int tw = draw::text_w(clock, scale), th = ui::kFontH * scale;
@@ -878,7 +878,7 @@ void HudRender::render_into(std::vector<std::uint8_t>& img, const HudContent& co
                                        float(u.y.to_double()), ex, ey);
             const int span = ex - bx;
             const int min_dot = std::max(1, int(content.min_dot_pt * float(out_h) /
-                                                    app::kRefHeight + 0.5f));
+                                                    app::ref_height() + 0.5f));
             const bool floored = 2 * span + 1 < min_dot;
             const int dot_lo = -(min_dot / 2), dot_hi = dot_lo + min_dot - 1;
             const int border = content.border_px > 0 ? content.border_px : 0;
@@ -1064,7 +1064,7 @@ void HudRender::render_into(std::vector<std::uint8_t>& img, const HudContent& co
         HudRect ep;
         if (console && console->authored && authored_rect(console, console->authored->equipment, out_h, ep) &&
             ep.w() > 8 && ep.h() > 8) {
-            const int cell = std::min(ep.h(), 64 * int(out_h) / int(kRefHeight) > 8 ? 64 * int(out_h) / int(kRefHeight) : ep.h());
+            const int cell = std::min(ep.h(), 64 * int(out_h) / int(ref_height()) > 8 ? 64 * int(out_h) / int(ref_height()) : ep.h());
             int x = ep.x0;
             int drawn = 0;
             for (const EquipmentEntry& e : content.equipment) {
@@ -1154,7 +1154,7 @@ void HudRender::render_into(std::vector<std::uint8_t>& img, const HudContent& co
         int err_drawn = 0, warn_drawn = 0;
         auto msg_px = [out_h](const HudMessageStyle& st) {
             if (!st.set || st.height_pt <= 0) return 0;
-            const int px = int(float(st.height_pt) * float(out_h) / app::kRefHeight + 0.5f);
+            const int px = int(float(st.height_pt) * float(out_h) / app::ref_height() + 0.5f);
             return px > 0 ? px : 0;
         };
         const int err_px_h = msg_px(content.error_style);
@@ -1176,7 +1176,7 @@ void HudRender::render_into(std::vector<std::uint8_t>& img, const HudContent& co
                 return;
             }
             draw::text_shadow_off() = !st.shadow;
-            const int sp = int(float(st.shadow_offset) * float(out_h) / app::kRefHeight + 0.5f);
+            const int sp = int(float(st.shadow_offset) * float(out_h) / app::ref_height() + 0.5f);
             draw::text_shadow_px() = sp > 1 ? sp : 1;
         };
         const bool err_styled = !kMsgOld && content.error_style.set;

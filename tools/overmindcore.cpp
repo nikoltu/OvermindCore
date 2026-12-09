@@ -228,7 +228,7 @@ void print_replay_event_table() {
 }
 
 int print_replay_events(const std::string& path) {
-    std::ifstream f(path, std::ios::binary);
+    std::ifstream f(omc::platform::u8path(path), std::ios::binary);
     if (!f) {
         std::printf("overmindcore: cannot open %s\n", path.c_str());
         return 1;
@@ -272,6 +272,13 @@ int print_replay_events(const std::string& path) {
 }
 
 int main(int argc, char** argv) {
+    std::vector<std::string> utf8_args;
+    std::vector<char*> utf8_ptrs;
+    if (omc::platform::utf8_command_line(utf8_args) && int(utf8_args.size()) == argc) {
+        for (std::string& a8 : utf8_args) utf8_ptrs.push_back(a8.data());
+        utf8_ptrs.push_back(nullptr);
+        argv = utf8_ptrs.data();
+    }
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--version" || arg == "-v") {
@@ -343,7 +350,7 @@ int main(int argc, char** argv) {
 #endif
     std::vector<std::string> script_args;
     if (const char* sp = std::getenv("OMC_INPUT_SCRIPT"); sp && sp[0]) {
-        std::ifstream sf(sp);
+        std::ifstream sf(omc::platform::u8path(sp));
         std::string line;
         while (std::getline(sf, line)) {
             if (const std::size_t h = line.find('#'); h != std::string::npos) line.resize(h);
@@ -695,7 +702,7 @@ int main(int argc, char** argv) {
             } catch (const std::exception&) {
             }
         } else {
-            std::ifstream mf(want_map, std::ios::binary);
+            std::ifstream mf(omc::platform::u8path(want_map), std::ios::binary);
             bytes.assign(std::istreambuf_iterator<char>(mf), std::istreambuf_iterator<char>());
         }
         app::Race human_race = app::Race::Terran;

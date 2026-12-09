@@ -168,6 +168,19 @@ void video(Page& p) {
         saved(ctx, ctx.settings.set(ShellSettings::kBgMotionKey, v ? "1" : "0"));
         p.changed("bg_motion");
     }
+    static const bool scale_old = std::getenv("OMC_UI_SCALE_OLD") != nullptr;
+    if (!scale_old) {
+        const Rect cs = p.row({"ui_scale", "UI scale", "Size of the interface in a match, 75 % to 150 %. The shell screens keep their size.",
+                               "100 %", "At once"});
+        float f = (ctx.settings.ui_scale() - kUiScaleMin) / (kUiScaleMax - kUiScaleMin);
+        const std::string text = std::to_string(int(std::lround(ctx.settings.ui_scale() * 100.0f))) + " %";
+        Opts os;
+        os.hint = "The size of the interface in a match.";
+        if (ui.slider("set/ui_scale", cs, f, text, os)) {
+            saved(ctx, ctx.settings.set_ui_scale(kUiScaleMin + f * (kUiScaleMax - kUiScaleMin)));
+            p.changed("ui_scale");
+        }
+    }
 }
 
 void audio(Page& p) {
@@ -296,7 +309,7 @@ std::vector<std::string> tab_keys(int tab) {
     switch (tab) {
         case kGameplay:
             return {ShellSettings::kGameSpeedKey, ShellSettings::kAiDifficultyKey, ShellSettings::kUnitStatusKey, ShellSettings::kHotkeyBadgesKey};
-        case kVideo: return {ShellSettings::kBgMotionKey};
+        case kVideo: return {ShellSettings::kBgMotionKey, kUiScaleKey};
         case kAudio: {
             std::vector<std::string> k;
             for (const ShellSettings::Bus& b : ShellSettings::buses()) k.push_back(b.key);
@@ -603,6 +616,11 @@ std::string glue_pulldown_text(const std::string& frame, const std::string& dflt
     return dflt;
 }
 
+bool vsync_check_old() {
+    static const bool old = std::getenv("OMC_VSYNC_CHECK_OLD") != nullptr;
+    return old;
+}
+
 bool graphics_levels_old() {
     static const bool old = std::getenv("OMC_GRAPHICS_LEVELS_OLD") != nullptr;
     return old;
@@ -770,11 +788,14 @@ std::vector<std::string> all_glue_keys() {
     std::vector<std::string> out = all_tab_keys();
     for (const std::string& k : gfx_keys()) out.push_back(k);
     out.push_back(kDisplayModeKey);
+    out.push_back(kDisplayVsyncKey);
     return out;
 }
 
 int gfx_display_mode(const ShellSettings& st) {
     if (st.has(kDisplayModeKey)) return st.display_mode();
+    static const bool apply_old = std::getenv("OMC_DISPLAY_APPLY_OLD") != nullptr;
+    if (!apply_old) return st.display_mode();
     const int v = PlayerVariables::get_int("displaymode", -1);
     return v >= 0 && v <= 2 ? v : st.display_mode();
 }
@@ -1282,6 +1303,18 @@ bool settings_glue(Ui& ui, ShellCtx& ctx) {
                     ui.focus_outline(r, bl.focused);
                     on = is_on();
                     gameplay_keys.push_back(key);
+                } else if (game_panel && cn == "VerticalSyncCheckBox" && glue_visible(s, std::size_t(j)) && !vsync_check_old()) {
+                    live = true;
+                    Opts o;
+                    o.hint = "Wait for the screen refresh before showing each frame. Off can show tearing and runs as fast as it can.";
+                    Ui::BareLook bl;
+                    const Rect r = glue_rect(rg->hit_rect(s, j));
+                    if (ui.bare_button(cn, r, "", o, &bl)) {
+                        saved(ctx, ctx.settings.set(kDisplayVsyncKey, ctx.settings.vsync() ? "0" : "1"));
+                        ctx.apply_settings();
+                    }
+                    ui.focus_outline(r, bl.focused);
+                    on = ctx.settings.vsync();
                 } else {
                     on = glue_check_default(cn);
                 }

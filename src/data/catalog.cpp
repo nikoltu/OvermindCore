@@ -2481,25 +2481,41 @@ void Catalog::load_hotkeys(const casc::Storage& store, const std::vector<std::st
     }
 }
 
+static const std::string* hotkey_lookup(const StringTable& hk, const std::string& key, const std::string& suffix) {
+    if (!suffix.empty())
+        if (const std::string* v = hk.find(key + suffix)) return v;
+    return hk.find(key);
+}
+
 static std::optional<std::string> button_hotkey_walk(const Catalog& cat, const StringTable& hk,
                                                      const std::string& face,
-                                                     std::vector<std::string>& seen) {
+                                                     std::vector<std::string>& seen,
+                                                     const std::string& suffix) {
     if (face.empty()) return std::nullopt;
     for (const std::string& s2 : seen)
         if (s2 == face) return std::nullopt;
     seen.push_back(face);
     const Catalog::Entry* e = cat.find("CButton", face);
     if (auto ref = cat.scalar("CButton", face, "Hotkey"); ref && !ref->empty())
-        if (const std::string* v = hk.find(*ref)) return *v;
-    if (const std::string* v = hk.find("Button/Hotkey/" + face)) return *v;
-    if (e && !e->parent.empty()) return button_hotkey_walk(cat, hk, e->parent, seen);
+        if (const std::string* v = hotkey_lookup(hk, *ref, suffix)) return *v;
+    if (const std::string* v = hotkey_lookup(hk, "Button/Hotkey/" + face, suffix)) return *v;
+    if (e && !e->parent.empty()) return button_hotkey_walk(cat, hk, e->parent, seen, suffix);
     return std::nullopt;
 }
 
-std::optional<std::string> Catalog::button_hotkey(const std::string& button_id) const {
+std::optional<std::string> Catalog::button_hotkey(const std::string& button_id, int row, int col) const {
     if (button_id.empty() || hotkeys_.empty()) return std::nullopt;
+    if (hotkey_grid_ && row >= 0 && col >= 0) {
+        if (const std::string* v = hotkeys_.find("Button/Hotkey/" + button_id + hotkey_suffix_)) return *v;
+        const int slot = row * 5 + col;
+        if (slot < 15) {
+            char key[64];
+            std::snprintf(key, sizeof key, "UI/Hotkey/CommandButton%02d", slot);
+            if (const std::string* v = hotkeys_.find(std::string(key) + hotkey_suffix_)) return *v;
+        }
+    }
     std::vector<std::string> seen;
-    return button_hotkey_walk(*this, hotkeys_, button_id, seen);
+    return button_hotkey_walk(*this, hotkeys_, button_id, seen, hotkey_suffix_);
 }
 
 std::string Catalog::expand_entry_tokens(const std::string& family, const std::string& id,

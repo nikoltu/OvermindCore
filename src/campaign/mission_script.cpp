@@ -1,4 +1,5 @@
 #include "omc/campaign/mission_script.hpp"
+#include "omc/platform/file.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -6,6 +7,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <functional>
 #include <memory>
 #include <set>
@@ -190,7 +194,10 @@ MissionScript::MissionScript(std::shared_ptr<const script::Program> program, sim
         ++wid;
     }
     for (const formats::PlacedCamera& c : objects.cameras) cameras_[c.id] = c;
-    for (const formats::PlacedDoodad& d : objects.doodads) doodads_[d.id] = d.type;
+    for (const formats::PlacedDoodad& d : objects.doodads) {
+        doodads_[d.id] = d.type;
+        doodad_pos_[d.id] = {d.x, d.y};
+    }
     for (const formats::PlacedPoint& p : objects.points) {
         script::PointObj po;
         po.x = p.x;
@@ -237,6 +244,7 @@ std::int64_t MissionScript::new_group(std::vector<std::int64_t> units) {
 
 bool MissionScript::start() {
     convert_placed_burrowed();
+    enable_placed_larvae();
     const bool ok = rt_.start("InitMap");
     scan_deaths();
     scan_regions();
@@ -1222,12 +1230,9 @@ void MissionScript::bind_banks() {
             b.name = c.s(0);
             b.player = int(c.i(1));
             if (!bank_dir_.empty()) {
-                if (std::FILE* f = std::fopen(path_of(b.name, b.player).c_str(), "rb")) {
-                    std::string xml;
-                    char buf[4096];
-                    std::size_t n;
-                    while ((n = std::fread(buf, 1, sizeof buf, f)) > 0) xml.append(buf, n);
-                    std::fclose(f);
+                std::ifstream f(omc::platform::u8path(path_of(b.name, b.player)), std::ios::binary);
+                if (f) {
+                    const std::string xml((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
                     b.exists = b.from_xml(xml);
                 }
             }
@@ -1243,9 +1248,8 @@ void MissionScript::bind_banks() {
     vm.bind("BankExists", [this, path_of](NativeCall& c) {
         if (BankStore* b = bank(c.s(0), int(c.i(1)))) return Value::of_bool(b->exists);
         if (bank_dir_.empty()) return Value::of_bool(false);
-        std::FILE* f = std::fopen(path_of(c.s(0), int(c.i(1))).c_str(), "rb");
-        if (f) std::fclose(f);
-        return Value::of_bool(f != nullptr);
+        std::error_code ec;
+        return Value::of_bool(std::filesystem::is_regular_file(omc::platform::u8path(path_of(c.s(0), int(c.i(1)))), ec));
     });
     vm.bind("BankName", [store](NativeCall& c) {
         BankStore* b = store(c.i(0));
@@ -1261,10 +1265,9 @@ void MissionScript::bind_banks() {
         b->exists = true;
         rt_.log("bank", "save " + b->name);
         if (!bank_dir_.empty())
-            if (std::FILE* f = std::fopen(path_of(b->name, b->player).c_str(), "wb")) {
+            if (std::ofstream f(omc::platform::u8path(path_of(b->name, b->player)), std::ios::binary); f) {
                 const std::string xml = b->to_xml();
-                std::fwrite(xml.data(), 1, xml.size(), f);
-                std::fclose(f);
+                f.write(xml.data(), std::streamsize(xml.size()));
             }
         return Value{};
     });

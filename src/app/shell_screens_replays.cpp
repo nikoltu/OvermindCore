@@ -1,4 +1,5 @@
 #include "omc/app/shell_screens.hpp"
+#include "omc/platform/file.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -123,7 +124,7 @@ static bool replays_old_look(Ui& ui, ShellCtx& ctx) {
         if (ui.button("replays/delete", ui.at(L::kDelete), "Delete", ButtonKind::Ghost, d)) ui.open_modal("replays/delete");
         Opts f;
         std::error_code ec;
-        f.enabled = !dir.empty() && ctx.has_folder_opener() && std::filesystem::is_directory(dir, ec);
+        f.enabled = !dir.empty() && ctx.has_folder_opener() && std::filesystem::is_directory(omc::platform::u8path(dir), ec);
         f.hint = "Show the folder in the file browser.";
         f.why_disabled = dir.empty() ? "No folder is configured." : "The folder does not exist yet.";
         if (ui.button("replays/open_folder", ui.at(L::kOpenFolder), "Open folder", ButtonKind::Ghost, f) && !ctx.open_folder(dir))
@@ -214,7 +215,7 @@ bool screen_replays(Ui& ui, ShellCtx& ctx) {
     }
     {
         std::error_code ec;
-        const bool can_open = !dir.empty() && ctx.has_folder_opener() && std::filesystem::is_directory(dir, ec);
+        const bool can_open = !dir.empty() && ctx.has_folder_opener() && std::filesystem::is_directory(omc::platform::u8path(dir), ec);
         struct Icon {
             const char* id;
             const char* glyph;
@@ -308,7 +309,7 @@ bool screen_replays(Ui& ui, ShellCtx& ctx) {
     long long total = 0;
     for (const ShellCtx::RecordingRow& r : rows) {
         std::error_code ec;
-        const auto sz = std::filesystem::file_size(r.path, ec);
+        const auto sz = std::filesystem::file_size(omc::platform::u8path(r.path), ec);
         if (!ec) total += static_cast<long long>(sz);
     }
     {
@@ -409,7 +410,7 @@ bool screen_replays(Ui& ui, ShellCtx& ctx) {
             }
             Opts f;
             std::error_code ec;
-            f.enabled = !dir.empty() && ctx.has_folder_opener() && std::filesystem::is_directory(dir, ec);
+            f.enabled = !dir.empty() && ctx.has_folder_opener() && std::filesystem::is_directory(omc::platform::u8path(dir), ec);
             f.why_disabled = "The folder does not exist yet.";
             if (ui.item("replays/folder_item", ui.at(rp(545, 818, 213, 30)), false, "Show in folder", f)) {
                 more = 0;

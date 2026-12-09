@@ -1,4 +1,5 @@
 #include "omc/app/player_files.hpp"
+#include "omc/platform/file.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -44,7 +45,7 @@ std::string stamp(const fs::file_time_type& t) {
 // Map title and play time of a replay. Anything unreadable leaves the fields empty.
 void read_replay(const std::string& path, PlayerFile& out) {
     try {
-        std::ifstream f(path, std::ios::binary);
+        std::ifstream f(omc::platform::u8path(path), std::ios::binary);
         std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
         if (bytes.empty()) return;
         out.seconds = formats::decode_replay_version(bytes).elapsed_game_loops / 16;
@@ -153,7 +154,7 @@ SaveField read_value(VersionedReader& r, int depth, std::string* blob, int64_t* 
 
 void read_save(const std::string& path, PlayerFile& out) {
     try {
-        std::ifstream f(path, std::ios::binary);
+        std::ifstream f(omc::platform::u8path(path), std::ios::binary);
         std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
         if (bytes.empty()) return;
         const formats::ReplayVersion v = formats::decode_replay_version(bytes);
@@ -192,7 +193,7 @@ std::vector<PlayerFile> scan(bool saves) {
     const std::string root = PlayerVariables::game_folder();
     if (root.empty()) return out;
     std::error_code ec;
-    const fs::path accounts = fs::path(root) / "Accounts";
+    const fs::path accounts = omc::platform::u8path(root) / "Accounts";
     if (!fs::is_directory(accounts, ec)) return out;
     const std::string ext = saves ? ".sc2save" : ".sc2replay";
     for (const fs::directory_entry& acc : fs::directory_iterator(accounts, ec)) {
@@ -206,11 +207,11 @@ std::vector<PlayerFile> scan(bool saves) {
                 // Files at the top of Saves are the game's campaign archives, not saved games.
                 if (saves && std::distance(rel.begin(), rel.end()) < 2) continue;
                 PlayerFile pf;
-                pf.path = it->path().string();
-                pf.name = it->path().stem().string();
+                pf.path = omc::platform::u8string(it->path());
+                pf.name = omc::platform::u8string(it->path().stem());
                 std::string kind;
                 for (const fs::path& part : rel) {
-                    const std::string p = part.string();
+                    const std::string p = omc::platform::u8string(part);
                     if (lower(p) == "unsaved") continue;
                     if (part != rel.filename()) kind = p;
                     break;

@@ -5073,6 +5073,36 @@ bool World::tech_requirements_met(int32_t player, const std::string& unit_id) co
     return true;
 }
 
+bool World::can_place_past_hidden(const TerrainMap& t, int fx, int fy, int fw, int fh, bool ignore_buildable) const {
+    if (t.can_place(fx, fy, fw, fh, ignore_buildable)) return true;
+    static const bool kHiddenFootprintOld = std::getenv("OMC_HIDDEN_FOOTPRINT_OLD") != nullptr;
+    if (kHiddenFootprintOld || ignore_buildable || !t.in_bounds(fx, fy) || !t.in_bounds(fx + fw - 1, fy + fh - 1)) return false;
+    std::vector<std::pair<int, int>> freed;
+    for (const Unit& u : units_) {
+        if (!u.hidden || !u.alive || !hidden_footprint_free(u)) continue;
+        int ucx, ucy;
+        t.to_cell(u.x, u.y, ucx, ucy);
+        if (ucx < fx - 16 || ucx > fx + fw + 16 || ucy < fy - 16 || ucy > fy + fh + 16) continue;
+        for (const std::pair<int16_t, int16_t>& o : u.footprint_offsets) freed.emplace_back(ucx + o.first, ucy + o.second);
+    }
+    if (freed.empty()) return false;
+    const std::uint8_t base = t.level(fx, fy);
+    for (int y = fy; y < fy + fh; ++y)
+        for (int x = fx; x < fx + fw; ++x) {
+            if (t.level(x, y) != base) return false;
+            if (!t.is_buildable(x, y) && std::find(freed.begin(), freed.end(), std::make_pair(x, y)) == freed.end()) return false;
+        }
+    return true;
+}
+
+bool World::repair_target_ok(uint32_t worker, uint32_t target) const {
+    if (worker >= units_.size() || target >= units_.size() || worker == target) return false;
+    const Unit& w = units_[worker];
+    const Unit& t = units_[target];
+    return t.alive && w.is_worker && t.repair_time.raw() > 0 && (t.attributes & kAttrMechanical) && t.hp < t.hp_max &&
+           are_allied(t.player, w.player);
+}
+
 bool World::issue_worker_build(uint32_t builder, Fixed x, Fixed y, const Unit& proto,
                                int32_t mineral_cost, int32_t gas_cost, Fixed build_time,
                                Fixed arrive, BuildVerb verb) {
@@ -5095,7 +5125,7 @@ bool World::issue_worker_build(uint32_t builder, Fixed x, Fixed y, const Unit& p
         }
         const int fx = cx + minx, fy = cy + miny;
         const int fw = maxx - minx + 1, fh = maxy - miny + 1;
-        if (!placement_.can_place(fx, fy, fw, fh,  proto.requires_vespene))
+        if (!can_place_past_hidden(placement_, fx, fy, fw, fh, proto.requires_vespene))
             return false;
         if (!footprint_clear_of_blockers(*this, placement_, fx, fy, fw, fh, builder,
                                          proto.requires_vespene)) {
@@ -5421,7 +5451,7 @@ bool World::site_blocked(const Unit& proto, Fixed x, Fixed y, uint32_t skip) con
             if (o.second > maxy) maxy = o.second;
         }
         const int fx = cx + minx, fy = cy + miny, fw = maxx - minx + 1, fh = maxy - miny + 1;
-        if (!placement_.can_place(fx, fy, fw, fh,  proto.requires_vespene)) return true;
+        if (!can_place_past_hidden(placement_, fx, fy, fw, fh, proto.requires_vespene)) return true;
         return !footprint_clear_of_blockers(*this, placement_, fx, fy, fw, fh, skip, proto.requires_vespene);
     }
     const Fixed h = site_half_extent(proto);
@@ -6321,19 +6351,34 @@ void World::step_gather(Unit& u, Fixed dt) {
     if ((!ordered_gas || u.gather_target == kNoTarget) &&
         (u.gather_target == kNoTarget || u.gather_target >= units_.size() ||
          units_[u.gather_target].resource_left <= 0)) {
+        static const bool kGatherIdleOld = std::getenv("OMC_GATHER_IDLE_OLD") != nullptr;
+        const bool near_old = !kGatherIdleOld && u.acquire_radius.raw() > 0 && u.gather_target < units_.size();
+        const Fixed ref_x = near_old ? units_[u.gather_target].x : Fixed();
+        const Fixed ref_y = near_old ? units_[u.gather_target].y : Fixed();
+        const Fixed rr = u.acquire_radius;
         uint32_t best = kNoTarget;
         Fixed bd;
         for (const Unit& o : units_) {
             if (o.resource_left <= 0) continue;
             if (o.is_gas != u.gathers_gas) continue;
             if (ordered_gas && !gas_node_harvestable(o, u.player)) continue;
+            if (near_old) {
+                const Fixed rx = o.x - ref_x, ry = o.y - ref_y;
+                if (rx * rx + ry * ry > rr * rr) continue;
+            }
             Fixed d = dist2(u, o);
             if (best == kNoTarget || d < bd) {
                 best = o.id;
                 bd = d;
             }
         }
-        u.gather_target = best;
+        if (best != kNoTarget || !near_old) u.gather_target = best;
+        if (best == kNoTarget && u.carrying <= 0 && !kGatherIdleOld) {
+            u.in_gas_structure = false;
+            u.gather_target = kNoTarget;
+            if (!u.orders.empty() && u.orders.front().type == OrderType::Gather) u.orders.erase(u.orders.begin());
+            return;
+        }
     }
 
     if (u.carrying > 0) {
@@ -7641,9 +7686,7 @@ void World::step() {
 
         if (!u.orders.empty() && u.orders.front().type == OrderType::Repair) {
             const uint32_t tid = u.orders.front().target;
-            const bool valid = tid < units_.size() && tid != u.id && units_[tid].alive && u.is_worker &&
-                               units_[tid].repair_time.raw() > 0 && (units_[tid].attributes & kAttrMechanical) &&
-                               units_[tid].hp < units_[tid].hp_max && are_allied(units_[tid].player, u.player);
+            const bool valid = repair_target_ok(u.id, tid);
             if (!valid) {
                 u.orders.erase(u.orders.begin());
                 u.repair_life = Fixed();

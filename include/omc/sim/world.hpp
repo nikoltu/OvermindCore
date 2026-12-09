@@ -3753,6 +3753,8 @@ public:
 
     TerrainMap& placement() { return placement_; }
     const TerrainMap& placement() const { return placement_; }
+    bool can_place_past_hidden(const TerrainMap& t, int fx, int fy, int fw, int fh, bool ignore_buildable) const;
+    bool repair_target_ok(uint32_t worker, uint32_t target) const;
 
     void set_separation(bool on) { separation_ = on; }
     bool separation() const { return separation_; }

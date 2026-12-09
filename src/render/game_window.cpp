@@ -1,5 +1,6 @@
 #include "omc/render/frame_prof.hpp"
 #include "omc/render/quality.hpp"
+#include "omc/render/window_control.hpp"
 #include "omc/render/game_window.hpp"
 
 #include "omc/core/client_identity.hpp"
@@ -651,6 +652,8 @@ WindowResult run_game_window(const GameFrameFn& frame, const casc::Storage* stor
     std::vector<Unique<VkSemaphore>> submitSem;
     uint32_t nimg = 0;
     uint32_t sc_w = width, sc_h = height;
+    uint32_t ui_w = width, ui_h = height;
+    int applied_vsync = 1;
 
     auto recreate_swapchain = [&]() -> bool {
         vkDeviceWaitIdle(dev);
@@ -684,7 +687,22 @@ WindowResult run_game_window(const GameFrameFn& frame, const casc::Storage* stor
         sci.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
         sci.preTransform = caps.currentTransform;
         sci.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
-        sci.presentMode = VK_PRESENT_MODE_FIFO_KHR;
+        {
+            uint32_t pm_n = 0;
+            vkGetPhysicalDeviceSurfacePresentModesKHR(pd, rawSurf, &pm_n, nullptr);
+            std::vector<VkPresentModeKHR> pms(pm_n);
+            if (pm_n) vkGetPhysicalDeviceSurfacePresentModesKHR(pd, rawSurf, &pm_n, pms.data());
+            bool has_mailbox = false, has_immediate = false;
+            for (VkPresentModeKHR pm : pms) {
+                if (pm == VK_PRESENT_MODE_MAILBOX_KHR) has_mailbox = true;
+                if (pm == VK_PRESENT_MODE_IMMEDIATE_KHR) has_immediate = true;
+            }
+            applied_vsync = window_control().vsync.load();
+            const PresentChoice pc = choose_present_mode(applied_vsync != 0, has_mailbox, has_immediate);
+            sci.presentMode = pc == PresentChoice::Immediate ? VK_PRESENT_MODE_IMMEDIATE_KHR
+                              : pc == PresentChoice::Mailbox ? VK_PRESENT_MODE_MAILBOX_KHR
+                                                             : VK_PRESENT_MODE_FIFO_KHR;
+        }
         sci.clipped = VK_TRUE;
         sci.oldSwapchain = old;
         VkSwapchainKHR rawSwap = VK_NULL_HANDLE;
@@ -733,12 +751,13 @@ WindowResult run_game_window(const GameFrameFn& frame, const casc::Storage* stor
         sc_w = extent.width;
         sc_h = extent.height;
         scene_renderer.resize(scaled_extent(sc_w, render_quality().scale_pct), scaled_extent(sc_h, render_quality().scale_pct));
-        if (sc_w != ovl_w || sc_h != ovl_h) {
-            ovl_w = sc_w;
-            ovl_h = sc_h;
+        overlay_extent(sc_w, sc_h, ui_w, ui_h);
+        if (ui_w != ovl_w || ui_h != ovl_h) {
+            ovl_w = ui_w;
+            ovl_h = ui_h;
             ovlTex = make_image(pd, dev, kTexColor, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
-                                VK_IMAGE_ASPECT_COLOR_BIT, sc_w, sc_h);
-            ovlStaging = make_buffer(pd, dev, VkDeviceSize(sc_w) * sc_h * 4, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, nullptr);
+                                VK_IMAGE_ASPECT_COLOR_BIT, ui_w, ui_h);
+            ovlStaging = make_buffer(pd, dev, VkDeviceSize(ui_w) * ui_h * 4, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, nullptr);
             ovl_shown.clear();
             VkDescriptorImageInfo odii{rawSampler, ovlTex.view.get(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
             VkWriteDescriptorSet ow{};
@@ -783,6 +802,11 @@ WindowResult run_game_window(const GameFrameFn& frame, const casc::Storage* stor
     std::vector<uint8_t> overlay;
     Camera cam;
     bool running = true;
+#if !defined(__ANDROID__)
+    int applied_mode = int(WindowMode::Windowed);
+    RECT windowed_rect{};
+    GetWindowRect(rawWin, &windowed_rect);
+#endif
 
     while (running) {
         OMC_PROF_SCOPE("loop_iter");
@@ -822,6 +846,32 @@ WindowResult run_game_window(const GameFrameFn& frame, const casc::Storage* stor
         if (accum.quit) running = false;
 #endif
 
+#if !defined(__ANDROID__)
+        {
+            const int want_mode = window_control().mode.load();
+            if (want_mode != applied_mode && want_mode != int(WindowMode::Unset)) {
+                if (window_mode_covers_monitor(want_mode)) {
+                    if (!window_mode_covers_monitor(applied_mode)) GetWindowRect(rawWin, &windowed_rect);
+                    MONITORINFO mi{};
+                    mi.cbSize = sizeof mi;
+                    GetMonitorInfoW(MonitorFromWindow(rawWin, MONITOR_DEFAULTTONEAREST), &mi);
+                    SetWindowLongPtrW(rawWin, GWL_STYLE, WS_POPUP | WS_VISIBLE);
+                    SetWindowPos(rawWin, HWND_TOP, mi.rcMonitor.left, mi.rcMonitor.top, mi.rcMonitor.right - mi.rcMonitor.left,
+                                 mi.rcMonitor.bottom - mi.rcMonitor.top, SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+                } else {
+                    SetWindowLongPtrW(rawWin, GWL_STYLE, WS_OVERLAPPEDWINDOW | WS_VISIBLE);
+                    SetWindowPos(rawWin, HWND_NOTOPMOST, windowed_rect.left, windowed_rect.top, windowed_rect.right - windowed_rect.left,
+                                 windowed_rect.bottom - windowed_rect.top, SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+                }
+                applied_mode = want_mode;
+                accum.resized = true;
+            }
+            if (!accum.minimized && window_control().vsync.load() != applied_vsync) {
+                if (!recreate_swapchain()) { sleep_ms(10); continue; }
+            }
+        }
+#endif
+
         VkSurfaceCapabilitiesKHR cur_caps{};
         vkGetPhysicalDeviceSurfaceCapabilitiesKHR(pd, rawSurf, &cur_caps);
         VkExtent2D cur_ext = cur_caps.currentExtent;
@@ -848,20 +898,20 @@ WindowResult run_game_window(const GameFrameFn& frame, const casc::Storage* stor
         {
             int cw = 0, ch = 0;
             platform::host_window_size(cw, ch);
-            if (cw > 0) msx = float(sc_w) / float(cw);
-            if (ch > 0) msy = float(sc_h) / float(ch);
+            if (cw > 0) msx = float(ui_w) / float(cw);
+            if (ch > 0) msy = float(ui_h) / float(ch);
         }
 #else
         if (RECT crc; GetClientRect(window.get(), &crc)) {
             const LONG cw = crc.right - crc.left, ch = crc.bottom - crc.top;
-            if (cw > 0) msx = float(sc_w) / float(cw);
-            if (ch > 0) msy = float(sc_h) / float(ch);
+            if (cw > 0) msx = float(ui_w) / float(cw);
+            if (ch > 0) msy = float(ui_h) / float(ch);
         }
 #endif
 
         InputState in;
-        in.view_w = sc_w;
-        in.view_h = sc_h;
+        in.view_w = ui_w;
+        in.view_h = ui_h;
         in.mouse_x = accum.mouse_x * msx;
         in.mouse_y = accum.mouse_y * msy;
         in.mouse_dx = (accum.mouse_x - prev.mouse_x) * msx;
@@ -909,7 +959,7 @@ WindowResult run_game_window(const GameFrameFn& frame, const casc::Storage* stor
         if (result.frames_presented == 0) mem_mark("first frame: step + overlay (callback)");
         (void)cb_ms;
         if (!cont || accum.quit) running = false;
-        const bool has_overlay = overlay.size() == size_t(sc_w) * size_t(sc_h) * 4;
+        const bool has_overlay = overlay.size() == size_t(ui_w) * size_t(ui_h) * 4;
 
         if (env_provider) scene_renderer.set_environment(env_provider());
 
@@ -1017,7 +1067,7 @@ WindowResult run_game_window(const GameFrameFn& frame, const casc::Storage* stor
         scene_renderer.gpu_timer().mark(cmd, "gpu.blit");
 
         if (has_overlay) {
-            record_overlay_upload(dev, cmd, ovlStaging.mem.get(), ovlStaging.buf.get(), ovlTex.img.get(), ovl_shown, overlay, sc_w, sc_h,
+            record_overlay_upload(dev, cmd, ovlStaging.mem.get(), ovlStaging.buf.get(), ovlTex.img.get(), ovl_shown, overlay, ui_w, ui_h,
                                   VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
 
             VkRenderPassBeginInfo rbi{};

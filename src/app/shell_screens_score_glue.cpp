@@ -1,4 +1,5 @@
 #include "omc/app/shell_screens.hpp"
+#include "omc/platform/file.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -58,7 +59,7 @@ bool screen_score_glue(Ui& ui, ShellCtx& ctx) {
     const float k = s.scale();
 
     std::error_code ec;
-    const bool replay = !v.replay.empty() && std::filesystem::exists(v.replay, ec);
+    const bool replay = !v.replay.empty() && std::filesystem::exists(omc::platform::u8path(v.replay), ec);
     std::vector<GlueButton> buttons;
     {
         GlueButton b{"CustomGamePlayAgainButton", "PlayAgainButton", text_or(*rg, "@UI/PlayAgain", "Play Again"), {}};

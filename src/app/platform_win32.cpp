@@ -243,7 +243,7 @@ struct LoadingScreen::Impl {
         fh.bfType = 0x4D42;
         fh.bfOffBits = sizeof(BITMAPFILEHEADER) + sizeof(BITMAPINFOHEADER);
         fh.bfSize = DWORD(fh.bfOffBits + px.size());
-        std::ofstream f(path, std::ios::binary);
+        std::ofstream f(omc::platform::u8path(path), std::ios::binary);
         f.write(reinterpret_cast<const char*>(&fh), sizeof fh);
         f.write(reinterpret_cast<const char*>(&bi.bmiHeader), sizeof(BITMAPINFOHEADER));
         f.write(px.data(), std::streamsize(px.size()));

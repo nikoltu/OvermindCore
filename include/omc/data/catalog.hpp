@@ -112,7 +112,13 @@ public:
     std::optional<std::string> console_skin_featured_image(const std::string& skin_id) const;
 
     std::optional<std::string> button_display_name(const std::string& button_id) const;
-    std::optional<std::string> button_hotkey(const std::string& button_id) const;
+    std::optional<std::string> button_hotkey(const std::string& button_id, int row = -1, int col = -1) const;
+    void set_hotkey_profile(std::string suffix, bool grid) {
+        hotkey_suffix_ = std::move(suffix);
+        hotkey_grid_ = grid;
+    }
+    const std::string& hotkey_suffix() const { return hotkey_suffix_; }
+    bool hotkey_grid() const { return hotkey_grid_; }
     void load_hotkeys(const casc::Storage& store, const std::vector<std::string>& roots);
     void load_hotkeys_text(const std::string& text) { hotkeys_.load_text(text); }
     const StringTable& hotkeys() const { return hotkeys_; }
@@ -4287,6 +4293,8 @@ private:
     std::unordered_map<std::string, std::vector<core::XmlNode>> tag_default_indexed_;
     StringTable strings_;
     StringTable hotkeys_;
+    std::string hotkey_suffix_;
+    bool hotkey_grid_ = false;
     std::map<std::string, std::string> ai_scripts_;
     StringTable assets_;
 

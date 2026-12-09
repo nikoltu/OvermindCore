@@ -705,6 +705,9 @@ Command Control::issue_command(sim::World& world,
                                const ScreenPoint& p, bool attack_move, bool queued) const {
     Command cmd = resolve_command(world, p, attack_move);
     if (cmd.kind == CommandKind::None) return cmd;
+    auto give = [&](uint32_t id, const Order& o, bool q) {
+        return order_fn_ ? order_fn_(id, o, q) : world.issue(id, o, q);
+    };
 
     if (cmd.kind == CommandKind::Gather) {
         for (uint32_t id : selection) {
@@ -726,7 +729,7 @@ Command Control::issue_command(sim::World& world,
                 }
                 world.issue(id, Order{OrderType::Gather, Fixed(), Fixed(), kNoTarget});
             } else {
-                world.issue(id, world.smart_order(id, cmd.target, cmd.x, cmd.y), queued);
+                give(id, world.smart_order(id, cmd.target, cmd.x, cmd.y), queued);
             }
         }
         return cmd;
@@ -740,12 +743,12 @@ Command Control::issue_command(sim::World& world,
             order.tx = t.x;
             order.ty = t.y;
             order.lone = slots.size() == 1;
-            world.issue(t.id, order, queued);
+            give(t.id, order, queued);
         }
         return cmd;
     }
     for (uint32_t id : selection)
-        world.issue(id, world.smart_order(id, cmd.target, cmd.x, cmd.y), queued);
+        give(id, world.smart_order(id, cmd.target, cmd.x, cmd.y), queued);
     return cmd;
 }
 

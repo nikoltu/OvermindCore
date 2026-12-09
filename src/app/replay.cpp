@@ -1,5 +1,6 @@
 #include <cstdlib>
 #include "omc/app/replay.hpp"
+#include "omc/platform/file.hpp"
 
 #include <cstring>
 #include <fstream>
@@ -7,46 +8,43 @@
 
 namespace omc::app {
 
-void apply_timed_order(sim::World& w, const TimedOrder& t) {
+void apply_timed_order(sim::World& w, const TimedOrder& t) { execute_timed_order(w, t); }
+
+bool execute_timed_order(sim::World& w, const TimedOrder& t) {
     switch (record_kind(t)) {
         case RecordKind::Stop:
             w.stop(t.unit_id);
-            return;
+            return true;
         case RecordKind::Order:
-            w.issue(t.unit_id, t.order, t.queued);
-            return;
+            return w.issue(t.unit_id, t.order, t.queued);
         case RecordKind::Command:
             break;
     }
     const sim::Command& c = t.command;
     switch (c.kind) {
         case sim::CommandKind::Train:
-            w.queue_train(t.unit_id, c.proto, c.mineral_cost, c.gas_cost, c.build_time, c.count);
-            return;
+            return w.queue_train(t.unit_id, c.proto, c.mineral_cost, c.gas_cost, c.build_time, c.count);
         case sim::CommandKind::TrainAt:
-            w.queue_train_at(t.unit_id, c.proto, c.mineral_cost, c.gas_cost, c.build_time, c.x, c.y,
-                             c.count);
-            return;
+            return w.queue_train_at(t.unit_id, c.proto, c.mineral_cost, c.gas_cost, c.build_time, c.x, c.y,
+                                    c.count);
         case sim::CommandKind::TrainLarva:
-            w.train_larva(t.unit_id, c.proto, c.build_time, c.mineral_cost, c.gas_cost);
-            return;
+            return w.train_larva(t.unit_id, c.proto, c.build_time, c.mineral_cost, c.gas_cost);
         case sim::CommandKind::WorkerBuild:
-            w.issue_worker_build(t.unit_id, c.x, c.y, c.proto, c.mineral_cost, c.gas_cost,
-                                 c.build_time, c.arrive, c.verb);
-            return;
+            return w.issue_worker_build(t.unit_id, c.x, c.y, c.proto, c.mineral_cost, c.gas_cost,
+                                        c.build_time, c.arrive, c.verb);
         case sim::CommandKind::Addon:
-            w.build_addon(t.unit_id, c.addon_kind, c.build_time);
-            return;
+            return w.build_addon(t.unit_id, c.addon_kind, c.build_time);
         case sim::CommandKind::RallySet:
             w.set_rally(t.unit_id, c.x, c.y);
-            return;
+            return true;
         case sim::CommandKind::RallyClear:
             w.clear_rally(t.unit_id);
-            return;
+            return true;
         case sim::CommandKind::Research:
             w.begin_research(c.player, c.research_id, c.build_time);
-            return;
+            return true;
     }
+    return false;
 }
 
 ReplayTrace replay(const OrderLog& log) {
@@ -520,14 +518,14 @@ bool read_order_log(const uint8_t* data, size_t len, OrderLog& out) {
 bool write_order_log_file(const OrderLog& log, const std::string& path) {
     std::vector<uint8_t> buf;
     write_order_log(log, buf);
-    std::ofstream os(path, std::ios::binary);
+    std::ofstream os(omc::platform::u8path(path), std::ios::binary);
     if (!os) return false;
     os.write(reinterpret_cast<const char*>(buf.data()), std::streamsize(buf.size()));
     return bool(os);
 }
 
 bool read_order_log_file(const std::string& path, OrderLog& out) {
-    std::ifstream is(path, std::ios::binary);
+    std::ifstream is(omc::platform::u8path(path), std::ios::binary);
     if (!is) return false;
     std::vector<uint8_t> buf((std::istreambuf_iterator<char>(is)), std::istreambuf_iterator<char>());
     return read_order_log(buf.data(), buf.size(), out);

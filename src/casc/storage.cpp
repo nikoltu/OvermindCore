@@ -67,6 +67,12 @@ void Storage::open(const std::string& data_dir, const std::string& install_root)
     std::string root = install_root;
     if (root.empty()) root = omc::platform::u8string(omc::platform::u8path(data_dir).parent_path());
     load_build_config(root);
+    if (!std::getenv("OMC_TEXT_LOCALE_OLD")) {
+        const char* forced = std::getenv("OMC_TEXT_LOCALE");
+        std::string loc = forced && *forced ? std::string(forced) : install_text_locale(root);
+        if (loc.empty()) loc = install_text_locale(omc::platform::u8string(omc::platform::u8path(root).parent_path()));
+        set_text_locale(loc);
+    }
 
     if (!encoding_ekey_hex_.empty()) {
         auto enc_blob = read_by_ekey_hex(encoding_ekey_hex_);
@@ -166,9 +172,93 @@ const std::vector<uint8_t>* Storage::overlay_find(const std::string& path, std::
     return &it->second;
 }
 
+std::string localized_path(const std::string& path, const std::string& locale) {
+    if (locale.empty()) return std::string();
+    const std::string lp = to_lower(path);
+    const std::size_t at = lp.find("/enus.sc2");
+    if (at == std::string::npos) return std::string();
+    std::string out = path;
+    out.replace(at + 1, 4, to_lower(locale));
+    return out;
+}
+
+std::string install_text_locale(const std::string& install_root) {
+    std::ifstream f(omc::platform::u8path(install_root) / ".build.info", std::ios::binary);
+    if (!f) return std::string();
+    std::string header, row, line;
+    std::getline(f, header);
+    std::vector<std::string> cols;
+    {
+        std::size_t b = 0;
+        for (;;) {
+            const std::size_t e = header.find('|', b);
+            cols.push_back(header.substr(b, e == std::string::npos ? e : e - b));
+            if (e == std::string::npos) break;
+            b = e + 1;
+        }
+    }
+    std::size_t tags_col = cols.size();
+    for (std::size_t i = 0; i < cols.size(); ++i)
+        if (cols[i].compare(0, 4, "Tags") == 0) tags_col = i;
+    if (tags_col >= cols.size()) return std::string();
+    while (std::getline(f, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        std::size_t b = 0;
+        std::string tags;
+        for (std::size_t i = 0;; ++i) {
+            const std::size_t e = line.find('|', b);
+            if (i == tags_col) {
+                tags = line.substr(b, e == std::string::npos ? e : e - b);
+                break;
+            }
+            if (e == std::string::npos) break;
+            b = e + 1;
+        }
+        std::size_t gb = 0;
+        for (;;) {
+            const std::size_t ge = tags.find(':', gb);
+            std::string group = tags.substr(gb, ge == std::string::npos ? ge : ge - gb);
+            if (group.size() >= 5 && group.compare(group.size() - 5, 5, " text") == 0) group.resize(group.size() - 5);
+            else if (group.size() >= 6 && group.compare(group.size() - 6, 6, " text?") == 0) group.resize(group.size() - 6);
+            else group.clear();
+            if (!group.empty()) {
+                const std::size_t sp = group.find_last_of(' ');
+                const std::string tok = sp == std::string::npos ? group : group.substr(sp + 1);
+                if (tok.size() == 4 && std::islower(static_cast<unsigned char>(tok[0])) && std::islower(static_cast<unsigned char>(tok[1])) &&
+                    std::isupper(static_cast<unsigned char>(tok[2])) && std::isupper(static_cast<unsigned char>(tok[3])))
+                    return to_lower(tok);
+            }
+            if (ge == std::string::npos) break;
+            gb = ge + 1;
+        }
+    }
+    return std::string();
+}
+
 const std::string* Storage::resolve_name_ci(const std::string& path) const {
     std::lock_guard<std::mutex> lk(names_lock_.m);
+    if (!text_locale_.empty() && text_locale_ != "enus") {
+        const std::string alt = localized_path(path, text_locale_);
+        if (!alt.empty())
+            if (const std::string* hit = resolve_name_ci_locked(alt)) return hit;
+    }
     return resolve_name_ci_locked(path);
+}
+
+void Storage::set_text_locale(std::string locale) {
+    std::lock_guard<std::mutex> lk(names_lock_.m);
+    text_locale_ = to_lower(std::move(locale));
+}
+
+std::string Storage::alternate_name(const std::string& path) const {
+    std::string alt;
+    {
+        std::lock_guard<std::mutex> lk(names_lock_.m);
+        if (text_locale_.empty() || text_locale_ == "enus") return std::string();
+        alt = localized_path(path, text_locale_);
+    }
+    if (alt.empty()) return std::string();
+    return resolve_name_ci(alt) ? alt : std::string();
 }
 
 const std::string* Storage::resolve_name_ci_locked(const std::string& path) const {
@@ -220,6 +310,17 @@ std::size_t Storage::memory_bytes(std::size_t* idx, std::size_t* enc, std::size_
 }
 
 std::vector<uint8_t> Storage::read_by_name(const std::string& path) const {
+    const std::string alt = alternate_name(path);
+    if (!alt.empty()) {
+        try {
+            return read_by_name_exact(alt);
+        } catch (const std::exception&) {
+        }
+    }
+    return read_by_name_exact(path);
+}
+
+std::vector<uint8_t> Storage::read_by_name_exact(const std::string& path) const {
     CKey key{};
     {
         std::lock_guard<std::mutex> lk(names_lock_.m);

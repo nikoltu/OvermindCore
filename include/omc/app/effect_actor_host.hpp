@@ -51,6 +51,11 @@ struct EffectActor {
     float anim_speed = 1.0f;
     bool inherit_scale = false;
     bool held = false;
+    bool script = false;
+    std::uint64_t script_key = 0;
+    float z = 0.0f;
+    float yaw = 0.0f;
+    bool yaw_set = false;
     bool beam() const { return family == "CActorBeamSimple"; }
     bool overlay() const { return family == "CActorModelMaterial" || family == "CActorSimple"; }
     bool closing() const {
@@ -114,6 +119,11 @@ public:
     std::size_t skipped_families() const { return skipped_families_; }
     std::size_t action_damages() const { return action_damages_; }
     std::vector<ActionReaction> take_reactions() { return std::move(reactions_); }
+    std::uint64_t script_model_create(const std::string& cmodel);
+    bool script_model_send(std::uint64_t key, const std::string& message);
+    bool script_model_destroy(std::uint64_t key);
+    std::size_t script_model_count() const;
+    std::vector<render::ActorEventRule> actor_rules(const std::string& actor, const std::string& family) const { return rules_of(actor, family); }
 
 private:
     struct Edge {
@@ -180,6 +190,7 @@ private:
     std::size_t action_damages_ = 0;
     std::vector<ActionReaction> reactions_;
     bool action_actors_ = true;
+    std::uint64_t script_next_ = 1;
     bool validate_unit_ = true;
 };
 

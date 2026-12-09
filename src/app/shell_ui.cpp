@@ -149,6 +149,14 @@ void ShellSettings::cycle_hotkey_profile(int dir) {
 }
 
 int ShellSettings::display_mode() const {
+    static const bool apply_old = std::getenv("OMC_DISPLAY_APPLY_OLD") != nullptr;
+    if (!apply_old) {
+        std::string v = get(kDisplayModeKey);
+        for (char& c : v) c = char(std::tolower(static_cast<unsigned char>(c)));
+        if (v == "borderless" || v == "borderlessfullscreen") return 1;
+        if (v == "exclusive" || v == "exclusivefullscreen") return 2;
+        return 0;
+    }
     switch (parse_display_kind(get(kDisplayModeKey))) {
         case DisplayMode::Kind::Windowed: return 0;
         case DisplayMode::Kind::ExclusiveFullscreen: return 2;

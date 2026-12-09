@@ -1,4 +1,5 @@
 #include "omc/audio/mixer.hpp"
+#include "omc/platform/file.hpp"
 
 #include <cmath>
 #include <fstream>
@@ -162,14 +163,14 @@ void write_wav(const std::string& path, const std::vector<std::int16_t>& pcm,
     put_le32(buf, data_bytes);
     for (std::int16_t s : pcm) put_le16(buf, static_cast<std::uint16_t>(s));
 
-    std::ofstream f(path, std::ios::binary);
+    std::ofstream f(omc::platform::u8path(path), std::ios::binary);
     if (!f) throw std::runtime_error("audio::write_wav: cannot open " + path);
     f.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
     if (!f) throw std::runtime_error("audio::write_wav: write failed for " + path);
 }
 
 WavData read_wav(const std::string& path) {
-    std::ifstream f(path, std::ios::binary);
+    std::ifstream f(omc::platform::u8path(path), std::ios::binary);
     if (!f) throw std::runtime_error("audio::read_wav: cannot open " + path);
     std::vector<std::uint8_t> d((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
     if (d.size() < 12 || !tag_is(d, 0, "RIFF") || !tag_is(d, 8, "WAVE"))

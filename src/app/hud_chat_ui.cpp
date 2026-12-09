@@ -148,7 +148,7 @@ void MeleeGame::hud_chat_draw(std::uint32_t view_w, std::uint32_t view_h, std::v
     const HudChatUi& c = hud_ui_.chat;
     if (!c.open) return;
     const HudAuthoredRects& ar = *hud_authored_;
-    const double sc = double(view_h) / double(kRefHeight);
+    const double sc = double(view_h) / double(ref_height());
     auto X = [&](float v) { return int(double(v) * sc + 0.5); };
     const int race = human_race();
     const ui::StyleSet* styles = hud_style_set();

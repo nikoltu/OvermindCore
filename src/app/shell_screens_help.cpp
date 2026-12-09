@@ -1419,7 +1419,10 @@ bool screen_hotkeys(Ui& ui, ShellCtx& ctx) {
         if (ui.dropdown("hotkeys/profile", pull_r.empty() ? Rect{panel_r.x0 - int(std::lround(220.0f * f)), panel_r.y0 + int(std::lround(35.0f * f)), panel_r.x0 - int(std::lround(15.0f * f)), panel_r.y0 + int(std::lround(65.0f * f))} : pull_r,
                         names, cur, po) &&
             cur >= 0 && std::size_t(cur) < profiles.size())
+            {
             ctx.settings.set(ShellSettings::kHotkeyProfileKey, profiles[std::size_t(cur)].id);
+            ctx.apply_settings();
+        }
         ui.set_pulldown_template(prev_tpl);
     }
     // The tabs.
@@ -1452,7 +1455,10 @@ bool screen_hotkeys(Ui& ui, ShellCtx& ctx) {
         for (int i : {ok, cancel}) rg->paint(s, *out, ui.view_w(), ui.view_h(), look, frame_skip, i);
     }
     if (leave) {
-        if (revert && initial != "-") ctx.settings.set(ShellSettings::kHotkeyProfileKey, initial);
+        if (revert && initial != "-") {
+            ctx.settings.set(ShellSettings::kHotkeyProfileKey, initial);
+            ctx.apply_settings();
+        }
         initial.clear();
         ctx.router.follow("CancelButton");
     }

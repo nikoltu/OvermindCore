@@ -14,6 +14,7 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <shellapi.h>
 #endif
 
 namespace fs = std::filesystem;
@@ -55,6 +56,22 @@ std::string u8string(const fs::path& p) {
     return s;
 #else
     return p.string();
+#endif
+}
+
+bool utf8_command_line(std::vector<std::string>& out) {
+#ifdef _WIN32
+    if (utf8_paths_old()) return false;
+    int argc = 0;
+    LPWSTR* wargv = ::CommandLineToArgvW(::GetCommandLineW(), &argc);
+    if (!wargv) return false;
+    out.clear();
+    for (int i = 0; i < argc; ++i) out.push_back(u8string(fs::path(std::wstring(wargv[i]))));
+    ::LocalFree(wargv);
+    return true;
+#else
+    (void)out;
+    return false;
 #endif
 }
 

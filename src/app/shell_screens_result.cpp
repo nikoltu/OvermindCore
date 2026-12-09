@@ -1,4 +1,5 @@
 #include "omc/app/shell_screens.hpp"
+#include "omc/platform/file.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -344,7 +345,7 @@ bool screen_result(Ui& ui, ShellCtx& ctx) {
         c.hint = ctx.custom_match() ? "Back to the custom game setup." : "Back to the skirmish setup.";
         if (ui.button("ChangeSetupButton", ui.at(L::kChangeSetup), "Change setup", ButtonKind::Normal, c)) ctx.router.follow(c.trigger);
         std::error_code ec;
-        if (!v.replay.empty() && std::filesystem::exists(v.replay, ec)) {
+        if (!v.replay.empty() && std::filesystem::exists(omc::platform::u8path(v.replay), ec)) {
             Opts w;
             w.trigger = "WatchReplayButton";
             w.hotkey = 'W';

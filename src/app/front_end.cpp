@@ -54,6 +54,7 @@
 #include "omc/formats/mpq.hpp"
 #include "omc/formats/tga.hpp"
 #include "omc/platform/file.hpp"
+#include "omc/render/window_control.hpp"
 
 namespace omc::app {
 
@@ -1450,6 +1451,7 @@ void FrontEnd::activate(const Button& b, float mx, std::uint32_t view_w, std::ui
             }
             if (!ok) fx_.toast("The setting could not be written to the config file", true);
             if (skirmish_) apply_settings_to_match();
+            apply_performance_settings();
             return;
         }
     }
@@ -1514,6 +1516,7 @@ void FrontEnd::shell_keyboard(const render::InputState& in, std::uint32_t view_w
             else if (key == "opt/display.mode") settings_.cycle_display_mode(dir);
             else if (key == "opt/display.vsync") settings_.toggle_vsync();
             if (skirmish_) apply_settings_to_match();
+            apply_performance_settings();
         } else if (b.action == kActAiDiff) settings_.cycle_ai_difficulty(dir);
         else if (b.action == kActSpeed) settings_.cycle_game_speed(dir);
         else if (b.action == kActProfileRace) { settings_.cycle_profile_race(dir); p0_pick_ = settings_.profile_race(); if (p0_pick_ != LobbyRace::Random) slots_[0].race = Race(int(p0_pick_)); }
@@ -1651,6 +1654,56 @@ void FrontEnd::apply_performance_settings() {
         skirmish_->set_portrait_hz(settings_.has(ShellSettings::kPortraitRateKey)
                                        ? float(ShellSettings::portrait_rate_levels()[std::size_t(settings_.portrait_rate_level())].value)
                                        : default_portrait_hz());
+    static const bool ui_scale_old = std::getenv("OMC_UI_SCALE_OLD") != nullptr;
+    static const bool display_old = std::getenv("OMC_DISPLAY_APPLY_OLD") != nullptr;
+    static const bool hotkey_old = std::getenv("OMC_HOTKEY_PROFILE_OLD") != nullptr;
+    if (!ui_scale_old) {
+        const float want = settings_.ui_scale();
+        if (want != ui_scale_ref()) {
+            ui_scale_ref() = want;
+            for (GlueCacheEntry& e : glue_cache_) e.tried = false;
+        }
+    }
+    if (!display_old) {
+        render::window_control().mode.store(settings_.has(kDisplayModeKey) ? settings_.display_mode() : int(render::WindowMode::Unset));
+        render::window_control().vsync.store(settings_.vsync() ? 1 : 0);
+    }
+    if (!hotkey_old) {
+        std::string suffix;
+        bool grid = false;
+        if (settings_.has(ShellSettings::kHotkeyProfileKey)) {
+            const std::string id = ShellSettings::hotkey_profiles()[std::size_t(settings_.hotkey_profile())].id;
+            static std::map<std::string, std::pair<std::string, bool>> profile_cache;
+            const std::string cache_key = store_.text_locale() + "/" + id;
+            auto hit = profile_cache.find(cache_key);
+            if (hit != profile_cache.end()) {
+                suffix = hit->second.first;
+                grid = hit->second.second;
+            } else {
+            std::vector<std::uint8_t> bytes;
+            for (const std::string& loc : {store_.text_locale().empty() ? std::string("enus") : store_.text_locale(), std::string("base"), std::string("enus")}) {
+                try {
+                    bytes = store_.read_by_name("mods/core.sc2mod/" + loc + ".sc2data/UI/Hotkeys/" + id + ".SC2Hotkeys");
+                    break;
+                } catch (const std::exception&) {
+                }
+            }
+            const std::string text(bytes.begin(), bytes.end());
+            std::size_t b = 0;
+            while (b < text.size()) {
+                std::size_t e = text.find('\n', b);
+                if (e == std::string::npos) e = text.size();
+                std::string line = text.substr(b, e - b);
+                while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
+                if (line.compare(0, 7, "Suffix=") == 0) suffix = line.substr(7);
+                if (line == "Grid=1") grid = true;
+                b = e + 1;
+            }
+            profile_cache.emplace(cache_key, std::make_pair(suffix, grid));
+            }
+        }
+        cat_.set_hotkey_profile(suffix, grid);
+    }
 }
 
 const GlueScreen* FrontEnd::glue_screen(ScreenId id, std::uint32_t view_w, std::uint32_t view_h) {
@@ -1886,12 +1939,12 @@ void FrontEnd::scan_replays() {
     if (sel_replay_ >= 0) sel_replay_ = -1;
     if (replays_dir_.empty()) return;
     std::error_code ec;
-    if (!std::filesystem::is_directory(replays_dir_, ec)) return;
-    for (const auto& entry : std::filesystem::directory_iterator(replays_dir_, ec)) {
+    if (!std::filesystem::is_directory(omc::platform::u8path(replays_dir_), ec)) return;
+    for (const auto& entry : std::filesystem::directory_iterator(omc::platform::u8path(replays_dir_), ec)) {
         if (ec) break;
         if (!entry.is_regular_file(ec)) continue;
         if (entry.path().extension().string() != ".omcorders") continue;
-        replays_.push_back({entry.path().string(), entry.path().stem().string()});
+        replays_.push_back({omc::platform::u8string(entry.path()), omc::platform::u8string(entry.path().stem())});
     }
     std::sort(replays_.begin(), replays_.end(), [](const ReplayEntry& a, const ReplayEntry& b) { return a.name > b.name; });
 }
@@ -1901,12 +1954,12 @@ void FrontEnd::scan_saves() {
     saves_.clear();
     if (saves_dir_.empty()) return;
     std::error_code ec;
-    if (!std::filesystem::is_directory(saves_dir_, ec)) return;
-    for (const auto& entry : std::filesystem::directory_iterator(saves_dir_, ec)) {
+    if (!std::filesystem::is_directory(omc::platform::u8path(saves_dir_), ec)) return;
+    for (const auto& entry : std::filesystem::directory_iterator(omc::platform::u8path(saves_dir_), ec)) {
         if (ec) break;
         if (!entry.is_regular_file(ec)) continue;
         if (entry.path().extension().string() != ".omcorders") continue;
-        saves_.push_back({entry.path().string(), entry.path().stem().string()});
+        saves_.push_back({omc::platform::u8string(entry.path()), omc::platform::u8string(entry.path().stem())});
     }
     std::sort(saves_.begin(), saves_.end(), [](const ReplayEntry& a, const ReplayEntry& b) { return a.name > b.name; });
 }
@@ -2082,7 +2135,7 @@ int FrontEnd::map_start_count(int index) {
 std::string FrontEnd::save_game() {
     if (!skirmish_ || skirmish_->replay_active() || saves_dir_.empty()) return std::string();
     std::error_code ec;
-    std::filesystem::create_directories(saves_dir_, ec);
+    std::filesystem::create_directories(omc::platform::u8path(saves_dir_), ec);
     const auto now = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
     char stamp[32];
     std::tm tmv{};
@@ -2093,7 +2146,7 @@ std::string FrontEnd::save_game() {
 #endif
     std::strftime(stamp, sizeof stamp, "%Y%m%d-%H%M%S", &tmv);
     std::string path = saves_dir_ + "/" + stamp + ".omcorders";
-    for (int n = 1; std::filesystem::exists(path, ec) && n < 100; ++n) path = saves_dir_ + "/" + stamp + "-" + std::to_string(n) + ".omcorders";
+    for (int n = 1; std::filesystem::exists(omc::platform::u8path(path), ec) && n < 100; ++n) path = saves_dir_ + "/" + stamp + "-" + std::to_string(n) + ".omcorders";
     stamp_replay_meta(*skirmish_, match_map_path_, slots_, match_any_pair_);
     return skirmish_->write_replay(path) ? path : std::string();
 }
@@ -2101,12 +2154,12 @@ std::string FrontEnd::save_game() {
 std::string FrontEnd::newest_save() const {
     if (saves_dir_.empty()) return std::string();
     std::error_code ec;
-    if (!std::filesystem::is_directory(saves_dir_, ec)) return std::string();
+    if (!std::filesystem::is_directory(omc::platform::u8path(saves_dir_), ec)) return std::string();
     std::string best;
-    for (std::filesystem::directory_iterator it(saves_dir_, ec); !ec && it != std::filesystem::directory_iterator(); it.increment(ec)) {
+    for (std::filesystem::directory_iterator it(omc::platform::u8path(saves_dir_), ec); !ec && it != std::filesystem::directory_iterator(); it.increment(ec)) {
         if (!it->is_regular_file(ec) || it->path().extension().string() != ".omcorders") continue;
-        const std::string p = it->path().string();
-        if (best.empty() || it->path().filename().string() > std::filesystem::path(best).filename().string()) best = p;
+        const std::string p = omc::platform::u8string(it->path());
+        if (best.empty() || omc::platform::u8string(it->path().filename()) > omc::platform::u8string(omc::platform::u8path(best).filename())) best = p;
     }
     return best;
 }
@@ -2138,7 +2191,7 @@ void FrontEnd::record_match_replay() {
     last_recorded_replay_.clear();
     if (!skirmish_ || skirmish_->replay_active() || replays_dir_.empty()) return;
     std::error_code ec;
-    std::filesystem::create_directories(replays_dir_, ec);
+    std::filesystem::create_directories(omc::platform::u8path(replays_dir_), ec);
     const auto now = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
     char stamp[32];
     std::tm tmv{};
@@ -2149,7 +2202,7 @@ void FrontEnd::record_match_replay() {
 #endif
     std::strftime(stamp, sizeof stamp, "%Y%m%d-%H%M%S", &tmv);
     std::string path = replays_dir_ + "/" + stamp + ".omcorders";
-    for (int n = 1; std::filesystem::exists(path, ec) && n < 100; ++n) path = replays_dir_ + "/" + stamp + "-" + std::to_string(n) + ".omcorders";
+    for (int n = 1; std::filesystem::exists(omc::platform::u8path(path), ec) && n < 100; ++n) path = replays_dir_ + "/" + stamp + "-" + std::to_string(n) + ".omcorders";
     stamp_replay_meta(*skirmish_, match_map_path_, slots_, match_any_pair_);
     if (skirmish_->write_replay(path)) last_recorded_replay_ = path;
 }
@@ -3970,7 +4023,7 @@ bool ShellCtx::watch_replay(const std::string& path, const char* via) {
     }
     fe.replay_log_pending_ = std::move(log);
     fe.replay_pending_ = true;
-    fe.replay_name_ = std::filesystem::path(path).stem().string();
+    fe.replay_name_ = omc::platform::u8string(omc::platform::u8path(path).stem());
     fe.sel_map_ = 0;
     for (std::size_t i = 0; i < fe.maps_.size(); ++i)
         if (!fe.replay_log_pending_.map_id.empty() && fe.maps_[i].path == fe.replay_log_pending_.map_id) fe.sel_map_ = int(i);
@@ -4140,7 +4193,7 @@ const std::string& ShellCtx::saves_dir() const { return fe.saves_dir_; }
 
 bool ShellCtx::delete_recording(const std::string& path) {
     std::error_code ec;
-    const bool gone = std::filesystem::remove(path, ec) && !ec;
+    const bool gone = std::filesystem::remove(omc::platform::u8path(path), ec) && !ec;
     fe.recording_meta_.erase(path);
     fe.scan_replays();
     fe.scan_saves();

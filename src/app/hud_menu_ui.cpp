@@ -30,7 +30,7 @@ constexpr char kHelpTemplate[] = "HelpMenuDialog/HelpMenuDialogGame";
 constexpr char kSocialTemplate[] = "GameSocialPanel/SocialPanelTemplate";
 constexpr char kChatPanelTemplate[] = "GameChatPanel/ChatPanelTemplate";
 constexpr float kSocialW = 422.0f, kSocialH = 550.0f, kChatPanelW = 800.0f, kChatPanelH = 550.0f;
-constexpr float kMenuBarTop = 1200.0f - 267.0f - 56.0f;
+const float kMenuBarTop = 1200.0f - 267.0f - 56.0f;
 
 }
 
@@ -106,7 +106,7 @@ void MeleeGame::hud_help_draw(std::uint32_t view_w, std::uint32_t view_h, std::v
             help_close_px_[3] = int(r.y + r.h);
         }
     }
-    const float k = float(view_h) / 1200.0f;
+    const float k = float(view_h) / ref_height();
     const ui::FrameLook look{};
     if (m.social_open) {
         const float x1 = float(view_w), y1 = (kMenuBarTop + 7.0f) * k;

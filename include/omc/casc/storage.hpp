@@ -12,6 +12,9 @@
 
 namespace omc::casc {
 
+std::string install_text_locale(const std::string& install_root);
+std::string localized_path(const std::string& path, const std::string& locale);
+
 class Storage {
 public:
     void open(const std::string& data_dir, const std::string& install_root = "");
@@ -34,6 +37,9 @@ public:
 
     std::vector<uint8_t> read_by_name(const std::string& path) const;
 
+    void set_text_locale(std::string locale);
+    const std::string& text_locale() const { return text_locale_; }
+
     const std::string* resolve_name_ci(const std::string& path) const;
 
     void set_overlay(std::unordered_map<std::string, std::vector<uint8_t>> files);
@@ -46,6 +52,9 @@ public:
     std::vector<uint8_t> read_blte_stream(const Location& loc) const;
 
 private:
+    std::vector<uint8_t> read_by_name_exact(const std::string& path) const;
+    std::string alternate_name(const std::string& path) const;
+    std::string text_locale_;
     std::string data_dir_;
     IdxIndex idx_;
     Encoding encoding_;

@@ -27,6 +27,7 @@ inline RecordKind record_kind(const TimedOrder& t) {
 }
 
 void apply_timed_order(sim::World& w, const TimedOrder& t);
+bool execute_timed_order(sim::World& w, const TimedOrder& t);
 
 struct OrderLog {
     uint64_t seed = 1;

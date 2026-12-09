@@ -38,7 +38,7 @@ const HudPauseRects* hud_pause_rects(casc::Storage& store, float aspect) {
     if (!(aspect > 0.1f) || aspect > 10.0f) return nullptr;
     const int akey = int(std::lround(aspect * kAspectSteps));
     static std::map<std::pair<const casc::Storage*, int>, std::unique_ptr<HudPauseRects>> cache;
-    auto key = std::make_pair(static_cast<const casc::Storage*>(&store), akey);
+    auto key = std::make_pair(static_cast<const casc::Storage*>(&store), akey + ui_scale_key() * 1000000);
     auto it = cache.find(key);
     if (it != cache.end()) return it->second && it->second->ok ? it->second.get() : nullptr;
     if (cache.size() >= 32) cache.clear();
@@ -48,7 +48,7 @@ const HudPauseRects* hud_pause_rects(casc::Storage& store, float aspect) {
     const ui::Frame* dlg = set->find_template("GameMenuDialog/GameMenuDialogTemplate");
     if (!dlg) return nullptr;
     try {
-        const float ch = kRefHeight;
+        const float ch = ref_height();
         const float cw = ch * (float(akey) / kAspectSteps);
         ui::Frame inst = set->instantiate(*dlg);
         const std::vector<ui::SolvedFrame> solved = ui::solve_layout(inst, ui::Rect{0, 0, cw, ch});
@@ -101,7 +101,7 @@ const MeleeGameUiSolve* melee_gameui_solve(casc::Storage& store, float aspect) {
     if (!(aspect > 0.1f) || aspect > 10.0f) return nullptr;
     const int akey = int(std::lround(aspect * kAspectSteps));
     static std::map<std::pair<const casc::Storage*, int>, std::unique_ptr<MeleeGameUiSolve>> cache;
-    auto key = std::make_pair(static_cast<const casc::Storage*>(&store), akey);
+    auto key = std::make_pair(static_cast<const casc::Storage*>(&store), akey + ui_scale_key() * 1000000);
     auto it = cache.find(key);
     if (it != cache.end()) return it->second.get();
     if (cache.size() >= 8) cache.clear();
@@ -111,7 +111,7 @@ const MeleeGameUiSolve* melee_gameui_solve(casc::Storage& store, float aspect) {
     const ui::Frame* gui = set->find_template("GameUI/GameUI");
     if (!gui) return nullptr;
     try {
-        const float ch = kRefHeight;
+        const float ch = ref_height();
         const float cw = ch * (float(akey) / kAspectSteps);
         auto s = std::make_unique<MeleeGameUiSolve>();
         s->root = set->instantiate(*gui);
@@ -145,7 +145,7 @@ const HudAuthoredRects* hud_authored_rects(casc::Storage& store, float aspect) {
     if (!(aspect > 0.1f) || aspect > 10.0f) return nullptr;
     const int akey = int(std::lround(aspect * kAspectSteps));
     static std::map<std::pair<const casc::Storage*, int>, std::unique_ptr<HudAuthoredRects>> cache;
-    auto key = std::make_pair(static_cast<const casc::Storage*>(&store), akey);
+    auto key = std::make_pair(static_cast<const casc::Storage*>(&store), akey + ui_scale_key() * 1000000);
     auto it = cache.find(key);
     if (it != cache.end()) return it->second && it->second->ok ? it->second.get() : nullptr;
     if (cache.size() >= 32) cache.clear();

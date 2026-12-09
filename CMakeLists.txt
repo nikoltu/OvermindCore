@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(overmindcore VERSION 0.2.80 LANGUAGES CXX)
+project(overmindcore VERSION 0.2.93 LANGUAGES CXX)
 
 set(OVERMINDCORE_STAGE "alpha")
 set(OMC_GENERATED_DIR ${CMAKE_CURRENT_BINARY_DIR}/generated)
@@ -190,6 +190,7 @@ add_library(omc_core STATIC
   src/app/replay_orders.cpp
   src/app/control.cpp
   src/app/melee.cpp
+  src/app/match.cpp
   src/app/melee_game.cpp
   src/app/order_cues.cpp
   src/app/effect_actor_host.cpp
@@ -237,7 +238,7 @@ add_dependencies(omc_core omc_build_id)
 target_include_directories(omc_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${OMC_GENERATED_DIR})
 target_compile_features(omc_core PUBLIC cxx_std_17)
 if(WIN32)
-  target_link_libraries(omc_core PUBLIC ole32)
+  target_link_libraries(omc_core PUBLIC ole32 shell32)
 endif()
 if(ANDROID)
   target_link_libraries(omc_core PUBLIC aaudio log)

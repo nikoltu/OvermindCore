@@ -301,6 +301,24 @@ void MissionScript::bind_world() {
         }
         return Value::of_fixed(unit_prop(it->second, c.i(1)));
     });
+    if (!env_on("OMC_SCRIPT_TYPE_COST_OLD"))
+        vm.bind("UnitTypeGetCost", [this](NativeCall& c) {
+            const std::string type = c.s(0);
+            auto it = type_protos_.find(type);
+            if (it == type_protos_.end()) {
+                if (!cat_) return Value::of_int(0);
+                sim::Unit proto;
+                try {
+                    proto = app::make_unit(*cat_, type, 0);
+                } catch (const std::exception&) {
+                    return Value::of_int(0);
+                }
+                it = type_protos_.emplace(type, std::move(proto)).first;
+            }
+            const std::int64_t kind = c.i(1);
+            const std::int64_t m = it->second.cost_minerals, g = it->second.cost_gas;
+            return Value::of_int(kind == 0 ? m : kind == 1 ? g : kind == 4 ? m + g : 0);
+        });
     vm.bind("UnitSetPropertyFixed", [this](NativeCall& c) {
         sim::Unit* u = unit(c.i(0));
         if (!u) return Value{};
@@ -656,8 +674,20 @@ void MissionScript::bind_world() {
         ++wstats_.actor_messages_dropped;
         rt_.log("actor_message_dropped", (name.empty() ? std::string("::Main") : name) + " " + msg + (this->unit(unit)->alive ? "" : " (dead unit)"));
     };
-    vm.bind("ActorCreate", [this, actor, unit_of, deliver](NativeCall& c) {
+    const bool point_old = env_on("OMC_SCRIPT_POINT_MODEL_OLD");
+    const bool doodad_old = env_on("OMC_SCRIPT_DOODAD_ACTOR_OLD");
+    vm.bind("ActorCreate", [this, actor, unit_of, deliver, point_old](NativeCall& c) {
         const std::int64_t u = unit_of(c.i(0));
+        if (u <= 0 && c.s(1) == "TriggerModel" && !c.s(2).empty() && point_create_ && !point_old) {
+            const Value v = actor("TriggerModel", 0, false, false);
+            if (ActorObj* a = rt_.vm().as<ActorObj>(v.i)) {
+                a->created = v.i;
+                a->point = point_create_(c.s(2));
+                if (a->point != 0) ++wstats_.point_models_created;
+            }
+            last_actor_ = v.i;
+            return v;
+        }
         const bool hosted_model = c.s(1) == "ModelHosted" && !c.s(2).empty() && !env_on("OMC_SCRIPT_HOSTED_MODEL_OLD");
         const std::string name = hosted_model ? c.s(2) : c.s(1);
         const Value v = actor(name, u, false, false);
@@ -691,11 +721,25 @@ void MissionScript::bind_world() {
         }
         return actor(c.s(0), 0, false, true);
     });
-    auto send = [this, deliver](std::int64_t h, const std::string& msg) {
+    auto send = [this, deliver, doodad_old](std::int64_t h, const std::string& msg) {
         ++wstats_.actor_calls;
         const std::size_t sp = msg.find(' ');
         ++actor_msgs_[msg.substr(0, sp)];
         const ActorObj* a = rt_.vm().as<ActorObj>(h);
+        if (a && a->point != 0 && point_send_) {
+            ++wstats_.point_messages_sent;
+            point_send_(a->point, msg);
+            return Value{};
+        }
+        if (a && a->doodad != 0 && doodad_message_ && !doodad_old) {
+            ++wstats_.doodad_messages_sent;
+            wstats_.doodad_targets += doodad_message_(std::vector<int>{a->doodad}, msg);
+            return Value{};
+        }
+        if (a && a->unit <= 0 && a->point == 0 && a->doodad == 0 && !a->region && !a->name.empty() && !a->main && !a->scope) {
+            ++wstats_.named_actor_unresolved;
+            rt_.log("actor_unresolved", a->name + " " + msg);
+        }
         if (!a || a->unit <= 0) return Value{};
         if (a->main || a->scope) deliver(a->unit, std::string(), msg);
         else if (a->created && a->name != "SiteHosted") deliver(a->unit, a->name, msg);
@@ -704,9 +748,57 @@ void MissionScript::bind_world() {
     vm.bind("ActorSend", [send](NativeCall& c) { return send(c.i(0), c.s(1)); });
     vm.bind("ActorSendTo", [send](NativeCall& c) { return send(c.i(0), c.s(2)); });
     vm.bind("ActorScopeSend", [send](NativeCall& c) { return send(c.i(0), c.s(1)); });
+    vm.bind("ActorScopeFromActor", [](NativeCall& c) { return Value::of_handle(c.i(0)); });
+    vm.bind("ActorFromDoodad", [this, actor, doodad_old](NativeCall& c) {
+        const DoodadObj* d = rt_.vm().as<DoodadObj>(c.i(0));
+        const Value v = actor("doodad#" + std::to_string(d ? d->placed_id : 0), 0, false, false);
+        if (d && !doodad_old)
+            if (ActorObj* a = rt_.vm().as<ActorObj>(v.i)) a->doodad = d->placed_id;
+        return v;
+    });
+    vm.bind("ActorRegionCreate", [this, actor](NativeCall& c) {
+        const Value v = actor(c.s(1), 0, false, false);
+        if (ActorObj* a = rt_.vm().as<ActorObj>(v.i)) a->region = c.i(2);
+        last_actor_ = v.i;
+        return v;
+    });
+    vm.bind("ActorRegionSend", [this, doodad_old](NativeCall& c) {
+        ++wstats_.actor_calls;
+        const ActorObj* a = rt_.vm().as<ActorObj>(c.i(0));
+        const RegionObj* r = a && a->region ? rt_.vm().as<RegionObj>(a->region) : nullptr;
+        const std::string filters = c.s(3);
+        if (!r || !doodad_message_ || doodad_old || (!filters.empty() && filters != "Doodad")) return Value{};
+        std::vector<std::string> contains;
+        const std::string terms = c.s(4);
+        std::size_t at = 0;
+        while (at <= terms.size()) {
+            const std::size_t e = terms.find(';', at);
+            std::string t = terms.substr(at, e == std::string::npos ? std::string::npos : e - at);
+            while (!t.empty() && t.front() == ' ') t.erase(t.begin());
+            if (t.rfind("ScopeContains ", 0) == 0) contains.push_back(t.substr(14));
+            if (e == std::string::npos) break;
+            at = e + 1;
+        }
+        std::vector<int> ids;
+        for (const auto& [id, pos] : doodad_pos_) {
+            if (!r->entire_map && !r->region.contains(pos[0], pos[1])) continue;
+            bool ok = contains.empty();
+            const auto ty = doodads_.find(id);
+            for (const std::string& s : contains)
+                if (ty != doodads_.end() && ty->second.find(s) != std::string::npos) ok = true;
+            if (ok) ids.push_back(id);
+        }
+        std::sort(ids.begin(), ids.end());
+        const std::string msg = c.s(2);
+        ++actor_msgs_[msg.substr(0, msg.find(' '))];
+        ++wstats_.doodad_messages_sent;
+        if (!ids.empty()) wstats_.doodad_targets += doodad_message_(ids, msg);
+        return Value{};
+    });
     vm.bind("ActorScopeKill", [this, deliver](NativeCall& c) {
         ++wstats_.actor_calls;
         const ActorObj* a = rt_.vm().as<ActorObj>(c.i(0));
+        if (a && a->point != 0 && point_send_) point_send_(a->point, "Destroy");
         if (a && a->created && a->unit > 0 && a->name != "SiteHosted") deliver(a->unit, a->name, "Destroy");
         return Value{};
     });
@@ -932,12 +1024,22 @@ int MissionScript::train_for_wave(int player, const std::string& type, int n) {
     for (std::uint32_t i = 0; i < world_.units().size(); ++i) {
         const sim::Unit& u = world_.units()[i];
         if (!u.alive || u.player != wp || u.constructing || !(u.attributes & sim::kAttrStructure)) continue;
+        bool found = false;
         for (const data::Catalog::TrainProduct& p : cat_->unit_train_products(u.catalog_id)) {
             if (p.unit != type) continue;
             const auto row = cat_->ability_info_row(p.ability, p.command);
             producers.push_back({i, row ? row->minerals : 0, row ? row->gas : 0, row && row->time > 0 ? row->time : p.time});
+            found = true;
             break;
         }
+        static const bool kWaveLarvaOld = env_on("OMC_WAVE_LARVA_OLD");
+        if (!found && !kWaveLarvaOld && u.spawner_proto >= 0)
+            for (const data::Catalog::TrainProduct& p : cat_->unit_train_products("Larva")) {
+                if (p.unit != type) continue;
+                const auto row = cat_->ability_info_row(p.ability, p.command);
+                producers.push_back({i, row ? row->minerals : 0, row ? row->gas : 0, row && row->time > 0 ? row->time : p.time});
+                break;
+            }
     }
     if (producers.empty()) return 0;
     auto it = type_protos_.find(type);
@@ -962,6 +1064,43 @@ int MissionScript::train_for_wave(int player, const std::string& type, int n) {
     }
     wstats_.wave_trained += std::size_t(queued);
     return queued;
+}
+
+void MissionScript::enable_placed_larvae() {
+    if (!cat_ || env_on("OMC_PLACED_LARVA_OLD")) return;
+    std::map<std::string, std::int32_t> proto_idx;
+    double release_period = 0.0;
+    std::vector<std::uint32_t> halls;
+    for (const auto& entry : placed_to_world_) halls.push_back(entry.second);
+    std::sort(halls.begin(), halls.end());
+    for (const std::uint32_t wid : halls) {
+        if (wid >= world_.units().size()) continue;
+        const sim::Unit& u = world_.units()[wid];
+        if (!u.alive || u.constructing || u.spawner_proto >= 0 || (u.attributes & sim::kAttrStructure) == 0) continue;
+        const auto sb = cat_->unit_spawn_behavior(u.catalog_id);
+        if (!sb) continue;
+        auto it = proto_idx.find(sb->unit);
+        if (it == proto_idx.end()) {
+            sim::Unit larva;
+            try {
+                larva = app::make_unit(*cat_, sb->unit, 0);
+            } catch (const std::exception&) {
+                continue;
+            }
+            const std::int32_t idx = world_.add_spawn_proto(larva);
+            if (!sb->offsets.empty()) world_.set_spawn_offsets(idx, app::spawn_slots_of(*sb));
+            it = proto_idx.emplace(sb->unit, idx).first;
+        }
+        world_.begin_spawner(wid, it->second, sb->max_count, sim::Fixed::from_double(sb->period), sb->hard_cap);
+        if (sb->release_period > 0) release_period = sb->release_period;
+        ++wstats_.larva_halls;
+    }
+    if (proto_idx.empty()) return;
+    if (release_period > 0) world_.set_inject_release(sim::Fixed::from_double(release_period));
+    try {
+        world_.set_larva_egg_proto(world_.add_spawn_proto(app::make_unit(*cat_, "Egg", 0)));
+    } catch (const std::exception&) {
+    }
 }
 
 void MissionScript::convert_placed_burrowed() {

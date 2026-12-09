@@ -41,6 +41,33 @@ std::uint64_t field_key_of(const sim::ForceFieldInstance& ff) {
            (std::uint64_t(ff.unit_tag) << 16);
 }
 
+std::vector<double> script_numbers(const std::string& raw) {
+    std::string t = raw;
+    for (char& c : t)
+        if (c == '{' || c == '}' || c == ',' || c == '\'') c = ' ';
+    std::vector<double> out;
+    const char* p = t.c_str();
+    char* end = nullptr;
+    for (;;) {
+        const double v = std::strtod(p, &end);
+        if (end == p) {
+            if (*p == 0) break;
+            ++p;
+            continue;
+        }
+        out.push_back(v);
+        p = end;
+    }
+    return out;
+}
+
+std::string strip_script_braces(const std::string& raw) {
+    std::string o;
+    for (char c : raw)
+        if (c != '{' && c != '}') o.push_back(c);
+    return o;
+}
+
 }
 
 void EffectActorHost::bind(const data::Catalog* cat, ModelLookup models, SoundCue sound) {
@@ -1052,6 +1079,98 @@ void EffectActorHost::observe(const sim::World& w, float dt_ms, bool ticked) {
         }
         sync_glazes();
     }
+}
+
+std::uint64_t EffectActorHost::script_model_create(const std::string& cmodel) {
+    if (!cat_ || cmodel.empty()) return 0;
+    EffectActor a;
+    a.actor = "TriggerModel";
+    a.family = "CActorModel";
+    a.script = true;
+    a.script_key = script_next_++;
+    a.stationary = true;
+    a.player = -1;
+    a.inst.host_owned = true;
+    a.inst.seed = std::uint64_t(created_total_ + 1);
+    resolve_model(a, cmodel);
+    a.inst.bind_event_rules(rules_of("TriggerModel", "CActorModel"));
+    a.inst.raise("ActorCreation");
+    a.inst.pump(0.0f);
+    ++created_total_;
+    const std::uint64_t key = a.script_key;
+    actors_.push_back(std::move(a));
+    return key;
+}
+
+bool EffectActorHost::script_model_send(std::uint64_t key, const std::string& message) {
+    for (EffectActor& a : actors_) {
+        if (!a.script || a.script_key != key) continue;
+        std::vector<std::string> words;
+        std::size_t at = 0;
+        while (at < message.size()) {
+            const std::size_t e = message.find(' ', at);
+            const std::string w = message.substr(at, e == std::string::npos ? std::string::npos : e - at);
+            if (!w.empty()) words.push_back(w);
+            if (e == std::string::npos) break;
+            at = e + 1;
+        }
+        if (words.empty()) return false;
+        const std::string verb = words[0];
+        std::string rest;
+        for (std::size_t i = 1; i < words.size(); ++i) rest += (i > 1 ? " " : "") + words[i];
+        const std::vector<double> n = script_numbers(rest);
+        if (verb == "SetPositionH" && n.size() >= 3) {
+            a.x = float(n[0]);
+            a.y = float(n[1]);
+            a.z = float(n[2]);
+            return true;
+        }
+        if (verb == "SetPosition" && n.size() >= 3) {
+            a.x = float(n[0]);
+            a.y = float(n[1]);
+            a.z = float(n[2]);
+            return true;
+        }
+        if (verb == "SetHeight" && !n.empty()) {
+            a.z = float(n[0]);
+            return true;
+        }
+        if (verb == "SetRotation" && n.size() >= 2) {
+            a.yaw = float(std::atan2(n[1], n[0]));
+            a.yaw_set = true;
+            return true;
+        }
+        if (verb == "SetFacing" && !n.empty()) {
+            a.yaw = float(n[0] * 0.017453292519943295);
+            a.yaw_set = true;
+            return true;
+        }
+        std::vector<std::string> args;
+        for (std::size_t i = 1; i < words.size(); ++i) args.push_back(strip_script_braces(words[i]));
+        const std::size_t before = a.inst.unhandled_verbs;
+        a.inst.send(verb, args);
+        a.inst.pump(0.0f);
+        if (a.inst.bus_scale_set)
+            for (int k = 0; k < 3; ++k) a.scale[k] = a.base_scale[k] * a.inst.bus_scale;
+        return a.inst.unhandled_verbs == before;
+    }
+    return false;
+}
+
+bool EffectActorHost::script_model_destroy(std::uint64_t key) {
+    for (EffectActor& a : actors_)
+        if (a.script && a.script_key == key) {
+            a.inst.self_destroyed = true;
+            return true;
+        }
+    return false;
+}
+
+std::size_t EffectActorHost::script_model_count() const {
+    std::size_t n = 0;
+    for (const EffectActor& a : actors_)
+        if (a.script && !a.inst.self_destroyed) ++n;
+    return n;
 }
 
 }

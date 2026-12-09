@@ -290,7 +290,8 @@ void MeleeAI::run_workers(sim::World& w) {
                     u.gather_target = m;
                 } else {
                     u.home_depot = base_.depot;
-                    u.gather_target = base_.mineral;
+                    static const bool kDeadFieldOld = std::getenv("OMC_AI_GATHER_DEAD_OLD") != nullptr;
+                    u.gather_target = (kDeadFieldOld || live_node(base_.mineral)) ? base_.mineral : sim::kNoTarget;
                 }
             }
             w.issue(id, Order{OrderType::Gather, Fixed(), Fixed(), sim::kNoTarget});

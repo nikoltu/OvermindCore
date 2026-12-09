@@ -9,7 +9,7 @@
 
 <p align="center">
   <img alt="Status: alpha" src="https://img.shields.io/badge/status-alpha-orange">
-  <img alt="Version v0.2.80-alpha" src="https://img.shields.io/badge/version-v0.2.80--alpha-blue">
+  <img alt="Version v0.2.93-alpha" src="https://img.shields.io/badge/version-v0.2.93--alpha-blue">
   <img alt="Platform: Windows, Android in progress" src="https://img.shields.io/badge/platform-Windows%20%7C%20Android%20(in%20progress)-0078D6?logo=windows&logoColor=white">
   <img alt="Licence: GPL-3.0-or-later" src="https://img.shields.io/badge/licence-GPL--3.0--or--later-blue">
   <img alt="Code: C++17, Vulkan, GLSL" src="https://img.shields.io/badge/code-C%2B%2B17%20%7C%20Vulkan%20%7C%20GLSL-lightgrey">

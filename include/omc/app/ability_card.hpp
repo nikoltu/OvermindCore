@@ -47,7 +47,7 @@ inline std::vector<AbilityCardEntry> build_ability_card_entries(
         e.name = b.face;
         if (auto nm = cat.button_display_name(b.face)) e.name = std::move(*nm);
         if (auto ic = cat.button_icon(b.face)) e.icon = std::move(*ic);
-        if (auto hk = cat.button_hotkey(b.face)) e.hotkey = std::move(*hk);
+        if (auto hk = cat.button_hotkey(b.face, b.row, b.col)) e.hotkey = std::move(*hk);
         if (b.row >= 0 && b.col >= 0) e.slot = b.row * 5 + b.col;
         e.card = b.card;
         e.requirement_met = req.empty() || data::eval_requirement(cat, req, "Use", st);

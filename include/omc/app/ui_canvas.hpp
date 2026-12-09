@@ -32,6 +32,17 @@ inline Canvas make_canvas(std::uint32_t phys_w, std::uint32_t phys_h,
 
 inline constexpr float kUiScaleDefault = 1.0f;
 
+inline float& ui_scale_ref() {
+    static float v = kUiScaleDefault;
+    return v;
+}
+
+inline float ui_scale() { return ui_scale_ref(); }
+
+inline int ui_scale_key() { return int(ui_scale() * 100.0f + 0.5f); }
+
+inline float ref_height() { return kRefHeight / ui_scale(); }
+
 inline float scaled_ref_height(float base_ref_height, float ui_scale) {
     return (ui_scale > 0.0f) ? base_ref_height / ui_scale : base_ref_height;
 }

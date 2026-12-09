@@ -45,6 +45,7 @@
 #include "omc/app/replay.hpp"
 #include "omc/app/cast_policy.hpp"
 #include "omc/app/melee_research.hpp"
+#include "omc/app/match.hpp"
 #include "omc/app/selection.hpp"
 #include "omc/app/tooltip.hpp"
 #include "omc/app/shell_retail.hpp"
@@ -424,10 +425,7 @@ public:
     void begin_research(int player, const std::string& id, sim::Fixed delay, std::uint32_t producer = sim::kNoTarget,
                         int minerals = 0, int gas = 0);
 
-    struct AiResearchPlan {
-        std::vector<std::string> upgrades;
-        std::string tech_id;
-    };
+    using AiResearchPlan = app::AiResearchPlan;
     void enable_ai_research(std::vector<AiResearchPlan> plans) { ai_research_ = std::move(plans); }
     const std::vector<std::string>& researched(int player) const;
     int research_in_progress() const;
@@ -514,6 +512,8 @@ public:
     int ai_injects() const { return ai_injects_; }
     const ai::MeleeAI* ai_of(int p) const { return p >= 0 && std::size_t(p) < ais_.size() ? ais_[std::size_t(p)].get() : nullptr; }
     ai::MeleeAI* ai_of(int p) { return p >= 0 && std::size_t(p) < ais_.size() ? ais_[std::size_t(p)].get() : nullptr; }
+    Match& match() { return match_; }
+    MatchRules& match_rules() { return rules_; }
     void pause_ai(bool on) { ai_paused_ = on; }
     bool ai_paused() const { return ai_paused_; }
     void wire_addon_bodies();
@@ -648,6 +648,18 @@ public:
     void script_order_released(std::uint32_t id);
     bool script_actor_message(std::uint32_t id, const std::string& actor, const std::string& message);
     std::size_t script_actor_messages_applied() const { return script_actor_applied_; }
+    std::uint64_t script_point_create(const std::string& model);
+    bool script_point_send(std::uint64_t id, const std::string& message);
+    std::size_t script_doodad_message(const std::vector<int>& ids, const std::string& message);
+    std::size_t script_point_models_alive() const { return fx_host_.script_model_count(); }
+    std::size_t script_doodads_touched() const { return script_doodads_.size(); }
+    std::size_t script_doodad_messages_applied() const { return script_doodad_applied_; }
+    std::size_t script_point_messages_applied() const { return script_point_applied_; }
+    std::size_t script_point_models_drawn() const { return script_point_drawn_; }
+    std::size_t script_doodads_drawn() const { return script_doodad_drawn_; }
+    std::size_t script_attach_scaled_draws() const { return script_attach_scaled_; }
+    std::size_t script_attach_hidden_draws() const { return script_attach_hidden_; }
+    bool script_doodad_state(int id, bool* visible, std::string* sequence, std::string* swap) const;
     int human_morph_selection(const std::string& morph_abil);
     bool morph_command_allowed(std::uint32_t body, const std::string& morph_abil) const;
     int run_morph_autocast();
@@ -1177,18 +1189,23 @@ private:
     std::uint32_t selected_depot(bool lowered) const;
     std::uint32_t selected_loaded_transport() const;
 
-    void maybe_ai_research(int player);
-    void run_ai_inject(int player);
-
     MeleeGameConfig cfg_;
-    sim::World world_;
+    Match match_;
+    struct ClientRules final : MatchRules {
+        explicit ClientRules(MeleeGame& game) : g(game) {}
+        MeleeGame& g;
+        void on_start_grants() override;
+        void before_world() override;
+        void deferred(std::uint32_t id, const std::string& cmd) override;
+        void after_world() override;
+        void after_research() override;
+        void end_of_tick() override;
+    };
+    ClientRules rules_{*this};
+    sim::World& world_ = match_.world();
     OrderLog replay_log_;
     std::unique_ptr<LogRecorder> replay_recorder_;
-    bool start_grants_done_ = false;
-    void apply_start_grants();
-    bool start_rally_done_ = false;
-    void apply_start_rally();
-    bool replay_drive_ = false;
+    bool& replay_drive_ = match_.replay_drive();
     OrderLog replay_source_;
     std::size_t replay_cursor_ = 0;
     int replay_total_ = 0;
@@ -1208,12 +1225,12 @@ private:
     render::ActorDriver driver_;
     render::CameraControl camctl_;
     int zoom_level_ = 0;
-    std::vector<std::unique_ptr<ai::MeleeAI>> ais_;
-    std::unique_ptr<MeleeResearchDriver> research_;
-    std::vector<AiResearchPlan> ai_research_;
-    std::unique_ptr<CastPolicy> cast_policy_;
-    std::size_t autocast_primed_ = 0;
-    const data::Catalog* cat_ = nullptr;
+    std::vector<std::unique_ptr<ai::MeleeAI>>& ais_ = match_.ais();
+    std::unique_ptr<MeleeResearchDriver>& research_ = match_.research();
+    std::vector<AiResearchPlan>& ai_research_ = match_.ai_research();
+    std::unique_ptr<CastPolicy>& cast_policy_ = match_.cast_policy();
+    std::size_t& autocast_primed_ = match_.autocast_primed();
+    const data::Catalog*& cat_ = match_.catalog();
     std::unique_ptr<data::ActorCatalog> actor_cat_;
     mutable std::map<std::string, std::vector<std::pair<std::string, std::string>>> upgrade_model_swaps_;
     const std::vector<std::pair<std::string, std::string>>& upgrade_model_swaps(const std::string& unit_id) const;
@@ -1317,9 +1334,6 @@ private:
     bool framed_ = false;
     float accum_ms_ = 0;
     GameClock clock_;
-    int tick_counter_ = 0;
-    std::vector<int> ai_own_period_;
-    std::vector<int> ai_own_counter_;
 
     std::vector<render::Vec3> prev_pos_;
     std::vector<render::Vec3> curr_pos_;
@@ -1629,6 +1643,13 @@ private:
     bool pending_patrol_ = false;
     bool pending_move_ = false;
     bool consume_modal_target(sim::Fixed wx, sim::Fixed wy, bool queued = false);
+    bool order_unit(std::uint32_t id, const sim::Order& o, bool queued = false);
+    bool stop_unit(std::uint32_t id);
+    bool rally_unit(std::uint32_t id, sim::Fixed x, sim::Fixed y);
+    bool train_unit(std::uint32_t producer, const sim::Unit& proto, int minerals, int gas, sim::Fixed time,
+                    int pending_cap, int count);
+    bool worker_build(std::uint32_t worker, sim::Fixed x, sim::Fixed y, const sim::Unit& proto, int minerals, int gas,
+                      sim::Fixed time, sim::Fixed arrive, sim::BuildVerb verb);
     bool modal_shift_kept_ = false;
     bool card_smart_click(const std::string& tag, const Control& ctrl, const ScreenPoint& p, bool queued);
     bool human_load_all(const std::string& abil_id);
@@ -1689,6 +1710,30 @@ private:
     std::vector<ScriptActorMessage> script_actor_pending_;
     std::size_t script_actor_applied_ = 0;
     void flush_script_actor_messages();
+    struct ScriptPoint {
+        std::uint64_t host = 0;
+        std::string model;
+        std::vector<std::string> pending;
+    };
+    std::vector<ScriptPoint> script_points_;
+    void flush_script_points();
+    struct ScriptDoodad {
+        render::ActorInstance inst;
+        const formats::Model* base = nullptr;
+        const formats::Model* swapped = nullptr;
+        std::string swapped_name;
+    };
+    std::unordered_map<int, ScriptDoodad> script_doodads_;
+    std::unordered_map<int, std::size_t> doodad_index_;
+    std::vector<std::pair<std::vector<int>, std::string>> script_doodad_pending_;
+    std::size_t script_doodad_applied_ = 0;
+    std::size_t script_point_applied_ = 0;
+    std::size_t script_point_drawn_ = 0;
+    std::size_t script_doodad_drawn_ = 0;
+    std::set<std::pair<std::uint32_t, std::string>> script_attach_keys_;
+    std::size_t script_attach_scaled_ = 0;
+    std::size_t script_attach_hidden_ = 0;
+    std::size_t apply_script_doodad_message(const std::vector<int>& ids, const std::string& message);
     struct ScriptBuild {
         std::uint32_t worker = 0;
         sim::Fixed x, y;
@@ -1697,6 +1742,8 @@ private:
         double time = 0;
     };
     std::vector<ScriptBuild> script_builds_;
+    std::set<std::pair<std::uint32_t, std::string>> script_toggled_;
+    std::map<std::pair<std::uint32_t, std::string>, int> script_toggle_ready_;
     std::unordered_map<std::uint32_t, std::pair<int, int>> script_paid_;
     bool start_script_build(const ScriptBuild& b);
     void run_script_builds();
@@ -1726,7 +1773,7 @@ private:
     bool morph_swap_at_data_ = false;
     bool morph_start_delay_ = morph_start_delay_default();
     bool morph_behaviors_sim_ = std::getenv("OMC_MORPH_BEHAVIOR_SIM_OLD") == nullptr;
-    bool upgrade_fold_new_ = false;
+    bool& upgrade_fold_new_ = match_.upgrade_fold_new();
     bool upgrade_on_create_ = false;
     bool abil_upgrade_fold_ = false;
     bool defender_range_ = false;
@@ -1739,10 +1786,9 @@ private:
     void wire_cast_folds();
     bool siege_defender_now(std::uint32_t caster, sim::Fixed cx, sim::Fixed cy);
     bool timed_burrow_ = false;
-    bool ai_paused_ = false;
-    bool ai_inject_ = false;
-    int ai_injects_ = 0;
-    std::map<std::string, std::string> inject_abil_;
+    bool& ai_paused_ = match_.ai_paused();
+    bool& ai_inject_ = match_.ai_inject();
+    int& ai_injects_ = match_.ai_injects();
     bool timed_depot_ = std::getenv("OMC_DEPOT_MORPH_INSTANT_OLD") == nullptr;
     CommandTooltipBox last_command_tooltip_;
     bool last_command_tooltip_border_ = false;

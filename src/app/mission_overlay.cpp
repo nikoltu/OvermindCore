@@ -204,6 +204,11 @@ std::shared_ptr<MissionMatch> MissionMatch::open(const casc::Storage& store, con
         mm->ms_->set_actor_message([g](std::uint32_t id, const std::string& actor, const std::string& message) {
             return g->script_actor_message(id, actor, message);
         });
+        mm->ms_->set_point_model([g](const std::string& model) { return g->script_point_create(model); },
+                                 [g](std::uint64_t id, const std::string& message) { return g->script_point_send(id, message); });
+        mm->ms_->set_doodad_message([g](const std::vector<int>& ids, const std::string& message) {
+            return g->script_doodad_message(ids, message);
+        });
         std::weak_ptr<MissionMatch> weak = mm;
         game.set_cinematic_skip([weak] {
             const std::shared_ptr<MissionMatch> live = weak.lock();
@@ -352,7 +357,7 @@ void MeleeGame::mission_text_draw(std::uint32_t view_w, std::uint32_t view_h, st
     for (const std::string& l : lines) tw = std::max(tw, draw::text_w(l, sc));
     const int rows = int(lines.size()) + (has_speaker ? 1 : 0);
     if (!objectives && presentation_.console_hidden) {
-        const float k = float(view_h) / 1200.0f;
+        const float k = float(view_h) / ref_height();
         const int cx = int(20.0f * k + 0.5f);
         int cy = int(view_h) - int(180.0f * k + 0.5f) - lh * rows;
         if (has_speaker) {
