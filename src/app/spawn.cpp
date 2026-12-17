@@ -834,6 +834,8 @@ static sim::Unit make_unit_with(const data::Catalog& cat, const std::string& uni
                 if (const std::string* qc = n.attr("QueueCount")) u.reactor_slots = 1 + std::atoi(qc->c_str());
             }
     if (auto rsp = cat.scalar("CUnit", unit_id, "Response"); rsp && *rsp == "Flee") u.flees_when_attacked = true;
+    if (auto lvl = cat.scalar("CUnit", unit_id, "DefaultAcquireLevel"); lvl && *lvl == "Defensive")
+        u.idle_hold = true;
     if (auto ht = cat.resource_harvest_time(unit_id)) u.harvest_time = Fixed::from_double(*ht);
     for (const std::string& b : cat.array_links("CUnit", unit_id, "BehaviorArray")) {
         if (b.empty()) continue;

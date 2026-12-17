@@ -376,10 +376,10 @@ void MissionScript::bind_world() {
     };
     vm.bind("UnitBehaviorAdd", add_beh);
     vm.bind("UnitBehaviorAddPlayer", add_beh);
-    vm.bind("UnitBehaviorRemove", [this, beh_ref](NativeCall& c) {
+    auto remove_beh = [this, beh_ref](NativeCall& c, std::size_t count_arg) {
         const std::string name = c.s(1);
         int& n = behavior_count(c.i(0), name);
-        const std::int64_t k = c.i(2);
+        const std::int64_t k = c.i(int(count_arg));
         n = k < 0 ? 0 : std::max<int>(0, n - int(std::max<std::int64_t>(1, k)));
         if (n > 0 || kBehApplyOld || !cat_ || !unit(c.i(0))) return Value{};
         const std::uint32_t id = std::uint32_t(c.i(0) - 1);
@@ -388,7 +388,9 @@ void MissionScript::bind_world() {
         if (const data::Catalog::Entry* we = cat_->find("CBehavior", name); we && we->tag == "CBehaviorWander")
             world_.unit(id).wander_range = sim::Fixed();
         return Value{};
-    });
+    };
+    vm.bind("UnitBehaviorRemove", [remove_beh](NativeCall& c) { return remove_beh(c, 2); });
+    vm.bind("UnitBehaviorRemovePlayer", [remove_beh](NativeCall& c) { return remove_beh(c, 3); });
 
     vm.bind("WorldHeight", [this](NativeCall& c) {
         const script::PointObj* p = rt_.vm().as<script::PointObj>(c.i(1));
@@ -1240,25 +1242,45 @@ void MissionScript::step_waves() {
     }
 }
 
+std::int64_t MissionScript::create_revealer(int script_player, std::int64_t region) {
+    Revealer r{script_player, region, true, false};
+    const RegionObj* o = rt_.vm().as<RegionObj>(region);
+    const int w = int(world_.nav().width()), h = int(world_.nav().height());
+    if (o && w > 0 && h > 0) {
+        std::vector<std::uint8_t> cells(std::size_t(w) * std::size_t(h), 0);
+        for (int y = 0; y < h; ++y)
+            for (int x = 0; x < w; ++x)
+                if (o->entire_map || o->region.contains(float(x) + 0.5f, float(y) + 0.5f))
+                    cells[std::size_t(y) * std::size_t(w) + std::size_t(x)] = 1;
+        r.world_id = world_.add_script_revealer(world_player(r.player), w, h, std::move(cells));
+        ++wstats_.revealers_applied;
+    }
+    revealers_.push_back(r);
+    return std::int64_t(revealers_.size());
+}
+
+void MissionScript::expire_reveals() {
+    if (timed_reveals_.empty()) return;
+    const std::int64_t now = rt_.vm().now();
+    for (std::size_t i = 0; i < timed_reveals_.size();) {
+        if (timed_reveals_[i].second > now) {
+            ++i;
+            continue;
+        }
+        const std::int64_t id = timed_reveals_[i].first;
+        if (id >= 1 && id <= std::int64_t(revealers_.size())) {
+            Revealer& r = revealers_[std::size_t(id - 1)];
+            r.destroyed = true;
+            world_.remove_script_revealer(r.world_id);
+        }
+        timed_reveals_.erase(timed_reveals_.begin() + std::ptrdiff_t(i));
+    }
+}
+
 void MissionScript::bind_revealers() {
     if (env_on("OMC_SCRIPT_REVEALER_OLD")) return;
     script::Vm& vm = rt_.vm();
-    vm.bind("VisRevealerCreate", [this](NativeCall& c) {
-        Revealer r{int(c.i(0)), c.i(1), true, false};
-        const RegionObj* o = rt_.vm().as<RegionObj>(c.i(1));
-        const int w = int(world_.nav().width()), h = int(world_.nav().height());
-        if (o && w > 0 && h > 0) {
-            std::vector<std::uint8_t> cells(std::size_t(w) * std::size_t(h), 0);
-            for (int y = 0; y < h; ++y)
-                for (int x = 0; x < w; ++x)
-                    if (o->entire_map || o->region.contains(float(x) + 0.5f, float(y) + 0.5f))
-                        cells[std::size_t(y) * std::size_t(w) + std::size_t(x)] = 1;
-            r.world_id = world_.add_script_revealer(world_player(r.player), w, h, std::move(cells));
-            ++wstats_.revealers_applied;
-        }
-        revealers_.push_back(r);
-        return Value::of_int(std::int64_t(revealers_.size()));
-    });
+    vm.bind("VisRevealerCreate", [this](NativeCall& c) { return Value::of_int(create_revealer(int(c.i(0)), c.i(1))); });
     vm.bind("VisRevealerEnable", [this](NativeCall& c) {
         const std::int64_t id = c.i(0);
         if (id >= 1 && id <= std::int64_t(revealers_.size())) {
@@ -1275,6 +1297,83 @@ void MissionScript::bind_revealers() {
             r.destroyed = true;
             world_.remove_script_revealer(r.world_id);
         }
+        return Value{};
+    });
+    if (env_on("OMC_SCRIPT_QUERIES_OLD")) return;
+    if (!env_on("OMC_SCRIPT_NATIVES4_OLD")) {
+        if (env_on("OMC_SCRIPT_CREEP_MODIFY"))
+            vm.bind("CreepModify", [this](NativeCall& c) {
+                const script::PointObj* p = rt_.vm().as<script::PointObj>(c.i(0));
+                if (!p) return Value{};
+                world_.creep().stamp_disc_world(sim::Fixed::from_double(p->x), sim::Fixed::from_double(p->y), int(std::lround(c.f(1))), c.b(2));
+                return Value{};
+            });
+        vm.bind("VisEnable", [this](NativeCall& c) {
+            const std::int64_t type = c.i(0);
+            if (type == 0) vis_mask_on_ = c.b(1);
+            else if (type == 1) vis_fog_on_ = c.b(1);
+            return Value{};
+        });
+        vm.bind("TechTreeRestrictionsEnable", [this](NativeCall& c) {
+            world_.set_restrictions_enabled(world_player(int(c.i(0))), c.b(1));
+            return Value{};
+        });
+        vm.bind("TechTreeRestrictionsEnabled", [this](NativeCall& c) {
+            return Value::of_bool(!world_.restrictions_off(world_player(int(c.i(0)))));
+        });
+        vm.bind("UnitTypeTestFlag", [this](NativeCall& c) {
+            if (!cat_) return Value::of_bool(false);
+            const std::string type = c.s(0);
+            for (const core::XmlNode& n : cat_->resolved("CUnit", type)) {
+                if (n.name != "FlagArray" || n.attr_or("value", "") != "1") continue;
+                const script::Value* g = rt_.vm().global("c_unitFlag" + n.attr_or("index", ""));
+                if (g && g->i == c.i(1)) return Value::of_bool(true);
+            }
+            return Value::of_bool(false);
+        });
+    }
+    constexpr double kPiLocal = 3.14159265358979323846;
+    vm.bind("VisRevealArea", [this](NativeCall& c) {
+        const std::int64_t id = create_revealer(int(c.i(0)), c.i(1));
+        const double secs = c.f(2);
+        if (secs > 0.0) timed_reveals_.emplace_back(id, rt_.vm().now() + std::max<std::int64_t>(1, std::llround(secs * script::Vm::kTicksPerSecond)));
+        return Value{};
+    });
+    vm.bind("CreepIsPresent", [this](NativeCall& c) {
+        const script::PointObj* p = rt_.vm().as<script::PointObj>(c.i(0));
+        if (!p) return Value::of_bool(false);
+        return Value::of_bool(world_.creep().is_creep(sim::Fixed::from_double(p->x), sim::Fixed::from_double(p->y)));
+    });
+    vm.bind("UnitGetFacing", [this, kPiLocal](NativeCall& c) {
+        sim::Unit* u = unit(c.i(0));
+        if (!u) return Value{};
+        double d = std::fmod(u->facing.to_double() * 180.0 / kPiLocal, 360.0);
+        if (d < 0.0) d += 360.0;
+        return Value::of_fixed(d);
+    });
+    vm.bind("UnitSetFacing", [this, kPiLocal](NativeCall& c) {
+        sim::Unit* u = unit(c.i(0));
+        if (!u) return Value{};
+        double r = std::fmod(c.f(1) * kPiLocal / 180.0, 2.0 * kPiLocal);
+        if (r > kPiLocal) r -= 2.0 * kPiLocal;
+        if (r < -kPiLocal) r += 2.0 * kPiLocal;
+        u->facing = sim::Fixed::from_double(r);
+        return Value{};
+    });
+    auto allow = [this](NativeCall& c) {
+        world_.set_unit_allowed(world_player(int(c.i(0))), c.s(1), c.b(2));
+        return Value{};
+    };
+    auto is_allowed = [this](NativeCall& c) { return Value::of_bool(world_.unit_allowed(world_player(int(c.i(0))), c.s(1))); };
+    vm.bind("TechTreeUpgradeAllow", allow);
+    vm.bind("TechTreeUpgradeIsAllowed", is_allowed);
+    vm.bind("TechTreeUnitIsAllowed", is_allowed);
+    vm.bind("GamePauseAllCharges", [this](NativeCall& c) {
+        for (int p = 0; p < 16; ++p) world_.set_charges_paused(p, c.b(0));
+        return Value{};
+    });
+    vm.bind("GamePauseAllCooldowns", [this](NativeCall& c) {
+        for (int p = 0; p < 16; ++p) world_.set_cooldowns_paused(p, c.b(0));
         return Value{};
     });
 }

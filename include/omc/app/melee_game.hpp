@@ -211,6 +211,7 @@ struct MeleeGameConfig {
     float orbit_mouse = 0.005f;
     float pan_mouse = 0.05f;
     float zoom_step = 2.5f;
+    std::vector<int> human_slots;
 };
 
 render::ActorDriver::BurrowPair depot_morph_pair(const data::Catalog& cat, const std::string& unit_id);
@@ -519,6 +520,9 @@ public:
     void wire_addon_bodies();
 
     bool toggle_autocast(std::uint32_t unit, const std::string& abil_id);
+    bool act(ClientAction a);
+    bool run_action(std::int32_t player, const ClientAction& a);
+    bool route_action() const;
     bool autocast_state(std::uint32_t unit, const std::string& abil_id);
     float card_cooldown_shown(const std::string& abil_id) const;
 
@@ -693,6 +697,13 @@ public:
     static bool card_refusal_old() {
         static const bool v = std::getenv("OMC_CARD_REFUSAL_OLD") != nullptr;
         return v;
+    }
+    static bool card_unit_allow_old() {
+        static const bool v = std::getenv("OMC_CARD_UNIT_ALLOW_OLD") != nullptr;
+        return v;
+    }
+    bool card_unit_allowed(const std::string& unit) const {
+        return card_unit_allow_old() || world_.unit_allowed(cfg_.human_player, unit);
     }
     bool refuse_cost(int minerals, int gas);
     static bool card_queue_old() {
@@ -1702,6 +1713,20 @@ private:
     std::unordered_map<std::uint32_t, std::string> morph_abil_;
     std::unordered_map<std::uint32_t, std::pair<std::int32_t, std::int32_t>> morph_paid_;
     std::int32_t morph_as_player_ = -1;
+    int rules_depth_ = 0;
+    int script_depth_ = 0;
+    std::uint32_t lead_override_ = sim::kNoTarget;
+    bool acting_ = false;
+    bool remote_act_ = false;
+    bool remote_cue_blocked() const;
+    int action_count_ = -1;
+    bool dispatch_action(const ClientAction& a);
+    bool addon_now(std::uint32_t worker, const std::string& structure_unit_id);
+    bool gather_node(const ClientAction& a);
+    bool land_unit(std::uint32_t id, sim::Fixed x, sim::Fixed y);
+    bool geyser_build(std::uint32_t worker, std::uint32_t geyser);
+    bool start_root_walk(std::uint32_t id, const std::string& abil, sim::Fixed x, sim::Fixed y);
+    bool set_autocast_units(const std::vector<std::uint32_t>& units, const std::string& abil, bool each);
     struct ScriptActorMessage {
         std::uint32_t unit = 0;
         std::string actor;

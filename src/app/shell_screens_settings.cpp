@@ -9,6 +9,7 @@
 #include "omc/app/player_variables.hpp"
 #include "omc/app/shell_retail.hpp"
 #include "omc/app/ui_settings.hpp"
+#include "omc/render/frame_prof.hpp"
 #include "omc/render/gpu_name.hpp"
 
 namespace omc::app::shell {
@@ -922,7 +923,11 @@ bool settings_glue(Ui& ui, ShellCtx& ctx) {
     if (!rg) return false;
     const RetailGlue::Scene* base = rg->scene("OptionsDialog/OptionsDialog", ui.view_w(), ui.view_h(), "client_tabs", &options_edit);
     if (!base) return false;
-    RetailGlue::Scene s = *base;
+    RetailGlue::Scene s;
+    {
+        OMC_PROF_SCOPE("ui.opt_copy");
+        s = *base;
+    }
     UiState& st = ui.state();
     const bool in_match = ctx.in_match();
     if (!st.num["settings/glue_open"]) {

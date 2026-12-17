@@ -572,6 +572,8 @@ struct BehaviorInstance {
     uint32_t present_src = 0;
     uint32_t caster = 0xFFFFFFFFu;
     Fixed timer;
+    int born = -1;
+    int stamped = -1;
     bool permanent = false;
     Fixed speed_mult = Fixed::from_int(1);
     Fixed atk_speed_mult = Fixed::from_int(1);
@@ -938,6 +940,7 @@ struct Unit {
     Fixed burn_period = Fixed::parse("0.3332");
     Fixed burn_amount = Fixed::from_int(1);
     bool flees_when_attacked = false;
+    bool idle_hold = false;
     uint32_t flee_from = kNoTarget;
     Fixed phase_timer;
     uint32_t phase_shade = kNoTarget;
@@ -1566,6 +1569,7 @@ public:
         if (u.prevent_defeat) defeat_rule_authored_ = true;
         last_progress_tick_ = tick_;
         u.air_onset_tick = tick_;
+        if (track_creations_ && u.drop_off_ground) created_.push_back(u.id);
         if (weapon_executor_ && u.wpn_effect == kNoEffect &&
             (u.wpn_damage.raw() > 0 || u.wpn2_damage.raw() > 0))
             u.wpn_effect = ensure_weapon_effect();
@@ -2450,6 +2454,33 @@ public:
     using RequirementGate = std::function<bool(int32_t player, const std::string& req_id)>;
     void set_requirement_gate(RequirementGate gate) { requirement_gate_ = std::move(gate); }
     bool tech_requirements_met(int32_t player, const std::string& unit_id) const;
+    void set_unit_allowed(int32_t player, const std::string& unit_id, bool allowed) {
+        const std::string key = std::to_string(player) + "|" + unit_id;
+        if (allowed) unit_disallowed_.erase(key);
+        else unit_disallowed_.insert(key);
+    }
+    bool unit_allowed(int32_t player, const std::string& unit_id) const {
+        if (unit_disallowed_.empty() || restrictions_off(player)) return true;
+        return unit_disallowed_.count(std::to_string(player) + "|" + unit_id) == 0;
+    }
+    void set_restrictions_enabled(int32_t player, bool enabled) {
+        if (player < 0 || player > 31) return;
+        if (enabled) restrictions_off_mask_ &= ~(1u << player);
+        else restrictions_off_mask_ |= (1u << player);
+    }
+    bool restrictions_off(int32_t player) const { return player >= 0 && player < 32 && (restrictions_off_mask_ >> player & 1u); }
+    bool cooldowns_paused(int32_t player) const { return player >= 0 && player < 32 && (cooldown_paused_mask_ >> player & 1u); }
+    bool charges_paused(int32_t player) const { return player >= 0 && player < 32 && (charge_paused_mask_ >> player & 1u); }
+    void set_charges_paused(int32_t player, bool paused) {
+        if (player < 0 || player > 31) return;
+        if (paused) charge_paused_mask_ |= (1u << player);
+        else charge_paused_mask_ &= ~(1u << player);
+    }
+    void set_cooldowns_paused(int32_t player, bool paused) {
+        if (player < 0 || player > 31) return;
+        if (paused) cooldown_paused_mask_ |= (1u << player);
+        else cooldown_paused_mask_ &= ~(1u << player);
+    }
 
     static constexpr int32_t kAddonNone = 0, kAddonTechLab = 1, kAddonReactor = 2;
     using AddonBodyFactory = std::function<bool(const Unit& host, int32_t kind, Unit& body)>;
@@ -2565,6 +2596,10 @@ public:
         if (addon_body_factory_) {
             Unit probe;
             if (addon_body_factory_(b, kind, probe)) {
+                if (!unit_allowed(b.player, probe.catalog_id)) {
+                    refuse(b.player, CmdError::TechRequirementsNotMet);
+                    return false;
+                }
                 Fixed ax, ay;
                 addon_slot(b, b.x, b.y, ax, ay);
                 if (site_blocked(probe, ax, ay, building)) {
@@ -2809,6 +2844,18 @@ public:
         pl.gas += u.relocate_gas;
         order_land_addon(u.id, u.relocate_x, u.relocate_y, kind, u.relocate_time, u.relocate_minerals, u.relocate_gas);
     }
+    void set_track_creations(bool on) { track_creations_ = on; }
+    std::vector<uint32_t> take_created() {
+        std::vector<uint32_t> out;
+        out.swap(created_);
+        return out;
+    }
+    void set_track_landings(bool on) { track_landings_ = on; }
+    std::vector<uint32_t> take_landed() {
+        std::vector<uint32_t> out;
+        out.swap(landed_);
+        return out;
+    }
     bool land(uint32_t id, Fixed x, Fixed y) {
         if (!can_land(id, x, y)) return false;
         Unit& u = units_[id];
@@ -2817,6 +2864,7 @@ public:
         u.y = y;
         grid_touch(u);
         u.flying = false;
+        if (track_landings_) landed_.push_back(id);
         register_footprint_block(id);
         evict_from_site(units_[id], kNoTarget);
         if (take != kNoTarget) {
@@ -3284,6 +3332,10 @@ public:
         Unit& g = units_[gate];
         if (!g.alive || g.warp_cd.raw() > 0 || proto.hp_max.raw() <= 0) return false;
         const int32_t owner = g.player;
+        if (!unit_allowed(owner, proto.catalog_id)) {
+            refuse(owner, CmdError::TechRequirementsNotMet);
+            return false;
+        }
         if (!powered_at(tx, ty, owner)) return false;
         Player& pl = player(owner);
         if (pl.minerals < mineral_cost || pl.gas < gas_cost) return false;
@@ -4475,6 +4527,10 @@ private:
     Rng rng_;
     OrderMorph order_morph_;
     OrderAutocast order_autocast_;
+    bool track_creations_ = false;
+    std::vector<uint32_t> created_;
+    bool track_landings_ = false;
+    std::vector<uint32_t> landed_;
     std::vector<std::string> deferred_cmds_;
     std::vector<std::pair<uint32_t, uint32_t>> deferred_fired_;
     int order_morph_failures_ = 0;
@@ -4504,6 +4560,10 @@ private:
     std::map<std::pair<int32_t, std::uint32_t>, BehaviorUpgradeMod> behavior_upgrade_mods_;
     TrainGate train_gate_;
     RequirementGate requirement_gate_;
+    std::unordered_set<std::string> unit_disallowed_;
+    uint32_t cooldown_paused_mask_ = 0;
+    uint32_t charge_paused_mask_ = 0;
+    uint32_t restrictions_off_mask_ = 0;
     bool leash_ = false;
     Fixed leash_radius_{}, leash_reset_{};
     Fixed help_radius_{}, help_period_{};

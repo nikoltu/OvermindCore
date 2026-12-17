@@ -49,6 +49,18 @@ bool MissionScript::Presentation::console_shown(std::int64_t tick) const {
     return ui_mode == kModeConsole && (tick >= mode_end || ui_mode_from == kModeConsole);
 }
 
+bool MissionScript::ui_frame_shown(int player, const char* frame_const, std::int64_t fallback) const {
+    static const bool old = [] {
+        const char* e = std::getenv("OMC_UI_FRAMES_OLD");
+        return e && *e && *e != '0';
+    }();
+    if (old) return true;
+    const script::Value* v = rt_.vm().global(frame_const);
+    const std::int64_t frame = v && v->i >= 0 ? v->i : fallback;
+    const auto it = ui_frames_.find(std::int64_t(player) * 1000 + frame);
+    return it == ui_frames_.end() || it->second;
+}
+
 std::size_t MissionScript::units_paused() const {
     std::size_t n = 0;
     for (const sim::Unit& u : world_.units())

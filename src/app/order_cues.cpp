@@ -444,7 +444,7 @@ const formats::Model* MeleeGame::unit_ghost_model(const std::string& unit_id) co
 
 void MeleeGame::cue_confirm_point(float x, float y, bool attack) {
     static const bool kOld = std::getenv("OMC_ORDER_CONFIRM_OLD") != nullptr;
-    if (kOld || !cat_ || !models_ || !ui_store_) return;
+    if (kOld || !cat_ || !models_ || !ui_store_ || remote_cue_blocked()) return;
     OrderCueState& st = cues();
     const std::uint32_t lead = human_lead_caster();
     const bool air = lead < world_.units().size() && world_.units()[lead].flying;
@@ -547,7 +547,7 @@ void MeleeGame::cue_cursor_point(bool have_point, float x, float y) {
 
 void MeleeGame::cue_build_issued(std::uint32_t worker, sim::Fixed x, sim::Fixed y, const std::string& unit_id) {
     static const bool kOld = std::getenv("OMC_BUILD_PLACEHOLDER_OLD") != nullptr;
-    if (kOld || unit_id.empty()) return;
+    if (kOld || unit_id.empty() || remote_cue_blocked()) return;
     OrderCueState& st = cues();
     for (OrderCueState::Placeholder& p : st.issued)
         if (p.worker == worker) {
@@ -566,7 +566,7 @@ void MeleeGame::cue_build_issued(std::uint32_t worker, sim::Fixed x, sim::Fixed 
 
 void MeleeGame::cue_ability_placeholder(std::uint32_t caster, const std::string& abil_id, sim::Fixed x, sim::Fixed y) {
     static const bool kOld = std::getenv("OMC_ABIL_PLACEHOLDER_OLD") != nullptr;
-    if (kOld || !cat_) return;
+    if (kOld || !cat_ || remote_cue_blocked()) return;
     const std::string unit_id = cat_->scalar("CAbil", abil_id, "Placeholder").value_or("");
     if (unit_id.empty() || !cat_->find("CUnit", unit_id)) return;
     OrderCueState& st = cues();

@@ -111,6 +111,10 @@ GlueCutscene::TargetCamera cutscene_camera_at(const GlueCutscene::TargetCamera& 
 
 bool cutscene_alive(float life_start_ms, float life_end_ms, float now_ms);
 
+std::vector<std::uint8_t> box_downsample(const std::vector<std::uint8_t>& big, std::uint32_t w, std::uint32_t h, std::uint32_t ss);
+std::vector<std::uint8_t> box_downsample_old(const std::vector<std::uint8_t>& big, std::uint32_t w, std::uint32_t h, std::uint32_t ss);
+bool box_downsample_switched_old();
+
 class GlueBackdrop {
 public:
     using Renderer = std::function<std::vector<std::uint8_t>(casc::Storage&, const formats::Model&, float fov_rad, int cam_bone, float znear,
@@ -125,6 +129,7 @@ public:
     static bool actors_old();
     static bool anim_old();
     static bool timeline_old();
+    static bool over_step_old();
     static constexpr double kFrameStepMs = 1000.0 / 30.0;
     void set_scene_renderer(SceneRenderer r) { scene_renderer_ = std::move(r); }
 
@@ -144,12 +149,18 @@ private:
     MeleeModels& models_;
     Renderer renderer_;
     SceneRenderer scene_renderer_;
-    const Frame* scene_frame(const std::string& cutscene_path, const GlueCutscene& c, std::uint32_t w, std::uint32_t h, double t_ms, bool overlay = false);
+    const Frame* scene_frame(const std::string& cutscene_path, const GlueCutscene& c, std::uint32_t w, std::uint32_t h, double t_ms, bool overlay = false,
+                             bool ahead = false);
+    const Frame* frame_now(const std::string& cutscene_path, std::uint32_t w, std::uint32_t h, double t_ms);
+    void ahead(const std::string& cutscene_path, std::uint32_t w, std::uint32_t h, double t_next);
     std::map<std::string, GlueCutscene> cutscenes_;
     std::map<std::string, Frame> frames_;
     std::map<std::string, std::pair<double, double>> opened_;
     std::set<std::string> failed_;
     Frame black_;
+    int depth_ = 0;
+    double last_call_ms_ = -1.0;
+    double call_gap_ms_ = 0.0;
 };
 
 }

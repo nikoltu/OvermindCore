@@ -1,6 +1,7 @@
 #include "omc/net/wire.hpp"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 
 namespace omc::net {
@@ -338,14 +339,83 @@ bool decode_turn_done(const std::vector<uint8_t>& body, TurnDone& out) {
     return true;
 }
 
+bool wire_order_fields_old() {
+    static const bool kOld = std::getenv("OMC_WIRE_ORDER_FIELDS_OLD") != nullptr;
+    return kOld;
+}
+
+namespace {
+
+uint8_t order_extras(const sim::Order& o) {
+    return uint8_t((o.exact_arrival ? 1 : 0) | (o.on_point ? 2 : 0) | (o.contact ? 4 : 0) | (o.walk_in ? 8 : 0) |
+                   (o.evict ? 16 : 0) | (o.approach_braked ? 32 : 0));
+}
+
+constexpr uint8_t kFlagExtras = 32;
+constexpr uint8_t kFlagPhase = 64;
+constexpr uint8_t kFlagAction = 128;
+constexpr std::size_t kMaxActionUnits = 500;
+
+void encode_action(Writer& w, const app::ClientAction& a) {
+    w.u8(uint8_t(a.kind));
+    const std::size_t n = std::min(a.units.size(), kMaxActionUnits);
+    w.u32(uint32_t(n));
+    for (std::size_t i = 0; i < n; ++i) w.u32(a.units[i]);
+    w.short_str(a.abil);
+    w.short_str(a.arg);
+    w.u32(a.target);
+    w.u32(a.lead);
+    w.fx(a.x);
+    w.fx(a.y);
+    w.i32(a.page);
+    w.u8(a.flags);
+}
+
+bool decode_action(Reader& r, app::ClientAction& a) {
+    const uint8_t kind = r.u8();
+    if (kind == 0 || kind > app::kActionKindLast) return false;
+    a.kind = app::ActionKind(kind);
+    const uint32_t n = r.u32();
+    if (n > kMaxActionUnits) return false;
+    a.units.clear();
+    for (uint32_t i = 0; i < n && r.ok; ++i) a.units.push_back(r.u32());
+    a.abil = r.short_str();
+    a.arg = r.short_str();
+    a.target = r.u32();
+    a.lead = r.u32();
+    a.x = r.fx();
+    a.y = r.fx();
+    a.page = r.i32();
+    a.flags = r.u8();
+    return r.ok;
+}
+
+}
+
 void encode_wire_order(const app::TimedOrder& t, std::vector<uint8_t>& out) {
     Writer w{out};
+    if (t.is_action) {
+        w.u8(kFlagAction);
+        w.u32(t.unit_id);
+        w.i32(t.player);
+        encode_action(w, t.action);
+        return;
+    }
+    const bool fields = !wire_order_fields_old() && !t.is_stop;
+    const uint8_t extras = fields ? order_extras(t.order) : 0;
+    const bool phase = fields && (t.order.phase != 0 || t.order.phase_left.raw() != 0);
     const uint8_t flags = uint8_t((t.queued ? 1 : 0) | (t.is_stop ? 2 : 0) | (t.is_command ? 4 : 0) |
-                                  (t.order.pay_due ? 8 : 0) | (t.order.lone ? 16 : 0));
+                                  (t.order.pay_due ? 8 : 0) | (t.order.lone ? 16 : 0) |
+                                  (extras ? kFlagExtras : 0) | (phase ? kFlagPhase : 0));
     w.u8(flags);
     w.u32(t.unit_id);
     w.i32(t.player);
     if (t.is_stop) return;
+    if (extras) w.u8(extras);
+    if (phase) {
+        w.u8(t.order.phase);
+        w.fx(t.order.phase_left);
+    }
     w.u32(uint32_t(t.order.type));
     w.fx(t.order.tx);
     w.fx(t.order.ty);
@@ -385,13 +455,37 @@ bool decode_wire_order(const uint8_t* data, std::size_t len, const ProtoResolver
     Reader r{data, data + len};
     app::TimedOrder t;
     const uint8_t flags = r.u8();
-    if (flags & ~uint8_t(31)) return false;
+    if (flags & kFlagAction) {
+        if (flags != kFlagAction) return false;
+        t.is_action = true;
+        t.unit_id = r.u32();
+        t.player = r.i32();
+        if (!decode_action(r, t.action)) return false;
+        if (!r.ok || r.p != r.end) return false;
+        out = std::move(t);
+        return true;
+    }
+    if ((flags & 2) && (flags & (kFlagExtras | kFlagPhase))) return false;
     t.queued = flags & 1;
     t.is_stop = flags & 2;
     t.is_command = flags & 4;
     t.unit_id = r.u32();
     t.player = r.i32();
     if (!t.is_stop) {
+        if (flags & kFlagExtras) {
+            const uint8_t x = r.u8();
+            if (x == 0 || (x & ~uint8_t(63))) return false;
+            t.order.exact_arrival = x & 1;
+            t.order.on_point = x & 2;
+            t.order.contact = x & 4;
+            t.order.walk_in = x & 8;
+            t.order.evict = x & 16;
+            t.order.approach_braked = x & 32;
+        }
+        if (flags & kFlagPhase) {
+            t.order.phase = r.u8();
+            t.order.phase_left = r.fx();
+        }
         const uint32_t type = r.u32();
         if (type > uint32_t(sim::OrderType::Deferred)) return false;
         t.order.type = sim::OrderType(type);
@@ -456,6 +550,13 @@ bool command_proto_matches(const app::TimedOrder& received, const ProtoResolver&
 
 bool wire_order_well_formed(const app::TimedOrder& t, int32_t slot) {
     if (t.player != slot) return false;
+    if (t.is_action) {
+        const app::ClientAction& a = t.action;
+        if (uint8_t(a.kind) == 0 || uint8_t(a.kind) > app::kActionKindLast) return false;
+        if (a.units.size() > kMaxActionUnits || !coord_ok(a.x) || !coord_ok(a.y)) return false;
+        if (a.page < -64 || a.page > 64) return false;
+        return true;
+    }
     if (t.is_stop) return true;
     if (!coord_ok(t.order.tx) || !coord_ok(t.order.ty) || !coord_ok(t.order.px) || !coord_ok(t.order.py))
         return false;
@@ -470,6 +571,11 @@ bool wire_order_well_formed(const app::TimedOrder& t, int32_t slot) {
 
 bool order_owned(const sim::World& w, const app::TimedOrder& t, int32_t slot) {
     if (t.player != slot) return false;
+    if (t.is_action) {
+        for (const uint32_t id : t.action.units)
+            if (id >= w.units().size() || w.units()[id].player != slot) return false;
+        return true;
+    }
     if (t.is_command && t.command.kind == sim::CommandKind::Research) return t.command.player == slot;
     const std::vector<sim::Unit>& units = w.units();
     if (t.unit_id >= units.size()) return false;

@@ -11,6 +11,7 @@ namespace omc::app {
 void apply_timed_order(sim::World& w, const TimedOrder& t) { execute_timed_order(w, t); }
 
 bool execute_timed_order(sim::World& w, const TimedOrder& t) {
+    if (t.is_action) return false;
     switch (record_kind(t)) {
         case RecordKind::Stop:
             w.stop(t.unit_id);

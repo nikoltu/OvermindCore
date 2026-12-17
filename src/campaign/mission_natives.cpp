@@ -168,6 +168,53 @@ void MissionScript::bind_data() {
         return Value::of_bool(tech_disallowed_.count(ability_key(c)) == 0);
     });
     vm.bind("TechTreeAbilityCount", [](NativeCall&) { return Value::of_int(0); });
+    static const bool tech_unit_old = [] {
+        const char* e = std::getenv("OMC_TECH_UNIT_OLD");
+        return e && *e && *e != '0';
+    }();
+    if (!tech_unit_old) {
+        vm.bind("TechTreeUnitAllow", [this](NativeCall& c) {
+            world_.set_unit_allowed(world_player(int(c.i(0))), c.s(1), c.b(2));
+            return Value{};
+        });
+        vm.bind("TechTreeBehaviorAllow", [this](NativeCall& c) {
+            const std::string k = "B|" + std::to_string(world_player(int(c.i(0)))) + "|" + c.s(1);
+            if (c.b(2)) tech_disallowed_.erase(k);
+            else tech_disallowed_.insert(k);
+            return Value{};
+        });
+        vm.bind("TechTreeUnitCount", [this](NativeCall& c) {
+            const int wp = world_player(int(c.i(0)));
+            const std::string type = c.s(1);
+            const std::int64_t mode = c.i(2);
+            std::int64_t complete = 0, building = 0, queued = 0;
+            for (const sim::Unit& u : world_.units()) {
+                if (!u.alive || u.player != wp || u.catalog_id != type) continue;
+                if (u.constructing) ++building;
+                else ++complete;
+            }
+            std::unordered_map<std::string, int> pending;
+            world_.pending_by_type(wp, pending);
+            if (auto it = pending.find(type); it != pending.end()) queued = it->second;
+            switch (mode) {
+                case 0: return Value::of_int(queued);
+                case 1: return Value::of_int(queued + building + complete);
+                case 2: return Value::of_int(building);
+                case 3: return Value::of_int(building + complete);
+                case 4: return Value::of_int(complete);
+                case 5: return Value::of_int(queued + building);
+                default: return Value::of_int(0);
+            }
+        });
+        vm.bind("PlayerPauseAllCharges", [this](NativeCall& c) {
+            world_.set_charges_paused(world_player(int(c.i(0))), c.b(1));
+            return Value{};
+        });
+        vm.bind("PlayerPauseAllCooldowns", [this](NativeCall& c) {
+            world_.set_cooldowns_paused(world_player(int(c.i(0))), c.b(1));
+            return Value{};
+        });
+    }
     vm.bind("TechTreeUpgradeAddLevel", [this](NativeCall& c) {
         upgrade_levels_[std::to_string(c.i(0)) + "|" + c.s(1)] += int(c.i(2));
         return Value{};
@@ -316,7 +363,7 @@ void MissionScript::bind_data() {
     vm.bind("UISetFrameVisible", [this, players_of, victory_frame](NativeCall& c) {
         const std::vector<int> ps = players_of(c.i(0));
         const char* old = std::getenv("OMC_VICTORY_PANEL_OLD");
-        for (int p : ps) ui_frames_[std::int64_t(p) * 1000 + c.i(1)] = c.b(2);
+        for (int p : ps) set_ui_frame_visible(p, c.i(1), c.b(2));
         if (c.b(2) && !ps.empty() && c.i(1) == victory_frame() && !(old && *old && *old != '0')) {
             victory_panel_.shown = true;
             if (game_over_player_ < 0) {

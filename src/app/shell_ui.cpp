@@ -469,6 +469,14 @@ void ShellFx::tick(float dt_ms, const std::string& now_hovered) {
                   toasts_.end());
 }
 
+bool ShellFx::settled() const {
+    if (fade_ms < kFadeMs || !toasts_.empty()) return false;
+    if (!hovered.empty() && tip_ms < kTipDelayMs + 1000.0f) return false;
+    for (const auto& h : hover_)
+        if (h.second != 1.0f || h.first != hovered) return false;
+    return true;
+}
+
 float ShellFx::pulse() const {
     const float t = std::fmod(clock_ms, kPulseMs) / kPulseMs;
     return 0.5f - 0.5f * std::cos(t * 6.28318530718f);

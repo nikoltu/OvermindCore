@@ -17,6 +17,77 @@ std::int64_t seconds_to_ticks(std::int64_t fixed_raw) {
     return (fixed_raw * Vm::kTicksPerSecond + kFixedOne - 1) / kFixedOne;
 }
 
+bool wait_time_type_old() {
+    static const bool v = [] {
+        const char* e = std::getenv("OMC_WAIT_TIME_TYPE_OLD");
+        return e && *e && *e != '0';
+    }();
+    return v;
+}
+
+constexpr std::int64_t kTimeReal = 1;
+
+}
+
+double ScriptRuntime::speed_multiplier() const {
+    static const double table[5] = {0.6, 0.8, 1.0, 1.2, 1.4};
+    return table[speed_index_ < 0 ? 0 : speed_index_ > 4 ? 4 : speed_index_];
+}
+
+std::int64_t ScriptRuntime::time_to_ticks(std::int64_t fixed_raw, std::int64_t time_type) const {
+    if (wait_time_type_old() || time_type != kTimeReal) return seconds_to_ticks(fixed_raw);
+    if (fixed_raw <= 0) return 0;
+    const std::int64_t num = fixed_raw * Vm::kTicksPerSecond * (speed_index_ + 3);
+    const std::int64_t den = 5 * kFixedOne;
+    return std::max<std::int64_t>(1, (num + den - 1) / den);
+}
+
+void ScriptRuntime::set_game_speed(int index) {
+    index = index < 0 ? 0 : index > 4 ? 4 : index;
+    if (index == speed_index_) return;
+    const int old_index = speed_index_;
+    speed_index_ = index;
+    if (!wait_time_type_old()) rescale_real_time(old_index, index);
+}
+
+void ScriptRuntime::request_game_speed(int index) {
+    if (wait_time_type_old() || index < 0 || index > 4) return;
+    speed_request_ = index;
+    log("game_speed", std::to_string(index));
+}
+
+void ScriptRuntime::rescale_real_time(int old_index, int new_index) {
+    const std::int64_t now = vm_.now();
+    const std::int64_t num = new_index + 3, den = old_index + 3;
+    auto scaled = [&](std::int64_t remaining) { return remaining <= 0 ? remaining : (remaining * num + den - 1) / den; };
+    for (auto it = real_waits_.begin(); it != real_waits_.end();) {
+        Thread* t = vm_.thread(it->first);
+        if (!t || t->state != ThreadState::Waiting || t->wake_tick <= now || t->wake_tick != it->second) {
+            it = real_waits_.erase(it);
+            continue;
+        }
+        t->wake_tick = now + scaled(t->wake_tick - now);
+        it->second = t->wake_tick;
+        ++it;
+    }
+    for (EventReg& r : regs_) {
+        if (r.done || r.due_tick < 0 || r.args.size() < 3 || r.args[2].i != kTimeReal) continue;
+        if (r.event != "TimeElapsed" && r.event != "TimePeriodic") continue;
+        if (r.due_tick > now) {
+            r.due_tick = now + scaled(r.due_tick - now);
+            if (r.event == "TimePeriodic") r.rem = r.due_tick * 5 * kFixedOne;
+        }
+    }
+    for (std::int64_t tid : timers_) {
+        TimerObj* t = vm_.as<TimerObj>(tid);
+        if (!t || !t->running || !t->real) continue;
+        const std::int64_t at = t->paused_at >= 0 ? t->paused_at : now;
+        if (t->due_tick > at) {
+            t->due_tick = at + scaled(t->due_tick - at);
+            t->rem = t->due_tick * 5 * kFixedOne;
+        }
+        t->tick_scale = speed_multiplier();
+    }
 }
 
 ScriptRuntime::ScriptRuntime(std::shared_ptr<const Program> program, std::uint64_t seed)
@@ -128,8 +199,14 @@ void ScriptRuntime::step_to(std::int64_t tick) {
             if (ev == "TimeElapsed") {
                 r.done = true;
             } else if (ev == "TimePeriodic") {
-                const std::int64_t period = std::max<std::int64_t>(1, seconds_to_ticks(r.args[1].i));
-                r.due_tick += period;
+                const bool real = !wait_time_type_old() && r.args.size() > 2 && r.args[2].i == kTimeReal;
+                if (!real) {
+                    r.due_tick += std::max<std::int64_t>(1, seconds_to_ticks(r.args[1].i));
+                } else {
+                    const std::int64_t den = 5 * kFixedOne;
+                    r.rem += r.args[1].i * Vm::kTicksPerSecond * (speed_index_ + 3);
+                    r.due_tick = std::max<std::int64_t>(r.due_tick + 1, (r.rem + den - 1) / den);
+                }
             }
             TriggerObj* tr = trigger(trig);
             if (tr && !tr->destroyed && tr->enabled) run_trigger_thread(trig, EventContext{}, true);
@@ -138,7 +215,13 @@ void ScriptRuntime::step_to(std::int64_t tick) {
             TimerObj* t = vm_.as<TimerObj>(tid);
             if (!t || !t->running || t->paused_at >= 0 || t->due_tick > k) continue;
             if (t->periodic) {
-                t->due_tick += std::max<std::int64_t>(1, std::llround(t->duration * Vm::kTicksPerSecond));
+                if (!t->real) {
+                    t->due_tick += std::max<std::int64_t>(1, std::llround(t->duration * Vm::kTicksPerSecond));
+                } else {
+                    const std::int64_t den = 5 * kFixedOne;
+                    t->rem += t->raw * Vm::kTicksPerSecond * (speed_index_ + 3);
+                    t->due_tick = std::max<std::int64_t>(t->due_tick + 1, (t->rem + den - 1) / den);
+                }
                 t->start_tick = k;
             } else {
                 t->running = false;
@@ -181,9 +264,18 @@ void ScriptRuntime::bind_core() {
             r.trigger = c.argc > 0 ? c.i(0) : 0;
             r.event = ev;
             r.args.assign(c.args, c.args + c.argc);
-            if (ev == "TimeElapsed" && c.argc > 1) r.due_tick = seconds_to_ticks(c.i(1));
-            if (ev == "TimePeriodic" && c.argc > 1)
-                r.due_tick = vm_.now() + std::max<std::int64_t>(1, seconds_to_ticks(c.i(1)));
+            if (ev == "Generic" && c.argc > 1) r.name = c.s(1);
+            const std::int64_t tt = c.argc > 2 ? c.i(2) : 0;
+            if ((ev == "TimeElapsed" || ev == "TimePeriodic") && !wait_time_type_old() && (tt < 0 || tt > 2)) {
+                vm_.note_error(std::string("TriggerAddEvent") + ev + ": invalid time type " + std::to_string(tt));
+                return Value{};
+            }
+            if (ev == "TimeElapsed" && c.argc > 1) r.due_tick = time_to_ticks(c.i(1), tt);
+            if (ev == "TimePeriodic" && c.argc > 1) {
+                r.due_tick = vm_.now() + std::max<std::int64_t>(1, time_to_ticks(c.i(1), tt));
+                if (tt == kTimeReal && !wait_time_type_old())
+                    r.rem = vm_.now() * 5 * kFixedOne + c.i(1) * Vm::kTicksPerSecond * (speed_index_ + 3);
+            }
             regs_.push_back(std::move(r));
             return Value{};
         });
@@ -362,15 +454,54 @@ void ScriptRuntime::bind_core() {
         log("queue_clear", std::to_string(dropped) + " dropped, option " + std::to_string(opt));
         return Value{};
     });
+    {
+        static const bool send_event_old = [] {
+            const char* e = std::getenv("OMC_TRIGGER_SEND_EVENT_OLD");
+            return e && *e && *e != '0';
+        }();
+        if (!send_event_old)
+            vm.bind("TriggerSendEvent", [this](NativeCall& c) {
+                const std::string name = c.s(0);
+                fire("Generic", [&name](const EventReg& r) { return r.name == name; }, EventContext{});
+                return Value{};
+            });
+    }
     vm.bind("TriggerQueueIsEmpty", [this](NativeCall&) {
         Thread* owner = queue_owner_ ? vm_.thread(queue_owner_) : nullptr;
         const bool owner_live = owner && owner->state != ThreadState::Done && owner->state != ThreadState::Failed;
         return Value::of_bool(!owner_live && queue_.empty());
     });
-    vm.bind("Wait", [](NativeCall& c) {
-        c.wait_ticks(seconds_to_ticks(c.i(0)));
+    vm.bind("Wait", [this](NativeCall& c) {
+        const std::int64_t tt = c.argc > 1 ? c.i(1) : 0;
+        if (!wait_time_type_old() && (tt < 0 || tt > 2)) {
+            vm_.note_error("Wait: invalid time type " + std::to_string(tt));
+            return Value{};
+        }
+        const std::int64_t n = time_to_ticks(c.i(0), tt);
+        c.wait_ticks(n);
+        if (tt == kTimeReal && n > 0 && !wait_time_type_old()) {
+            if (real_waits_.size() > 32)
+                for (auto it = real_waits_.begin(); it != real_waits_.end();) {
+                    Thread* w = vm_.thread(it->first);
+                    if (!w || w->state != ThreadState::Waiting || w->wake_tick != it->second) it = real_waits_.erase(it);
+                    else ++it;
+                }
+            real_waits_[c.th.id] = c.th.wake_tick;
+        }
         return Value{};
     });
+    if (!wait_time_type_old()) {
+        vm.bind("GameGetSpeedValue", [this](NativeCall&) { return Value::of_int(speed_index_); });
+        vm.bind("GameSetSpeedValue", [this](NativeCall& c) {
+            request_game_speed(int(c.i(0)));
+            return Value{};
+        });
+        vm.bind("GameSetSpeedLocked", [this](NativeCall& c) {
+            speed_locked_ = c.b(0);
+            return Value{};
+        });
+        vm.bind("GameIsSpeedLocked", [this](NativeCall&) { return Value::of_bool(speed_locked_); });
+    }
 
     vm.bind("TimerCreate", [this](NativeCall&) {
         const std::int64_t id = vm_.add_object(std::make_unique<TimerObj>());
@@ -385,7 +516,17 @@ void ScriptRuntime::bind_core() {
         t->running = true;
         t->paused_at = -1;
         t->start_tick = vm_.now();
-        t->due_tick = vm_.now() + std::max<std::int64_t>(1, seconds_to_ticks(c.i(1)));
+        const std::int64_t tt = c.argc > 3 ? c.i(3) : 0;
+        if (!wait_time_type_old() && (tt < 0 || tt > 2)) {
+            vm_.note_error("TimerStart: invalid time type " + std::to_string(tt));
+            t->running = false;
+            return Value{};
+        }
+        t->raw = c.i(1);
+        t->real = tt == kTimeReal && !wait_time_type_old();
+        t->due_tick = vm_.now() + std::max<std::int64_t>(1, time_to_ticks(c.i(1), tt));
+        t->rem = t->real ? vm_.now() * 5 * kFixedOne + t->raw * Vm::kTicksPerSecond * (speed_index_ + 3) : 0;
+        t->tick_scale = t->real ? speed_multiplier() : 1.0;
         last_timer_ = c.i(0);
         return Value{};
     });
@@ -394,7 +535,9 @@ void ScriptRuntime::bind_core() {
         if (!t) return Value{};
         t->running = true;
         t->start_tick = vm_.now();
-        t->due_tick = vm_.now() + std::max<std::int64_t>(1, std::llround(t->duration * Vm::kTicksPerSecond));
+        t->tick_scale = t->real ? speed_multiplier() : 1.0;
+        t->due_tick = vm_.now() + std::max<std::int64_t>(1, wait_time_type_old() ? std::llround(t->duration * Vm::kTicksPerSecond) : time_to_ticks(t->raw, t->real ? kTimeReal : 0));
+        t->rem = t->real ? vm_.now() * 5 * kFixedOne + t->raw * Vm::kTicksPerSecond * (speed_index_ + 3) : 0;
         return Value{};
     });
     vm.bind("TimerLastStarted", [this](NativeCall&) { return Value::of_handle(last_timer_); });
@@ -419,13 +562,13 @@ void ScriptRuntime::bind_core() {
         TimerObj* t = vm_.as<TimerObj>(c.i(0));
         if (!t || !t->running) return Value{};
         const std::int64_t at = t->paused_at >= 0 ? t->paused_at : vm_.now();
-        return fx(double(at - t->start_tick) / Vm::kTicksPerSecond);
+        return fx(double(at - t->start_tick) / (Vm::kTicksPerSecond * t->tick_scale));
     });
     vm.bind("TimerGetRemaining", [this, fx](NativeCall& c) {
         TimerObj* t = vm_.as<TimerObj>(c.i(0));
         if (!t || !t->running) return Value{};
         const std::int64_t at = t->paused_at >= 0 ? t->paused_at : vm_.now();
-        return fx(double(std::max<std::int64_t>(0, t->due_tick - at)) / Vm::kTicksPerSecond);
+        return fx(double(std::max<std::int64_t>(0, t->due_tick - at)) / (Vm::kTicksPerSecond * t->tick_scale));
     });
     vm.bind("TimerGetDuration", [this, fx](NativeCall& c) {
         TimerObj* t = vm_.as<TimerObj>(c.i(0));

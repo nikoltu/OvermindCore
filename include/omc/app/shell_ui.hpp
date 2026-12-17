@@ -195,6 +195,7 @@ struct ShellFx {
     void on_screen_change() { fade_ms = 0.0f; focus = -1; tip_ms = 0.0f; }
     float fade() const { return fade_ms >= kFadeMs ? 1.0f : fade_ms / kFadeMs; }
     float pulse() const;
+    bool settled() const;
     bool tip_due() const { return tip_ms >= kTipDelayMs; }
     void toast(std::string text, bool error);
     const std::vector<Toast>& toasts() const { return toasts_; }

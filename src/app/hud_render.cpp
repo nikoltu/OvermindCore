@@ -552,9 +552,9 @@ void HudRender::render_into(std::vector<std::uint8_t>& img, const HudContent& co
         draw_text(img, out_w, out_h, cx, cy, clock, scale, 143, 234, 174, 0, 0, int(out_w), int(out_h));
     }
     const std::string res_head = ((clock.empty() || (console && console->ok())) ? std::string() : clock + "   ") +
-                                 "MIN " + std::to_string(content.minerals) + "   GAS " +
-                                 std::to_string(content.gas) + "   ";
-    const std::string res_sup = "SUP " + std::to_string(content.supply_used) + "/" +
+                                 (content.resources_hidden ? std::string() : "MIN " + std::to_string(content.minerals) + "   GAS " +
+                                 std::to_string(content.gas) + "   ");
+    const std::string res_sup = content.supply_hidden ? std::string() : "SUP " + std::to_string(content.supply_used) + "/" +
                                 std::to_string(content.supply_max);
     const std::string res = res_head + res_sup;
     const bool supply_blocked = hud_supply_blocked(content.supply_used, content.supply_max);
@@ -572,6 +572,7 @@ void HudRender::render_into(std::vector<std::uint8_t>& img, const HudContent& co
             const bool blocked = hud_supply_blocked(content.supply_used, content.supply_max);
             for (int i = 0; i < 3; ++i) {
                 HudRect lr;
+                if ((i < 2 && content.resources_hidden) || (i == 2 && content.supply_hidden)) continue;
                 if (!authored_rect(console, *labs[i], out_h, lr)) continue;
                 const int ly = lr.y0 + std::max(0, (lr.h() - ui::kFontH * 2) / 2);
                 const bool red = blocked && i == 2;
@@ -592,7 +593,8 @@ void HudRender::render_into(std::vector<std::uint8_t>& img, const HudContent& co
     } else {
         const int strip_h = ui::kFontH * 2 + 8;
         const int res_x0 = W - kPad - res_w - 8;
-        fill_rect(img, out_w, out_h, res_x0, 0, W, strip_h, 14, 16, 22, 0.55f);
+        if (!res.empty())
+            fill_rect(img, out_w, out_h, res_x0, 0, W, strip_h, 14, 16, 22, 0.55f);
         const int pen = draw_text(img, out_w, out_h, res_x0 + 4, 4, res_head, 2, 235, 236, 210,
                                   res_x0, 0, W, strip_h);
         draw_text(img, out_w, out_h, pen, 4, res_sup, 2,

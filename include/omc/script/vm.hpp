@@ -120,6 +120,7 @@ class Vm {
     const Program& program() const { return *prog_; }
 
     bool bind(const std::string& native, NativeFn fn);
+    Value call_native(const std::string& native, std::vector<Value> args);
     bool bound(const std::string& native) const;
 
     std::int64_t now() const { return now_; }

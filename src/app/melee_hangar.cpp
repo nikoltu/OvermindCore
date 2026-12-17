@@ -14,6 +14,13 @@ bool hangar_ability(const data::Catalog* cat, const std::string& abil_id) {
 
 bool MeleeGame::human_arm_hangar(const std::string& abil_id) {
     if (!hangar_ability(cat_, abil_id)) return false;
+    if (route_action()) {
+        ClientAction a;
+        a.kind = ActionKind::ArmHangar;
+        a.units = selection_;
+        a.abil = abil_id;
+        return act(a);
+    }
     std::uint32_t best = sim::kNoTarget;
     int32_t best_q = 0;
     bool any = false;
@@ -35,6 +42,13 @@ bool MeleeGame::human_arm_hangar(const std::string& abil_id) {
 
 bool MeleeGame::toggle_hangar_auto_build(const std::string& abil_id) {
     if (!hangar_ability(cat_, abil_id)) return false;
+    if (route_action()) {
+        ClientAction a;
+        a.kind = ActionKind::AutocastSet;
+        a.units = selection_;
+        a.abil = abil_id;
+        return act(a);
+    }
     bool any = false, on = false;
     for (std::uint32_t id : selection_)
         if (id < world_.units().size() && world_.units()[id].alive && world_.units()[id].player == cfg_.human_player &&

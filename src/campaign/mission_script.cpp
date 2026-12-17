@@ -516,6 +516,7 @@ void MissionScript::step_to(std::int64_t tick) {
         scan_properties();
         scan_handicap();
         step_waves();
+        expire_reveals();
         rt_.step_to(k);
     }
     scan_deaths();

@@ -11,6 +11,7 @@
 #include "omc/app/overlay_draw.hpp"
 #include "omc/app/ui_layout_source.hpp"
 #include "omc/casc/storage.hpp"
+#include "omc/render/frame_prof.hpp"
 
 namespace omc::app {
 
@@ -162,6 +163,7 @@ void RetailGlue::draw_label(std::vector<std::uint8_t>& rgba, std::uint32_t w, st
                             const std::string& raw, const std::string& style_name, float px_per_unit, const ui::FrameLook& look,
                             float alpha) {
     if (raw.empty() || alpha < 0.5f || rgba.size() < std::size_t(w) * h * 4) return;
+    OMC_PROF_SCOPE("ui.label");
     const ui::FontStyle st = style(style_name);
     const std::string s = st.uppercase ? upper(raw) : raw;
     const int em = std::max(1, int(std::lround(float(st.height > 0 ? st.height : 16) * px_per_unit)));
@@ -347,6 +349,7 @@ const RetailGlue::Scene* RetailGlue::scene(const std::string& template_path, std
 const RetailGlue::Scene* RetailGlue::build_scene(const std::string& template_path, std::uint32_t view_w, std::uint32_t view_h,
                                                  const std::vector<std::string>& show, const std::string& edit_tag, const Edit& edit) {
     if (!view_w || !view_h || !ready()) return nullptr;
+    OMC_PROF_SCOPE("ui.glue_scene");
     std::string key = template_path + "|" + std::to_string(view_w) + "x" + std::to_string(view_h) + "|" + skin_;
     for (const std::string& n : show) key += "|" + n;
     if (!edit_tag.empty()) key += "|#" + edit_tag;
@@ -468,6 +471,29 @@ ui::Rect RetailGlue::hit_rect(const Scene& s, int i) const {
     return px_rect(s, i);
 }
 
+namespace {
+constexpr std::size_t kMappedCap = 256;
+constexpr std::uint64_t kMappedAge = 120;
+bool age_old() {
+    static const bool v = std::getenv("OMC_TMPL_CACHE_AGE_OLD") != nullptr;
+    return v;
+}
+}
+
+void RetailGlue::end_frame() {
+    ++mapped_frame_;
+    if (age_old() || mapped_frame_ <= kMappedAge) return;
+    const std::uint64_t cut = mapped_frame_ - kMappedAge;
+    for (auto e = mapped_.begin(); e != mapped_.end();) {
+        if (e->second.used < cut) e = mapped_.erase(e);
+        else ++e;
+    }
+}
+
+void RetailGlue::release_mapped() {
+    std::map<std::string, Mapped>().swap(mapped_);
+}
+
 int RetailGlue::paint_template_at(const std::string& template_path, const ui::Rect& px, std::vector<std::uint8_t>& rgba, std::uint32_t w,
                                   std::uint32_t h, const std::string& label, const ui::FrameLook& look) {
     std::vector<std::pair<std::string, std::string>> texts;
@@ -478,38 +504,85 @@ int RetailGlue::paint_template_at(const std::string& template_path, const ui::Re
 int RetailGlue::paint_template_at(const std::string& template_path, const ui::Rect& px, std::vector<std::uint8_t>& rgba, std::uint32_t w,
                                   std::uint32_t h, const std::vector<std::pair<std::string, std::string>>& texts, const ui::FrameLook& look,
                                   const Skip& extra_skip, const std::vector<std::string>& show) {
+    OMC_PROF_SCOPE("ui.tmpl");
     const Scene* base = scene(template_path, w, h, show);
     if (!base || base->frames.empty() || px.w <= 0.0f || px.h <= 0.0f) return 0;
-    Scene s = *base;
-    const float k = s.scale();
-    const ui::Rect root = s.frames[0].rect;
-    const ui::Rect t{px.x / k, px.y / k, px.w / k, px.h / k};
-    auto map = [](float v, float r0, float rw, float t0, float tw) {
-        const float lo = v - r0, hi = r0 + rw - v;
-        return lo <= hi ? t0 + lo : t0 + tw - hi;
+    const auto skip_fn = [&extra_skip](const ui::SolvedFrame& f) {
+        return f.type == "BlurFrame" || f.name == "BackgroundBlur" || f.name == "LowImage" || (extra_skip && extra_skip(f));
     };
-    std::vector<bool> used(texts.size(), false);
-    for (std::size_t j = 0; j < s.frames.size(); ++j) {
-        ui::Rect& r = s.frames[j].rect;
-        if (j == 0) {
-            r = t;
-        } else {
-            const float x0 = map(r.x, root.x, root.w, t.x, t.w), x1 = map(r.x + r.w, root.x, root.w, t.x, t.w);
-            const float y0 = map(r.y, root.y, root.h, t.y, t.h), y1 = map(r.y + r.h, root.y, root.h, t.y, t.h);
-            r = ui::Rect{x0, y0, std::max(0.0f, x1 - x0), std::max(0.0f, y1 - y0)};
+    const auto look_fn = [look](const std::string&) { return look; };
+    static const bool cache_old = std::getenv("OMC_TMPL_SCENE_CACHE_OLD") != nullptr;
+    Scene* cached = nullptr;
+    if (!cache_old) {
+        std::string& key = mapped_key_;
+        key.assign(template_path);
+        key += '\x1f';
+        key += std::to_string(w);
+        key += 'x';
+        key += std::to_string(h);
+        key += '\x1f';
+        key += skin_;
+        for (const std::string& n : show) {
+            key += '\x1e';
+            key += n;
         }
-        for (std::size_t q = 0; q < texts.size(); ++q)
-            if (!used[q] && s.frames[j].name == texts[q].first) {
-                s.frames[j].text = texts[q].second;
-                s.props[j].has_text = !texts[q].second.empty();
-                used[q] = true;
-                break;
-            }
+        const float rect[4] = {px.x, px.y, px.w, px.h};
+        key.append(reinterpret_cast<const char*>(rect), sizeof rect);
+        for (const auto& kv : texts) {
+            key += '\x1d';
+            key += kv.first;
+            key += '\x1c';
+            key += kv.second;
+        }
+        auto it = mapped_.find(key);
+        if (it != mapped_.end()) {
+            it->second.used = mapped_frame_;
+            return paint(it->second.scene, rgba, w, h, look_fn, skip_fn);
+        }
+        if (age_old()) {
+            if (mapped_.size() > kMappedCap) mapped_.clear();
+        } else if (mapped_.size() >= kMappedCap) {
+            auto oldest = mapped_.begin();
+            for (auto e = mapped_.begin(); e != mapped_.end(); ++e)
+                if (e->second.used < oldest->second.used) oldest = e;
+            mapped_.erase(oldest);
+        }
+        Mapped& m = mapped_[key];
+        m.used = mapped_frame_;
+        cached = &m.scene;
     }
-    return paint(s, rgba, w, h, [look](const std::string&) { return look; },
-                 [&extra_skip](const ui::SolvedFrame& f) {
-                     return f.type == "BlurFrame" || f.name == "BackgroundBlur" || f.name == "LowImage" || (extra_skip && extra_skip(f));
-                 });
+    Scene local;
+    Scene& s = cached ? *cached : local;
+    {
+        OMC_PROF_SCOPE("ui.tmpl_map");
+        s = *base;
+        const float k = s.scale();
+        const ui::Rect root = s.frames[0].rect;
+        const ui::Rect t{px.x / k, px.y / k, px.w / k, px.h / k};
+        auto map = [](float v, float r0, float rw, float t0, float tw) {
+            const float lo = v - r0, hi = r0 + rw - v;
+            return lo <= hi ? t0 + lo : t0 + tw - hi;
+        };
+        std::vector<bool> used(texts.size(), false);
+        for (std::size_t j = 0; j < s.frames.size(); ++j) {
+            ui::Rect& r = s.frames[j].rect;
+            if (j == 0) {
+                r = t;
+            } else {
+                const float x0 = map(r.x, root.x, root.w, t.x, t.w), x1 = map(r.x + r.w, root.x, root.w, t.x, t.w);
+                const float y0 = map(r.y, root.y, root.h, t.y, t.h), y1 = map(r.y + r.h, root.y, root.h, t.y, t.h);
+                r = ui::Rect{x0, y0, std::max(0.0f, x1 - x0), std::max(0.0f, y1 - y0)};
+            }
+            for (std::size_t q = 0; q < texts.size(); ++q)
+                if (!used[q] && s.frames[j].name == texts[q].first) {
+                    s.frames[j].text = texts[q].second;
+                    s.props[j].has_text = !texts[q].second.empty();
+                    used[q] = true;
+                    break;
+                }
+        }
+    }
+    return paint(s, rgba, w, h, look_fn, skip_fn);
 }
 
 int RetailGlue::paint(const Scene& s, std::vector<std::uint8_t>& rgba, std::uint32_t w, std::uint32_t h, const Look& look,
@@ -538,13 +611,22 @@ int RetailGlue::paint(const Scene& s, std::vector<std::uint8_t>& rgba, std::uint
     env.skip = skip;
     env.label = [this, &rgba, w, h, k](const ui::SolvedFrame& f, const ui::PaintProps& p, int x0, int y0, int x1, int y1,
                                        const ui::FrameLook& lk, float alpha) {
+        OMC_PROF_SCOPE("ui.glue_label");
         draw_label(rgba, w, h, x0, y0, x1, y1, f.text, p.style, k, lk, alpha);
     };
     ui::PaintTarget t;
     t.rgba = &rgba;
     t.w = w;
     t.h = h;
-    return ui::paint_layout(t, *frames, *props, env);
+    OMC_PROF_SCOPE("ui.glue_paint");
+    ui::PaintStats& ps = ui::paint_stats();
+    const long long ser0 = ps.px_serial.load(), par0 = ps.px_par.load(), cs0 = ps.calls_serial.load(), cp0 = ps.calls_par.load();
+    const int drawn = ui::paint_layout(t, *frames, *props, env);
+    render::frame_prof_count("ui.px_serial", double(ps.px_serial.load() - ser0));
+    render::frame_prof_count("ui.px_par", double(ps.px_par.load() - par0));
+    render::frame_prof_count("ui.calls_serial", double(ps.calls_serial.load() - cs0));
+    render::frame_prof_count("ui.calls_par", double(ps.calls_par.load() - cp0));
+    return drawn;
 }
 
 }

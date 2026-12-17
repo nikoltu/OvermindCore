@@ -77,6 +77,8 @@ public:
     void set_pick_seen(std::function<bool(const sim::Unit&)> seen) { pick_seen_ = std::move(seen); }
     using OrderFn = std::function<bool(uint32_t, const sim::Order&, bool)>;
     void set_order_fn(OrderFn fn) { order_fn_ = std::move(fn); }
+    using GatherFn = std::function<bool(uint32_t, uint32_t)>;
+    void set_gather_fn(GatherFn fn) { gather_fn_ = std::move(fn); }
 
     bool ground_point(const sim::World& world, const ScreenPoint& p, sim::Fixed& wx,
                       sim::Fixed& wy) const;
@@ -146,8 +148,11 @@ private:
     const GroundHeight* ground_ = nullptr;
     std::function<bool(const sim::Unit&)> pick_seen_;
     OrderFn order_fn_;
+    GatherFn gather_fn_;
     const PickVolumes* volumes_ = nullptr;
 
 };
+
+bool control_gather(sim::World& world, int32_t player, uint32_t id, uint32_t node);
 
 }

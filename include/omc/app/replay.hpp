@@ -9,6 +9,63 @@
 
 namespace omc::app {
 
+enum class ActionKind : uint8_t {
+    None = 0,
+    Gather = 1,
+    GeyserBuild = 2,
+    AssignBuilder = 3,
+    CancelEffect = 4,
+    CancelMorph = 5,
+    SiegeDefender = 6,
+    Deferred = 7,
+    RootWalk = 8,
+    Burrow = 9,
+    Depot = 10,
+    MorphSelection = 11,
+    Salvage = 12,
+    Merge = 13,
+    ToggleCloak = 14,
+    ToggleWeapon = 15,
+    ToggleCreep = 16,
+    Research = 17,
+    WarpTrain = 18,
+    LoadAll = 19,
+    AddonNow = 20,
+    LandAddon = 21,
+    RelocateAddon = 22,
+    Autocast = 23,
+    CastTarget = 24,
+    CastPoint = 25,
+    CastInstant = 26,
+    Unload = 27,
+    CancelTrainSlot = 28,
+    CancelEggs = 29,
+    CancelChannel = 30,
+    CancelTrain = 31,
+    CancelConstruction = 32,
+    LiftOff = 33,
+    Land = 34,
+    AutocastSet = 35,
+    GatherNode = 36,
+    ArmHangar = 37,
+    Morph = 38,
+    Cast = 39,
+};
+inline constexpr uint8_t kActionKindLast = uint8_t(ActionKind::Cast);
+
+struct ClientAction {
+    ActionKind kind = ActionKind::None;
+    std::vector<uint32_t> units{};
+    std::string abil{};
+    std::string arg{};
+    uint32_t target = sim::kNoTarget;
+    uint32_t lead = sim::kNoTarget;
+    sim::Fixed x{};
+    sim::Fixed y{};
+    int32_t page = 0;
+    uint8_t flags = 0;
+};
+
 struct TimedOrder {
     int tick = 0;
     uint32_t unit_id = 0;
@@ -18,6 +75,8 @@ struct TimedOrder {
     bool is_command = false;
     sim::Command command;
     int32_t player = -1;
+    bool is_action = false;
+    ClientAction action;
 };
 
 enum class RecordKind : uint8_t { Order, Stop, Command };

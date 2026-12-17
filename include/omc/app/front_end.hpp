@@ -80,6 +80,7 @@ public:
     bool quit_confirm_open() const { return quit_confirm_ || ui_.modal == "quit"; }
 
     static void request_boot_screen(const std::string& name);
+    bool follow_route(const std::string& trigger) { return router_.follow(trigger); }
     bool enter_screen(const std::string& boot_name);
     bool shell_v2_screen();
     std::vector<shell::Control> shell_controls(std::uint32_t view_w, std::uint32_t view_h);
@@ -142,6 +143,7 @@ public:
     void set_portrait_renderer(MeleeGame::PortraitRenderer fn) { portrait_renderer_ = std::move(fn); }
     void set_backdrop_renderer(MeleeGame::PortraitRenderer fn) { backdrop_renderer_ = std::move(fn); }
     void set_backdrop_scene_renderer(GlueBackdrop::SceneRenderer fn) { backdrop_scene_renderer_ = std::move(fn); }
+    void set_backdrop_release(std::function<void()> fn) { backdrop_release_ = std::move(fn); }
 
     void set_texture_callback(std::function<void(formats::Model&, const formats::LoadedMap&)> cb) {
         texture_cb_ = std::move(cb);
@@ -525,6 +527,19 @@ private:
     std::unique_ptr<shell::UiSkin> glue_skin_;
     MeleeGame::PortraitRenderer backdrop_renderer_;
     double glue_clock_ms_ = 0.0;
+    std::vector<std::uint8_t> ui_prev_, ui_check_;
+    std::string ui_sig_, ui_input_sig_;
+    double ui_input_ms_ = -1.0e9;
+    long long ui_full_step_ = -1;
+    std::function<void()> backdrop_release_;
+    std::uint64_t ui_scene_renders_seen_ = 0;
+    int ui_no_scene_frames_ = 0;
+    bool ui_scenes_live_ = false;
+    bool ui_menu_left_ = false;
+    bool ui_tmpl_left_ = false;
+    void release_menu_caches();
+    std::string ui_signature(std::uint32_t view_w, std::uint32_t view_h) const;
+    bool paint_shell_part(std::uint32_t view_w, std::uint32_t view_h, std::vector<std::uint8_t>& out);
     std::string backdrop_cutscene_;
     GlueBackdrop::SceneRenderer backdrop_scene_renderer_;
     std::unique_ptr<GlueBackdrop> glue_backdrop_;

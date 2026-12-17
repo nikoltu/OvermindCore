@@ -43,6 +43,8 @@ struct HudContent {
     int supply_used = 0;
     int supply_max = 0;
     int game_seconds = -1;
+    bool resources_hidden = false;
+    bool supply_hidden = false;
     bool widget_art = false;
     int idle_workers = 0;
     int army_units = 0;

@@ -87,6 +87,7 @@ bool decode_turn_done(const std::vector<uint8_t>& body, TurnDone& out);
 
 using ProtoResolver = std::function<bool(const std::string& catalog_id, int32_t player, sim::Unit& out)>;
 
+bool wire_order_fields_old();
 void encode_wire_order(const app::TimedOrder& t, std::vector<uint8_t>& out);
 bool decode_wire_order(const uint8_t* data, std::size_t len, const ProtoResolver& resolve, app::TimedOrder& out);
 bool command_proto_matches(const app::TimedOrder& received, const ProtoResolver& resolve);

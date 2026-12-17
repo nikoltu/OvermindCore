@@ -6,6 +6,8 @@
 #include <cstdlib>
 
 #include "omc/app/shell_retail.hpp"
+#include "omc/app/ui_repaint.hpp"
+#include "omc/render/frame_prof.hpp"
 
 namespace omc::app::shell {
 
@@ -34,9 +36,24 @@ bool GlueSkin::background(Ui& ui) {
     std::vector<std::uint8_t>* out = ui.canvas();
     if (!out || !backdrop_ || GlueBackdrop::switched_off()) return false;
     const std::uint32_t w = ui.view_w(), h = ui.view_h();
-    const GlueBackdrop::Frame* f = backdrop_(w, h);
+    const GlueBackdrop::Frame* f = nullptr;
+    {
+        OMC_PROF_SCOPE("ui.backdrop");
+        f = backdrop_(w, h);
+    }
+    ui_repaint().note_backdrop(f, f ? f->t_ms : -1.0, f ? f->w : 0, f ? f->h : 0);
     if (!f || f->w != w || f->h != h || out->size() < f->rgba.size()) return false;
-    std::copy(f->rgba.begin(), f->rgba.end(), out->begin());
+    OMC_PROF_SCOPE("ui.backdrop_copy");
+    const ui::PaintRegion& pr = ui::paint_region();
+    const int x0 = std::max(pr.x0, 0), y0 = std::max(pr.y0, 0), x1 = std::min(pr.x1, int(w)), y1 = std::min(pr.y1, int(h));
+    if (x0 == 0 && y0 == 0 && x1 == int(w) && y1 == int(h)) {
+        std::copy(f->rgba.begin(), f->rgba.end(), out->begin());
+        return true;
+    }
+    for (int y = y0; y < y1 && x1 > x0; ++y) {
+        const std::size_t o = (std::size_t(y) * w + std::size_t(x0)) * 4;
+        std::copy(f->rgba.begin() + std::ptrdiff_t(o), f->rgba.begin() + std::ptrdiff_t(o + std::size_t(x1 - x0) * 4), out->begin() + std::ptrdiff_t(o));
+    }
     return true;
 }
 

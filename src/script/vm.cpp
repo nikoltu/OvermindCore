@@ -54,6 +54,14 @@ bool Vm::bind(const std::string& native, NativeFn fn) {
     return true;
 }
 
+Value Vm::call_native(const std::string& native, std::vector<Value> args) {
+    auto it = prog_->native_index.find(native);
+    if (it == prog_->native_index.end() || !natives_[std::size_t(it->second)]) return Value{};
+    Thread t;
+    NativeCall c{*this, t, args.data(), int(args.size()), int(it->second)};
+    return natives_[std::size_t(it->second)](c);
+}
+
 bool Vm::bound(const std::string& native) const {
     auto it = prog_->native_index.find(native);
     return it != prog_->native_index.end() && bool(natives_[std::size_t(it->second)]);

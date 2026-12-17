@@ -2,6 +2,7 @@
 
 #include "omc/render/anim.hpp"
 #include "omc/render/scene.hpp"
+#include "omc/render/scene_kept.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -211,8 +212,9 @@ std::vector<std::uint8_t> render_portrait(casc::Storage& store, const formats::M
     try {
         const data::EnvLight* pe = env && env->found ? env : nullptr;
         if (std::getenv("OMC_PORTRAIT_ONE_SHOT")) {
-            const render::RenderResult r = render::render_scene(scene, w, h, &cam, &store, "", false, pe);
-            if (r.rgba.size() == std::size_t(w) * h * 4) return r.rgba;
+            if (render::scene_ahead()) return {};
+            render::RenderResult r = render::render_scene(scene, w, h, &cam, &store, "", false, pe);
+            if (r.rgba.size() == std::size_t(w) * h * 4) return std::move(r.rgba);
             return {};
         }
         char key[160];
@@ -231,8 +233,8 @@ std::vector<std::uint8_t> render_portrait(casc::Storage& store, const formats::M
             }
             if (!ready) return {};
         }
-        const render::RenderResult r = render::render_scene_session(key, scene, w, h, cam, &store, pe);
-        if (r.rgba.size() == std::size_t(w) * h * 4) return r.rgba;
+        render::RenderResult r = render::render_scene_session(key, scene, w, h, cam, &store, pe);
+        if (r.rgba.size() == std::size_t(w) * h * 4) return std::move(r.rgba);
     } catch (...) {
     }
     return {};

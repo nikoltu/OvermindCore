@@ -4,8 +4,10 @@
 #include "omc/app/front_end.hpp"
 #include "omc/app/player_files.hpp"
 #include "omc/app/ui_layout_source.hpp"
+#include "omc/app/ui_repaint.hpp"
 #include "omc/render/frame_prof.hpp"
 #include "omc/ui/layout.hpp"
+#include "omc/ui/layout_paint.hpp"
 #include "omc/app/shell_emblem.hpp"
 #include "omc/app/shell_glue_skin.hpp"
 #include "omc/app/ui_canvas.hpp"
@@ -2900,6 +2902,22 @@ bool FrontEnd::step(const render::InputState& in, float dt_ms,
     cursor_x_ = in.mouse_x;
     cursor_y_ = in.mouse_y;
     if (dt_ms > 0.0f) glue_clock_ms_ += double(dt_ms);
+    {
+        char buf[160];
+        std::snprintf(buf, sizeof buf, "%u %u %.3f %.3f %d%d%d%d%d%d%d %d%d%d%d%d%d%d%d%d%d%d%d%d %d", in.view_w, in.view_h, in.mouse_x, in.mouse_y, in.left_down,
+                      in.right_down, in.middle_down, in.shift, in.key_ctrl, in.key_alt, in.key_debug, in.key_pan_left, in.key_pan_right, in.key_pan_up,
+                      in.key_pan_down, in.key_orbit_left, in.key_orbit_right, in.key_train, in.key_build, in.key_hold, in.key_stop, in.key_patrol,
+                      in.left_pressed || in.left_released, in.right_pressed || in.right_released, int(in.key_char));
+        std::string sig = buf;
+        for (bool k : in.key_num) sig += k ? '1' : '0';
+        const bool held = in.left_down || in.right_down || in.middle_down || in.key_pan_left || in.key_pan_right || in.key_pan_up || in.key_pan_down ||
+                          in.key_orbit_left || in.key_orbit_right;
+        if (sig != ui_input_sig_ || held || in.wheel != 0.0f || in.mouse_dx != 0.0f || in.mouse_dy != 0.0f || !in.text.empty() || !in.key_tokens.empty() ||
+            in.key_char)
+            ui_input_ms_ = glue_clock_ms_;
+        ui_input_sig_ = std::move(sig);
+    }
+    release_menu_caches();
     if (!boot_screen_request().empty()) {
         std::string name;
         name.swap(boot_screen_request());
@@ -3290,9 +3308,141 @@ void fill_looks(std::vector<Ctl>& ctls, const ShellFx& fx, float mouse_x, float 
 }
 }
 
+void FrontEnd::release_menu_caches() {
+    static const bool keep_old = std::getenv("OMC_MENU_CACHE_RELEASE_OLD") != nullptr;
+    if (retail_) {
+        retail_->end_frame();
+        render::frame_prof_count("ui.tmpl_entries", double(retail_->mapped_count()));
+    }
+    if (keep_old) return;
+    const UiRepaint& rp = ui_repaint();
+    if (rp.scene_renders != ui_scene_renders_seen_) {
+        ui_scene_renders_seen_ = rp.scene_renders;
+        ui_no_scene_frames_ = 0;
+        ui_scenes_live_ = true;
+    } else if (ui_no_scene_frames_ < (1 << 30)) {
+        ++ui_no_scene_frames_;
+    }
+    const ScreenId top = router_.top();
+    const bool left_menu = top == ScreenId::Loading || top == ScreenId::InGame || top == ScreenId::PauseMenu || top == ScreenId::ReplayControls;
+    if (ui_scenes_live_ && (left_menu || ui_no_scene_frames_ > 120)) {
+        if (backdrop_release_) backdrop_release_();
+        ui_scenes_live_ = false;
+        ui_menu_left_ = left_menu;
+        render::frame_prof_count("ui.scene_release", 1.0);
+    }
+    if (left_menu && !ui_menu_left_) {
+        if (backdrop_release_) backdrop_release_();
+        render::frame_prof_count("ui.ahead_drop", 1.0);
+    }
+    if (left_menu && !ui_tmpl_left_ && retail_) retail_->release_mapped();
+    ui_tmpl_left_ = left_menu;
+    ui_menu_left_ = left_menu;
+    if (left_menu && !ui_prev_.empty()) {
+        std::vector<std::uint8_t>().swap(ui_prev_);
+        std::vector<std::uint8_t>().swap(ui_check_);
+        ui_sig_.clear();
+        ui_full_step_ = -1;
+    }
+}
+
+std::string FrontEnd::ui_signature(std::uint32_t view_w, std::uint32_t view_h) const {
+    std::string s;
+    char buf[200];
+    std::snprintf(buf, sizeof buf, "%u|%u|%d|%zu|%d|%d|%d|%d|%d|%d|%zu|%d|%.3f|%.3f|%lld|", view_w, view_h, int(router_.top()), router_.depth(), fx_.focus,
+                  int(fx_.tip_due()), int(ui_.keyboard_mode), int(ui_.down), camp_view_ * 1000 + camp_hover_, camp_sel_, ui_.caret, options_panel_, ui_.mouse_x,
+                  ui_.mouse_y, (long long)(wall_time() / 60));
+    s += buf;
+    for (const std::string* p : {&ui_.focus, &ui_.pressed, &ui_.open_dropdown, &ui_.edit_field, &ui_.modal, &ui_.hot, &ui_.hint, &fx_.hovered, &fx_.tip_key,
+                                 &backdrop_cutscene_})
+        s += *p + '|';
+    for (const auto& kv : ui_.scroll_px) s += kv.first + '=' + std::to_string(kv.second) + ';';
+    for (const auto& kv : ui_.num) s += kv.first + '=' + std::to_string(kv.second) + ';';
+    for (const auto& kv : ui_.str) s += kv.first + '=' + kv.second + ';';
+    return s;
+}
+
+bool FrontEnd::paint_shell_part(std::uint32_t view_w, std::uint32_t view_h, std::vector<std::uint8_t>& out) {
+    UiRepaint& rp = ui_repaint();
+    if (ui_repaint_old() || !view_w || !view_h || ui_sig_.empty() || ui_full_step_ < 0) return false;
+    const std::size_t bytes = std::size_t(view_w) * view_h * 4;
+    if (ui_prev_.size() != bytes || router_.top() == ScreenId::Loading) return false;
+    if ((long long)std::floor(glue_clock_ms_ / GlueBackdrop::kFrameStepMs) != ui_full_step_) return false;
+    if (glue_clock_ms_ - ui_input_ms_ < 600.0 || !fx_.settled() || !ui_.edit_field.empty()) return false;
+    if (ui_signature(view_w, view_h) != ui_sig_) return false;
+    OMC_PROF_SCOPE("ui.part");
+    const bool had = rp.anim_any;
+    const int x0 = had ? std::max(0, rp.anim_x0) : 0, y0 = had ? std::max(0, rp.anim_y0) : 0;
+    const int x1 = had ? std::min(int(view_w), rp.anim_x1) : 0, y1 = had ? std::min(int(view_h), rp.anim_y1) : 0;
+    std::vector<std::uint8_t>& dst = ui_repaint_verify() ? ui_check_ : out;
+    dst = ui_prev_;
+    if (x1 > x0 && y1 > y0) {
+        for (int y = y0; y < y1; ++y) std::fill(dst.begin() + std::ptrdiff_t((std::size_t(y) * view_w + std::size_t(x0)) * 4),
+                                                dst.begin() + std::ptrdiff_t((std::size_t(y) * view_w + std::size_t(x1)) * 4), std::uint8_t(0));
+        rp.abort = false;
+        rp.bd_noted = false;
+        rp.anim_any = false;
+        rp.timed = false;
+        bool done = false;
+        {
+            struct PartialScope {
+                UiRepaint& rp;
+                ui::PaintRegion saved;
+                std::size_t clips;
+                PartialScope(UiRepaint& r, int ax0, int ay0, int ax1, int ay1) : rp(r), saved(ui::paint_region()), clips(draw::clip_stack().size()) {
+                    rp.partial = true;
+                    ui::paint_region() = ui::PaintRegion{ax0, ay0, ax1, ay1};
+                    draw::clip_push(ax0, ay0, ax1, ay1);
+                }
+                ~PartialScope() {
+                    draw::clip_stack().resize(clips);
+                    ui::paint_region() = saved;
+                    rp.partial = false;
+                }
+                PartialScope(const PartialScope&) = delete;
+                PartialScope& operator=(const PartialScope&) = delete;
+            } scope(rp, x0, y0, x1, y1);
+            done = run_shell_screen(shell::Pass::Paint, view_w, view_h, nullptr, &dst, 0.0f, nullptr, nullptr);
+        }
+        const bool inside = rp.anim_any && std::max(0, rp.anim_x0) >= x0 && std::max(0, rp.anim_y0) >= y0 && std::min(int(view_w), rp.anim_x1) <= x1 &&
+                            std::min(int(view_h), rp.anim_y1) <= y1;
+        if (!done || rp.abort || rp.timed || !rp.bd_noted || !inside) {
+            ui_sig_.clear();
+            ui_full_step_ = -1;
+            return false;
+        }
+        for (int y = 0; y < int(view_h); ++y) {
+            const std::size_t row = std::size_t(y) * view_w * 4;
+            if (y < y0 || y >= y1) {
+                std::copy(ui_prev_.begin() + std::ptrdiff_t(row), ui_prev_.begin() + std::ptrdiff_t(row + std::size_t(view_w) * 4), dst.begin() + std::ptrdiff_t(row));
+                continue;
+            }
+            std::copy(ui_prev_.begin() + std::ptrdiff_t(row), ui_prev_.begin() + std::ptrdiff_t(row + std::size_t(x0) * 4), dst.begin() + std::ptrdiff_t(row));
+            std::copy(ui_prev_.begin() + std::ptrdiff_t(row + std::size_t(x1) * 4), ui_prev_.begin() + std::ptrdiff_t(row + std::size_t(view_w) * 4),
+                      dst.begin() + std::ptrdiff_t(row + std::size_t(x1) * 4));
+        }
+        ++rp.part_count;
+        render::frame_prof_count("ui.raster_part", 1.0);
+    } else {
+        render::frame_prof_count("ui.raster_skip", 1.0);
+    }
+    if (ui_repaint_verify()) {
+        rp.check_pending = true;
+        return false;
+    }
+    for (int y = y0; y < y1 && x1 > x0; ++y) {
+        const std::size_t a = (std::size_t(y) * view_w + std::size_t(x0)) * 4, b = (std::size_t(y) * view_w + std::size_t(x1)) * 4;
+        std::copy(out.begin() + std::ptrdiff_t(a), out.begin() + std::ptrdiff_t(b), ui_prev_.begin() + std::ptrdiff_t(a));
+    }
+    return true;
+}
+
 void FrontEnd::build_overlay(std::uint32_t view_w, std::uint32_t view_h,
                              std::vector<std::uint8_t>& out) {
+    render::frame_prof_count("view.w", double(view_w));
+    render::frame_prof_count("view.h", double(view_h));
     build_overlay_body(view_w, view_h, out);
+    OMC_PROF_SCOPE("ui.cursor");
     cursor_drawn_ = false;
     if (!software_cursor_ || !view_w || !view_h || cursor_x_ < 0.0f || cursor_y_ < 0.0f) return;
     const bool in_match = skirmish_ && (router_.top() == ScreenId::InGame || router_.top() == ScreenId::ReplayControls);
@@ -3348,9 +3498,40 @@ void FrontEnd::build_overlay_body(std::uint32_t view_w, std::uint32_t view_h,
         out.resize(std::size_t(view_w) * view_h * 4, 0);
         if (run_shell_screen(shell::Pass::Paint, view_w, view_h, nullptr, &out, 0.0f, nullptr, nullptr)) return;
     }
-    out.assign(std::size_t(view_w) * view_h * 4, 0);
+    if (paint_shell_part(view_w, view_h, out)) return;
+    {
+        OMC_PROF_SCOPE("ui.clear");
+        out.assign(std::size_t(view_w) * view_h * 4, 0);
+    }
     if (!view_w || !view_h) return;
-    if (run_shell_screen(shell::Pass::Paint, view_w, view_h, nullptr, &out, 0.0f, nullptr, nullptr)) return;
+    UiRepaint& rp = ui_repaint();
+    rp.partial = false;
+    rp.abort = false;
+    rp.bd_noted = false;
+    rp.anim_any = false;
+    rp.timed = false;
+    const bool shell_done = run_shell_screen(shell::Pass::Paint, view_w, view_h, nullptr, &out, 0.0f, nullptr, nullptr);
+    if (rp.check_pending) {
+        rp.check_pending = false;
+        ++rp.verify_frames;
+        if (ui_check_.size() != out.size()) rp.verify_px += out.size() / 4;
+        else
+            for (std::size_t i = 0; i < out.size(); i += 4)
+                if (out[i] != ui_check_[i] || out[i + 1] != ui_check_[i + 1] || out[i + 2] != ui_check_[i + 2] || out[i + 3] != ui_check_[i + 3]) ++rp.verify_px;
+    }
+    if (shell_done && !ui_repaint_old() && screen != ScreenId::Loading) {
+        OMC_PROF_SCOPE("ui.keep");
+        ++rp.full_count;
+        render::frame_prof_count("ui.raster_full", 1.0);
+        rp.keep_backdrop();
+        ui_prev_ = out;
+        ui_sig_ = ui_signature(view_w, view_h);
+        ui_full_step_ = rp.bd_noted && !rp.timed ? (long long)std::floor(glue_clock_ms_ / GlueBackdrop::kFrameStepMs) : -1;
+    } else {
+        ui_sig_.clear();
+        ui_full_step_ = -1;
+    }
+    if (shell_done) return;
     Board b{out, view_w, view_h};
     b.face[0] = &overlay_font_;
     b.face[1] = &overlay_font_ext_;
@@ -3712,10 +3893,20 @@ bool FrontEnd::run_shell_screen(shell::Pass pass, std::uint32_t view_w, std::uin
         ui.set_skin(glue_skin_.get());
     }
     backdrop_cutscene_.clear();
-    if (!fn(ui, ctx)) return false;
-    shell::chrome_front(ui, ctx);
-    shell::menu_panel(ui, ctx);
-    ui.finish();
+    const bool painting = pass == shell::Pass::Paint;
+    {
+        render::FrameProfScope sc(painting ? "ui.screen" : "ui.screen_other");
+        if (!fn(ui, ctx)) return false;
+    }
+    {
+        render::FrameProfScope sc(painting ? "ui.chrome" : "ui.chrome_other");
+        shell::chrome_front(ui, ctx);
+        shell::menu_panel(ui, ctx);
+    }
+    {
+        render::FrameProfScope sc(painting ? "ui.finish" : "ui.finish_other");
+        ui.finish();
+    }
     if (controls) *controls = ui.controls();
     if (escape) *escape = ui.escape_pending();
     return true;

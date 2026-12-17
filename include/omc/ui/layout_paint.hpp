@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -15,10 +16,19 @@ struct PaintImage {
     bool ok() const { return w && h && rgba && rgba->size() >= std::size_t(w) * h * 4; }
 };
 
+struct PaintRegion {
+    int x0 = 0, y0 = 0, x1 = 1 << 30, y1 = 1 << 30;
+};
+
+inline PaintRegion& paint_region() {
+    static PaintRegion r;
+    return r;
+}
+
 struct PaintTarget {
     std::vector<std::uint8_t>* rgba = nullptr;
     std::uint32_t w = 0, h = 0;
-    int clip_x0 = 0, clip_y0 = 0, clip_x1 = 1 << 30, clip_y1 = 1 << 30;
+    int clip_x0 = paint_region().x0, clip_y0 = paint_region().y0, clip_x1 = paint_region().x1, clip_y1 = paint_region().y1;
 };
 
 struct FrameLook {
@@ -53,5 +63,13 @@ void fill_frame(const PaintTarget& t, int x0, int y0, int x1, int y1, std::uint8
 
 int paint_layout(const PaintTarget& t, const std::vector<SolvedFrame>& frames, const std::vector<PaintProps>& props,
                  const PaintEnv& env);
+
+bool& paint_fast_force_old();
+bool paint_fast_on();
+
+struct PaintStats {
+    std::atomic<long long> px_serial{0}, px_par{0}, calls_serial{0}, calls_par{0};
+};
+PaintStats& paint_stats();
 
 }

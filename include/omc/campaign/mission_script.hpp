@@ -121,6 +121,9 @@ class MissionScript {
                   std::unordered_map<std::string, std::string> strings, std::uint64_t seed = 1);
 
     script::ScriptRuntime& runtime() { return rt_; }
+    bool ui_frame_shown(int player, const char* frame_const, std::int64_t fallback) const;
+    bool vision_disabled() const { return !vis_mask_on_ || !vis_fog_on_; }
+    void set_ui_frame_visible(int player, std::int64_t frame, bool shown) { ui_frames_[std::int64_t(player) * 1000 + frame] = shown; }
     const script::ScriptRuntime& runtime() const { return rt_; }
 
     bool start();
@@ -454,6 +457,11 @@ class MissionScript {
         int world_id = -1;
     };
     std::vector<Revealer> revealers_;
+    bool vis_mask_on_ = true;
+    bool vis_fog_on_ = true;
+    std::int64_t create_revealer(int script_player, std::int64_t region);
+    std::vector<std::pair<std::int64_t, std::int64_t>> timed_reveals_;
+    void expire_reveals();
     std::size_t waves_sent_ = 0;
     std::array<std::int32_t, 16> player_control_{{-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}};
     std::map<std::int64_t, bool> ui_frames_;

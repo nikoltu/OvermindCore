@@ -136,11 +136,14 @@ void MeleeGame::refresh_hud_buttons(std::uint32_t view_w, std::uint32_t view_h) 
             return HudRect{px(std::min(i.x0, l.x0)), px(std::min(i.y0, l.y0)), px(std::max(i.x1, l.x1)), px(std::max(i.y1, l.y1))};
         };
         const int hr = human_race();
-        add(HudButtonId::Resource0, span(a.resource_icon[0], a.resource_label[0]), "UI/ResourceToolTip0", "", true, false, true);
-        add(HudButtonId::Resource1, span(a.resource_icon[1], a.resource_label[1]), "UI/ResourceToolTip1", "", true, false, true);
-        add(HudButtonId::Supply, span(a.supply_icon, a.supply_label),
-            hr == 1 ? "UI/ResourceSupplyToolTip_Prot" : hr == 2 ? "UI/ResourceSupplyToolTip_Zerg" : "UI/ResourceSupplyToolTip_Terr", "", true,
-            false, true);
+        if (!presentation_.resources_hidden) {
+            add(HudButtonId::Resource0, span(a.resource_icon[0], a.resource_label[0]), "UI/ResourceToolTip0", "", true, false, true);
+            add(HudButtonId::Resource1, span(a.resource_icon[1], a.resource_label[1]), "UI/ResourceToolTip1", "", true, false, true);
+        }
+        if (!presentation_.supply_hidden)
+            add(HudButtonId::Supply, span(a.supply_icon, a.supply_label),
+                hr == 1 ? "UI/ResourceSupplyToolTip_Prot" : hr == 2 ? "UI/ResourceSupplyToolTip_Zerg" : "UI/ResourceSupplyToolTip_Terr", "", true,
+                false, true);
     }
     if (art) {
         add(HudButtonId::Clock, rect(290.0, 1200.0 - 302.0 - 44.0, 200.0, 44.0), "UI/MissionTimeTooltip", "", true, false, true);

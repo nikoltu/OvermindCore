@@ -1,11 +1,13 @@
 #include "omc/app/cutscene_render.hpp"
 
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 
 #include "omc/casc/storage.hpp"
 #include "omc/data/environment.hpp"
 #include "omc/formats/m3.hpp"
+#include "omc/render/scene_kept.hpp"
 
 namespace omc::app {
 
@@ -50,7 +52,10 @@ std::vector<std::uint8_t> render_cutscene(casc::Storage& store, const std::vecto
     if (scene.empty()) return {};
     try {
         const data::EnvLight* pe = env && env->found ? env : nullptr;
-        const render::RenderResult r = render::render_scene(scene, w, h, &cam, &store, "", false, pe);
+        char key[200];
+        std::snprintf(key, sizeof(key), "cutscene:%p:%p:%s:%.6f:%zu", static_cast<const void*>(pe), static_cast<const void*>(&store),
+                      pe ? pe->light_id.c_str() : "-", pe ? pe->hdr_exposure : 0.0, pe ? pe->params.size() : std::size_t(0));
+        const render::RenderResult r = render::render_scene_kept(render::kept_scene_tag() + "|" + key, scene, w, h, cam, &store, pe);
         if (r.rgba.size() == std::size_t(w) * h * 4) return r.rgba;
     } catch (...) {
     }

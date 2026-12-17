@@ -1067,8 +1067,11 @@ WindowResult run_game_window(const GameFrameFn& frame, const casc::Storage* stor
         scene_renderer.gpu_timer().mark(cmd, "gpu.blit");
 
         if (has_overlay) {
-            record_overlay_upload(dev, cmd, ovlStaging.mem.get(), ovlStaging.buf.get(), ovlTex.img.get(), ovl_shown, overlay, ui_w, ui_h,
-                                  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            {
+                OMC_PROF_SCOPE("ovl.upload");
+                record_overlay_upload(dev, cmd, ovlStaging.mem.get(), ovlStaging.buf.get(), ovlTex.img.get(), ovl_shown, overlay, ui_w, ui_h,
+                                      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            }
 
             VkRenderPassBeginInfo rbi{};
 

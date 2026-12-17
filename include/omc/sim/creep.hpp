@@ -266,6 +266,11 @@ public:
     bool has_sources() const { return grid_.width() > 0 && !sources_.empty(); }
     bool creep_near(Fixed wx, Fixed wy, Fixed r) const { return grid_.creep_near(wx, wy, r); }
     const CreepGrid& grid() const { return grid_; }
+    void stamp_disc_world(Fixed wx, Fixed wy, int radius, bool add) {
+        int cx = 0, cy = 0;
+        grid_.to_cell(wx, wy, cx, cy);
+        grid_.stamp_disc(cx, cy, radius, add ? 1 : -1);
+    }
     uint64_t checksum() const { return grid_.checksum(); }
 
 private:

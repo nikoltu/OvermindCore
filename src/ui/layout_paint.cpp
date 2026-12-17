@@ -5,6 +5,9 @@
 #include <cstdlib>
 #include <vector>
 
+#include "omc/core/par_rows.hpp"
+#include "omc/render/frame_prof.hpp"
+
 namespace omc::ui {
 
 namespace {
@@ -12,6 +15,11 @@ namespace {
 struct Region {
     float u0, v0, u1, v1;
 };
+
+bool paint_threads_old() {
+    static const bool old = std::getenv("OMC_UI_PAINT_THREADS_OLD") != nullptr;
+    return old;
+}
 
 inline void put(const PaintTarget& t, int x, int y, float r, float g, float b, float a, bool additive) {
     if (a <= 0.0f) return;
@@ -59,9 +67,133 @@ inline void sample(const PaintImage& img, float u, float v, float out[4]) {
     for (int ch = 0; ch < 3; ++ch) out[ch] = a > 0.0f ? c[ch] / a : 0.0f;
 }
 
+bool paint_fast_old() {
+    static const bool old = std::getenv("OMC_UI_PAINT_FAST_OLD") != nullptr;
+    return old || paint_fast_force_old();
+}
+
+struct Unit255 {
+    float v[256];
+    Unit255() {
+        for (int i = 0; i < 256; ++i) v[i] = float(i) / 255.0f;
+    }
+};
+
+inline const float* unit255() {
+    static const Unit255 t;
+    return t.v;
+}
+
+inline void put_fast(std::uint8_t* o, float r, float g, float b, float a, bool additive, const float* u255) {
+    if (a <= 0.0f) return;
+    if (additive) {
+        o[0] = std::uint8_t(std::min(255.0f, o[0] + r * a));
+        o[1] = std::uint8_t(std::min(255.0f, o[1] + g * a));
+        o[2] = std::uint8_t(std::min(255.0f, o[2] + b * a));
+        o[3] = std::uint8_t(std::max(float(o[3]), a * 255.0f));
+        return;
+    }
+    const float da = u255[o[3]];
+    const float oa = a + da * (1.0f - a);
+    if (oa <= 0.0f) return;
+    const float k = da * (1.0f - a);
+    if (oa == 1.0f) {
+        o[0] = std::uint8_t(r * a + o[0] * k + 0.5f);
+        o[1] = std::uint8_t(g * a + o[1] * k + 0.5f);
+        o[2] = std::uint8_t(b * a + o[2] * k + 0.5f);
+        o[3] = std::uint8_t(oa * 255.0f + 0.5f);
+        return;
+    }
+    o[0] = std::uint8_t((r * a + o[0] * k) / oa + 0.5f);
+    o[1] = std::uint8_t((g * a + o[1] * k) / oa + 0.5f);
+    o[2] = std::uint8_t((b * a + o[2] * k) / oa + 0.5f);
+    o[3] = std::uint8_t(oa * 255.0f + 0.5f);
+}
+
+void draw_region_fast(const PaintTarget& t, float dx0, float dy0, float dx1, float dy1, const PaintImage& img, const Region& src,
+                      float tile_w, float tile_h, const float tint[3], float alpha, bool additive) {
+    const int x0 = std::max({int(std::floor(dx0 + 0.5f)), 0, t.clip_x0});
+    const int y0 = std::max({int(std::floor(dy0 + 0.5f)), 0, t.clip_y0});
+    const int x1 = std::min({int(std::floor(dx1 + 0.5f)), int(t.w), t.clip_x1});
+    const int y1 = std::min({int(std::floor(dy1 + 0.5f)), int(t.h), t.clip_y1});
+    if (x1 <= x0 || y1 <= y0) return;
+    const float sw = src.u1 - src.u0, sh = src.v1 - src.v0;
+    const float span_x = tile_w > 0.0f ? tile_w : dx1 - dx0;
+    const float span_y = tile_h > 0.0f ? tile_h : dy1 - dy0;
+    const int n = x1 - x0;
+    std::vector<int> col0(std::size_t(n), 0), col1(std::size_t(n), 0);
+    std::vector<float> colw(std::size_t(n), 0.0f);
+    for (int x = x0; x < x1; ++x) {
+        float fx = (float(x) + 0.5f - dx0) / span_x;
+        if (tile_w > 0.0f) fx -= std::floor(fx);
+        const float u = std::clamp(src.u0 + std::clamp(fx, 0.0f, 1.0f) * sw, src.u0 + 0.5f, src.u1 - 0.5f);
+        const float f = std::clamp(u - 0.5f, 0.0f, float(img.w - 1));
+        const int c0 = int(f);
+        col0[std::size_t(x - x0)] = c0 * 4;
+        col1[std::size_t(x - x0)] = std::min(c0 + 1, int(img.w) - 1) * 4;
+        colw[std::size_t(x - x0)] = f - float(c0);
+    }
+    const float* u255 = unit255();
+    const std::uint8_t* s = img.rgba->data();
+    std::uint8_t* out = t.rgba->data();
+    const long long work = (long long)(x1 - x0) * (y1 - y0);
+    const auto rows = [&](int ya, int yb) {
+        for (int y = ya; y < yb; ++y) {
+            float fy = (float(y) + 0.5f - dy0) / span_y;
+            if (tile_h > 0.0f) fy -= std::floor(fy);
+            const float v = std::clamp(src.v0 + std::clamp(fy, 0.0f, 1.0f) * sh, src.v0 + 0.5f, src.v1 - 0.5f);
+            const float g = std::clamp(v - 0.5f, 0.0f, float(img.h - 1));
+            const int r0 = int(g), r1 = std::min(r0 + 1, int(img.h) - 1);
+            const float ay = g - float(r0);
+            const std::uint8_t* row0 = s + std::size_t(r0) * img.w * 4;
+            const std::uint8_t* row1 = s + std::size_t(r1) * img.w * 4;
+            std::uint8_t* o = out + (std::size_t(y) * t.w + std::size_t(x0)) * 4;
+            for (int i = 0; i < n; ++i, o += 4) {
+                const std::uint8_t* p[4] = {row0 + col0[std::size_t(i)], row0 + col1[std::size_t(i)], row1 + col0[std::size_t(i)], row1 + col1[std::size_t(i)]};
+                if ((p[0][3] | p[1][3] | p[2][3] | p[3][3]) == 0) continue;
+                const float ax = colw[std::size_t(i)];
+                const float wt[4] = {(1 - ax) * (1 - ay), ax * (1 - ay), (1 - ax) * ay, ax * ay};
+                float a = 0.0f;
+                float c[3] = {0.0f, 0.0f, 0.0f};
+                for (int k = 0; k < 4; ++k) {
+                    const float sa = u255[p[k][3]] * wt[k];
+                    a += sa;
+                    for (int ch = 0; ch < 3; ++ch) c[ch] += p[k][ch] * sa;
+                }
+                float px[3];
+                if (a == 1.0f)
+                    for (int ch = 0; ch < 3; ++ch) px[ch] = c[ch];
+                else
+                    for (int ch = 0; ch < 3; ++ch) px[ch] = a > 0.0f ? c[ch] / a : 0.0f;
+                put_fast(o, px[0] * tint[0], px[1] * tint[1], px[2] * tint[2], a * alpha, additive, u255);
+            }
+        }
+    };
+    PaintStats& st = paint_stats();
+    constexpr long long par_min = 8000;
+    const bool par = !paint_threads_old() && !core::par_rows_serial().load() && y1 - y0 >= 16 && work >= par_min && core::RowPool::instance().workers() > 0;
+    if (par) {
+        OMC_PROF_SCOPE("ui.img_par");
+        ++st.calls_par;
+        st.px_par += work;
+        core::RowPool& p = core::RowPool::instance();
+        const int parts = (p.workers() + 1) * 4;
+        p.run(y0, y1, std::max(4, (y1 - y0 + parts - 1) / parts), rows);
+    } else {
+        OMC_PROF_SCOPE("ui.img_ser");
+        ++st.calls_serial;
+        st.px_serial += work;
+        rows(y0, y1);
+    }
+}
+
 void draw_region(const PaintTarget& t, float dx0, float dy0, float dx1, float dy1, const PaintImage& img, const Region& src,
                  float tile_w, float tile_h, const float tint[3], float alpha, bool additive) {
     if (dx1 <= dx0 || dy1 <= dy0 || src.u1 <= src.u0 || src.v1 <= src.v0) return;
+    if (!paint_fast_old()) {
+        draw_region_fast(t, dx0, dy0, dx1, dy1, img, src, tile_w, tile_h, tint, alpha, additive);
+        return;
+    }
     const int x0 = std::max({int(std::floor(dx0 + 0.5f)), 0, t.clip_x0});
     const int y0 = std::max({int(std::floor(dy0 + 0.5f)), 0, t.clip_y0});
     const int x1 = std::min({int(std::floor(dx1 + 0.5f)), int(t.w), t.clip_x1});
@@ -69,19 +201,24 @@ void draw_region(const PaintTarget& t, float dx0, float dy0, float dx1, float dy
     const float sw = src.u1 - src.u0, sh = src.v1 - src.v0;
     const float span_x = tile_w > 0.0f ? tile_w : dx1 - dx0;
     const float span_y = tile_h > 0.0f ? tile_h : dy1 - dy0;
-    float px[4];
-    for (int y = y0; y < y1; ++y) {
-        float fy = (float(y) + 0.5f - dy0) / span_y;
-        if (tile_h > 0.0f) fy -= std::floor(fy);
-        const float v = src.v0 + std::clamp(fy, 0.0f, 1.0f) * sh;
-        for (int x = x0; x < x1; ++x) {
-            float fx = (float(x) + 0.5f - dx0) / span_x;
-            if (tile_w > 0.0f) fx -= std::floor(fx);
-            const float u = src.u0 + std::clamp(fx, 0.0f, 1.0f) * sw;
-            sample(img, std::clamp(u, src.u0 + 0.5f, src.u1 - 0.5f), std::clamp(v, src.v0 + 0.5f, src.v1 - 0.5f), px);
-            put(t, x, y, px[0] * tint[0], px[1] * tint[1], px[2] * tint[2], px[3] * alpha, additive);
+    const auto rows = [&](int ya, int yb) {
+        float px[4];
+        for (int y = ya; y < yb; ++y) {
+            float fy = (float(y) + 0.5f - dy0) / span_y;
+            if (tile_h > 0.0f) fy -= std::floor(fy);
+            const float v = src.v0 + std::clamp(fy, 0.0f, 1.0f) * sh;
+            for (int x = x0; x < x1; ++x) {
+                float fx = (float(x) + 0.5f - dx0) / span_x;
+                if (tile_w > 0.0f) fx -= std::floor(fx);
+                const float u = src.u0 + std::clamp(fx, 0.0f, 1.0f) * sw;
+                sample(img, std::clamp(u, src.u0 + 0.5f, src.u1 - 0.5f), std::clamp(v, src.v0 + 0.5f, src.v1 - 0.5f), px);
+                put(t, x, y, px[0] * tint[0], px[1] * tint[1], px[2] * tint[2], px[3] * alpha, additive);
+            }
         }
-    }
+    };
+    if (x1 <= x0 || y1 <= y0) return;
+    if (paint_threads_old()) rows(y0, y1);
+    else core::par_rows(y0, y1, (long long)(x1 - x0) * (y1 - y0), rows);
 }
 
 }
@@ -155,6 +292,14 @@ void fill_frame(const PaintTarget& t, int x0, int y0, int x1, int y1, std::uint8
     y0 = std::max({y0, 0, t.clip_y0});
     x1 = std::min({x1, int(t.w), t.clip_x1});
     y1 = std::min({y1, int(t.h), t.clip_y1});
+    if (!paint_fast_old()) {
+        const float* u255 = unit255();
+        for (int y = y0; y < y1; ++y) {
+            std::uint8_t* o = t.rgba->data() + (std::size_t(y) * t.w + std::size_t(std::max(x0, 0))) * 4;
+            for (int x = x0; x < x1; ++x, o += 4) put_fast(o, float(r), float(g), float(b), alpha, additive, u255);
+        }
+        return;
+    }
     for (int y = y0; y < y1; ++y)
         for (int x = x0; x < x1; ++x) put(t, x, y, float(r), float(g), float(b), alpha, additive);
 }
@@ -231,21 +376,27 @@ static int blit_masked(const PaintTarget& t, int x0, int y0, int x1, int y1, con
         const PaintImage img = env.image(L.texture);
         if (!img.ok()) continue;
         const float iw = float(img.w), ih = float(img.h);
-        float m[4], c[4];
-        for (int y = cy0; y < cy1; ++y) {
-            const float ry = float(y) + 0.5f - float(y0);
-            const float mv = p.layer[0].tiled ? tile(ry / ts, mh) : ry / dh * mh;
-            const float iv = L.tiled ? tile(ry / ts, ih) : ry / dh * ih;
-            for (int x = cx0; x < cx1; ++x) {
-                const float rx = float(x) + 0.5f - float(x0);
-                sample(mask, p.layer[0].tiled ? tile(rx / ts, mw) : rx / dw * mw, mv, m);
-                if (m[3] <= 0.0f) continue;
-                float fx = L.tiled ? rx / ts / iw : rx / dw;
-                fx += L.u_off;
-                fx -= std::floor(fx);
-                sample(img, fx * iw, iv, c);
-                put(t, x, y, c[0] * tint[0], c[1] * tint[1], c[2] * tint[2], c[3] * m[3] * L.alpha * alpha, p.additive);
+        const auto rows = [&](int ya, int yb) {
+            float m[4], c[4];
+            for (int y = ya; y < yb; ++y) {
+                const float ry = float(y) + 0.5f - float(y0);
+                const float mv = p.layer[0].tiled ? tile(ry / ts, mh) : ry / dh * mh;
+                const float iv = L.tiled ? tile(ry / ts, ih) : ry / dh * ih;
+                for (int x = cx0; x < cx1; ++x) {
+                    const float rx = float(x) + 0.5f - float(x0);
+                    sample(mask, p.layer[0].tiled ? tile(rx / ts, mw) : rx / dw * mw, mv, m);
+                    if (m[3] <= 0.0f) continue;
+                    float fx = L.tiled ? rx / ts / iw : rx / dw;
+                    fx += L.u_off;
+                    fx -= std::floor(fx);
+                    sample(img, fx * iw, iv, c);
+                    put(t, x, y, c[0] * tint[0], c[1] * tint[1], c[2] * tint[2], c[3] * m[3] * L.alpha * alpha, p.additive);
+                }
             }
+        };
+        if (cx1 > cx0 && cy1 > cy0) {
+            if (paint_threads_old()) rows(cy0, cy1);
+            else core::par_rows(cy0, cy1, (long long)(cx1 - cx0) * (cy1 - cy0), rows);
         }
         ++drawn;
     }
@@ -364,6 +515,18 @@ int paint_layout(const PaintTarget& t, const std::vector<SolvedFrame>& frames, c
         }
     }
     return drawn;
+}
+
+bool& paint_fast_force_old() {
+    static bool force = false;
+    return force;
+}
+
+bool paint_fast_on() { return !paint_fast_old(); }
+
+PaintStats& paint_stats() {
+    static PaintStats s;
+    return s;
 }
 
 }

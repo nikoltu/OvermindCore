@@ -700,6 +700,24 @@ std::vector<FormationTarget> formation_targets(const sim::World& world, const st
     return out;
 }
 
+bool control_gather(sim::World& world, int32_t player, uint32_t id, uint32_t node) {
+    if (id >= world.units().size()) return false;
+    sim::Unit& u = world.unit(id);
+    if (!u.is_worker) return false;
+    u.gather_target = node;
+    if (u.home_depot >= world.units().size()) {
+        uint32_t hall = kNoTarget;
+        Fixed bd;
+        for (const sim::Unit& o : world.units()) {
+            if (!o.alive || o.player != player || o.is_worker || o.resource_left > 0 || o.id == id) continue;
+            Fixed dx = o.x - u.x, dy = o.y - u.y, d = dx * dx + dy * dy;
+            if (hall == kNoTarget || d < bd) { hall = o.id; bd = d; }
+        }
+        if (hall != kNoTarget) u.home_depot = hall;
+    }
+    return world.issue(id, Order{OrderType::Gather, Fixed(), Fixed(), kNoTarget});
+}
+
 Command Control::issue_command(sim::World& world,
                                const std::vector<uint32_t>& selection,
                                const ScreenPoint& p, bool attack_move, bool queued) const {
@@ -712,22 +730,9 @@ Command Control::issue_command(sim::World& world,
     if (cmd.kind == CommandKind::Gather) {
         for (uint32_t id : selection) {
             if (id >= world.units().size()) continue;
-            sim::Unit& u = world.unit(id);
-            if (u.is_worker) {
-                u.gather_target = cmd.target;
-                if (u.home_depot >= world.units().size()) {
-                    uint32_t hall = kNoTarget;
-                    Fixed bd;
-                    for (const sim::Unit& o : world.units()) {
-                        if (!o.alive || o.player != player_ || o.is_worker ||
-                            o.resource_left > 0 || o.id == id)
-                            continue;
-                        Fixed dx = o.x - u.x, dy = o.y - u.y, d = dx * dx + dy * dy;
-                        if (hall == kNoTarget || d < bd) { hall = o.id; bd = d; }
-                    }
-                    if (hall != kNoTarget) u.home_depot = hall;
-                }
-                world.issue(id, Order{OrderType::Gather, Fixed(), Fixed(), kNoTarget});
+            if (world.unit(id).is_worker) {
+                if (gather_fn_) gather_fn_(id, cmd.target);
+                else control_gather(world, player_, id, cmd.target);
             } else {
                 give(id, world.smart_order(id, cmd.target, cmd.x, cmd.y), queued);
             }

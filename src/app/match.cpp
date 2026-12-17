@@ -1,11 +1,13 @@
 #include "omc/app/match.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 
 #include "omc/ai/difficulty.hpp"
 #include "omc/app/match_result.hpp"
+#include "omc/app/melee_commands.hpp"
 #include "omc/core/env_once.hpp"
 #include "omc/render/frame_prof.hpp"
 
@@ -19,7 +21,7 @@ void Match::create_ais(const MeleeLayout& layout, float map_w, float map_h, int 
     players_ = layout.players.size();
     for (size_t p = 0; p < layout.players.size(); ++p) {
         ai::MeleeConfig cfg = layout.players[p].config;
-        if (int(p) != cfg_.human_player) {
+        if (!is_human(int(p))) {
             cfg.smart_combat = true;
             cfg.num_scouts = 1;
             const int rung = p < slot_difficulty.size() && slot_difficulty[p] > 0 ? slot_difficulty[p] : ai_difficulty;
@@ -42,6 +44,11 @@ void Match::create_ais(const MeleeLayout& layout, float map_w, float map_h, int 
 }
 
 void Match::tick(MatchRules& rules) {
+    struct Depth {
+        int& d;
+        explicit Depth(int& v) : d(v) { ++d; }
+        ~Depth() { --d; }
+    } depth(nested_);
     if (!start_grants_done_) {
         start_grants_done_ = true;
         apply_start_grants();
@@ -53,10 +60,27 @@ void Match::tick(MatchRules& rules) {
     } else if (!replay_drive_ && start_rally_done_ && world_.tick() % 16 == 0 && !OMC_ENV_ONCE("OMC_AUTO_RALLY_NEW_OLD")) {
         apply_start_rally();
     }
+    if (!replay_drive_ && start_rally_done_ && !OMC_ENV_ONCE("OMC_RALLY_AT_CREATE_OLD") && !OMC_ENV_ONCE("OMC_AUTO_RALLY_NEW_OLD")) {
+        world_.set_track_creations(true);
+        for (const std::uint32_t made : world_.take_created()) auto_rally_hall(made, false);
+    }
+    if (!replay_drive_ && !OMC_ENV_ONCE("OMC_LAND_RALLY_OLD") && !OMC_ENV_ONCE("OMC_AUTO_RALLY_NEW_OLD")) {
+        world_.set_track_landings(true);
+        for (const std::uint32_t landed : world_.take_landed()) auto_rally_hall(landed, true);
+    }
     rules.before_world();
     static const bool kAutocastFirstOld = std::getenv("OMC_AUTOCAST_FIRST_OLD") != nullptr;
-    if (!kAutocastFirstOld && !replay_drive_ && cast_policy_ && cfg_.human_player >= 0)
-        cast_policy_->prime_autocast(world_, cfg_.human_player, autocast_primed_);
+    if (!kAutocastFirstOld && !replay_drive_ && cast_policy_) {
+        if (cfg_.human_slots.empty()) {
+            if (cfg_.human_player >= 0) cast_policy_->prime_autocast(world_, cfg_.human_player, autocast_primed_);
+        } else {
+            if (slot_primed_.size() < cfg_.human_slots.size()) slot_primed_.resize(cfg_.human_slots.size(), 0);
+            if (autocast_primed_ == 0) std::fill(slot_primed_.begin(), slot_primed_.end(), std::size_t(0));
+            for (std::size_t i = 0; i < cfg_.human_slots.size(); ++i)
+                cast_policy_->prime_autocast(world_, cfg_.human_slots[i], slot_primed_[i]);
+            autocast_primed_ = slot_primed_.empty() ? 0 : slot_primed_[0];
+        }
+    }
     {
         OMC_PROF_SCOPE("st.world");
         world_.step();
@@ -77,7 +101,7 @@ void Match::tick(MatchRules& rules) {
     if (!replay_drive_ && !ai_own_period_.empty()) {
         if (ai_own_counter_.size() < ai_own_period_.size()) ai_own_counter_.resize(ai_own_period_.size(), 0);
         for (size_t p = 0; p < ais_.size(); ++p)
-            if (own_period(p) > 0 && (cfg_.human_player < 0 || int(p) != cfg_.human_player) &&
+            if (own_period(p) > 0 && !is_human(int(p)) &&
                 ++ai_own_counter_[p] >= own_period(p)) {
                 ai_own_counter_[p] = 0;
                 drive_ai(p);
@@ -86,16 +110,19 @@ void Match::tick(MatchRules& rules) {
     if (!replay_drive_ && ++tick_counter_ >= cfg_.ai_period_ticks) {
         tick_counter_ = 0;
         for (size_t p = 0; p < ais_.size(); ++p)
-            if ((cfg_.human_player < 0 || int(p) != cfg_.human_player) && own_period(p) == 0) drive_ai(p);
+            if (!is_human(int(p)) && own_period(p) == 0) drive_ai(p);
         static const bool kScanOld = std::getenv("OMC_LOCK_ON_OLD") != nullptr;
-        if (kScanOld && cast_policy_ && cfg_.human_player >= 0) cast_policy_->run_autocast(world_, cfg_.human_player);
+        if (kScanOld && cast_policy_)
+            for (const int h : humans()) cast_policy_->run_autocast(world_, h);
     }
     static const bool kScanFastOld = std::getenv("OMC_LOCK_ON_OLD") != nullptr;
-    if (!kScanFastOld && !replay_drive_ && cast_policy_ && cfg_.human_player >= 0) {
-        if (world_.scan_phase())
-            cast_policy_->run_autocast(world_, cfg_.human_player, true);
-        else if (world_.tick() % 4 == 0)
-            cast_policy_->run_autocast(world_, cfg_.human_player);
+    if (!kScanFastOld && !replay_drive_ && cast_policy_) {
+        for (const int h : humans()) {
+            if (world_.scan_phase())
+                cast_policy_->run_autocast(world_, h, true);
+            else if (world_.tick() % 4 == 0)
+                cast_policy_->run_autocast(world_, h);
+        }
     }
     rules.end_of_tick();
     if (players_ > 2 && !defeat_per_frame_old() && !MatchResult::sole_player_rule()) world_.refresh_defeats();
@@ -111,28 +138,81 @@ bool Match::command_bus_old() {
     return kOld;
 }
 
+bool Match::action_bus_old() {
+    static const bool kOld = std::getenv("OMC_ACTION_BUS_OLD") != nullptr;
+    return kOld;
+}
+
+bool Match::executor_check_old() {
+    static const bool kOld = std::getenv("OMC_EXECUTOR_CHECK_OLD") != nullptr;
+    return kOld;
+}
+
+bool Match::is_human(std::int32_t player) const {
+    if (player < 0) return false;
+    if (cfg_.human_slots.empty()) return player == cfg_.human_player;
+    return std::find(cfg_.human_slots.begin(), cfg_.human_slots.end(), int(player)) != cfg_.human_slots.end();
+}
+
+std::vector<int> Match::humans() const {
+    if (!cfg_.human_slots.empty()) return cfg_.human_slots;
+    if (cfg_.human_player >= 0) return {cfg_.human_player};
+    return {};
+}
+
 bool Match::owned(std::int32_t player, const TimedOrder& t) const {
     if (player < 0) return false;
+    if (t.is_action) {
+        for (const std::uint32_t id : t.action.units)
+            if (id >= world_.units().size() || world_.units()[id].player != player) return false;
+        return true;
+    }
     if (t.is_command && t.command.kind == sim::CommandKind::Research) return t.command.player == player;
     if (t.unit_id >= world_.units().size()) return false;
     return world_.units()[t.unit_id].player == player;
 }
 
+bool Match::admitted(const TimedOrder& t) const {
+    if (executor_check_old() || !t.is_command) return true;
+    const sim::Command& c = t.command;
+    const int n = c.count > 1 ? c.count : 1;
+    if (c.kind == sim::CommandKind::Train || c.kind == sim::CommandKind::TrainAt)
+        return MeleeCommands::can_train(world_, t.unit_id, c.proto, c.mineral_cost * n, c.gas_cost * n,
+                                        MeleeCommands::kPendingCap)
+            .allowed();
+    return true;
+}
+
+bool Match::run(std::int32_t player, const TimedOrder& t) {
+    if (!admitted(t)) {
+        ++not_admitted_;
+        return false;
+    }
+    ++executed_;
+    struct Depth {
+        int& d;
+        explicit Depth(int& v) : d(v) { ++d; }
+        ~Depth() { --d; }
+    } depth(nested_);
+    if (t.is_action) return runner_ && runner_(player, t.action);
+    return execute_timed_order(world_, t);
+}
+
 bool Match::command(std::int32_t player, TimedOrder t) {
-    if (command_bus_old() || player < 0) return execute_timed_order(world_, t);
+    if (command_bus_old() || player < 0)
+        return t.is_action ? (runner_ && runner_(player, t.action)) : execute_timed_order(world_, t);
     t.player = player;
     t.tick = world_.tick();
     if (!owned(player, t)) {
         ++refused_;
         return false;
     }
-    if (sender_) {
+    if (sender_ && nested_ == 0) {
         ++sent_;
         sender_(t);
         return true;
     }
-    ++executed_;
-    return execute_timed_order(world_, t);
+    return run(player, t);
 }
 
 bool Match::execute(std::int32_t player, TimedOrder t) {
@@ -142,8 +222,7 @@ bool Match::execute(std::int32_t player, TimedOrder t) {
         ++refused_;
         return false;
     }
-    ++executed_;
-    return execute_timed_order(world_, t);
+    return run(player, t);
 }
 
 void Match::apply_start_grants() {
@@ -173,17 +252,24 @@ void Match::apply_start_grants() {
 
 void Match::apply_start_rally() {
     if (!std::getenv("OMC_NO_START_RALLY") && cat_) {
+        const std::size_t n = world_.units().size();
+        for (std::uint32_t h = 0; h < n; ++h) auto_rally_hall(h, false);
+    }
+}
+
+void Match::auto_rally_hall(std::uint32_t h, bool replace) {
+    if (!std::getenv("OMC_NO_START_RALLY") && cat_ && h < world_.units().size()) {
         const sim::Fixed reach = sim::Fixed::from_ratio(13, 2);
         const std::size_t n = world_.units().size();
-        for (std::uint32_t h = 0; h < n; ++h) {
+        {
             const sim::Unit& hall = world_.unit(h);
             if (std::getenv("OMC_START_RALLY_TRACE") && (hall.catalog_id == "CommandCenter" || hall.catalog_id == "Nexus" || hall.catalog_id == "Hatchery"))
                 std::fprintf(stderr, "[start-rally] candidate %s %u alive %d player %d dropoff %d has_rally %d worker_rally %d rally_abil '%s'\n", hall.catalog_id.c_str(), h,
                              int(hall.alive), hall.player, int(hall.drop_off_ground), int(hall.has_rally), int(hall.has_worker_rally),
                              cat_->unit_rally_ability(hall.catalog_id).c_str());
-            if (!hall.alive || hall.player < 0 || hall.is_worker || !hall.drop_off_ground || hall.catalog_id.empty() || hall.has_rally ||
-                hall.has_worker_rally || cat_->unit_rally_ability(hall.catalog_id).empty())
-                continue;
+            if (!hall.alive || hall.player < 0 || hall.is_worker || !hall.drop_off_ground || hall.catalog_id.empty() ||
+                (!replace && (hall.has_rally || hall.has_worker_rally)) || cat_->unit_rally_ability(hall.catalog_id).empty())
+                return;
             std::uint32_t best = sim::kNoTarget;
             sim::Fixed best_d2;
             for (std::uint32_t f = 0; f < n; ++f) {
@@ -201,7 +287,7 @@ void Match::apply_start_rally() {
                 if (bx * bx + by * by > reach * reach) continue;
                 if (best == sim::kNoTarget || d2 > best_d2) { best = f; best_d2 = d2; }
             }
-            if (best == sim::kNoTarget) continue;
+            if (best == sim::kNoTarget) return;
             world_.set_rally(h, world_.unit(best).x, world_.unit(best).y);
             if (std::getenv("OMC_START_RALLY_TRACE"))
                 std::fprintf(stderr, "[start-rally] %s %u at (%.2f, %.2f) -> field %u at (%.2f, %.2f), %.2f away (radius %.3f)\n", hall.catalog_id.c_str(), h,
@@ -223,6 +309,8 @@ void Match::maybe_ai_research(int player) {
         break;
     }
     if (next.empty()) return;
+    static const bool kAiAllowOld = std::getenv("OMC_AI_RESEARCH_ALLOW_OLD") != nullptr;
+    if (!kAiAllowOld && !world_.unit_allowed(player, next)) return;
     bool tech_stands = false;
     std::uint32_t tech_body = sim::kNoTarget;
     for (const sim::Unit& u : world_.units())

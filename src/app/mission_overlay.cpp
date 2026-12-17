@@ -183,6 +183,7 @@ std::shared_ptr<MissionMatch> MissionMatch::open(const casc::Storage& store, con
         mm->ms_ = std::make_unique<campaign::MissionScript>(mm->load_.compiled.program, game.world(), mm->objects_,
                                                             mm->load_.regions, mm->load_.trigger_strings, 1);
         mm->ms_->set_player_offset(1);
+        mm->ms_->runtime().set_game_speed(int(game.speed()));
         mm->ms_->attach(mm->load_);
         mm->ms_->set_catalog(&cat);
         if (difficulty > 0) mm->ms_->set_difficulty(difficulty);
@@ -238,6 +239,16 @@ void MissionMatch::on_tick(int tick) {
             game_->script_ability_order(p.id, p.ability, p.cmd, p.target, p.has_point, sim::Fixed::from_double(p.x), sim::Fixed::from_double(p.y),
                                         p.queued);
     }
+    ms_->runtime().set_game_speed(int(game_->speed()));
+    if (const bool vd = ms_->vision_disabled(); vd != vision_applied_) {
+        if (vd) {
+            vision_prev_ = game_->reveal_map();
+            game_->set_reveal_map(true);
+        } else {
+            game_->set_reveal_map(vision_prev_);
+        }
+        vision_applied_ = vd;
+    }
     ms_->step_to(tick);
     if (ms_->selection_seq() != selection_seq_) {
         selection_seq_ = ms_->selection_seq();
@@ -259,6 +270,8 @@ void MissionMatch::on_tick(int tick) {
         mp.fade_g = static_cast<unsigned char>(std::lround(std::clamp(p.fade_g, 0.0, 1.0) * 255.0));
         mp.fade_b = static_cast<unsigned char>(std::lround(std::clamp(p.fade_b, 0.0, 1.0) * 255.0));
         mp.world_hidden = !p.world_visible;
+        mp.resources_hidden = !ms_->ui_frame_shown(sp, "c_syncFrameTypeResourcePanel", 6);
+        mp.supply_hidden = !ms_->ui_frame_shown(sp, "c_syncFrameTypeSupply", 5);
         game_->set_mission_presentation(mp);
     }
     static const bool music_old = [] {

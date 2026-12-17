@@ -9,7 +9,9 @@
 #include "omc/app/front_end.hpp"
 #include "omc/app/shell_emblem.hpp"
 #include "omc/app/shell_retail.hpp"
+#include "omc/app/ui_repaint.hpp"
 #include "omc/core/client_identity.hpp"
+#include "omc/render/frame_prof.hpp"
 
 namespace omc::app::shell {
 
@@ -156,6 +158,7 @@ Rect to_rect(const ui::Rect& r) {
 }
 
 bool retail_top(Ui& ui, ShellCtx& ctx, RetailGlue& rg, unsigned flags, bool& back) {
+    OMC_PROF_SCOPE("ui.retail_top");
     const RetailGlue::Scene* nav = rg.scene("ScreenNavigationSC2/ScreenNavigationSC2", ui.view_w(), ui.view_h());
     if (!nav) return false;
     std::map<std::string, ui::FrameLook> looks;
@@ -214,6 +217,17 @@ bool retail_top(Ui& ui, ShellCtx& ctx, RetailGlue& rg, unsigned flags, bool& bac
     if (!ui::loop_anim_old() && std::any_of(nav->props.begin(), nav->props.end(), [](const ui::PaintProps& p) { return !p.loops.empty(); })) {
         moving = *nav;
         if (ui::animate_loops(moving.frames, moving.props, ctx.fe.glue_clock_ms())) shown = &moving;
+        const float k = nav->scale();
+        for (std::size_t i = 0; i < nav->props.size() && i < nav->frames.size(); ++i) {
+            if (nav->props[i].loops.empty()) continue;
+            float reach = 0.0f;
+            for (const ui::LoopTrack& tr : nav->props[i].loops)
+                if (tr.kind == ui::LoopKind::X || tr.kind == ui::LoopKind::Y)
+                    for (const ui::LoopKey& key : tr.keys) reach = std::max(reach, std::fabs(key.v));
+            const ui::Rect r = rg.px_rect(*nav, int(i));
+            const int m = int(std::ceil(reach * k)) + 4;
+            ui_repaint().note_anim(int(std::floor(r.x)) - m, int(std::floor(r.y)) - m, int(std::ceil(r.x + r.w)) + m, int(std::ceil(r.y + r.h)) + m);
+        }
     }
     rg.paint(*shown, *out, ui.view_w(), ui.view_h(),
              [&looks](const std::string& owner) {
@@ -488,14 +502,41 @@ void chat_bar(Ui& ui, RetailGlue& rg, const RetailGlue::Scene& fg) {
     const auto skip = [](const ui::SolvedFrame& f) {
         return f.name == "ChatEditBox" || f.name == "ActiveChatLabel" || f.name == "EventCountBackground" || f.name == "EventCountLabel";
     };
-    RetailGlue::Scene s = fg;
-    for (std::size_t j = 0; j < s.frames.size(); ++j) {
-        ui::SolvedFrame& f = s.frames[j];
-        if (f.name == "InactiveChatLabel") f.text = rg.text("@UI/ChatPanel/InactiveChat");
-        else if (f.name == "Label" && f.parent == "SocialButton") f.text = "0";
-        else continue;
-        s.props[j].has_text = !f.text.empty();
+    static const bool copy_old = std::getenv("OMC_CHAT_BAR_COPY_OLD") != nullptr;
+    struct Cached {
+        const RetailGlue::Scene* src = nullptr;
+        std::uint32_t w = 0, h = 0;
+        std::size_t frames = 0;
+        float scale = 0.0f;
+        std::string inactive;
+        RetailGlue::Scene s;
+    };
+    static Cached cache;
+    RetailGlue::Scene local;
+    const std::string inactive = rg.text("@UI/ChatPanel/InactiveChat");
+    const bool reuse = !copy_old && cache.src == &fg && cache.w == std::uint32_t(ui.view_w()) && cache.h == std::uint32_t(ui.view_h()) && cache.frames == fg.frames.size() &&
+                       cache.scale == fg.scale() && cache.inactive == inactive;
+    RetailGlue::Scene& s = copy_old ? local : cache.s;
+    if (!reuse) {
+        OMC_PROF_SCOPE("ui.chat_copy");
+        s = fg;
+        for (std::size_t j = 0; j < s.frames.size(); ++j) {
+            ui::SolvedFrame& f = s.frames[j];
+            if (f.name == "InactiveChatLabel") f.text = inactive;
+            else if (f.name == "Label" && f.parent == "SocialButton") f.text = "0";
+            else continue;
+            s.props[j].has_text = !f.text.empty();
+        }
+        if (!copy_old) {
+            cache.src = &fg;
+            cache.w = std::uint32_t(ui.view_w());
+            cache.h = std::uint32_t(ui.view_h());
+            cache.frames = fg.frames.size();
+            cache.scale = fg.scale();
+            cache.inactive = inactive;
+        }
     }
+    OMC_PROF_SCOPE("ui.chat_paint");
     for (const char* n : {"ChatEntryBlur", "SocialButtonBlur", "ClubListButtonBlur", "ChatEditBoxFrame", "EmoticonButton", "SocialButton", "ClubListButton"}) {
         const int i = rg.find(s, n);
         if (i >= 0) rg.paint(s, *out, ui.view_w(), ui.view_h(), none, skip, i);
@@ -532,8 +573,12 @@ int retail_bottom(Ui& ui, ShellCtx& ctx, RetailGlue& rg, int right_edge, bool ch
     }
     ui.focus_outline(mr, bl.focused);
     std::vector<std::uint8_t>* out = ui.canvas();
-    if (chat) chat_bar(ui, rg, *fg);
+    if (chat) {
+        OMC_PROF_SCOPE("ui.chat_bar");
+        chat_bar(ui, rg, *fg);
+    }
     if (out) {
+        OMC_PROF_SCOPE("ui.bottom_frames");
         ui::FrameLook mlk;
         mlk.hover = bl.hover;
         mlk.pressed = bl.pressed;
@@ -560,6 +605,7 @@ void chrome_clock_on_top(Ui& ui, ShellCtx& ctx) {
 }
 
 bool chrome(Ui& ui, ShellCtx& ctx, const std::string& title, unsigned flags, const std::string& legend) {
+    OMC_PROF_SCOPE("ui.chrome_top");
     namespace L = layout::s10_home;
     bool back = false;
     if ((flags & kChromeFrame) && !title.empty() && !ctx.retail()) flags = (flags & ~unsigned(kChromeFrame)) | kChromeBack;
@@ -571,6 +617,7 @@ bool chrome(Ui& ui, ShellCtx& ctx, const std::string& title, unsigned flags, con
     const int line = std::max(1, ui.px(v2::kLineW));
     RetailGlue* rg = (flags & kChromeBare) ? nullptr : ctx.retail();
     if (rg && ui.painting() && !ctx.in_match()) {
+        OMC_PROF_SCOPE("ui.vignette");
         const std::string tpl = vignette_old() ? std::string("ScreenHome/ScreenHome") : screen_root_template(ctx.router.top());
         if (const RetailGlue::Scene* own = tpl.empty() ? nullptr : rg->scene(tpl, ui.view_w(), ui.view_h())) {
             const int v = rg->find(*own, "Vignette");
@@ -659,6 +706,7 @@ bool chrome(Ui& ui, ShellCtx& ctx, const std::string& title, unsigned flags, con
         }
     }
     if (rg && (flags & (kChromeHome | kChromeFrame)) && !home_chat_old()) {
+        OMC_PROF_SCOPE("ui.retail_bottom");
         retail_bottom(ui, ctx, *rg, ui.at(L::kHintBar).x1, true);
         ui.fluid(body_spans);
         return back;
@@ -690,6 +738,7 @@ bool chrome(Ui& ui, ShellCtx& ctx, const std::string& title, unsigned flags, con
 
 bool glue_menu_panel(Ui& ui, ShellCtx& ctx) {
     if (home_rows_old() || ctx.in_match()) return false;
+    OMC_PROF_SCOPE("ui.menu_panel");
     RetailGlue* rg = ctx.retail();
     if (!rg || !rg->scene("ScreenNavigationSC2/ScreenNavigationSC2", ui.view_w(), ui.view_h())) return false;
     const RetailGlue::Scene* s = menu_scene(ui, *rg);

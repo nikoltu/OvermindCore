@@ -11,7 +11,11 @@
 #include "omc/app/console_panel.hpp"
 #include "omc/app/melee_models.hpp"
 #include "omc/casc/storage.hpp"
+#include "omc/app/ui_repaint.hpp"
+#include "omc/core/par_rows.hpp"
+#include "omc/render/scene_kept.hpp"
 #include "omc/core/xml.hpp"
+#include "omc/render/frame_prof.hpp"
 #include "omc/render/mat4.hpp"
 
 namespace omc::app {
@@ -465,12 +469,20 @@ bool GlueBackdrop::actors_old() {
     return old;
 }
 
-const GlueBackdrop::Frame* GlueBackdrop::scene_frame(const std::string& cutscene_path, const GlueCutscene& c, std::uint32_t w, std::uint32_t h, double t_ms, bool overlay) {
+bool GlueBackdrop::over_step_old() {
+    static const bool old = std::getenv("OMC_BACKDROP_OVER_STEP_OLD") != nullptr;
+    return old;
+}
+
+const GlueBackdrop::Frame* GlueBackdrop::scene_frame(const std::string& cutscene_path, const GlueCutscene& c, std::uint32_t w, std::uint32_t h, double t_ms, bool overlay,
+                                                     bool ahead) {
     std::vector<CutsceneActorPose> poses;
     const data::EnvLight* env = nullptr;
     float scene_now = float(t_ms);
     if (c.birth_ms >= 0.0f) {
-        std::pair<double, double>& op = opened_[cutscene_path];
+        std::pair<double, double> seen;
+        if (const auto it = opened_.find(cutscene_path); it != opened_.end()) seen = it->second;
+        std::pair<double, double>& op = ahead ? seen : opened_[cutscene_path];
         if (op.second <= 0.0 || t_ms < op.second || t_ms - op.second > 1000.0) op.first = t_ms;
         op.second = std::max(t_ms, 1e-3);
         scene_now = cutscene_timeline_ms(c, t_ms - op.first);
@@ -519,6 +531,7 @@ const GlueBackdrop::Frame* GlueBackdrop::scene_frame(const std::string& cutscene
         poses.push_back(pose);
     }
     if (poses.empty() && !unborn) return nullptr;
+    if (poses.empty() && ahead) return nullptr;
     if (poses.empty()) {
         Frame& empty = frames_[overlay ? cutscene_path + "!over" : cutscene_path];
         empty.rgba.assign(std::size_t(w) * h * 4, 0);
@@ -567,7 +580,27 @@ const GlueBackdrop::Frame* GlueBackdrop::scene_frame(const std::string& cutscene
         }
         if (x.att_far > 0.0f) extra.push_back(x);
     }
-    std::vector<std::uint8_t> img = scene_renderer_(store_, poses, cam, w, h, env);
+    std::vector<std::uint8_t> img;
+    if (ahead) {
+        OMC_PROF_SCOPE("bd.ahead");
+        render::kept_scene_tag() = overlay ? cutscene_path + "!over" : cutscene_path;
+        render::scene_ahead() = true;
+        try {
+            scene_renderer_(store_, poses, cam, w, h, env);
+        } catch (...) {
+        }
+        render::scene_ahead() = false;
+        render::kept_scene_tag().clear();
+        extra.clear();
+        return nullptr;
+    }
+    {
+        OMC_PROF_SCOPE("bd.render");
+        render::kept_scene_tag() = overlay ? cutscene_path + "!over" : cutscene_path;
+        ++ui_repaint().scene_renders;
+        img = scene_renderer_(store_, poses, cam, w, h, env);
+        render::kept_scene_tag().clear();
+    }
     extra.clear();
     if (img.size() != std::size_t(w) * h * 4) return nullptr;
     if (!overlay)
@@ -612,14 +645,68 @@ const GlueBackdrop::Frame* GlueBackdrop::black(std::uint32_t w, std::uint32_t h)
 
 const GlueBackdrop::Frame* GlueBackdrop::frame(const std::string& cutscene_path, std::uint32_t w, std::uint32_t h, double t_ms) {
     if (!w || !h || !renderer_ || failed_.count(cutscene_path)) return nullptr;
-    const double t = anim_old() || t_ms <= 0.0 ? 0.0 : std::floor(t_ms / kFrameStepMs) * kFrameStepMs;
+    const double step = anim_old() || t_ms <= 0.0 ? -1.0 : std::floor(t_ms / kFrameStepMs);
+    const double t = step < 0.0 ? 0.0 : step * kFrameStepMs;
+    if (depth_ == 0) {
+        if (last_call_ms_ >= 0.0 && t_ms > last_call_ms_) call_gap_ms_ = t_ms - last_call_ms_;
+        last_call_ms_ = t_ms;
+    }
     Frame& slot = frames_[cutscene_path];
     if (slot.w == w && slot.h == h && !slot.rgba.empty() && slot.t_ms == t) return &slot;
+    ++depth_;
+    const Frame* f = nullptr;
+    try {
+        f = frame_now(cutscene_path, w, h, t_ms);
+    } catch (...) {
+        --depth_;
+        throw;
+    }
+    --depth_;
+    if (f && depth_ == 0 && step >= 0.0 && !render::scene_ahead_old()) {
+        const double gap = std::min(call_gap_ms_, 4.0 * kFrameStepMs);
+        const double next = std::max(step + 1.0, std::floor((t_ms + gap) / kFrameStepMs));
+        ahead(cutscene_path, w, h, next * kFrameStepMs);
+    }
+    return f;
+}
+
+void GlueBackdrop::ahead(const std::string& cutscene_path, std::uint32_t w, std::uint32_t h, double t_next) {
+    OMC_PROF_SCOPE("bd.ahead_all");
+    if (const std::size_t bar = cutscene_path.find('|'); bar != std::string::npos && scene_renderer_ && !actors_old()) {
+        ahead(cutscene_path.substr(0, bar), w, h, t_next);
+        if (over_step_old()) return;
+        const std::string over_path = cutscene_path.substr(bar + 1);
+        const GlueCutscene& oc = cutscene(over_path);
+        if (oc.ok && oc.camera.found) scene_frame(over_path, oc, w, h, t_next, true, true);
+        return;
+    }
+    const GlueCutscene& c = cutscene(cutscene_path);
+    if (c.ok && c.camera.found && scene_renderer_ && !actors_old()) {
+        scene_frame(cutscene_path, c, w, h, t_next, false, true);
+        return;
+    }
+    const MeleeModels::Portrait* p = c.ok ? models_.camera_model(store_, c.model, c.light) : nullptr;
+    if (!p) return;
+    const float keep = portrait_time_ms();
+    portrait_time_ms() = float(t_next);
+    render::scene_ahead() = true;
+    try {
+        renderer_(store_, p->model, p->fov_rad, p->cam_bone, p->znear, p->zfar, w, h, p->light.found ? &p->light : nullptr);
+    } catch (...) {
+    }
+    render::scene_ahead() = false;
+    portrait_time_ms() = keep;
+}
+
+const GlueBackdrop::Frame* GlueBackdrop::frame_now(const std::string& cutscene_path, std::uint32_t w, std::uint32_t h, double t_ms) {
+    const double t = anim_old() || t_ms <= 0.0 ? 0.0 : std::floor(t_ms / kFrameStepMs) * kFrameStepMs;
+    Frame& slot = frames_[cutscene_path];
     if (const std::size_t bar = cutscene_path.find('|'); bar != std::string::npos && scene_renderer_ && !actors_old()) {
         const Frame* base = frame(cutscene_path.substr(0, bar), w, h, t_ms);
         const std::string over_path = cutscene_path.substr(bar + 1);
         const GlueCutscene& oc = cutscene(over_path);
-        const Frame* over = base && oc.ok && oc.camera.found ? scene_frame(over_path, oc, w, h, t_ms, true) : nullptr;
+        const double over_t = over_step_old() ? t_ms : t;
+        const Frame* over = base && oc.ok && oc.camera.found ? scene_frame(over_path, oc, w, h, over_t, true) : nullptr;
         if (!base) {
             failed_.insert(cutscene_path);
             return nullptr;
@@ -666,6 +753,64 @@ const GlueBackdrop::Frame* GlueBackdrop::frame(const std::string& cutscene_path,
     slot.h = h;
     slot.t_ms = t;
     return &slot;
+}
+
+bool box_downsample_switched_old() {
+    static const bool old = std::getenv("OMC_BOX_DOWNSAMPLE_OLD") != nullptr;
+    return old;
+}
+
+std::vector<std::uint8_t> box_downsample_old(const std::vector<std::uint8_t>& big, std::uint32_t w, std::uint32_t h, std::uint32_t ss) {
+    std::vector<std::uint8_t> out(std::size_t(w) * h * 4);
+    for (std::uint32_t y = 0; y < h; ++y)
+        for (std::uint32_t x = 0; x < w; ++x)
+            for (int c = 0; c < 4; ++c) {
+                std::uint32_t acc = 0;
+                for (std::uint32_t sy = 0; sy < ss; ++sy)
+                    for (std::uint32_t sx = 0; sx < ss; ++sx) acc += big[(std::size_t(y * ss + sy) * w * ss + (x * ss + sx)) * 4 + std::size_t(c)];
+                out[(std::size_t(y) * w + x) * 4 + std::size_t(c)] = std::uint8_t((acc + ss * ss / 2) / (ss * ss));
+            }
+    return out;
+}
+
+std::vector<std::uint8_t> box_downsample(const std::vector<std::uint8_t>& big, std::uint32_t w, std::uint32_t h, std::uint32_t ss) {
+    if (box_downsample_switched_old() || ss == 0) return box_downsample_old(big, w, h, ss);
+    std::vector<std::uint8_t> out(std::size_t(w) * h * 4);
+    const std::size_t src_row = std::size_t(w) * ss * 4;
+    const std::uint32_t n = ss * ss, half = n / 2;
+    const auto rows = [&](int ya, int yb) {
+    std::vector<std::uint32_t> acc(std::size_t(w) * 4);
+    for (std::uint32_t y = std::uint32_t(ya); y < std::uint32_t(yb); ++y) {
+        std::fill(acc.begin(), acc.end(), 0u);
+        for (std::uint32_t sy = 0; sy < ss; ++sy) {
+            const std::uint8_t* s = big.data() + std::size_t(y * ss + sy) * src_row;
+            std::uint32_t* a = acc.data();
+            if (ss == 2) {
+                for (std::uint32_t x = 0; x < w; ++x, s += 8, a += 4) {
+                    a[0] += std::uint32_t(s[0]) + s[4];
+                    a[1] += std::uint32_t(s[1]) + s[5];
+                    a[2] += std::uint32_t(s[2]) + s[6];
+                    a[3] += std::uint32_t(s[3]) + s[7];
+                }
+            } else {
+                for (std::uint32_t x = 0; x < w; ++x, a += 4)
+                    for (std::uint32_t sx = 0; sx < ss; ++sx, s += 4) {
+                        a[0] += s[0];
+                        a[1] += s[1];
+                        a[2] += s[2];
+                        a[3] += s[3];
+                    }
+            }
+        }
+        std::uint8_t* o = out.data() + std::size_t(y) * w * 4;
+        if (ss == 2)
+            for (std::size_t i = 0; i < acc.size(); ++i) o[i] = std::uint8_t((acc[i] + 2u) >> 2);
+        else
+            for (std::size_t i = 0; i < acc.size(); ++i) o[i] = std::uint8_t((acc[i] + half) / n);
+    }
+    };
+    core::par_rows(0, int(h), (long long)w * h * n, rows);
+    return out;
 }
 
 }

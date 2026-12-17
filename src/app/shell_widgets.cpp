@@ -1,4 +1,6 @@
 #include "omc/app/shell_widgets.hpp"
+#include "omc/app/ui_repaint.hpp"
+#include "omc/render/frame_prof.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -328,6 +330,7 @@ int Ui::text_width(const std::string& s, theme::Type role) const {
 
 void Ui::label_in(Rect r, const std::string& s, theme::Type role, Rgb c, Align a, int dy) {
     if (!painting() || s.empty() || r.empty()) return;
+    OMC_PROF_SCOPE("ui.text");
     FaceScope fs(faces_, role.face);
     const int em = std::max(1, int(std::lround(float(role.px) * scale_)));
     const std::string run = draw::text_ellipsis(s, em, role.track, r.w());
@@ -991,6 +994,7 @@ void Ui::progress(Rect r, float frac) {
     if (!painting() || r.empty()) return;
     fill(r, v2::kSurface3);
     if (frac < 0.0f) {
+        ui_repaint().timed = true;
         const float t = std::fmod(fx_.clock_ms, 1400.0f) / 1400.0f;
         const int seg = r.w() / 5;
         const int x = r.x0 + int(std::lround(float(r.w() - seg) * t));
@@ -1009,6 +1013,7 @@ void Ui::background(bool motion) {
     draw::vgrad_c(*out_, w_, h_, 0, 0, int(w_), gh, v2::kBgGlow.r, v2::kBgGlow.g, v2::kBgGlow.b, v2::kBgBase.r, v2::kBgBase.g, v2::kBgBase.b);
     const float pitch = v2::kBandPitch * scale_, bh = v2::kBandH * scale_;
     if (pitch < 2.0f || bh < 2.0f) return;
+    if (motion) ui_repaint().timed = true;
     const float drift = motion ? std::fmod(fx_.clock_ms * 0.001f * v2::kBandDrift * scale_, pitch) : 0.0f;
     for (float y = drift - pitch; y < float(h_); y += pitch) {
         const int y0 = int(std::lround(y)), y1 = int(std::lround(y + bh)), mid = (y0 + y1) / 2;

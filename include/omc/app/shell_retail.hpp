@@ -94,8 +94,15 @@ public:
     void set_warn_tint(bool on) { warn_tint_ = on; }
     int textures_missing() const { return textures_missing_; }
     int border_frames() const { return border_frames_; }
+    void end_frame();
+    void release_mapped();
+    std::size_t mapped_count() const { return mapped_.size(); }
 
 private:
+    struct Mapped {
+        Scene scene;
+        std::uint64_t used = 0;
+    };
     const Scene* build_scene(const std::string& template_path, std::uint32_t view_w, std::uint32_t view_h, const std::vector<std::string>& show,
                              const std::string& edit_tag, const Edit& edit);
     casc::Storage& store_;
@@ -106,6 +113,9 @@ private:
     IconAtlas atlas_;
     std::map<std::string, std::unique_ptr<render::OverlayFont>> fonts_;
     std::map<std::string, Scene> scenes_;
+    std::map<std::string, Mapped> mapped_;
+    std::string mapped_key_;
+    std::uint64_t mapped_frame_ = 0;
     std::map<std::string, bool> missing_;
     int textures_missing_ = 0;
     std::string skin_;

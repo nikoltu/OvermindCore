@@ -11,6 +11,7 @@
 
 namespace omc::sim {
 
+
 bool World::default_gas_worker_inside() {
     static const bool kInside = std::getenv("OMC_GAS_WORKER_OUTSIDE") == nullptr;
     return kInside;
@@ -2220,9 +2221,15 @@ bool World::innate_enabled(const Unit& u, const BehaviorInstance& b) const {
     return true;
 }
 
-bool World::add_behavior(uint32_t id, const BehaviorInstance& b) {
+bool World::add_behavior(uint32_t id, const BehaviorInstance& applied) {
     if (id >= units_.size()) return false;
     Unit& u = units_[id];
+    static const bool kBornOld = std::getenv("OMC_BEHAVIOR_BORN_OLD") != nullptr;
+    BehaviorInstance b = applied;
+    if (!kBornOld) {
+        b.born = tick_;
+        b.stamped = tick_;
+    }
     static const bool kStackOld = std::getenv("OMC_BEHAVIOR_STACK_OLD") != nullptr;
     static const bool kAtkOld = std::getenv("OMC_BEHAVIOR_ATK_SPEED_OLD") != nullptr;
     const Fixed one = Fixed::from_int(1);
@@ -2235,7 +2242,9 @@ bool World::add_behavior(uint32_t id, const BehaviorInstance& b) {
         }
         const Fixed tick_left = e.fx_timer;
         const bool keep_tick = !kBlindOld && e.fx_periodic != kNoEffect && e.fx_period.raw() == b.fx_period.raw();
+        const int kept_born = e.born;
         e = b;
+        if (!kBornOld) e.born = kept_born;
         if (keep_tick) e.fx_timer = tick_left;
     };
     if (b.kind != 0) {
@@ -2250,7 +2259,10 @@ bool World::add_behavior(uint32_t id, const BehaviorInstance& b) {
                 ++mine;
                 if (!oldest_mine || e.timer < oldest_mine->timer) oldest_mine = &e;
             }
-            if (!kStackOld && b.refresh_stack && !e.permanent && e.timer < b.timer) e.timer = b.timer;
+            if (!kStackOld && b.refresh_stack && !e.permanent && e.timer < b.timer) {
+                e.timer = b.timer;
+                if (!kBornOld) e.stamped = tick_;
+            }
         }
         if (!kStackOld && oldest_mine && b.max_stack_caster > 0 && mine >= b.max_stack_caster) {
             replace(*oldest_mine);
@@ -4307,11 +4319,14 @@ void World::record_flee_trigger(Unit& t, uint32_t attacker, Fixed vitals_before,
         a.reveal_timer = attack_reveal_time_;
     }
     if (help_radius_.raw() > 0 && t.help_cd.raw() <= 0) {
+        static const bool kAcquireLevelOld = std::getenv("OMC_ACQUIRE_LEVEL_OLD") != nullptr;
         t.help_cd = help_period_;
         const Fixed r2 = help_radius_ * help_radius_;
         for (Unit& o : units_) {
             if (!o.alive || o.id == t.id || o.id == attacker || !are_allied(o.player, t.player)) continue;
-            if (!o.orders.empty() || o.target != kNoTarget || o.is_worker || o.flees_when_attacked) continue;
+            if (!o.orders.empty() || o.target != kNoTarget || o.is_worker || o.flees_when_attacked ||
+                (o.idle_hold && !kAcquireLevelOld))
+                continue;
             if (hidden_from(o.player, a)) continue;
             if (o.wpn_range.raw() <= 0 || o.loaded) continue;
             const Fixed dx = o.x - t.x, dy = o.y - t.y;
@@ -4850,6 +4865,10 @@ bool World::queue_train(uint32_t producer, const Unit& proto, int32_t mineral_co
     if (units_[producer].constructing || units_[producer].addon_building != 0) return false;
     if (production_disabled(units_[producer])) return false;
     if (!tech_requirements_met(units_[producer].player, proto.catalog_id)) return false;
+    if (!unit_allowed(units_[producer].player, proto.catalog_id)) {
+        refuse(units_[producer].player, CmdError::TechRequirementsNotMet);
+        return false;
+    }
     if (train_gate_ && !train_gate_(producer, proto.catalog_id, false)) return false;
     if (!techlab_gated_.empty() && techlab_gated_.count(proto.catalog_id) &&
         units_[producer].addon != kAddonTechLab)
@@ -5108,6 +5127,10 @@ bool World::issue_worker_build(uint32_t builder, Fixed x, Fixed y, const Unit& p
                                Fixed arrive, BuildVerb verb) {
     if (builder >= units_.size() || !units_[builder].alive) return false;
     const int32_t bp = units_[builder].player;
+    if (!unit_allowed(bp, proto.catalog_id)) {
+        refuse(bp, CmdError::TechRequirementsNotMet);
+        return false;
+    }
     if (!creep_placement_ok(proto, x, y)) {
         refuse(bp, proto.requires_creep ? CmdError::CantBuildTooFarFromCreepSource : CmdError::CantBuildTooCloseToCreepSource);
         return false;
@@ -5564,6 +5587,10 @@ bool World::queue_train_at(uint32_t producer, const Unit& proto, int32_t mineral
                            int32_t gas_cost, Fixed build_time, Fixed x, Fixed y, int32_t count) {
     if (producer >= units_.size() || units_[producer].constructing) return false;
     if (!tech_requirements_met(units_[producer].player, proto.catalog_id)) return false;
+    if (!unit_allowed(units_[producer].player, proto.catalog_id)) {
+        refuse(units_[producer].player, CmdError::TechRequirementsNotMet);
+        return false;
+    }
     if (train_gate_ && !train_gate_(producer, proto.catalog_id, true)) return false;
     if (const int32_t depth = queue_depth(producer); depth > 0)
         if (queue_count(producer) >= depth) return false;
@@ -7059,6 +7086,9 @@ void World::step() {
     step_worker_builds();
     step_persistents(dt);
     step_healers(dt);
+    if (charge_paused_mask_)
+        for (ChargePool& p : charge_pools_)
+            if (p.next_tick >= 0 && charges_paused(p.player)) ++p.next_tick;
     step_charge();
     for (size_t i = 0; i < stat_mods_.size();) {
         StatModInstance& m = stat_mods_[i];
@@ -7072,6 +7102,10 @@ void World::step() {
         if (u.ability_cd.empty()) continue;
         const Fixed cd_dt = chrono_dt(u, dt);
         for (size_t i = 0; i < u.ability_cd.size();) {
+            if (cooldowns_paused(u.player)) {
+                ++i;
+                continue;
+            }
             u.ability_cd[i].second = u.ability_cd[i].second - cd_dt;
             if (u.ability_cd[i].second.raw() <= 0) u.ability_cd.erase(u.ability_cd.begin() + i);
             else ++i;
@@ -7249,7 +7283,7 @@ void World::step() {
             u.chrono_timer = u.chrono_timer - dt;
             if (u.chrono_timer.raw() < 0) u.chrono_timer = Fixed();
         }
-        if (u.warp_cd.raw() > 0) {
+        if (u.warp_cd.raw() > 0 && !cooldowns_paused(u.player)) {
             u.warp_cd = u.warp_cd - chrono_dt(u, dt);
             if (u.warp_cd.raw() < 0) u.warp_cd = Fixed();
         }
@@ -7331,6 +7365,7 @@ void World::step() {
             if (!u.behaviors.empty()) {
                 for (BehaviorInstance& b : u.behaviors) {
                     if (b.permanent || (b.disabled && !b.update_disabled) || b.ctrl_orig_owner != -2) continue;
+                    if (b.stamped == tick_ && b.timer.raw() > 1) continue;
                     b.timer = b.timer - dt;
                     if (b.timer.raw() > 0) continue;
                     if (b.atk_speed_mult.raw() > 0 && b.atk_speed_mult.raw() != Fixed::from_int(1).raw()) {
@@ -7484,6 +7519,8 @@ void World::step() {
         if (!u.behaviors.empty()) {
             for (BehaviorInstance& b : u.behaviors) {
                 if (b.innate && !b.innate_full) continue;
+                const bool skip_duration = b.stamped == tick_ && !b.permanent && b.timer.raw() > 1;
+                const bool skip_periodic = b.born == tick_ && !b.permanent && b.timer.raw() > 1;
                 if (!b.dis_roots.empty()) {
                     EffectContext dctx;
                     dctx.source = b.fx_caster;
@@ -7496,7 +7533,7 @@ void World::step() {
                     for (const std::uint16_t r : b.dis_roots)
                         if (!validator_passes(b.dis_ops, r, dctx)) b.disabled = true;
                 }
-                if (!b.permanent && !(b.disabled && !b.update_disabled)) b.timer = b.timer - dt;
+                if (!b.permanent && !(b.disabled && !b.update_disabled) && !skip_duration) b.timer = b.timer - dt;
                 if (b.ctrl_orig_owner != -2) {
                     if (b.ctrl_caster >= units_.size() || !units_[b.ctrl_caster].alive) b.timer = Fixed();
                     if (b.timer.raw() <= 0 && u.alive) u.player = b.ctrl_orig_owner;
@@ -7508,7 +7545,7 @@ void World::step() {
                     b.atk_speed_mult = Fixed::from_int(1);
                 }
                 if (!b.permanent && b.timer.raw() <= 0) behavior_stats_end(u, b);
-                if (b.dmg_per_tick.raw() > 0 && b.dmg_period.raw() > 0 && u.alive && b.fx_periodic == kNoEffect) {
+                if (b.dmg_per_tick.raw() > 0 && b.dmg_period.raw() > 0 && u.alive && b.fx_periodic == kNoEffect && !skip_periodic) {
                     b.dmg_timer = b.dmg_timer - dt;
                     if (b.dmg_timer.raw() <= 0) {
                         b.dmg_timer = b.dmg_period;
@@ -7517,7 +7554,7 @@ void World::step() {
                 }
                 const bool expiry_tick = !b.permanent && b.ctrl_orig_owner == -2;
                 static const bool kBlindTickOld = std::getenv("OMC_BLIND_EFFECTS_OLD") != nullptr;
-                if (!b.disabled && b.fx_periodic != kNoEffect && b.fx_period.raw() > 0 && u.alive &&
+                if (!b.disabled && b.fx_periodic != kNoEffect && b.fx_period.raw() > 0 && u.alive && !skip_periodic &&
                     (b.timer.raw() > 0 || expiry_tick || (b.permanent && !kBlindTickOld))) {
                     b.fx_timer = b.fx_timer - dt;
                     if (b.fx_timer.raw() <= 0) {
@@ -8027,7 +8064,8 @@ void World::step() {
             }
             case OrderType::Idle:
             default:
-                if (u.is_worker || u.flees_when_attacked) break;
+                static const bool kAcquireLevelOld = std::getenv("OMC_ACQUIRE_LEVEL_OLD") != nullptr;
+                if (u.is_worker || u.flees_when_attacked || (u.idle_hold && !kAcquireLevelOld)) break;
                 atk = u.target == kNoTarget && !scan_due(u.id, tick_) ? kNoTarget : acquire_target(u, u.acquire_range);
                 if (atk != kNoTarget && autocast_first_ && autocast_first_(u.id)) atk = kNoTarget;
                 if (leash_) {
@@ -8436,6 +8474,24 @@ uint64_t World::state_hash() const {
         h = mix(h, uint32_t(p.count));
         h = mix(h, uint32_t(p.next_tick));
         for (char ch : p.link) h = mix(h, uint32_t(static_cast<unsigned char>(ch)));
+    }
+    if (cooldown_paused_mask_) h = mix(h, cooldown_paused_mask_);
+    if (restrictions_off_mask_) h = mix(h, restrictions_off_mask_ ^ 0x85ebca6bu);
+    if (charge_paused_mask_) h = mix(h, charge_paused_mask_ ^ 0x9e3779b9u);
+    if (!script_revealers_.empty()) {
+        h = mix(h, uint32_t(script_revealers_.size()));
+        for (const ScriptRevealer& r : script_revealers_) {
+            h = mix(h, uint32_t(r.player));
+            h = mix(h, uint32_t((r.enabled ? 1u : 0u) | (r.removed ? 2u : 0u)));
+        }
+    }
+    if (!unit_disallowed_.empty()) {
+        std::vector<std::string> keys(unit_disallowed_.begin(), unit_disallowed_.end());
+        std::sort(keys.begin(), keys.end());
+        for (const std::string& k : keys) {
+            for (char ch : k) h = mix(h, uint32_t(static_cast<unsigned char>(ch)));
+            h = mix(h, 0x7cu);
+        }
     }
     for (const Carrier& c : carriers_) {
         h = mix(h, c.carrier);

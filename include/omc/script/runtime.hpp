@@ -41,6 +41,10 @@ struct TimerObj : Object {
     bool periodic = false;
     bool running = false;
     std::int64_t due_tick = 0;
+    double tick_scale = 1.0;
+    bool real = false;
+    std::int64_t raw = 0;
+    std::int64_t rem = 0;
 };
 
 struct TriggerObj : Object {
@@ -58,6 +62,8 @@ struct EventReg {
     std::vector<Value> args;
     std::int64_t due_tick = -1;
     bool done = false;
+    std::int64_t rem = 0;
+    std::string name;
 };
 
 struct TimelineEntry {
@@ -107,6 +113,15 @@ class ScriptRuntime {
 
     std::uint64_t random_next();
 
+    void set_game_speed(int index);
+    void request_game_speed(int index);
+    int game_speed() const { return speed_index_; }
+    double speed_multiplier() const;
+    int speed_request() const { return speed_request_; }
+    void clear_speed_request() { speed_request_ = -1; }
+    bool speed_locked() const { return speed_locked_; }
+    std::int64_t time_to_ticks(std::int64_t fixed_raw, std::int64_t time_type) const;
+
   private:
     void bind_core();
     void run_trigger_thread(std::int64_t trig, const EventContext& ev, bool test_conds);
@@ -132,6 +147,11 @@ class ScriptRuntime {
     std::int64_t last_timer_ = 0;
     std::uint64_t rng_;
     bool started_ = false;
+    int speed_index_ = 2;
+    std::unordered_map<std::uint32_t, std::int64_t> real_waits_;
+    void rescale_real_time(int old_index, int new_index);
+    int speed_request_ = -1;
+    bool speed_locked_ = false;
 };
 
 }

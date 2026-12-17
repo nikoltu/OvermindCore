@@ -1,4 +1,5 @@
 #include <ctime>
+#include <array>
 #include <filesystem>
 #include <algorithm>
 #include <cctype>
@@ -19,6 +20,8 @@
 #include "omc/app/boot.hpp"
 #include "omc/app/casc_maps.hpp"
 #include "omc/app/front_end.hpp"
+#include "omc/app/glue_backdrop.hpp"
+#include "omc/app/ui_repaint.hpp"
 #include "omc/app/install.hpp"
 #include "omc/app/replay_orders.hpp"
 #include "omc/app/melee_models.hpp"
@@ -41,6 +44,7 @@
 #include "omc/render/offscreen.hpp"
 #include "omc/render/overlay_pass.hpp"
 #include "omc/render/scene.hpp"
+#include "omc/render/scene_kept.hpp"
 #include "omc/render/terrain_tex.hpp"
 #include "omc/render/texture_decode.hpp"
 #include "omc/render/vk_helpers.hpp"
@@ -611,18 +615,16 @@ int main(int argc, char** argv) {
         static const std::uint32_t ss = std::getenv("OMC_PORTRAIT_SS") ? std::uint32_t(std::clamp(std::atoi(std::getenv("OMC_PORTRAIT_SS")), 1, 4)) : 2u;
         app::portrait_dof().px_scale = float(ss);
         if (ss <= 1) return app::render_portrait(st, pm, fov_rad, cam_bone, znear, zfar, w, h, env);
-        const std::vector<std::uint8_t> big = app::render_portrait(st, pm, fov_rad, cam_bone, znear, zfar, w * ss, h * ss, env);
+        std::vector<std::uint8_t> big;
+        {
+            OMC_PROF_SCOPE("bd.portrait");
+            big = app::render_portrait(st, pm, fov_rad, cam_bone, znear, zfar, w * ss, h * ss, env);
+        }
         if (big.size() != std::size_t(w) * ss * h * ss * 4) return big.empty() ? big : app::render_portrait(st, pm, fov_rad, cam_bone, znear, zfar, w, h, env);
-        std::vector<std::uint8_t> out(std::size_t(w) * h * 4);
-        for (std::uint32_t y = 0; y < h; ++y)
-            for (std::uint32_t x = 0; x < w; ++x)
-                for (int c = 0; c < 4; ++c) {
-                    std::uint32_t acc = 0;
-                    for (std::uint32_t sy = 0; sy < ss; ++sy)
-                        for (std::uint32_t sx = 0; sx < ss; ++sx) acc += big[(std::size_t(y * ss + sy) * w * ss + (x * ss + sx)) * 4 + std::size_t(c)];
-                    out[(std::size_t(y) * w + x) * 4 + std::size_t(c)] = std::uint8_t((acc + ss * ss / 2) / (ss * ss));
-                }
-        return out;
+        OMC_PROF_SCOPE("bd.downsample");
+        render::frame_prof_count("bd.w", double(w));
+        render::frame_prof_count("bd.h", double(h));
+        return app::box_downsample(big, w, h, ss);
     };
     fe.set_backdrop_renderer(render_ss);
     fe.set_backdrop_scene_renderer([](casc::Storage& st, const std::vector<app::CutsceneActorPose>& a, const render::Camera& c, std::uint32_t w, std::uint32_t h, const data::EnvLight* env) {
@@ -876,7 +878,7 @@ int main(int argc, char** argv) {
                 fe.active_match()->set_keep_status_layer(true);
             }
             { OMC_PROF_SCOPE("fe.step"); cont = fe.step(scripted, dt_ms, scene, cam); }
-            fe.build_overlay(in.view_w, in.view_h, overlay);
+            { OMC_PROF_SCOPE("fe.overlay"); fe.build_overlay(in.view_w, in.view_h, overlay); }
             render::set_os_cursor_hidden(fe.cursor_drawn());
             frame_failures = 0;
             static int frame_index = 0;
@@ -1035,6 +1037,11 @@ int main(int argc, char** argv) {
     fe.set_ground_fog(!no_fog);
     fe.set_software_cursor(png_at.empty());
     fe.set_portrait_full_rate(!png_at.empty());
+    fe.set_backdrop_release([] { render::release_kept_scenes(); });
+    if (const char* wc = std::getenv("OMC_WALL_CLOCK_AT")) {
+        const std::time_t at = std::time_t(std::atoll(wc));
+        fe.set_wall_clock([at] { return at; });
+    }
     if (headless && exit_after > 0) {
         render::InputState hin{};
         hin.view_w = canvas_w;
@@ -1045,17 +1052,75 @@ int main(int argc, char** argv) {
         render::Camera hcam;
         std::vector<std::uint8_t> hoverlay;
         static const bool kUnpaced = std::getenv("OMC_HEADLESS_UNPACED") != nullptr;
+        struct HeadlessMove {
+            std::uint32_t frame = 0;
+            float x = 0.0f, y = 0.0f;
+            std::string key;
+            std::string screen;
+            float dt = -1.0f;
+        };
+        std::vector<HeadlessMove> moves;
+        if (const char* mv = std::getenv("OMC_HEADLESS_MOVES")) {
+            std::string all = mv;
+            std::size_t at = 0;
+            while (at < all.size()) {
+                std::size_t end = all.find(';', at);
+                if (end == std::string::npos) end = all.size();
+                const std::string item = all.substr(at, end - at);
+                at = end + 1;
+                const std::size_t c1 = item.find(':'), c2 = c1 == std::string::npos ? c1 : item.find(':', c1 + 1);
+                if (c2 == std::string::npos) continue;
+                HeadlessMove m;
+                m.frame = std::uint32_t(std::atoi(item.substr(0, c1).c_str()));
+                const std::string a = item.substr(c1 + 1, c2 - c1 - 1), b = item.substr(c2 + 1);
+                if (a == "key") m.key = b;
+                else if (a == "follow") m.screen = b;
+                else if (a == "dt") m.dt = float(std::atof(b.c_str()));
+                else {
+                    m.x = float(std::atof(a.c_str()));
+                    m.y = float(std::atof(b.c_str()));
+                }
+                moves.push_back(m);
+            }
+        }
         for (std::uint32_t f = 0; f < exit_after; ++f) {
+            hin.key_tokens.clear();
+            hin.quit = false;
+            float hdt = 1000.0f / 60.0f;
+            for (const HeadlessMove& m : moves)
+                if (m.frame == f) {
+                    if (m.dt > 0.0f) hdt = m.dt;
+                    else if (!m.screen.empty()) {
+                        const bool ok = fe.follow_route(m.screen);
+                        std::fprintf(stderr, "HEADLESS follow %s at frame %u: %s\n", m.screen.c_str(), unsigned(f), ok ? "ok" : "refused");
+                    }
+                    else if (m.key == "Escape") hin.quit = true;
+                    else if (!m.key.empty()) hin.key_tokens.push_back(m.key);
+                    else {
+                        hin.mouse_x = m.x;
+                        hin.mouse_y = m.y;
+                    }
+                }
             hscene.clear();
             bool go = false;
-            { OMC_PROF_SCOPE("frame_cb"); go = frame(hin, 1000.0f / 60.0f, hscene, hcam, hoverlay); }
+            { OMC_PROF_SCOPE("frame_cb"); go = frame(hin, hdt, hscene, hcam, hoverlay); }
             render::frame_prof_count("units", fe.active_match() ? double(fe.active_match()->world().units().size()) : 0.0);
             render::frame_prof_count("instances", double(hscene.size()));
+            render::frame_prof_count("ahead.pending_mb", double(render::scene_ahead_stats().pending_bytes) / 1048576.0);
+            render::frame_prof_count("route.top", double(int(fe.router().top())));
             render::frame_prof_tick();
             if (!go) break;
             if (want_listen && !kUnpaced) std::this_thread::sleep_for(std::chrono::milliseconds(4));
         }
         render::frame_prof_flush();
+        if (std::getenv("OMC_UI_REPAINT_STATS") || app::ui_repaint_verify()) {
+            const app::UiRepaint& rp = app::ui_repaint();
+            std::fprintf(stderr, "UI-REPAINT full=%llu part=%llu verify_frames=%llu verify_px=%llu\n", (unsigned long long)rp.full_count,
+                         (unsigned long long)rp.part_count, (unsigned long long)rp.verify_frames, (unsigned long long)rp.verify_px);
+            const render::SceneAheadStats& as = render::scene_ahead_stats();
+            std::fprintf(stderr, "SCENE-AHEAD submitted=%llu hits=%llu misses=%llu failed=%llu pending_bytes=%lld\n", (unsigned long long)as.submitted,
+                         (unsigned long long)as.hits, (unsigned long long)as.misses, (unsigned long long)as.failed, (long long)as.pending_bytes);
+        }
         return 0;
     }
     try {

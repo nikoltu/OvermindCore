@@ -1495,6 +1495,56 @@ void MeleeAI::run_hunt(sim::World& w, const std::vector<uint32_t>& army) {
         }
         w.issue(id, o);
     };
+    static const bool kHuntLocalOld = std::getenv("OMC_AI_HUNT_LOCAL_OLD") != nullptr;
+    if (!seen_.empty() && !kHuntLocalOld) {
+        for (uint32_t id : army) {
+            const Unit& u = w.unit(id);
+            std::size_t best = 0;
+            std::int64_t bd = -1;
+            for (std::size_t i = 0; i < seen_.size(); ++i) {
+                const std::int64_t dx = (seen_[i].x - u.x).raw(), dy = (seen_[i].y - u.y).raw();
+                const std::int64_t d2 = dx * dx + dy * dy;
+                if (bd < 0 || d2 < bd) { bd = d2; best = i; }
+            }
+            if (!u.orders.empty()) {
+                const Order& f = u.orders.front();
+                for (std::size_t i = 0; i < seen_.size(); ++i) {
+                    bool cur = false;
+                    if (f.type == OrderType::Attack) cur = f.target == seen_[i].id;
+                    else if (f.type == OrderType::AttackMove) {
+                        const Fixed hx = f.tx - seen_[i].x, hy = f.ty - seen_[i].y;
+                        cur = hx * hx + hy * hy <= Fixed::from_int(1);
+                    }
+                    if (!cur) continue;
+                    if (i != best) {
+                        const Fixed cdx = seen_[i].x - u.x, cdy = seen_[i].y - u.y;
+                        const Fixed bdx = seen_[best].x - u.x, bdy = seen_[best].y - u.y;
+                        const Fixed cd = sim::isqrt(cdx * cdx + cdy * cdy), bdist = sim::isqrt(bdx * bdx + bdy * bdy);
+                        if (cd < bdist + Fixed::from_int(2) || cd * Fixed::from_int(10) < bdist * Fixed::from_int(11)) best = i;
+                    }
+                    break;
+                }
+            }
+            const Seen& t = seen_[best];
+            bool gas = t.id < w.units().size() && w.unit(t.id).alive && w.unit(t.id).resource_left > 0 && w.visible_to(player_, w.unit(t.id));
+            const Fixed gx = t.x - u.x, gy = t.y - u.y;
+            gas = gas && gx * gx + gy * gy <= Fixed::from_int(12 * 12);
+            if (gas)
+                for (const Unit& e : w.units()) {
+                    if (!e.alive || e.player < 0 || e.player == player_ || w.are_allied(e.player, player_) || e.speed.raw() == 0) continue;
+                    if (e.wpn_damage.raw() <= 0 && e.wpn2_damage.raw() <= 0) continue;
+                    const Fixed ex = e.x - u.x, ey = e.y - u.y;
+                    if (ex * ex + ey * ey > Fixed::from_int(12 * 12) || !w.visible_to(player_, e)) continue;
+                    gas = false;
+                    break;
+                }
+            if (gas)
+                reissue(id, Order{OrderType::Attack, Fixed(), Fixed(), t.id});
+            else
+                reissue(id, Order{OrderType::AttackMove, t.x, t.y, sim::kNoTarget});
+        }
+        return;
+    }
     if (!seen_.empty()) {
         Fixed cx, cy;
         for (uint32_t id : army) { cx = cx + w.unit(id).x; cy = cy + w.unit(id).y; }

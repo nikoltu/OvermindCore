@@ -5,6 +5,7 @@
 #include <unordered_map>
 #include "omc/render/frame_prof.hpp"
 #include "omc/render/quality.hpp"
+#include "omc/render/scene_kept.hpp"
 #include "omc/render/scene_renderer.hpp"
 
 #include <algorithm>
@@ -2716,14 +2717,21 @@ SceneRenderer::SceneRenderer(VkPhysicalDevice pd, VkDevice dev, VkQueue queue,
     ssdep.dstStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
     ssdep.srcAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
     ssdep.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    VkSubpassDependency sdeps[2] = {ssdep, VkSubpassDependency{}};
+    sdeps[1].srcSubpass = VK_SUBPASS_EXTERNAL;
+    sdeps[1].dstSubpass = 0;
+    sdeps[1].srcStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+    sdeps[1].dstStageMask = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+    sdeps[1].srcAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+    sdeps[1].dstAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
     VkRenderPassCreateInfo srpi{};
     srpi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
     srpi.attachmentCount = 1;
     srpi.pAttachments = &satt;
     srpi.subpassCount = 1;
     srpi.pSubpasses = &ssub;
-    srpi.dependencyCount = 1;
-    srpi.pDependencies = &ssdep;
+    srpi.dependencyCount = scene_ahead_old() ? 1u : 2u;
+    srpi.pDependencies = sdeps;
     VkRenderPass rawShadowPass = VK_NULL_HANDLE;
     check(vkCreateRenderPass(dev_, &srpi, nullptr, &rawShadowPass), "vkCreateRenderPass(shadow)");
     shadowPass_ = Unique<VkRenderPass>(rawShadowPass, [dev](VkRenderPass p) { vkDestroyRenderPass(dev, p, nullptr); });

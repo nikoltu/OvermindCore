@@ -22,6 +22,7 @@ struct MatchConfig {
     std::uint64_t seed = 1;
     int ai_period_ticks = 8;
     bool mission = false;
+    std::vector<int> human_slots;
 };
 
 struct AiResearchPlan {
@@ -60,6 +61,7 @@ public:
 
     void apply_start_grants();
     void apply_start_rally();
+    void auto_rally_hall(std::uint32_t hall_id, bool replace);
     void maybe_ai_research(int player);
     void run_ai_inject(int player);
 
@@ -77,14 +79,23 @@ public:
     std::size_t& autocast_primed() { return autocast_primed_; }
 
     using CommandSender = std::function<void(const TimedOrder&)>;
+    using ActionRunner = std::function<bool(std::int32_t, const ClientAction&)>;
     static bool command_bus_old();
+    static bool action_bus_old();
+    static bool executor_check_old();
     void set_command_sender(CommandSender s) { sender_ = std::move(s); }
+    void set_action_runner(ActionRunner r) { runner_ = std::move(r); }
     bool command(std::int32_t player, TimedOrder t);
     bool execute(std::int32_t player, TimedOrder t);
     bool owned(std::int32_t player, const TimedOrder& t) const;
+    bool admitted(const TimedOrder& t) const;
+    bool is_human(std::int32_t player) const;
+    std::vector<int> humans() const;
+    bool executing() const { return nested_ > 0; }
     std::uint64_t commands_executed() const { return executed_; }
     std::uint64_t commands_refused() const { return refused_; }
     std::uint64_t commands_sent() const { return sent_; }
+    std::uint64_t commands_not_admitted() const { return not_admitted_; }
 
 private:
     MatchConfig cfg_;
@@ -94,6 +105,7 @@ private:
     std::vector<AiResearchPlan> ai_research_;
     std::unique_ptr<CastPolicy> cast_policy_;
     std::size_t autocast_primed_ = 0;
+    std::vector<std::size_t> slot_primed_;
     const data::Catalog* cat_ = nullptr;
     std::size_t players_ = 0;
     bool replay_drive_ = false;
@@ -107,7 +119,12 @@ private:
     bool ai_inject_ = false;
     int ai_injects_ = 0;
     std::map<std::string, std::string> inject_abil_;
+    bool run(std::int32_t player, const TimedOrder& t);
+
     CommandSender sender_;
+    ActionRunner runner_;
+    int nested_ = 0;
+    std::uint64_t not_admitted_ = 0;
     std::uint64_t executed_ = 0;
     std::uint64_t refused_ = 0;
     std::uint64_t sent_ = 0;

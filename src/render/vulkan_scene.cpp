@@ -5,11 +5,13 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <future>
 #include <map>
 #include <memory>
 #include <stdexcept>
@@ -22,6 +24,7 @@
 #include "omc/render/anim.hpp"
 #include "omc/render/device.hpp"
 #include "omc/render/frame_prof.hpp"
+#include "omc/render/scene_kept.hpp"
 #include "omc/render/scene_renderer.hpp"
 #include "omc/render/texture_decode.hpp"
 #include "omc/render/vk_helpers.hpp"
@@ -31,6 +34,115 @@
 namespace omc::render {
 
 namespace {
+
+bool readback_cached_old() {
+    static const bool old = std::getenv("OMC_READBACK_CACHED_OLD") != nullptr;
+    return old;
+}
+
+Buffer make_readback_buffer(VkPhysicalDevice pd, VkDevice dev, VkDeviceSize size) {
+    if (readback_cached_old()) return make_buffer(pd, dev, size, VK_BUFFER_USAGE_TRANSFER_DST_BIT, nullptr);
+    VkBufferCreateInfo bi{};
+    bi.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    bi.size = size ? size : 4;
+    bi.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    VkBuffer raw = VK_NULL_HANDLE;
+    check(vkCreateBuffer(dev, &bi, nullptr, &raw), "vkCreateBuffer(readback)");
+    Buffer out;
+    out.buf = Unique<VkBuffer>(raw, [dev](VkBuffer b) { vkDestroyBuffer(dev, b, nullptr); });
+    VkMemoryRequirements req;
+    vkGetBufferMemoryRequirements(dev, raw, &req);
+    VkPhysicalDeviceMemoryProperties mp{};
+    vkGetPhysicalDeviceMemoryProperties(pd, &mp);
+    const VkMemoryPropertyFlags want =
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+    uint32_t type = UINT32_MAX;
+    for (uint32_t i = 0; i < mp.memoryTypeCount && type == UINT32_MAX; ++i)
+        if ((req.memoryTypeBits & (1u << i)) && (mp.memoryTypes[i].propertyFlags & want) == want) type = i;
+    if (type == UINT32_MAX) return make_buffer(pd, dev, size, VK_BUFFER_USAGE_TRANSFER_DST_BIT, nullptr);
+    VkMemoryAllocateInfo ai{};
+    ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    ai.allocationSize = req.size;
+    ai.memoryTypeIndex = type;
+    VkDeviceMemory rawmem = VK_NULL_HANDLE;
+    if (vkAllocateMemory(dev, &ai, nullptr, &rawmem) != VK_SUCCESS) return make_buffer(pd, dev, size, VK_BUFFER_USAGE_TRANSFER_DST_BIT, nullptr);
+    gpu_alloc_bytes()[1] += (long long)req.size;
+    out.mem = Unique<VkDeviceMemory>(rawmem, [dev, sz = (long long)req.size](VkDeviceMemory m) {
+        vkFreeMemory(dev, m, nullptr);
+        gpu_alloc_bytes()[1] -= sz;
+    });
+    check(vkBindBufferMemory(dev, raw, rawmem, 0), "vkBindBufferMemory(readback)");
+    return out;
+}
+
+bool ahead_fail_seam() {
+    static const long at = [] {
+        const char* e = std::getenv("OMC_BACKDROP_AHEAD_FAIL");
+        return e ? std::atol(e) : 0L;
+    }();
+    static std::atomic<long> n{0};
+    return at > 0 && ++n == at;
+}
+
+struct MappedGuard {
+    VkDevice dev;
+    VkDeviceMemory mem;
+    bool armed = true;
+    ~MappedGuard() {
+        if (armed) vkUnmapMemory(dev, mem);
+    }
+};
+
+struct AheadSlot {
+    bool& pending;
+    std::uint64_t& pending_sig;
+    RenderResult& pending_meta;
+    std::future<std::vector<std::uint8_t>>& pending_copy;
+};
+
+void submit_ahead(VkDevice dev, VkQueue queue, const VkSubmitInfo& si, VkFence fence, VkDeviceMemory mem, VkDeviceSize bytes,
+                  AheadSlot slot, std::uint64_t sig, const RenderResult& meta, const char* what) {
+    void* mapped = nullptr;
+    check(vkMapMemory(dev, mem, 0, bytes, 0, &mapped), "vkMapMemory(ahead readback)");
+    MappedGuard guard{dev, mem};
+    check(vkQueueSubmit(queue, 1, &si, fence), what);
+    try {
+        const bool fail = ahead_fail_seam();
+        slot.pending_copy = std::async(std::launch::async, [dev, fence, mapped, bytes, fail] {
+            const VkResult r = vkWaitForFences(dev, 1, &fence, VK_TRUE, UINT64_MAX);
+            if (fail || r != VK_SUCCESS) throw std::runtime_error("backdrop ahead copy failed");
+            std::vector<std::uint8_t> px(static_cast<std::size_t>(bytes));
+            std::memcpy(px.data(), mapped, std::size_t(bytes));
+            return px;
+        });
+    } catch (...) {
+        vkWaitForFences(dev, 1, &fence, VK_TRUE, UINT64_MAX);
+        throw;
+    }
+    guard.armed = false;
+    slot.pending = true;
+    slot.pending_sig = sig;
+    slot.pending_meta = meta;
+    ++scene_ahead_stats().submitted;
+    scene_ahead_stats().pending_bytes += std::int64_t(bytes);
+}
+
+bool take_copy(VkDevice dev, VkDeviceMemory mem, VkFence fence, bool& pending, std::future<std::vector<std::uint8_t>>& f,
+               VkDeviceSize bytes, std::vector<std::uint8_t>& px) {
+    pending = false;
+    scene_ahead_stats().pending_bytes -= std::int64_t(bytes);
+    MappedGuard guard{dev, mem};
+    try {
+        px = f.get();
+        return true;
+    } catch (...) {
+        vkWaitForFences(dev, 1, &fence, VK_TRUE, UINT64_MAX);
+        ++scene_ahead_stats().failed;
+        frame_prof_count("ahead.fail", 1.0);
+        return false;
+    }
+}
 
 }
 
@@ -186,9 +298,11 @@ RenderResult render_scene(const std::vector<SceneInstance>& instances,
 
 static bool (*g_session_find)(const std::string&, uint32_t, uint32_t) = nullptr;
 static void (*g_session_release)() = nullptr;
+static void (*g_session_drop)() = nullptr;
 
 void release_scene_sessions() {
     if (g_session_release) g_session_release();
+    release_kept_scenes();
 }
 
 bool render_scene_session_exists(const std::string& key, uint32_t width, uint32_t height) {
@@ -220,6 +334,10 @@ RenderResult render_scene_session(const std::string& key, const std::vector<Scen
         Unique<VkCommandPool> pool;
         VkCommandBuffer cmd = VK_NULL_HANDLE;
         Unique<VkFence> fence;
+        bool pending = false;
+        std::uint64_t pending_sig = 0;
+        RenderResult pending_meta;
+        std::future<std::vector<std::uint8_t>> pending_copy;
     };
     static const std::size_t kKeep = std::getenv("OMC_PORTRAIT_SESSION_ONE") ? 1u : 24u;
     static const bool kOwnShadow = std::getenv("OMC_PORTRAIT_SHADOW_OWN") != nullptr;
@@ -233,8 +351,20 @@ RenderResult render_scene_session(const std::string& key, const std::vector<Scen
         }
     };
     g_session_find = &KeysOf::find;
+    struct DropAll {
+        static void run() {
+            const VkDevice d = Device::shared_headless("render_scene").device();
+            for (const auto& s : sessions)
+                if (s->pending) {
+                    std::vector<std::uint8_t> px;
+                    take_copy(d, s->readback.mem.get(), s->fence.get(), s->pending, s->pending_copy, VkDeviceSize(s->w) * s->h * 4, px);
+                }
+        }
+    };
+    g_session_drop = &DropAll::run;
     struct ReleaseAll {
         static void run() {
+            DropAll::run();
             if (!sessions.empty() || shared_shadow) {
                 vkDeviceWaitIdle(Device::shared_headless("render_scene").device());
                 sessions.clear();
@@ -252,6 +382,7 @@ RenderResult render_scene_session(const std::string& key, const std::vector<Scen
     };
     const uint32_t cap_now = render_scene_session_texture_max();
     if (std::any_of(sessions.begin(), sessions.end(), [&](const std::unique_ptr<Session>& s) { return s->cap != cap_now; })) {
+        DropAll::run();
         vkDeviceWaitIdle(dev);
         sessions.erase(std::remove_if(sessions.begin(), sessions.end(), [&](const std::unique_ptr<Session>& s) { return s->cap != cap_now; }),
                        sessions.end());
@@ -267,6 +398,7 @@ RenderResult render_scene_session(const std::string& key, const std::vector<Scen
         OMC_PROF_SCOPE("ps.new");
         made = true;
         if (sessions.size() >= kKeep) {
+            DropAll::run();
             vkDeviceWaitIdle(dev);
             sessions.resize(kKeep - 1);
         }
@@ -293,7 +425,7 @@ RenderResult render_scene_session(const std::string& key, const std::vector<Scen
         }
         s->sr = std::make_unique<SceneRenderer>(pd, dev, queue, gfx, width, height, VK_FORMAT_R8G8B8A8_UNORM, storage, std::string(), tun);
         if (env) s->sr->set_environment(*env);
-        s->readback = make_buffer(pd, dev, VkDeviceSize(width) * height * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, nullptr);
+        s->readback = make_readback_buffer(pd, dev, VkDeviceSize(width) * height * 4);
         VkCommandPoolCreateInfo cpi{};
         cpi.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
         cpi.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
@@ -323,6 +455,38 @@ RenderResult render_scene_session(const std::string& key, const std::vector<Scen
         *preload_done = done;
         return RenderResult{};
     }
+    const VkDeviceSize rbytes = VkDeviceSize(width) * height * 4;
+    const bool ahead_on = !scene_ahead_old();
+    const bool ahead = ahead_on && scene_ahead();
+    const std::uint64_t sig = ahead_on ? scene_signature(live, nullptr, cam, width, height, env) : 0;
+    auto read_out = [&](const RenderResult& meta) {
+        RenderResult out = meta;
+        OMC_PROF_SCOPE("ps.readback");
+        out.rgba.resize(size_t(rbytes));
+        void* mapped = nullptr;
+        check(vkMapMemory(dev, S.readback.mem.get(), 0, rbytes, 0, &mapped), "vkMapMemory(session readback)");
+        std::memcpy(out.rgba.data(), mapped, size_t(rbytes));
+        vkUnmapMemory(dev, S.readback.mem.get());
+        return out;
+    };
+    if (S.pending) {
+        if (ahead && sig == S.pending_sig) return RenderResult{};
+        std::vector<std::uint8_t> px;
+        bool ok = false;
+        {
+            OMC_PROF_SCOPE("ps.ahead_wait");
+            ok = take_copy(dev, S.readback.mem.get(), S.fence.get(), S.pending, S.pending_copy, rbytes, px);
+        }
+        if (ok && !ahead && sig == S.pending_sig) {
+            ++scene_ahead_stats().hits;
+            frame_prof_count("ps.ahead_hit", 1.0);
+            RenderResult out = S.pending_meta;
+            out.rgba = std::move(px);
+            return out;
+        }
+        ++scene_ahead_stats().misses;
+        frame_prof_count("ps.ahead_miss", 1.0);
+    }
     { OMC_PROF_SCOPE("ps.prepare"); sr.prepare(live, nullptr); }
     if (made) {
         const double d = (double(sessions_bytes()) - double(bytes_before)) / (1024.0 * 1024.0);
@@ -331,7 +495,6 @@ RenderResult render_scene_session(const std::string& key, const std::vector<Scen
             std::fprintf(stderr, "portrait sessions: %zu, %.1f MB (+%.1f)\n", sessions.size(), double(sessions_bytes()) / (1024.0 * 1024.0), d);
     }
 
-    const VkDeviceSize rbytes = VkDeviceSize(width) * height * 4;
     check(vkResetCommandBuffer(S.cmd, 0), "vkResetCommandBuffer(session)");
     VkCommandBufferBeginInfo bbi{};
     bbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
@@ -361,25 +524,339 @@ RenderResult render_scene_session(const std::string& key, const std::vector<Scen
     si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
     si.commandBufferCount = 1;
     si.pCommandBuffers = &S.cmd;
+    RenderResult meta;
+    meta.width = width;
+    meta.height = height;
+    meta.mvp = cam.view_proj(float(width) / float(height));
+    meta.lit_drawn = sr.lit_drawn();
+    meta.lit_culled = sr.lit_culled();
+    meta.shadow_culled = sr.shadow_culled();
+    if (ahead) {
+        submit_ahead(dev, queue, si, fence, S.readback.mem.get(), rbytes, AheadSlot{S.pending, S.pending_sig, S.pending_meta, S.pending_copy}, sig,
+                     meta, "vkQueueSubmit(session ahead)");
+        frame_prof_count("ps.ahead_submit", 1.0);
+        return RenderResult{};
+    }
     {
         OMC_PROF_SCOPE("ps.gpu");
         check(vkQueueSubmit(queue, 1, &si, fence), "vkQueueSubmit(session)");
         check(vkWaitForFences(dev, 1, &fence, VK_TRUE, UINT64_MAX), "vkWaitForFences(session)");
     }
+    return read_out(meta);
+}
 
-    RenderResult out;
-    out.width = width;
-    out.height = height;
-    out.mvp = cam.view_proj(float(width) / float(height));
-    out.lit_drawn = sr.lit_drawn();
-    out.lit_culled = sr.lit_culled();
-    out.shadow_culled = sr.shadow_culled();
-    out.rgba.resize(size_t(rbytes));
-    void* mapped = nullptr;
-    check(vkMapMemory(dev, S.readback.mem.get(), 0, rbytes, 0, &mapped), "vkMapMemory(session readback)");
-    std::memcpy(out.rgba.data(), mapped, size_t(rbytes));
-    vkUnmapMemory(dev, S.readback.mem.get());
-    return out;
+namespace {
+
+struct KeptScene {
+    std::string key;
+    uint32_t w = 0, h = 0;
+    std::unique_ptr<SceneRenderer> sr;
+    Buffer readback;
+    Unique<VkCommandPool> pool;
+    VkCommandBuffer cmd = VK_NULL_HANDLE;
+    Unique<VkFence> fence;
+    bool pending = false;
+    std::uint64_t pending_sig = 0;
+    RenderResult pending_meta;
+    std::future<std::vector<std::uint8_t>> pending_copy;
+};
+
+std::vector<std::unique_ptr<KeptScene>>& kept_scenes() {
+    static std::vector<std::unique_ptr<KeptScene>> v;
+    return v;
+}
+
+constexpr std::size_t kKeptScenes = 4;
+
+}
+
+bool scene_kept_old() {
+    static const bool old = std::getenv("OMC_SCENE_KEEP_OLD") != nullptr;
+    return old;
+}
+
+namespace {
+
+struct SigHash {
+    std::uint64_t h = 1469598103934665603ull;
+    void bytes(const void* p, std::size_t n) {
+        const unsigned char* c = static_cast<const unsigned char*>(p);
+        for (std::size_t i = 0; i < n; ++i) {
+            h ^= c[i];
+            h *= 1099511628211ull;
+        }
+    }
+    template <class T> void val(const T& v) { bytes(&v, sizeof(T)); }
+    void vec(const Vec3& v) { val(v.x); val(v.y); val(v.z); }
+    void str(const std::string& s) { val(s.size()); bytes(s.data(), s.size()); }
+};
+
+void sig_instance(SigHash& s, const SceneInstance& i) {
+    s.val(i.model);
+    s.val(i.fx_model);
+    s.val(i.fx_material);
+    s.bytes(i.world.m.data(), sizeof(float) * 16);
+    s.bytes(i.team.data(), sizeof(float) * 4);
+    s.bytes(i.team_emissive.data(), sizeof(float) * 4);
+    s.val(i.seq);
+    s.val(i.time_ms);
+    s.val(i.alive_ms);
+    s.val(i.clip_rate);
+    s.val(i.mesh_version);
+    s.val(i.opacity);
+    s.bytes(i.tint.data(), sizeof(float) * 3);
+    s.val(i.blend_seq);
+    s.val(i.blend_time_ms);
+    s.val(i.blend_weight);
+    s.val(i.global_layers.size());
+    for (const ClipLayer& l : i.global_layers) { s.val(l.seq); s.val(l.time_ms); s.val(l.weight); }
+    s.val(i.turret_bone);
+    s.val(i.turret_yaw);
+    s.val(i.look.size());
+    for (const LookAim& a : i.look) { s.val(a.group); s.val(a.weight); s.bytes(a.target, sizeof(float) * 3); }
+    const FxRecord fx = fx_record_of(i.fx);
+    s.bytes(&fx, sizeof(fx));
+    s.val(i.fx.kind);
+    s.val(i.beam_bone);
+    s.bytes(i.beam_target.data(), sizeof(float) * 3);
+    s.val(i.reach_tip_bone);
+    s.val(i.reach_root_bone);
+    s.val(i.reach_weapon_bone);
+    s.bytes(i.reach_target.data(), sizeof(float) * 3);
+    s.val(i.coverage);
+    s.val(i.trail_id);
+    s.val(i.trail_time_s);
+    s.vec(i.path_from);
+    s.val(i.path_speed);
+    s.val(i.path_ended_s);
+    s.val(i.emit_end_ms);
+    s.val(i.clip_tail);
+    s.val(i.pass_group);
+}
+
+}
+
+std::uint64_t scene_signature(const std::vector<const SceneInstance*>& live, const std::vector<const SceneInstance*>* light_only, const Camera& cam,
+                              uint32_t width, uint32_t height, const data::EnvLight* env) {
+    SigHash s;
+    s.val(width);
+    s.val(height);
+    s.val(live.size());
+    for (const SceneInstance* i : live) sig_instance(s, *i);
+    s.val(light_only ? light_only->size() : std::size_t(0));
+    if (light_only)
+        for (const SceneInstance* i : *light_only) sig_instance(s, *i);
+    s.vec(cam.eye);
+    s.vec(cam.center);
+    s.vec(cam.up);
+    s.val(cam.fovy);
+    s.val(cam.znear);
+    s.val(cam.zfar);
+    s.val(cam.mirror_x);
+    s.val(cam.orthographic);
+    s.val(cam.ortho_half_h);
+    s.val(cam.ortho_half_w);
+    s.val(cam.transparent_clear);
+    s.val(cam.dof_focus);
+    s.val(cam.dof_start);
+    s.val(cam.dof_end);
+    s.val(cam.dof_amount);
+    s.val(cam.dof_radius_px);
+    s.val(env);
+    if (env) {
+        s.str(env->light_id);
+        s.val(env->hdr_exposure);
+    }
+    const std::vector<ExtraLight>& extra = scene_extra_lights();
+    s.val(extra.size());
+    for (const ExtraLight& x : extra) {
+        s.vec(x.pos);
+        s.vec(x.col);
+        s.val(x.att_near);
+        s.val(x.att_far);
+        s.vec(x.spot_dir);
+        s.val(x.cos_outer);
+        s.val(x.cone_scale);
+        s.vec(x.spec);
+        s.val(x.spec_scale);
+    }
+    return s.h;
+}
+
+std::size_t kept_scene_count() { return kept_scenes().size(); }
+
+namespace {
+
+void drop_kept_pending() {
+    std::vector<std::unique_ptr<KeptScene>>& v = kept_scenes();
+    if (v.empty()) return;
+    const VkDevice d = Device::shared_headless("render_scene").device();
+    for (const auto& k : v)
+        if (k->pending) {
+            std::vector<std::uint8_t> px;
+            take_copy(d, k->readback.mem.get(), k->fence.get(), k->pending, k->pending_copy, VkDeviceSize(k->w) * k->h * 4, px);
+        }
+}
+
+}
+
+void drop_scene_ahead() {
+    if (g_session_drop) g_session_drop();
+    drop_kept_pending();
+}
+
+void release_kept_scenes() {
+    drop_scene_ahead();
+    std::vector<std::unique_ptr<KeptScene>>& v = kept_scenes();
+    if (v.empty()) return;
+    vkDeviceWaitIdle(Device::shared_headless("render_scene").device());
+    v.clear();
+}
+
+RenderResult render_scene_kept(const std::string& key, const std::vector<SceneInstance>& instances, uint32_t width, uint32_t height,
+                               const Camera& cam, const casc::Storage* storage, const data::EnvLight* env) {
+    if (scene_kept_old()) return scene_ahead() ? RenderResult{} : render_scene(instances, width, height, &cam, storage, "", false, env);
+    std::vector<const SceneInstance*> live;
+    for (const auto& inst : instances)
+        if (inst.model && inst.model->vertex_count && !inst.model->indices.empty()) live.push_back(&inst);
+    if (live.empty()) throw std::runtime_error("render_scene: no drawable instances");
+    std::vector<const SceneInstance*> light_only;
+    for (const auto& inst : instances)
+        if (inst.model && !(inst.model->vertex_count && !inst.model->indices.empty()) && !inst.model->lights.empty())
+            light_only.push_back(&inst);
+
+    Device& gpu = Device::shared_headless("render_scene");
+    const VkPhysicalDevice pd = gpu.physical();
+    const VkDevice dev = gpu.device();
+    const VkQueue queue = gpu.graphics_queue();
+    const uint32_t gfx = gpu.graphics_family();
+
+    std::vector<std::unique_ptr<KeptScene>>& kept = kept_scenes();
+    std::size_t hit = kept.size();
+    for (std::size_t i = 0; i < kept.size(); ++i)
+        if (kept[i]->key == key && kept[i]->w == width && kept[i]->h == height) { hit = i; break; }
+    if (hit < kept.size()) {
+        std::rotate(kept.begin(), kept.begin() + std::ptrdiff_t(hit), kept.begin() + std::ptrdiff_t(hit) + 1);
+    } else {
+        OMC_PROF_SCOPE("ks.new");
+        if (kept.size() >= kKeptScenes) {
+            drop_kept_pending();
+            vkDeviceWaitIdle(dev);
+            kept.resize(kKeptScenes - 1);
+        }
+        auto k = std::make_unique<KeptScene>();
+        k->key = key;
+        k->w = width;
+        k->h = height;
+        SceneRenderer::Tunables tun;
+        tun.upload_batch_mb = upload_batch_budget_mb();
+        tun.halve_textures = false;
+        k->sr = std::make_unique<SceneRenderer>(pd, dev, queue, gfx, width, height, VK_FORMAT_R8G8B8A8_UNORM, storage, std::string(), tun);
+        if (env) k->sr->set_environment(*env);
+        k->readback = make_readback_buffer(pd, dev, VkDeviceSize(width) * height * 4);
+        VkCommandPoolCreateInfo cpi{};
+        cpi.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+        cpi.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+        cpi.queueFamilyIndex = gfx;
+        VkCommandPool rawPool = VK_NULL_HANDLE;
+        check(vkCreateCommandPool(dev, &cpi, nullptr, &rawPool), "vkCreateCommandPool(kept)");
+        k->pool = Unique<VkCommandPool>(rawPool, [dev](VkCommandPool p) { vkDestroyCommandPool(dev, p, nullptr); });
+        VkCommandBufferAllocateInfo cbi{};
+        cbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+        cbi.commandPool = rawPool;
+        cbi.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        cbi.commandBufferCount = 1;
+        check(vkAllocateCommandBuffers(dev, &cbi, &k->cmd), "vkAllocateCommandBuffers(kept)");
+        VkFenceCreateInfo fi{};
+        fi.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+        VkFence rawFence = VK_NULL_HANDLE;
+        check(vkCreateFence(dev, &fi, nullptr, &rawFence), "vkCreateFence(kept)");
+        k->fence = Unique<VkFence>(rawFence, [dev](VkFence f) { vkDestroyFence(dev, f, nullptr); });
+        kept.insert(kept.begin(), std::move(k));
+    }
+    KeptScene& K = *kept.front();
+    SceneRenderer& sr = *K.sr;
+    const VkDeviceSize rbytes = VkDeviceSize(width) * height * 4;
+    const bool ahead_on = !scene_ahead_old();
+    const bool ahead = ahead_on && scene_ahead();
+    const std::uint64_t sig = ahead_on ? scene_signature(live, &light_only, cam, width, height, env) : 0;
+    auto read_out = [&](const RenderResult& meta) {
+        RenderResult out = meta;
+        OMC_PROF_SCOPE("ks.readback");
+        out.rgba.resize(size_t(rbytes));
+        void* mapped = nullptr;
+        check(vkMapMemory(dev, K.readback.mem.get(), 0, rbytes, 0, &mapped), "vkMapMemory(kept readback)");
+        std::memcpy(out.rgba.data(), mapped, size_t(rbytes));
+        vkUnmapMemory(dev, K.readback.mem.get());
+        return out;
+    };
+    if (K.pending) {
+        if (ahead && sig == K.pending_sig) return RenderResult{};
+        std::vector<std::uint8_t> px;
+        bool ok = false;
+        {
+            OMC_PROF_SCOPE("ks.ahead_wait");
+            ok = take_copy(dev, K.readback.mem.get(), K.fence.get(), K.pending, K.pending_copy, rbytes, px);
+        }
+        if (ok && !ahead && sig == K.pending_sig) {
+            ++scene_ahead_stats().hits;
+            frame_prof_count("ks.ahead_hit", 1.0);
+            RenderResult out = K.pending_meta;
+            out.rgba = std::move(px);
+            return out;
+        }
+        ++scene_ahead_stats().misses;
+        frame_prof_count("ks.ahead_miss", 1.0);
+    }
+    { OMC_PROF_SCOPE("ks.prepare"); sr.prepare(live, &light_only); }
+
+    check(vkResetCommandBuffer(K.cmd, 0), "vkResetCommandBuffer(kept)");
+    VkCommandBufferBeginInfo bbi{};
+    bbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    bbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    check(vkBeginCommandBuffer(K.cmd, &bbi), "vkBeginCommandBuffer(kept)");
+    const std::vector<SceneRenderer::ParticleVertex> pverts;
+    const std::vector<SceneRenderer::ParticleGroup> pgroups;
+    sr.record(K.cmd, live, cam, pverts, pgroups);
+    VkImageMemoryBarrier lb{};
+    lb.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    lb.oldLayout = lb.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    lb.srcQueueFamilyIndex = lb.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    lb.image = sr.ldr_image();
+    lb.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    lb.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    lb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    vkCmdPipelineBarrier(K.cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &lb);
+    VkBufferImageCopy region{};
+    region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    region.imageExtent = {width, height, 1};
+    vkCmdCopyImageToBuffer(K.cmd, sr.ldr_image(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, K.readback.buf.get(), 1, &region);
+    check(vkEndCommandBuffer(K.cmd), "vkEndCommandBuffer(kept)");
+    const VkFence fence = K.fence.get();
+    check(vkResetFences(dev, 1, &fence), "vkResetFences(kept)");
+    VkSubmitInfo si{};
+    si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &K.cmd;
+    RenderResult meta;
+    meta.width = width;
+    meta.height = height;
+    meta.mvp = cam.view_proj(float(width) / float(height));
+    meta.lit_drawn = sr.lit_drawn();
+    meta.lit_culled = sr.lit_culled();
+    meta.shadow_culled = sr.shadow_culled();
+    if (ahead) {
+        submit_ahead(dev, queue, si, fence, K.readback.mem.get(), rbytes, AheadSlot{K.pending, K.pending_sig, K.pending_meta, K.pending_copy}, sig,
+                     meta, "vkQueueSubmit(kept ahead)");
+        frame_prof_count("ks.ahead_submit", 1.0);
+        return RenderResult{};
+    }
+    {
+        OMC_PROF_SCOPE("ks.gpu");
+        check(vkQueueSubmit(queue, 1, &si, fence), "vkQueueSubmit(kept)");
+        check(vkWaitForFences(dev, 1, &fence, VK_TRUE, UINT64_MAX), "vkWaitForFences(kept)");
+    }
+    return read_out(meta);
 }
 
 }

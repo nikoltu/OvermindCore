@@ -53,6 +53,8 @@ class MissionMatch {
     std::uint64_t selection_seq_ = 0;
     std::uint64_t music_seq_ = ~std::uint64_t(0);
     bool ended_ = false;
+    bool vision_applied_ = false;
+    bool vision_prev_ = false;
     struct PendingOrder {
         std::uint32_t id = 0;
         std::string ability;

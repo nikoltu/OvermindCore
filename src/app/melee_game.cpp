@@ -1007,8 +1007,9 @@ std::array<std::uint8_t, 3> minimap_attacked_rgb(const data::Catalog* cat, int p
 }
 
 MeleeGame::MeleeGame(MeleeGameConfig cfg)
-    : cfg_(cfg), match_(MatchConfig{cfg.human_player, cfg.seed, cfg.ai_period_ticks, cfg.mission}) {
+    : cfg_(cfg), match_(MatchConfig{cfg.human_player, cfg.seed, cfg.ai_period_ticks, cfg.mission, cfg.human_slots}) {
     alerts_.set_player(cfg_.human_player >= 0 ? cfg_.human_player : 0);
+    match_.set_action_runner([this](std::int32_t player, const ClientAction& a) { return run_action(player, a); });
 }
 
 int MeleeGame::hall_race() const {
@@ -2095,7 +2096,11 @@ int MeleeGame::enable_ai_casting_from_roster(const data::Catalog& cat) {
 }
 
 std::uint32_t MeleeGame::human_lead_caster() const {
-    {
+    if (acting_ && lead_override_ < world_.units().size() && world_.units()[lead_override_].alive &&
+        world_.units()[lead_override_].player == cfg_.human_player &&
+        std::find(selection_.begin(), selection_.end(), lead_override_) != selection_.end())
+        return lead_override_;
+    if (!acting_) {
         const std::uint32_t lead = sel_groups_.active_lead();
         if (lead < world_.units().size() && world_.units()[lead].alive && world_.units()[lead].player == cfg_.human_player &&
             std::find(selection_.begin(), selection_.end(), lead) != selection_.end())
@@ -2112,6 +2117,7 @@ std::uint32_t MeleeGame::human_lead_caster() const {
 bool MeleeGame::toggle_autocast(std::uint32_t unit, const std::string& abil_id) {
     if (!cast_policy_ || !cat_) return false;
     if (!cat_->ability_autocast(abil_id).offered) return false;
+    if (route_action()) return act(ClientAction{ActionKind::Autocast, {unit}, abil_id});
     return cast_policy_->toggle_autocast(world_, unit, abil_id);
 }
 
@@ -2145,6 +2151,14 @@ bool MeleeGame::autocast_state(std::uint32_t unit, const std::string& abil_id) {
 
 bool MeleeGame::human_cast(const std::string& abil_id, std::uint32_t target_id) {
     if (!cast_policy_) return false;
+    if (route_action()) {
+        ClientAction a;
+        a.kind = ActionKind::Cast;
+        a.units = selection_;
+        a.abil = abil_id;
+        a.target = target_id;
+        return act(a);
+    }
     const std::uint32_t caster = human_lead_caster();
     if (caster == sim::kNoTarget) return false;
     if (!cast_policy_->cast_now(world_, caster, abil_id, target_id, cast_queue_now(abil_id))) return false;
@@ -2219,6 +2233,14 @@ std::vector<std::uint32_t> MeleeGame::every_unit_target_casters(const std::strin
 }
 
 bool MeleeGame::human_cast_target(const std::string& abil_id, std::uint32_t target_id) {
+    if (cast_policy_ && route_action()) {
+        ClientAction a;
+        a.kind = ActionKind::CastTarget;
+        a.units = selection_;
+        a.abil = abil_id;
+        a.target = target_id;
+        return act(a);
+    }
     if (!cast_policy_ || target_id >= world_.units().size()) return human_cast(abil_id, target_id);
     const std::vector<std::uint32_t> every = every_unit_target_casters(abil_id);
     if (!every.empty()) {
@@ -2249,6 +2271,15 @@ bool MeleeGame::human_cast_target(const std::string& abil_id, std::uint32_t targ
 int MeleeGame::human_cast_instant(const std::string& abil_id) {
     const std::uint32_t lead = human_lead_caster();
     if (lead == sim::kNoTarget) return 0;
+    if (route_action()) {
+        ClientAction a;
+        a.kind = ActionKind::CastInstant;
+        a.units = selection_;
+        a.abil = abil_id;
+        action_count_ = -1;
+        const bool ok = act(a);
+        return action_count_ >= 0 ? action_count_ : (ok ? 1 : 0);
+    }
     const bool best_unit = ability_best_unit(abil_id);
     if (group_self_cast_ && cat_ && cast_policy_ && group_cast_cell_) {
         std::vector<std::pair<std::uint32_t, std::string>> cell = group_cell_casters(abil_id);
@@ -2338,6 +2369,15 @@ bool MeleeGame::human_cast_by(const std::string& abil_id, std::uint32_t caster) 
 
 bool MeleeGame::human_cast_point(const std::string& abil_id, sim::Fixed px, sim::Fixed py) {
     if (!cast_policy_) return false;
+    if (route_action()) {
+        ClientAction a;
+        a.kind = ActionKind::CastPoint;
+        a.units = selection_;
+        a.abil = abil_id;
+        a.x = px;
+        a.y = py;
+        return act(a);
+    }
     const std::vector<std::uint32_t> every = every_unit_target_casters(abil_id);
     if (!every.empty()) {
         int cast = 0;
@@ -2623,10 +2663,317 @@ bool MeleeGame::worker_build(std::uint32_t worker, sim::Fixed x, sim::Fixed y, c
     return match_.command(cfg_.human_player, t);
 }
 
+static bool card_route_old() {
+    static const bool v = std::getenv("OMC_CARD_ROUTE_OLD") != nullptr;
+    return v;
+}
+
+static bool action_check_old() {
+    static const bool v = std::getenv("OMC_ACTION_CHECK_OLD") != nullptr;
+    return v;
+}
+
+bool MeleeGame::remote_cue_blocked() const {
+    static const bool kOld = std::getenv("OMC_ACTION_CUE_OLD") != nullptr;
+    return remote_act_ && !kOld;
+}
+
+bool MeleeGame::route_action() const {
+    return !Match::command_bus_old() && !Match::action_bus_old() && cfg_.human_player >= 0 && !replay_drive_ &&
+           !match_.executing() && rules_depth_ == 0 && script_depth_ == 0 && morph_as_player_ < 0;
+}
+
+bool MeleeGame::act(ClientAction a) {
+    if (!route_action()) return dispatch_action(a);
+    std::vector<std::uint32_t> own;
+    for (const std::uint32_t id : a.units)
+        if (id < world_.units().size() && world_.units()[id].player == cfg_.human_player) own.push_back(id);
+    if (own.empty() && !a.units.empty()) return false;
+    if (own.size() > 500) own.resize(500);
+    a.units = std::move(own);
+    a.page = card_page_;
+    if (a.kind == ActionKind::CastTarget || a.kind == ActionKind::CastPoint || a.kind == ActionKind::CastInstant ||
+        a.kind == ActionKind::Cast) {
+        a.lead = human_lead_caster();
+        if (cast_queued_) a.flags = std::uint8_t(a.flags | 8);
+    }
+    TimedOrder t;
+    t.is_action = true;
+    t.unit_id = a.units.empty() ? 0 : a.units.front();
+    t.action = std::move(a);
+    return match_.command(cfg_.human_player, t);
+}
+
+bool MeleeGame::run_action(std::int32_t player, const ClientAction& a) {
+    if (player < 0 || std::uint8_t(a.kind) == 0 || std::uint8_t(a.kind) > kActionKindLast) return false;
+    const int was_player = cfg_.human_player;
+    bool same_sel = player == was_player;
+    if (same_sel && action_check_old()) {
+        std::vector<std::uint32_t> own_now;
+        for (const std::uint32_t id : selection_)
+            if (id < world_.units().size() && world_.units()[id].player == player) own_now.push_back(id);
+        same_sel = own_now == a.units;
+    } else if (same_sel) {
+        same_sel = selection_ == a.units;
+    }
+    const bool swap_sel = !same_sel;
+    const bool swap_page = a.page != card_page_;
+    const bool queued = (a.flags & 8) != 0;
+    const bool swap_queued = queued != cast_queued_;
+    std::vector<std::uint32_t> was_selection;
+    const int was_page = card_page_;
+    const std::uint32_t was_lead = lead_override_;
+    const bool was_acting = acting_, was_queued = cast_queued_;
+    cfg_.human_player = player;
+    if (swap_sel) {
+        was_selection = selection_;
+        selection_ = a.units;
+    }
+    if (swap_page) card_page_ = a.page;
+    if (swap_queued) cast_queued_ = queued;
+    lead_override_ = a.lead;
+    acting_ = true;
+    const bool was_remote = remote_act_;
+    remote_act_ = player != was_player;
+    const bool ok = dispatch_action(a);
+    remote_act_ = was_remote;
+    cfg_.human_player = was_player;
+    if (swap_sel) selection_ = std::move(was_selection);
+    if (swap_page) card_page_ = was_page;
+    if (swap_queued) cast_queued_ = was_queued;
+    lead_override_ = was_lead;
+    acting_ = was_acting;
+    return ok;
+}
+
+bool MeleeGame::dispatch_action(const ClientAction& a) {
+    const std::uint32_t one = a.units.empty() ? sim::kNoTarget : a.units.front();
+    const bool flag = (a.flags & 2) != 0;
+    switch (a.kind) {
+        case ActionKind::None: return false;
+        case ActionKind::Gather: {
+            bool any = false;
+            for (const std::uint32_t id : a.units) any = control_gather(world_, cfg_.human_player, id, a.target) || any;
+            return any;
+        }
+        case ActionKind::GatherNode: return gather_node(a);
+        case ActionKind::GeyserBuild: return geyser_build(one, a.target);
+        case ActionKind::AssignBuilder:
+            if (!action_check_old() &&
+                (one >= world_.units().size() || a.target >= world_.units().size() ||
+                 world_.units()[one].player != cfg_.human_player ||
+                 world_.units()[a.target].player != cfg_.human_player))
+                return false;
+            return one < world_.units().size() && world_.assign_builder(one, a.target);
+        case ActionKind::CancelEffect: return human_cancel_effect(a.abil);
+        case ActionKind::CancelMorph: return human_cancel_morph(a.abil);
+        case ActionKind::SiegeDefender: return human_siege_defender(one, a.x, a.y);
+        case ActionKind::Deferred: {
+            const std::uint32_t k = world_.intern_deferred(a.abil);
+            bool any = false;
+            for (const std::uint32_t id : a.units) {
+                if (id >= world_.units().size() || !world_.unit(id).alive) continue;
+                sim::Order o;
+                o.type = sim::OrderType::Deferred;
+                o.ability = k;
+                world_.issue(id, o, true);
+                any = true;
+            }
+            return any;
+        }
+        case ActionKind::RootWalk: return start_root_walk(one, a.abil, a.x, a.y);
+        case ActionKind::Burrow: return one < world_.units().size() && human_burrow(one, flag);
+        case ActionKind::Depot: return one < world_.units().size() && human_depot(one, flag);
+        case ActionKind::MorphSelection: action_count_ = human_morph_selection(a.abil); return action_count_ > 0;
+        case ActionKind::Salvage: return human_salvage(a.abil);
+        case ActionKind::Merge: return human_merge();
+        case ActionKind::ToggleCloak: return human_toggle_cloak(a.abil, a.arg);
+        case ActionKind::ToggleWeapon: return human_toggle_weapon(a.abil, a.arg);
+        case ActionKind::ToggleCreep: return human_toggle_creep(a.abil, a.arg);
+        case ActionKind::Research: return human_research(a.abil, a.arg, action_check_old() ? a.target : one);
+        case ActionKind::WarpTrain: return human_warp_train(one, a.abil, a.x, a.y);
+        case ActionKind::LoadAll: return human_load_all(a.abil);
+        case ActionKind::AddonNow: return addon_now(one, a.abil);
+        case ActionKind::LandAddon: return human_land_addon(one, a.x, a.y, a.abil);
+        case ActionKind::RelocateAddon: return human_relocate_addon(one, a.x, a.y, a.abil);
+        case ActionKind::Autocast: return one < world_.units().size() && toggle_autocast(one, a.abil);
+        case ActionKind::AutocastSet: return set_autocast_units(a.units, a.abil, (a.flags & 4) != 0);
+        case ActionKind::CastTarget: return human_cast_target(a.abil, a.target);
+        case ActionKind::CastPoint: return human_cast_point(a.abil, a.x, a.y);
+        case ActionKind::CastInstant: action_count_ = human_cast_instant(a.abil); return action_count_ > 0;
+        case ActionKind::Unload:
+            return one < world_.units().size() && world_.unload_one(one, int(a.target)) != sim::kNoTarget;
+        case ActionKind::CancelTrainSlot: return one < world_.units().size() && world_.cancel_train_slot(one, int(a.target));
+        case ActionKind::CancelEggs: {
+            bool any = false;
+            for (const std::uint32_t egg : a.units) any = world_.cancel_egg(egg) || any;
+            return any;
+        }
+        case ActionKind::CancelChannel: {
+            bool any = false;
+            for (const std::uint32_t id : a.units)
+                if (id < world_.units().size()) any = world_.cancel_channel(id) || any;
+            return any;
+        }
+        case ActionKind::CancelTrain: return one < world_.units().size() && world_.cancel_train(one);
+        case ActionKind::CancelConstruction: {
+            if (!cat_) return false;
+            bool any = false;
+            for (const std::uint32_t site : a.units) {
+                if (site >= world_.units().size()) continue;
+                const sim::Unit& b = world_.units()[site];
+                const data::UnitCost bc = data::build_charge(*cat_, b.catalog_id);
+                const auto rf = cat_->refund_fraction(cat_->build_ability_of(b.catalog_id), "Minerals");
+                const sim::Fixed refund = rf ? sim::Fixed::from_double(*rf) : sim::Fixed::from_ratio(3, 4);
+                if (world_.cancel_construction(site, bc.minerals, bc.gas, refund)) {
+                    selection_.erase(std::remove(selection_.begin(), selection_.end(), site), selection_.end());
+                    any = true;
+                }
+            }
+            return any;
+        }
+        case ActionKind::LiftOff: {
+            if (!cat_ || one >= world_.units().size()) return false;
+            const auto ls = cat_->liftoff_spec(cat_->liftoff_ability(world_.units()[one].catalog_id));
+            return world_.lift_off(one, ls ? sim::Fixed::from_double(ls->lock) : sim::Fixed(),
+                                   ls ? sim::Fixed::from_double(ls->rise_delay) : sim::Fixed(),
+                                   ls ? sim::Fixed::from_double(ls->rise) : sim::Fixed());
+        }
+        case ActionKind::Land: return one < world_.units().size() && world_.order_land(one, a.x, a.y);
+        case ActionKind::ArmHangar: return human_arm_hangar(a.abil);
+        case ActionKind::Morph: return human_morph(one, a.abil);
+        case ActionKind::Cast: return human_cast(a.abil, a.target);
+    }
+    return false;
+}
+
+bool MeleeGame::gather_node(const ClientAction& a) {
+    const std::uint32_t node = a.target;
+    if (node >= world_.units().size() || cfg_.human_player < 0) return false;
+    const std::uint32_t depot = size_t(cfg_.human_player) < layout_.players.size()
+                                    ? layout_.players[size_t(cfg_.human_player)].base.depot
+                                    : sim::kNoTarget;
+    const bool gas_node = world_.unit(node).is_gas;
+    bool any = false;
+    for (const std::uint32_t id : a.units) {
+        if (id >= world_.units().size()) continue;
+        Unit& w = world_.unit(id);
+        if (depot != sim::kNoTarget || !(a.flags & 16)) w.home_depot = depot;
+        w.gather_target = node;
+        w.gathers_gas = gas_node;
+        world_.issue(id, sim::Order{sim::OrderType::Gather, sim::Fixed(), sim::Fixed(), sim::kNoTarget}, (a.flags & 1) != 0);
+        any = true;
+    }
+    return any;
+}
+
+bool MeleeGame::geyser_build(std::uint32_t bw, std::uint32_t geyser) {
+    if (!cat_ || cfg_.human_player < 0 || bw >= world_.units().size() || geyser >= world_.units().size()) return false;
+    if (!world_.unit(geyser).alive || world_.unit(geyser).resource_left <= 0 || !world_.unit(bw).alive) return false;
+    if (!action_check_old() &&
+        (!world_.unit(geyser).is_gas || world_.unit(geyser).player >= 0 || world_.unit(bw).player != cfg_.human_player ||
+         !world_.unit(bw).is_worker))
+        return false;
+    const std::string gas = human_gas_structure();
+    const int cost = data::build_charge(*cat_, gas, world_.unit(bw).catalog_id).minerals;
+    if (world_.player(cfg_.human_player).minerals < cost) return false;
+    Unit& gy = world_.unit(geyser);
+    sim::Unit proto = make_unit(*cat_, gas, cfg_.human_player);
+    proto.speed = sim::Fixed();
+    proto.is_gas = true;
+    proto.resource_left = gy.resource_left;
+    const sim::Fixed gpx = gy.x, gpy = gy.y;
+    const double gas_time = production_.time_of(gas);
+    if (!world_.issue_worker_build(bw, gpx, gpy, proto, cost, 0,
+                                   gas_time > 0.0 ? sim::Fixed::from_double(gas_time) : sim::Fixed::from_int(30),
+                                   sim::Fixed::from_int(2), build_verb_for(bw)))
+        return false;
+    world_.unit(geyser).resource_left = 0;
+    cue_build_issued(bw, gpx, gpy, gas);
+    return true;
+}
+
+bool MeleeGame::addon_now(std::uint32_t worker, const std::string& structure_unit_id) {
+    if (!cat_ || cfg_.human_player < 0 || worker >= world_.units().size()) return false;
+    const sim::Unit& w = world_.units()[worker];
+    if (!w.alive || w.player != cfg_.human_player) return false;
+    sim::Fixed time;
+    bool found = false, instant = false;
+    std::string build_ability;
+    for (const data::Catalog::BuildProduct& bp : cat_->unit_build_products(w.catalog_id))
+        if (bp.unit == structure_unit_id) {
+            time = bp.time > 0 ? sim::Fixed::from_double(bp.time) : sim::Fixed();
+            instant = bp.instant_placement;
+            build_ability = bp.ability;
+            found = true;
+            break;
+        }
+    if (!found) return false;
+    const std::int32_t kind = addon_kind_of(*cat_, structure_unit_id);
+    if (kind == sim::World::kAddonNone) return false;
+    static const bool kRelocateOld = std::getenv("OMC_ADDON_RELOCATE_OLD") != nullptr;
+    if (!action_check_old() &&
+        (!instant || w.flying || !production_.can_produce(*cat_, build_ability, structure_unit_id, human_tech_state(worker)) ||
+         (!kRelocateOld && !world_.addon_slot_clear(worker, w.x, w.y, kind))))
+        return false;
+    const data::UnitCost c = data::unit_cost(*cat_, structure_unit_id);
+    sim::Player& hp = world_.player(cfg_.human_player);
+    if (hp.minerals < c.minerals || hp.gas < c.gas) return false;
+    if (!world_.build_addon(worker, kind, time)) return false;
+    hp.minerals -= c.minerals;
+    hp.gas -= c.gas;
+    return true;
+}
+
+bool MeleeGame::land_unit(std::uint32_t id, sim::Fixed x, sim::Fixed y) {
+    if (!route_action()) return world_.order_land(id, x, y);
+    ClientAction a;
+    a.kind = ActionKind::Land;
+    a.units = {id};
+    a.x = x;
+    a.y = y;
+    return act(a);
+}
+
+bool MeleeGame::start_root_walk(std::uint32_t id, const std::string& abil, sim::Fixed x, sim::Fixed y) {
+    if (id >= world_.units().size()) return false;
+    order_unit(id, sim::Order{sim::OrderType::Move, x, y, sim::kNoTarget});
+    root_walks_[id] = RootWalk{abil, x, y};
+    return true;
+}
+
+bool MeleeGame::set_autocast_units(const std::vector<std::uint32_t>& units, const std::string& abil, bool each_old) {
+    if (!cast_policy_ || !cat_) return false;
+    if (toggle_hangar_auto_build(abil)) return true;
+    std::uint32_t lead = sim::kNoTarget;
+    if (!each_old)
+        for (std::uint32_t id : units) {
+            if (id >= world_.units().size()) continue;
+            const sim::Unit& su = world_.units()[id];
+            if (!su.alive || su.player != cfg_.human_player) continue;
+            if (lead == sim::kNoTarget) lead = id;
+            const std::vector<std::string> abils = cat_->array_links("CUnit", su.catalog_id, "AbilArray");
+            if (std::find(abils.begin(), abils.end(), abil) != abils.end()) { lead = id; break; }
+        }
+    const bool turn_on = lead != sim::kNoTarget && !cast_policy_->autocast_state(world_, lead, abil);
+    bool any = false;
+    for (std::uint32_t id : units) {
+        if (id >= world_.units().size()) continue;
+        const sim::Unit& su = world_.units()[id];
+        if (!su.alive || su.player != cfg_.human_player) continue;
+        if (lead != sim::kNoTarget) cast_policy_->set_autocast(id, abil, turn_on);
+        else cast_policy_->toggle_autocast(world_, id, abil);
+        any = true;
+    }
+    return any;
+}
+
 bool MeleeGame::human_cancel_effect(const std::string& abil) {
+    if (card_route_old() && route_action()) return act(ClientAction{ActionKind::CancelEffect, selection_, abil});
     if (!cat_ || cfg_.human_player < 0) return false;
     const data::Catalog::Entry* ce = cat_->find("CAbil", abil);
     if (!ce || ce->tag.rfind("CAbilEffect", 0) != 0) return false;
+    if (route_action()) return act(ClientAction{ActionKind::CancelEffect, selection_, abil});
     bool any = false;
     for (std::uint32_t id : selection_) {
         if (id >= world_.units().size()) continue;
@@ -2658,6 +3005,18 @@ bool MeleeGame::human_halt_build(const std::string& abil) {
 
 bool MeleeGame::human_cancel_morph(const std::string& morph_abil) {
     if (!cat_ || cfg_.human_player < 0) return false;
+    if (card_route_old() && route_action()) return act(ClientAction{ActionKind::CancelMorph, selection_, morph_abil});
+    if (route_action()) {
+        bool hit = false;
+        for (std::uint32_t id : selection_) {
+            if (id >= world_.units().size() || world_.unit(id).player != cfg_.human_player) continue;
+            if (const auto rw = root_walks_.find(id); rw != root_walks_.end() && rw->second.abil == morph_abil) hit = true;
+            const auto it = morph_abil_.find(id);
+            if (it != morph_abil_.end() && it->second == morph_abil && world_.is_morphing(id)) hit = true;
+        }
+        if (!hit) return false;
+        return act(ClientAction{ActionKind::CancelMorph, selection_, morph_abil});
+    }
     bool any = false;
     for (std::uint32_t id : selection_) {
         if (id >= world_.units().size() || world_.unit(id).player != cfg_.human_player) continue;
@@ -2814,6 +3173,22 @@ std::vector<AbilityCardEntry> MeleeGame::selection_ability_entries() const {
             if (unpowered_offer_blocked(lead, e.ability)) e.requirement_met = false;
     for (AbilityCardEntry& e : out)
         if (e.command != "Cancel" && morph_start_blocked(lead, e.ability)) e.requirement_met = false;
+    if (!card_unit_allow_old())
+        for (AbilityCardEntry& e : out) {
+            if (e.command == "Cancel") continue;
+            const data::Catalog::Entry* ce = cat_->find("CAbil", e.ability);
+            if (!ce || ce->tag != "CAbilResearch") continue;
+            const std::string upgrade = cat_->research_slot_upgrade(e.ability, e.command);
+            if (!upgrade.empty() && !card_unit_allowed(upgrade)) e.requirement_met = false;
+        }
+    if (!card_unit_allow_old())
+        for (AbilityCardEntry& e : out) {
+            if (e.command == "Cancel") continue;
+            const data::Catalog::Entry* ce = cat_->find("CAbil", e.ability);
+            if (!ce || (ce->tag != "CAbilMorph" && ce->tag != "CAbilMorphPlacement")) continue;
+            const auto ms = cat_->morph_spec(e.ability);
+            if (ms && !ms->target.empty() && !card_unit_allowed(ms->target)) e.requirement_met = false;
+        }
     static const bool kMergeSingleOld = std::getenv("OMC_ARCHON_WARP_SINGLE_OLD") != nullptr;
     if (!kMergeSingleOld) {
         const std::string merge_ab = cat_->merge_ability(world_.units()[lead].catalog_id);
@@ -3780,7 +4155,7 @@ std::vector<MeleeGame::TrainCardEntry> MeleeGame::selection_train_entries() cons
         const double t = folded_train_time(tp.ability, tp.command, tp.time);
         e.time = t > 0 ? sim::Fixed::from_double(t) : sim::Fixed();
         const bool affordable = hp.minerals >= c.minerals && hp.gas >= c.gas;
-        const bool req_ok = production_.can_produce(*cat_, tp.ability, tp.unit, st);
+        const bool req_ok = production_.can_produce(*cat_, tp.ability, tp.unit, st) && card_unit_allowed(tp.unit);
         e.tech_met = req_ok;
         e.requirement_met = (affordable || !card_refusal_old()) && e.tech_met && !queue_closed && !unpowered;
         out.push_back(std::move(e));
@@ -3806,7 +4181,7 @@ std::vector<MeleeGame::TrainCardEntry> MeleeGame::selection_train_entries() cons
         e.gas = c.gas;
         e.time = wp.time > 0 ? sim::Fixed::from_double(wp.time) : sim::Fixed();
         const bool affordable = hp.minerals >= c.minerals && hp.gas >= c.gas;
-        const bool req_ok = production_.can_produce(*cat_, wp.ability, wp.unit, st);
+        const bool req_ok = production_.can_produce(*cat_, wp.ability, wp.unit, st) && card_unit_allowed(wp.unit);
         e.tech_met = req_ok;
         const bool ready = world_.warp_ready(producer);
         e.requirement_met = (affordable || !card_refusal_old()) && req_ok && ready && !unpowered;
@@ -3942,7 +4317,7 @@ std::vector<MeleeGame::BuildCardEntry> MeleeGame::selection_build_entries() cons
         e.time = bp.time > 0 ? sim::Fixed::from_double(bp.time) : sim::Fixed();
         e.is_gas = bp.is_gas;
         const bool affordable = hp.minerals >= c.minerals && hp.gas >= c.gas;
-        const bool req_ok = production_.can_produce(*cat_, bp.ability, bp.unit, st);
+        const bool req_ok = production_.can_produce(*cat_, bp.ability, bp.unit, st) && card_unit_allowed(bp.unit);
         e.tech_met = req_ok;
         e.requirement_met = (affordable || !card_refusal_old()) && req_ok;
         if (world_.units()[worker].build_charges >= 0 && !world_.build_charge_ready(worker)) e.requirement_met = false;
@@ -4053,6 +4428,15 @@ std::vector<MeleeGame::BuildCardEntry> MeleeGame::selection_build_card() {
 bool MeleeGame::human_warp_train(std::uint32_t producer, const std::string& unit_id, sim::Fixed tx,
                                  sim::Fixed ty) {
     if (!cat_ || unit_id.empty() || producer >= world_.units().size()) return false;
+    if (route_action()) {
+        ClientAction a;
+        a.kind = ActionKind::WarpTrain;
+        a.units = {producer};
+        a.abil = unit_id;
+        a.x = tx;
+        a.y = ty;
+        return act(a);
+    }
     const sim::Unit& p = world_.units()[producer];
     if (!p.alive || p.player != cfg_.human_player || p.constructing) return false;
     const data::Catalog::TrainProduct* found = nullptr;
@@ -4126,6 +4510,7 @@ bool MeleeGame::human_build(std::uint32_t worker, const std::string& structure_u
             pending_defender_ = false;
             return true;
         }
+        if (route_action()) return act(ClientAction{ActionKind::AddonNow, {worker}, structure_unit_id});
         if (!world_.build_addon(worker, kind, time)) return false;
         hp.minerals -= c.minerals;
         hp.gas -= c.gas;
@@ -4172,6 +4557,15 @@ std::uint32_t MeleeGame::place_charged_build(std::uint32_t caster, sim::Fixed x,
 
 bool MeleeGame::human_land_addon(std::uint32_t host, sim::Fixed x, sim::Fixed y, const std::string& addon) {
     if (!cat_ || host >= world_.units().size()) return false;
+    if (route_action()) {
+        ClientAction a;
+        a.kind = ActionKind::LandAddon;
+        a.units = {host};
+        a.abil = addon;
+        a.x = x;
+        a.y = y;
+        return act(a);
+    }
     const sim::Unit& u = world_.units()[host];
     if (!u.alive || !u.flying || u.player != cfg_.human_player) return false;
     const std::int32_t kind = addon_kind_of(*cat_, addon);
@@ -4194,6 +4588,15 @@ bool MeleeGame::human_land_addon(std::uint32_t host, sim::Fixed x, sim::Fixed y,
 
 bool MeleeGame::human_relocate_addon(std::uint32_t host, sim::Fixed x, sim::Fixed y, const std::string& addon) {
     if (!cat_ || host >= world_.units().size()) return false;
+    if (route_action()) {
+        ClientAction a;
+        a.kind = ActionKind::RelocateAddon;
+        a.units = {host};
+        a.abil = addon;
+        a.x = x;
+        a.y = y;
+        return act(a);
+    }
     const sim::Unit& u = world_.units()[host];
     if (!u.alive || u.flying || u.player != cfg_.human_player) return false;
     const std::int32_t kind = addon_kind_of(*cat_, addon);
@@ -4309,6 +4712,13 @@ void MeleeGame::burrow_last_target(std::uint32_t id, bool down, const std::strin
 
 bool MeleeGame::human_burrow(std::uint32_t id, bool down) {
     if (!cat_ || id >= world_.units().size()) return false;
+    if (route_action()) {
+        ClientAction a;
+        a.kind = ActionKind::Burrow;
+        a.units = {id};
+        a.flags = down ? 2 : 0;
+        return act(a);
+    }
     const sim::Unit& u = world_.units()[id];
     if (!u.alive || u.burrowed == down || world_.is_burrowing(id)) return false;
     std::string abil = cat_->burrow_ability(u.catalog_id);
@@ -4354,6 +4764,13 @@ bool MeleeGame::human_burrow(std::uint32_t id, bool down) {
 
 bool MeleeGame::human_depot(std::uint32_t id, bool down) {
     if (!cat_ || id >= world_.units().size()) return false;
+    if (route_action()) {
+        ClientAction a;
+        a.kind = ActionKind::Depot;
+        a.units = {id};
+        a.flags = down ? 2 : 0;
+        return act(a);
+    }
     const sim::Unit& u = world_.units()[id];
     static const bool kTargetOld = std::getenv("OMC_DEPOT_CARD_TARGET_OLD") != nullptr;
     static const bool kQueueOld = std::getenv("OMC_DEPOT_REVERSE_OLD") != nullptr;
@@ -4403,6 +4820,7 @@ static bool is_repair_ability(const data::Catalog& cat, const std::string& abil)
 
 bool MeleeGame::human_morph(std::uint32_t caster, const std::string& morph_abil) {
     if (!cat_ || morph_abil.empty() || caster >= world_.units().size()) return false;
+    if (route_action()) return act(ClientAction{ActionKind::Morph, {caster}, morph_abil});
     const sim::Unit& u = world_.units()[caster];
     static const bool kNeutralMorphOld = std::getenv("OMC_SCRIPT_NEUTRAL_MORPH_OLD") != nullptr;
     const bool neutral = morph_as_player_ == kNeutralMorphCaster && !kNeutralMorphOld;
@@ -4410,6 +4828,10 @@ bool MeleeGame::human_morph(std::uint32_t caster, const std::string& morph_abil)
     if (!u.alive || u.player != mp) return false;
     const auto ms = player_morph_spec(mp, morph_abil);
     if (!ms || ms->target.empty()) return false;
+    if (!neutral && !card_unit_allow_old() && !world_.unit_allowed(mp, ms->target)) {
+        world_.report_error(mp, sim::CmdError::TechRequirementsNotMet);
+        return false;
+    }
     auto delta = morph_charge(*cat_, u.catalog_id, morph_abil);
     if (neutral) delta = {0, 0};
     sim::Player no_bank;
@@ -4457,6 +4879,11 @@ bool MeleeGame::human_morph(std::uint32_t caster, const std::string& morph_abil)
 bool MeleeGame::script_ability_order(std::uint32_t id, const std::string& abil, int cmd, std::uint32_t target,
                                      bool has_point, sim::Fixed px, sim::Fixed py, bool queued) {
     if (!cat_ || abil.empty() || id >= world_.units().size()) return false;
+    struct Depth {
+        int& d;
+        explicit Depth(int& v) : d(v) { ++d; }
+        ~Depth() { --d; }
+    } depth(script_depth_);
     const sim::Unit& u = world_.units()[id];
     if (!u.alive) return false;
     const data::Catalog::Entry* e = cat_->find("CAbil", abil);
@@ -5007,6 +5434,11 @@ bool MeleeGame::morph_command_allowed(std::uint32_t body, const std::string& mor
 
 int MeleeGame::human_morph_selection(const std::string& morph_abil) {
     if (!cat_ || morph_abil.empty() || cfg_.human_player < 0) return 0;
+    if (route_action()) {
+        action_count_ = -1;
+        const bool ok = act(ClientAction{ActionKind::MorphSelection, selection_, morph_abil});
+        return action_count_ >= 0 ? action_count_ : (ok ? 1 : 0);
+    }
     int committed = 0;
     for (std::uint32_t id : selection_) {
         if (!morph_command_allowed(id, morph_abil)) continue;
@@ -5130,6 +5562,7 @@ int MeleeGame::run_morph_autocast() {
 
 bool MeleeGame::human_toggle_cloak(const std::string& abil_id, const std::string& command) {
     if (!cat_) return false;
+    if (card_route_old() && route_action()) return act(ClientAction{ActionKind::ToggleCloak, selection_, abil_id, command});
     bool is_cloak = false;
     for (const std::string& beh : cat_->array_links("CAbil", abil_id, "BehaviorArray"))
         if (cat_->cloak_drain(beh)) {
@@ -5137,6 +5570,7 @@ bool MeleeGame::human_toggle_cloak(const std::string& abil_id, const std::string
             break;
         }
     if (!is_cloak) return false;
+    if (route_action()) return act(ClientAction{ActionKind::ToggleCloak, selection_, abil_id, command});
 
     const bool engage = command != "Off";
     const sim::Fixed cost = ability_energy_cost(*cat_, abil_id);
@@ -5163,6 +5597,7 @@ bool MeleeGame::human_toggle_cloak(const std::string& abil_id, const std::string
 
 bool MeleeGame::human_toggle_weapon(const std::string& abil_id, const std::string& command) {
     if (!cat_ || cfg_.human_player < 0) return false;
+    if (card_route_old() && route_action()) return act(ClientAction{ActionKind::ToggleWeapon, selection_, abil_id, command});
     bool enables_weapon = false;
     for (const std::string& beh : cat_->array_links("CAbil", abil_id, "BehaviorArray"))
         if (!cat_->behavior_weapon_enable(beh).empty()) {
@@ -5170,6 +5605,7 @@ bool MeleeGame::human_toggle_weapon(const std::string& abil_id, const std::strin
             break;
         }
     if (!enables_weapon) return false;
+    if (route_action()) return act(ClientAction{ActionKind::ToggleWeapon, selection_, abil_id, command});
 
     const bool engage = command != "Off";
     const sim::Fixed cost = ability_energy_cost(*cat_, abil_id);
@@ -5195,6 +5631,7 @@ bool MeleeGame::human_toggle_weapon(const std::string& abil_id, const std::strin
 
 bool MeleeGame::human_toggle_creep(const std::string& abil_id, const std::string& command) {
     if (!cat_ || cfg_.human_player < 0) return false;
+    if (card_route_old() && route_action()) return act(ClientAction{ActionKind::ToggleCreep, selection_, abil_id, command});
     bool is_creep_toggle = false;
     for (const std::string& beh : cat_->array_links("CAbil", abil_id, "BehaviorArray")) {
         if (beh.empty()) continue;
@@ -5204,6 +5641,7 @@ bool MeleeGame::human_toggle_creep(const std::string& abil_id, const std::string
         }
     }
     if (!is_creep_toggle) return false;
+    if (route_action()) return act(ClientAction{ActionKind::ToggleCreep, selection_, abil_id, command});
 
     const bool engage = command != "Off";
     bool any = false;
@@ -5248,7 +5686,11 @@ std::vector<std::string> MeleeGame::unit_attribute_names(const sim::Unit& u) {
 std::vector<std::uint32_t> MeleeGame::defer_busy(const std::vector<std::uint32_t>& ids, const std::string& cmd, bool shift) {
     if (!shift || card_queue_old() || cfg_.human_player < 0) return ids;
     std::vector<std::uint32_t> now;
-    const std::uint32_t k = world_.intern_deferred(cmd);
+    const bool route = route_action();
+    ClientAction later;
+    later.kind = ActionKind::Deferred;
+    later.abil = cmd;
+    const std::uint32_t k = route ? 0 : world_.intern_deferred(cmd);
     for (std::uint32_t id : ids) {
         if (id >= world_.units().size()) continue;
         const sim::Unit& u = world_.unit(id);
@@ -5256,16 +5698,27 @@ std::vector<std::uint32_t> MeleeGame::defer_busy(const std::vector<std::uint32_t
             now.push_back(id);
             continue;
         }
+        if (route) {
+            later.units.push_back(id);
+            continue;
+        }
         sim::Order o;
         o.type = sim::OrderType::Deferred;
         o.ability = k;
         world_.issue(id, o, true);
     }
+    if (route && !later.units.empty()) act(later);
     return now;
 }
 
 void MeleeGame::run_deferred(std::uint32_t id, const std::string& cmd) {
     if (id >= world_.units().size() || !world_.unit(id).alive) return;
+    struct Owner {
+        int& slot;
+        int was;
+        Owner(int& s, int to) : slot(s), was(s) { slot = to; }
+        ~Owner() { slot = was; }
+    } owner(cfg_.human_player, Match::action_bus_old() ? cfg_.human_player : world_.unit(id).player);
     const std::size_t colon = cmd.find(':');
     const std::string verb = cmd.substr(0, colon), arg = colon == std::string::npos ? std::string() : cmd.substr(colon + 1);
     if (verb == "morph") {
@@ -5331,8 +5784,10 @@ bool MeleeGame::refuse_ability_press(const AbilityCardEntry& e, float cell_coold
 
 bool MeleeGame::human_salvage(const std::string& abil_id) {
     if (!cat_ || cfg_.human_player < 0) return false;
+    if (card_route_old() && route_action()) return act(ClientAction{ActionKind::Salvage, selection_, abil_id});
     const data::Catalog::SalvageSpec sp = cat_->salvage_spec(abil_id);
     if (!sp.found || (sp.mineral_frac <= 0 && sp.gas_frac <= 0)) return false;
+    if (route_action()) return act(ClientAction{ActionKind::Salvage, selection_, abil_id});
 
     bool any = false;
     for (std::uint32_t id : selection_) {
@@ -5351,6 +5806,7 @@ bool MeleeGame::human_salvage(const std::string& abil_id) {
 
 bool MeleeGame::human_merge() {
     if (!cat_) return false;
+    if (route_action()) return act(ClientAction{ActionKind::Merge, selection_});
     const std::vector<std::uint32_t> tem = selected_merge_templar();
     if (tem.size() < 2) return false;
     static const bool kPairsOld = std::getenv("OMC_MERGE_PAIRS_OLD") != nullptr;
@@ -5394,9 +5850,25 @@ bool MeleeGame::human_research(const std::string& abil_id, const std::string& in
                                std::uint32_t producer) {
     if (!cat_ || !research_ || cfg_.human_player < 0) return false;
     if (producer == sim::kNoTarget || producer >= world_.units().size()) return false;
+    if (route_action()) {
+        ClientAction a;
+        a.kind = ActionKind::Research;
+        a.units = {producer};
+        a.abil = abil_id;
+        a.arg = index;
+        a.target = producer;
+        return act(a);
+    }
     if (world_.research_disabled(world_.unit(producer))) return false;
+    if (!action_check_old()) {
+        const sim::Unit& pu = world_.unit(producer);
+        if (!pu.alive || pu.player != cfg_.human_player) return false;
+        const std::vector<std::string> abils = cat_->array_links("CUnit", pu.catalog_id, "AbilArray");
+        if (std::find(abils.begin(), abils.end(), abil_id) == abils.end()) return false;
+    }
     const std::string upgrade = cat_->research_slot_upgrade(abil_id, index);
     if (upgrade.empty()) return false;
+    if (!card_unit_allowed(upgrade)) return false;
     if (research_->has(cfg_.human_player, upgrade) || research_->pending(cfg_.human_player, upgrade))
         return false;
     const std::string req = cat_->button_requirement(abil_id, index);
@@ -5438,8 +5910,8 @@ void MeleeGame::wire_cast_folds() {
     autocast_primed_ = 0;
     if (!OMC_ENV_ONCE("OMC_AUTOCAST_FIRST_OLD"))
         world_.set_autocast_first([this](std::uint32_t id) {
-            return cast_policy_ && !replay_drive_ && cfg_.human_player >= 0 && id < world_.units().size() &&
-                   world_.units()[id].player == cfg_.human_player && cast_policy_->autocast_due(world_, id);
+            return cast_policy_ && !replay_drive_ && id < world_.units().size() &&
+                   match_.is_human(world_.units()[id].player) && cast_policy_->autocast_due(world_, id);
         });
     world_.set_cast_cooldown_fold([this](const sim::Unit& u, std::int32_t ability, sim::Fixed base) {
         if (!cast_policy_) return base;
@@ -5461,8 +5933,11 @@ void MeleeGame::step_defender_approach() {
         const sim::Fixed reach = a.range + u.radius;
         if (dx * dx + dy * dy <= reach * reach) {
             it = defender_approach_.erase(it);
+            const int was = cfg_.human_player;
+            if (!Match::action_bus_old()) cfg_.human_player = u.player;
             world_.unit(id).orders.clear();
             siege_defender_now(id, a.x, a.y);
+            cfg_.human_player = was;
             continue;
         }
         if (u.orders.empty() || u.orders.front().type != sim::OrderType::Move || u.orders.front().tx != a.ox ||
@@ -5475,6 +5950,14 @@ void MeleeGame::step_defender_approach() {
 }
 
 bool MeleeGame::human_siege_defender(std::uint32_t caster, sim::Fixed cx, sim::Fixed cy) {
+    if (route_action()) {
+        ClientAction a;
+        a.kind = ActionKind::SiegeDefender;
+        a.units = {caster};
+        a.x = cx;
+        a.y = cy;
+        return act(a);
+    }
     static const bool kDefenderCueOld = std::getenv("OMC_DEFENDER_CUE_OLD") != nullptr;
     defender_approach_.erase(caster);
     if (defender_range_ && cat_ && caster < world_.units().size()) {
@@ -5506,7 +5989,11 @@ bool MeleeGame::human_siege_defender(std::uint32_t caster, sim::Fixed cx, sim::F
 bool MeleeGame::siege_defender_now(std::uint32_t caster, sim::Fixed cx, sim::Fixed cy) {
     const std::string from = caster < world_.units().size() ? world_.units()[caster].catalog_id : std::string();
     if (!human_morph(caster, "LiberatorMorphtoAG")) return false;
-    world_.set_zone(caster, cx, cy, sim::Fixed::from_int(5));
+    sim::Fixed zone_radius = sim::Fixed::from_int(5);
+    if (cat_)
+        if (const auto area = cat_->effect_enum_area("LiberatorTargetMorphSearchArea"); area && area->radius > 0.0)
+            zone_radius = sim::Fixed::from_double(area->radius);
+    world_.set_zone(caster, cx, cy, zone_radius);
     if (zone_markers_) zone_marker_[caster] = {zone_marker_of(from), world_.tick()};
     if (std::getenv("OMC_MORPH_TRACE"))
         std::fprintf(stderr, "[morph] zone of %s at (%.2f, %.2f): marker '%s'\n", from.c_str(), cx.to_double(), cy.to_double(),
@@ -6635,20 +7122,14 @@ bool MeleeGame::card_smart_click(const std::string& tag, const Control& ctrl, co
                 if (dx * dx + dy * dy <= r * r) { node = u.id; break; }
             }
         if (node == sim::kNoTarget || (world_.unit(node).resource_raw && world_.gas_harvest_ordered())) return false;
-        const std::uint32_t depot = size_t(cfg_.human_player) < layout_.players.size()
-                                        ? layout_.players[size_t(cfg_.human_player)].base.depot
-                                        : sim::kNoTarget;
-        bool any = false;
-        for (std::uint32_t id : selection_) {
-            if (!own(id) || !world_.unit(id).is_worker) continue;
-            Unit& w = world_.unit(id);
-            if (depot != sim::kNoTarget) w.home_depot = depot;
-            w.gather_target = node;
-            w.gathers_gas = world_.unit(node).is_gas;
-            world_.issue(id, sim::Order{sim::OrderType::Gather, sim::Fixed(), sim::Fixed(), sim::kNoTarget}, queued);
-            any = true;
-        }
-        return any;
+        ClientAction ga;
+        ga.kind = ActionKind::GatherNode;
+        ga.target = node;
+        ga.flags = std::uint8_t((queued ? 1 : 0) | 16);
+        for (std::uint32_t id : selection_)
+            if (own(id) && world_.unit(id).is_worker) ga.units.push_back(id);
+        if (ga.units.empty()) return false;
+        return route_action() ? act(ga) : gather_node(ga);
     }
     if (tag == "CAbilRepair") {
         std::uint32_t t = ctrl.pick_own(world_, p);
@@ -6697,10 +7178,12 @@ bool MeleeGame::card_smart_click(const std::string& tag, const Control& ctrl, co
 bool MeleeGame::human_load_all(const std::string& abil_id) {
     static const bool kOld = std::getenv("OMC_LOADALL_OLD") != nullptr;
     if (kOld || !cat_ || cfg_.human_player < 0) return false;
+    if (card_route_old() && route_action()) return act(ClientAction{ActionKind::LoadAll, selection_, abil_id});
     const data::Catalog::Entry* ce = cat_->find("CAbil", abil_id);
     if (!ce || ce->tag != "CAbilTransport") return false;
     const double radius = std::atof(cat_->scalar("CAbil", abil_id, "SearchRadius").value_or("0").c_str());
     if (radius <= 0.0) return false;
+    if (route_action()) return act(ClientAction{ActionKind::LoadAll, selection_, abil_id});
     for (std::uint32_t tid : selection_) load_all_into(tid, radius, cfg_.human_player);
     return true;
 }
@@ -6803,6 +7286,14 @@ void MeleeGame::handle_commands(const render::InputState& in, float aspect) {
     render::Mat4 mvp = camctl_.view_proj(aspect);
     Control ctrl = make_control(mvp, in.view_w, in.view_h, cfg_.human_player);
     ctrl.set_order_fn([this](std::uint32_t id, const sim::Order& o, bool q) { return order_unit(id, o, q); });
+    if (route_action())
+        ctrl.set_gather_fn([this](std::uint32_t id, std::uint32_t node) {
+            ClientAction a;
+            a.kind = ActionKind::Gather;
+            a.units = {id};
+            a.target = node;
+            return act(a);
+        });
     update_cursor(in, ctrl);
 
     ensure_console_texture(in.view_w, in.view_h);
@@ -7051,23 +7542,15 @@ void MeleeGame::handle_commands(const render::InputState& in, float aspect) {
                 if (toggle_hangar_auto_build(ab.ability)) break;
                 if (!cat_->ability_autocast(ab.ability).offered) break;
                 static const bool kToggleEachOld = std::getenv("OMC_AUTOCAST_TOGGLE_EACH_OLD") != nullptr;
-                std::uint32_t lead = sim::kNoTarget;
-                if (!kToggleEachOld)
-                    for (std::uint32_t id : selection_) {
-                        if (id >= world_.units().size()) continue;
-                        const sim::Unit& su = world_.units()[id];
-                        if (!su.alive || su.player != cfg_.human_player) continue;
-                        if (lead == sim::kNoTarget) lead = id;
-                        const std::vector<std::string> abils = cat_->array_links("CUnit", su.catalog_id, "AbilArray");
-                        if (std::find(abils.begin(), abils.end(), ab.ability) != abils.end()) { lead = id; break; }
-                    }
-                const bool turn_on = lead != sim::kNoTarget && !cast_policy_->autocast_state(world_, lead, ab.ability);
-                for (std::uint32_t id : selection_) {
-                    if (id >= world_.units().size()) continue;
-                    const sim::Unit& su = world_.units()[id];
-                    if (!su.alive || su.player != cfg_.human_player) continue;
-                    if (lead != sim::kNoTarget) cast_policy_->set_autocast(id, ab.ability, turn_on);
-                    else cast_policy_->toggle_autocast(world_, id, ab.ability);
+                if (route_action()) {
+                    ClientAction aa;
+                    aa.kind = ActionKind::AutocastSet;
+                    aa.units = selection_;
+                    aa.abil = ab.ability;
+                    aa.flags = kToggleEachOld ? 4 : 0;
+                    act(aa);
+                } else {
+                    set_autocast_units(selection_, ab.ability, kToggleEachOld);
                 }
                 audio_ui_event(human_lead_caster(), data::UnitEvent::Confirm, kUiCueTrim);
                 break;
@@ -7089,7 +7572,15 @@ void MeleeGame::handle_commands(const render::InputState& in, float aspect) {
                     if (s.w() <= 0 || in.mouse_x < float(s.x0) || in.mouse_x >= float(s.x1) ||
                         in.mouse_y < float(s.y0) || in.mouse_y >= float(s.y1))
                         continue;
-                    world_.unload_one(carrier, int(c));
+                    if (route_action()) {
+                        ClientAction ua;
+                        ua.kind = ActionKind::Unload;
+                        ua.units = {carrier};
+                        ua.target = std::uint32_t(c);
+                        act(ua);
+                    } else {
+                        world_.unload_one(carrier, int(c));
+                    }
                     return;
                 }
             }
@@ -7102,7 +7593,15 @@ void MeleeGame::handle_commands(const render::InputState& in, float aspect) {
                     if (s.w() <= 0 || in.mouse_x < float(s.x0) || in.mouse_x >= float(s.x1) ||
                         in.mouse_y < float(s.y0) || in.mouse_y >= float(s.y1))
                         continue;
-                    world_.cancel_train_slot(producer, q);
+                    if (route_action()) {
+                        ClientAction qa;
+                        qa.kind = ActionKind::CancelTrainSlot;
+                        qa.units = {producer};
+                        qa.target = std::uint32_t(q);
+                        act(qa);
+                    } else {
+                        world_.cancel_train_slot(producer, q);
+                    }
                     return;
                 }
             }
@@ -7173,7 +7672,9 @@ void MeleeGame::handle_commands(const render::InputState& in, float aspect) {
                         cancel_producer == sim::kNoTarget) {
                         cancel_ability_cast();
                         pending_attack_ = pending_patrol_ = pending_move_ = false;
-                        for (std::uint32_t egg : cancel_eggs) world_.cancel_egg(egg);
+                        if (route_action()) act(ClientAction{ActionKind::CancelEggs, cancel_eggs});
+                        else
+                            for (std::uint32_t egg : cancel_eggs) world_.cancel_egg(egg);
                         break;
                     }
                     if (card.slots[i].is_cancel && cancel_building == sim::kNoTarget && cancel_producer == sim::kNoTarget &&
@@ -7184,8 +7685,10 @@ void MeleeGame::handle_commands(const render::InputState& in, float aspect) {
                         if (channel) {
                             cancel_ability_cast();
                             pending_attack_ = pending_patrol_ = pending_move_ = false;
-                            for (std::uint32_t id : selection_)
-                                if (id < world_.units().size()) world_.cancel_channel(id);
+                            if (route_action()) act(ClientAction{ActionKind::CancelChannel, selection_});
+                            else
+                                for (std::uint32_t id : selection_)
+                                    if (id < world_.units().size()) world_.cancel_channel(id);
                             break;
                         }
                     }
@@ -7193,7 +7696,8 @@ void MeleeGame::handle_commands(const render::InputState& in, float aspect) {
                         cancel_producer != sim::kNoTarget) {
                         cancel_ability_cast();
                         pending_attack_ = pending_patrol_ = pending_move_ = false;
-                        world_.cancel_train(cancel_producer);
+                        if (route_action()) act(ClientAction{ActionKind::CancelTrain, {cancel_producer}});
+                        else world_.cancel_train(cancel_producer);
                         break;
                     }
                     if (card.slots[i].is_cancel && cancel_building != sim::kNoTarget && cat_) {
@@ -7207,6 +7711,10 @@ void MeleeGame::handle_commands(const render::InputState& in, float aspect) {
                                 const sim::Unit& o = world_.units()[id];
                                 if (o.alive && o.player == cfg_.human_player && o.constructing && o.speed.raw() == 0) sites.push_back(id);
                             }
+                        if (route_action()) {
+                            act(ClientAction{ActionKind::CancelConstruction, sites});
+                            break;
+                        }
                         for (std::uint32_t site : sites) {
                             const sim::Unit& b = world_.units()[site];
                             const data::UnitCost bc = data::build_charge(*cat_, b.catalog_id);
@@ -7372,6 +7880,10 @@ void MeleeGame::handle_commands(const render::InputState& in, float aspect) {
                             if (cat_)
                                 if (const std::uint32_t id = selected_liftoff_structure(false);
                                     id != sim::kNoTarget && !liftoff_busy(id)) {
+                                    if (route_action()) {
+                                        act(ClientAction{ActionKind::LiftOff, {id}});
+                                        break;
+                                    }
                                     const auto ls = cat_->liftoff_spec(cat_->liftoff_ability(world_.units()[id].catalog_id));
                                     world_.lift_off(id, ls ? sim::Fixed::from_double(ls->lock) : sim::Fixed(),
                                                     ls ? sim::Fixed::from_double(ls->rise_delay) : sim::Fixed(),
@@ -7474,21 +7986,14 @@ void MeleeGame::handle_commands(const render::InputState& in, float aspect) {
                     if (geyser == sim::kNoTarget || d2 < best_d2) { geyser = u.id; best_d2 = d2; }
                 }
                 if (geyser != sim::kNoTarget) {
-                    const std::string gas = human_gas_structure();
-                    const int cost = data::build_charge(*cat_, gas, world_.unit(bw).catalog_id).minerals;
-                    if (world_.player(cfg_.human_player).minerals >= cost) {
-                        Unit& gy = world_.unit(geyser);
-                        sim::Unit proto = make_unit(*cat_, gas, cfg_.human_player);
-                        proto.speed = sim::Fixed();
-                        proto.is_gas = true;
-                        proto.resource_left = gy.resource_left;
-                        const sim::Fixed gpx = gy.x, gpy = gy.y;
-                        if (world_.issue_worker_build(bw, gpx, gpy, proto, cost, 0,
-                                                      sim::Fixed::from_int(30),
-                                                      sim::Fixed::from_int(2), build_verb_for(bw))) {
-                            world_.unit(geyser).resource_left = 0;
-                            cue_build_issued(bw, gpx, gpy, gas);
-                        }
+                    if (route_action()) {
+                        ClientAction a;
+                        a.kind = ActionKind::GeyserBuild;
+                        a.units = {bw};
+                        a.target = geyser;
+                        act(a);
+                    } else {
+                        geyser_build(bw, geyser);
                     }
                 }
             }
@@ -7523,7 +8028,7 @@ void MeleeGame::handle_commands(const render::InputState& in, float aspect) {
                                        wx.to_double() <= double(map_w_) && wy.to_double() <= double(map_h_);
                 const bool ordered = !pending_land_addon_.empty()
                                          ? in_bounds && human_land_addon(pending_land_unit_, wx, wy, pending_land_addon_)
-                                         : in_bounds && world_.order_land(pending_land_unit_, wx, wy);
+                                         : in_bounds && land_unit(pending_land_unit_, wx, wy);
                 if (ordered) {
                     pending_land_ = false;
                     pending_land_unit_ = sim::kNoTarget;
@@ -7843,7 +8348,18 @@ void MeleeGame::handle_commands(const render::InputState& in, float aspect) {
         } else if (resume != sim::kNoTarget) {
             for (std::uint32_t id : selection_)
                 if (id < world_.units().size() && world_.unit(id).alive &&
-                    world_.unit(id).is_worker) { world_.assign_builder(id, resume); break; }
+                    world_.unit(id).is_worker) {
+                    if (route_action()) {
+                        ClientAction ab;
+                        ab.kind = ActionKind::AssignBuilder;
+                        ab.units = {id};
+                        ab.target = resume;
+                        act(ab);
+                    } else {
+                        world_.assign_builder(id, resume);
+                    }
+                    break;
+                }
         } else if (transport != sim::kNoTarget) {
             for (std::uint32_t id : selection_) {
                 if (id >= world_.units().size() || id == transport) continue;
@@ -7855,9 +8371,11 @@ void MeleeGame::handle_commands(const render::InputState& in, float aspect) {
             }
         } else if (node != sim::kNoTarget && cfg_.human_player >= 0 &&
                    size_t(cfg_.human_player) < layout_.players.size()) {
-            const std::uint32_t depot = layout_.players[size_t(cfg_.human_player)].base.depot;
-            const bool gas_node = node < world_.units().size() && world_.unit(node).is_gas;
             std::vector<std::uint32_t> non_workers;
+            ClientAction ga;
+            ga.kind = ActionKind::GatherNode;
+            ga.target = node;
+            ga.flags = in.shift ? 1 : 0;
             for (std::uint32_t id : selection_) {
                 if (id >= world_.units().size()) continue;
                 const bool is_scv = id < layout_.unit_type.size() && layout_.unit_type[id] == "SCV";
@@ -7865,14 +8383,11 @@ void MeleeGame::handle_commands(const render::InputState& in, float aspect) {
                     if (world_.unit(id).player == cfg_.human_player) non_workers.push_back(id);
                     continue;
                 }
-                {
-                    Unit& w = world_.unit(id);
-                    w.home_depot = depot;
-                    w.gather_target = node;
-                    w.gathers_gas = gas_node;
-                    world_.issue(id, sim::Order{sim::OrderType::Gather, sim::Fixed(),
-                                                sim::Fixed(), sim::kNoTarget}, in.shift);
-                }
+                ga.units.push_back(id);
+            }
+            if (!ga.units.empty()) {
+                if (route_action()) act(ga);
+                else gather_node(ga);
             }
             if (!non_workers.empty())
                 ctrl.issue_command(world_, non_workers, ScreenPoint{in.mouse_x, in.mouse_y},
@@ -10895,7 +11410,7 @@ bool MeleeGame::minimap_place_armed(sim::Fixed wx, sim::Fixed wy, bool queued) {
             land_site(pending_land_unit_, wx, wy);
             const bool ordered = !pending_land_addon_.empty()
                                      ? human_land_addon(pending_land_unit_, wx, wy, pending_land_addon_)
-                                     : world_.order_land(pending_land_unit_, wx, wy);
+                                     : land_unit(pending_land_unit_, wx, wy);
             if (ordered) {
                 pending_land_ = false;
                 pending_land_unit_ = sim::kNoTarget;
@@ -10958,8 +11473,17 @@ bool MeleeGame::root_order(sim::Fixed wx, sim::Fixed wy) {
         }
     }
     if (best == sim::kNoTarget || !root_site(pending_root_abil_, best, wx, wy)) return false;
-    order_unit(best, sim::Order{sim::OrderType::Move, wx, wy, sim::kNoTarget});
-    root_walks_[best] = RootWalk{pending_root_abil_, wx, wy};
+    if (route_action()) {
+        ClientAction a;
+        a.kind = ActionKind::RootWalk;
+        a.units = {best};
+        a.abil = pending_root_abil_;
+        a.x = wx;
+        a.y = wy;
+        act(a);
+    } else {
+        start_root_walk(best, pending_root_abil_, wx, wy);
+    }
     pending_root_ = false;
     pending_root_abil_.clear();
     return true;
@@ -10983,12 +11507,15 @@ void MeleeGame::step_root_walks() {
         const double dx = u.x.to_double() - walk.x.to_double(), dy = u.y.to_double() - walk.y.to_double();
         const double d2 = dx * dx + dy * dy;
         if (d2 <= 0.01 || (!walking && d2 <= 1.0)) {
+            const int was = cfg_.human_player;
+            if (!Match::action_bus_old()) cfg_.human_player = u.player;
             sim::Fixed sx = walk.x, sy = walk.y;
             if (root_site(walk.abil, id, sx, sy)) {
                 world_.stop(id);
                 world_.teleport_unit(id, sx, sy);
                 human_morph(id, walk.abil);
             }
+            cfg_.human_player = was;
             it = root_walks_.erase(it);
             continue;
         }
@@ -11157,14 +11684,24 @@ void MeleeGame::ClientRules::on_start_grants() {
 }
 
 void MeleeGame::ClientRules::before_world() {
+    ++g.rules_depth_;
     if (!g.defender_approach_.empty()) g.step_defender_approach();
     if (!g.script_builds_.empty()) g.run_script_builds();
+    --g.rules_depth_;
 }
 
-void MeleeGame::ClientRules::deferred(std::uint32_t id, const std::string& cmd) { g.run_deferred(id, cmd); }
+void MeleeGame::ClientRules::deferred(std::uint32_t id, const std::string& cmd) {
+    ++g.rules_depth_;
+    g.run_deferred(id, cmd);
+    --g.rules_depth_;
+}
 
 void MeleeGame::ClientRules::after_world() {
-    if (g.tick_hook_) g.tick_hook_(g.world_.tick());
+    if (g.tick_hook_) {
+        ++g.rules_depth_;
+        g.tick_hook_(g.world_.tick());
+        --g.rules_depth_;
+    }
     for (const sim::World::SelectionHandoff& h : g.world_.take_selection_handoffs()) {
         auto it = std::find(g.selection_.begin(), g.selection_.end(), h.from);
         if (it != g.selection_.end()) {
@@ -11206,8 +11743,10 @@ void MeleeGame::ClientRules::after_research() {
 }
 
 void MeleeGame::ClientRules::end_of_tick() {
+    ++g.rules_depth_;
     if (!g.replay_drive_) g.run_morph_autocast();
     if (!g.root_walks_.empty()) g.step_root_walks();
+    --g.rules_depth_;
 }
 
 bool MeleeGame::step(const render::InputState& in_arg, float dt_ms,
@@ -12828,6 +13367,8 @@ void MeleeGame::build_overlay(std::uint32_t view_w, std::uint32_t view_h,
 
     HudContent content = HudModel::build(world_, viewed, subgroup_ordered_selection());
     ov_lap.lap("ov.model");
+    content.resources_hidden = presentation_.resources_hidden;
+    content.supply_hidden = presentation_.supply_hidden;
     if (cat_ && content.lead_unit < world_.units().size()) {
         switch (cat_->unit_race_index(world_.units()[content.lead_unit].catalog_id)) {
             case 1: content.lead_wireframe.race = WireRace::Protoss; break;
@@ -14397,6 +14938,7 @@ void MeleeGame::build_overlay(std::uint32_t view_w, std::uint32_t view_h,
         for (int i = 0; i < 3; ++i) {
             const HudAuthoredRects::R& q = *kRects[i];
             if (!q.ok()) continue;
+            if ((i < 2 && presentation_.resources_hidden) || (i == 2 && presentation_.supply_hidden)) continue;
             std::string path = cat_->resolve_asset(std::string(kTokens[i]) + suffix);
             if (i < 2 && !std::getenv("OMC_RESOURCE_ICON_PLATES")) {
                 const std::string bare = cat_->resolve_asset(std::string(i == 0 ? "@@UI/ResourceIconNoBackground0" : "@@UI/ResourceIconNoBackground1") + suffix);
