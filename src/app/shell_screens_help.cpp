@@ -22,6 +22,11 @@ bool help_old() {
     return old;
 }
 
+bool faq_old() {
+    static const bool old = std::getenv("OMC_HELP_FAQ_OLD") != nullptr;
+    return old;
+}
+
 bool tab_hilite_old() {
     static const bool old = std::getenv("OMC_TAB_HILITE_OLD") != nullptr;
     return old;
@@ -302,7 +307,7 @@ const IconAtlas::Icon* unit_icon(ShellCtx& ctx, const std::string& unit_id, cons
     return ic && ic->ok() ? ic : nullptr;
 }
 
-enum Page { kWelcome, kControls, kMechanics, kProtoss, kTerran, kZerg, kTreeProtoss, kTreeTerran, kTreeZerg, kPageCount };
+enum Page { kWelcome, kControls, kMechanics, kFaq, kProtoss, kTerran, kZerg, kTreeProtoss, kTreeTerran, kTreeZerg, kPageCount };
 
 struct PageDef {
     const char* id;
@@ -314,6 +319,7 @@ const PageDef kPages[kPageCount] = {
     {"Welcome", "HelpMenuDialogNavButton_Welcome", "Welcome"},
     {"Controls", "HelpMenuDialogNavButton_Controls", "Controls"},
     {"Mechanics", "HelpMenuDialogNavButton_GameMechanics", "Game Mechanics"},
+    {"Faq", "", "FAQ"},
     {"ProtossUnits", "HelpMenuDialogTechGlossary_Control_Unit/Category/ProtossUnits", "Protoss Units"},
     {"TerranUnits", "HelpMenuDialogTechGlossary_Control_Unit/Category/TerranUnits", "Terran Units"},
     {"ZergUnits", "HelpMenuDialogTechGlossary_Control_Unit/Category/ZergUnits", "Zerg Units"},
@@ -608,6 +614,35 @@ void mechanics_page(PageCtx& pc) {
     }
     ui.list_end();
     ui.scrollbar("help/mechanics", Rect{vp.x1, vp.y0, vp.x1 + pc.P(10.0f), vp.y1});
+}
+
+void faq_page(PageCtx& pc) {
+    Ui& ui = pc.ui;
+    const Rect in = pc.panel.inset(pc.P(4.0f));
+    ui.fill(in, theme::Rgb{3, 9, 20}, 255);
+    const Rect vp{in.x0 + pc.P(26.0f), in.y0 + pc.P(16.0f), in.x1 - pc.P(26.0f), in.y1 - pc.P(6.0f)};
+    struct Row {
+        bool question = false;
+        std::string text;
+    };
+    std::vector<Row> rows;
+    for (const auto& qa : help_faq()) {
+        for (const std::string& line : wrap(ui, pc.ctx, qa.first, "HelpControlsPanelHeader", float(vp.w() - pc.P(20.0f)))) rows.push_back({true, line});
+        for (const std::string& line : wrap(ui, pc.ctx, qa.second, "HelpControlsPanelText", float(vp.w() - pc.P(30.0f)))) rows.push_back({false, line});
+        rows.push_back({false, ""});
+    }
+    const int pitch = pc.P(17.0f);
+    int sel = -1;
+    const Ui::Range rg = ui.list("help/faq", vp, int(rows.size()), pitch, pitch, 1, sel);
+    for (int i = rg.first; i < rg.first + rg.count; ++i) {
+        const Row& r = rows[std::size_t(i)];
+        const Rect rr = ui.list_item_rect(i);
+        if (r.text.empty()) continue;
+        if (r.question) label(ui, pc.ctx, Rect{rr.x0, rr.y0, rr.x1, rr.y1 + pc.P(4.0f)}, r.text, "HelpControlsPanelHeader");
+        else ui.text(Rect{rr.x0 + pc.P(10.0f), rr.y0, rr.x1, rr.y1}, r.text, tt(11.0f), theme::Rgb{200, 214, 232}, Align::Left);
+    }
+    ui.list_end();
+    ui.scrollbar("help/faq", Rect{vp.x1, vp.y0, vp.x1 + pc.P(10.0f), vp.y1});
 }
 
 void units_page(PageCtx& pc, int race) {
@@ -1080,6 +1115,26 @@ void hotkey_unbound_page(PageCtx& pc) {
 
 }  // namespace
 
+const std::vector<std::pair<std::string, std::string>>& help_faq() {
+    static const std::vector<std::pair<std::string, std::string>> v = {
+        {"Does this client contain the original game?", "No. Everything shown from the game is read from your own installed copy. The game folder can be changed in the options, "
+                                                        "on the game data page; the change applies after a restart."},
+        {"Why are some buttons grey?", "Most of them need the online service, which this client does not use. Rest the pointer on a grey button to read the reason."},
+        {"How do I play a map of another player?", "Open Custom, Melee and press IMPORT, then choose the folder that holds the maps. They are copied into a folder named maps beside "
+                                                   "the settings file and stay in the list. The button is not there on Android yet."},
+        {"What do the kinds of map mean?", "Official melee: melee maps of the installed game. Ladder: melee maps from a folder whose name begins with Ladder. Custom melee: other "
+                                           "melee maps from your folders. Use map settings: map files with their own rules. Arcade: published map archives with their own rules. "
+                                           "Campaign: maps of the installed campaigns."},
+        {"Can I play maps with their own rules?", "Not yet. Outside the campaigns, a listed map with its own rules is started with the melee rules."},
+        {"Where are my replays, saved games and settings?", "The About page shows the path of the settings file. Replays and saved games are in the folders named replays and saves "
+                                                            "beside it, unless another folder is set."},
+        {"How do I open the menu during a match?", "Press the Game Menu key, F10 by default. Esc cancels the current command. Keys can be changed in the options under Hotkeys."},
+        {"The game stutters. What can I send with a report?", "Close the client, add the line frame_monitor=1 to the settings file and play until it stutters. After you quit, the file "
+                                                              "frame_monitor.txt beside the settings file lists the slowest frames with the time of every stage."},
+    };
+    return v;
+}
+
 bool screen_help(Ui& ui, ShellCtx& ctx) {
     if (help_old()) {
         chrome(ui, ctx, "HELP", menu_chrome_flags(true));
@@ -1094,6 +1149,7 @@ bool screen_help(Ui& ui, ShellCtx& ctx) {
     UiState& st = ui.state();
     int& page = st.num["help/page"];
     page = std::clamp(page, 0, int(kPageCount) - 1);
+    if (page == kFaq && faq_old()) page = kWelcome;
     const float f = float(ui.view_h()) / 864.0f;
 
     const int dark = rg->find(s, "DarkenBehindDialog"), bg = rg->find(s, "BackgroundFrame"), glabel = rg->find(s, "GeneralLabel"), tlabel = rg->find(s, "TechLabel"),
@@ -1137,20 +1193,28 @@ bool screen_help(Ui& ui, ShellCtx& ctx) {
     ui.publish_region("help/window", to_rect(rg->px_rect(s, bg)), "HELP");
     ui.publish_region("help/panel", panel_r);
 
+    int general_h = item_h;
+    if (!faq_old() && tlabel >= 0) {
+        const int room = to_rect(rg->px_rect(s, tlabel)).y0 - gen_r.y0;
+        if (room > 0) general_h = std::min(item_h, room / int(kProtoss));
+    }
     for (int p = 0; p < kPageCount; ++p) {
-        const bool in_general = p <= kMechanics;
+        if (p == kFaq && faq_old()) continue;
+        const bool in_general = p < kProtoss;
+        const int row_h = in_general ? general_h : item_h;
         const int idx = in_general ? p : p - kProtoss;
         const Rect box = in_general ? gen_r : tech_r;
-        const Rect r{box.x0, box.y0 + idx * item_h, box.x0 + item_w, box.y0 + (idx + 1) * item_h};
-        std::string text = ui_string(ctx, kPages[p].key);
+        const Rect r{box.x0, box.y0 + idx * row_h, box.x0 + item_w, box.y0 + (idx + 1) * row_h};
+        std::string text = kPages[p].key[0] ? ui_string(ctx, kPages[p].key) : std::string();
         if (text.empty()) text = kPages[p].fallback;
-        if (nav_button(ui, ctx, std::string("help/page/") + kPages[p].id, r, text, p == page, std::string("Show the ") + lower(kPages[p].fallback) + " page.")) page = p;
+        if (nav_button(ui, ctx, std::string("help/page/") + kPages[p].id, r, text, p == page, std::string("Show the ") + (p == kFaq ? std::string(kPages[p].fallback) : lower(kPages[p].fallback)) + " page.")) page = p;
     }
 
     PageCtx pc{ui, ctx, *rg, panel_r, f};
     if (page == kWelcome) welcome_page(pc);
     else if (page == kControls) controls_page(pc);
     else if (page == kMechanics) mechanics_page(pc);
+    else if (page == kFaq) faq_page(pc);
     else if (page <= kZerg) units_page(pc, page - kProtoss);
     else tree_page(pc, page - kTreeProtoss);
 
@@ -1326,7 +1390,10 @@ bool screen_hotkeys(Ui& ui, ShellCtx& ctx) {
     int& tab = st.num["hk/tab"];
     tab = std::clamp(tab, 0, 4);
     std::string& initial = st.str["hk/initial"];
-    if (initial.empty()) initial = ctx.settings.get(ShellSettings::kHotkeyProfileKey).empty() ? std::string("-") : ctx.settings.get(ShellSettings::kHotkeyProfileKey);
+    if (initial.empty()) {
+        initial = settings_cancel_old() ? ctx.settings.get(ShellSettings::kHotkeyProfileKey) : ctx.settings.stored(ShellSettings::kHotkeyProfileKey);
+        if (initial.empty()) initial = "-";
+    }
     const float f = float(ui.view_h()) / 864.0f;
 
     const int bg = rg->find(s, "BackgroundFrame"), profile = rg->find(s, "ProfileFrame"), list = rg->find(s, "ButtonListBox"), panel = rg->find(s, "PanelFrame"),
@@ -1420,7 +1487,7 @@ bool screen_hotkeys(Ui& ui, ShellCtx& ctx) {
                         names, cur, po) &&
             cur >= 0 && std::size_t(cur) < profiles.size())
             {
-            ctx.settings.set(ShellSettings::kHotkeyProfileKey, profiles[std::size_t(cur)].id);
+            if (!ctx.settings.set(ShellSettings::kHotkeyProfileKey, profiles[std::size_t(cur)].id)) ctx.fx.toast("Hotkey profile could not be saved", true);
             ctx.apply_settings();
         }
         ui.set_pulldown_template(prev_tpl);
@@ -1455,8 +1522,8 @@ bool screen_hotkeys(Ui& ui, ShellCtx& ctx) {
         for (int i : {ok, cancel}) rg->paint(s, *out, ui.view_w(), ui.view_h(), look, frame_skip, i);
     }
     if (leave) {
-        if (revert && initial != "-") {
-            ctx.settings.set(ShellSettings::kHotkeyProfileKey, initial);
+        if (revert && (initial != "-" || !settings_cancel_old())) {
+            if (!ctx.settings.set(ShellSettings::kHotkeyProfileKey, initial == "-" ? std::string() : initial)) ctx.fx.toast("Hotkey profile could not be put back", true);
             ctx.apply_settings();
         }
         initial.clear();

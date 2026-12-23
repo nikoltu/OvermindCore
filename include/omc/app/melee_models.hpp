@@ -57,6 +57,7 @@ public:
     };
     const std::vector<BurnState>& burn_states(casc::Storage& store, const std::string& unit_id);
     const formats::Model* cmodel(casc::Storage& store, const std::string& cmodel_id);
+    const formats::Model* effect_cmodel(casc::Storage& store, const std::string& cmodel_id);
     struct Glazed {
         const formats::Model* model = nullptr;
         std::uint32_t first_seq = 0;
@@ -125,7 +126,12 @@ private:
     std::map<std::string, formats::Model> launches_;
     struct BeamSlot { formats::Model model; bool continuous = false; float scale = 1.0f; };
     std::map<std::string, BeamSlot> beams_;
-    std::map<std::pair<const formats::Model*, const formats::Model*>, std::pair<formats::Model, std::uint32_t>> glazed_;
+    struct GlazedSlot {
+        formats::Model model;
+        std::uint32_t first_seq = 0;
+        std::uint64_t body_id = 0, glaze_id = 0, glaze_version = 0;
+    };
+    std::map<std::pair<const formats::Model*, const formats::Model*>, GlazedSlot> glazed_;
     std::map<std::string, std::string> weapon_beam_;
     std::map<std::string, std::vector<BurnState>> burn_;
     std::map<std::string, formats::Model> burn_models_;

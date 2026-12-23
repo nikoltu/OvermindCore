@@ -63,6 +63,10 @@ void halve_decoded(DecodedTexture& t) {
     if (t.ok && t.w > 1 && t.h > 1) fit_max_dim(t, std::max(t.w, t.h) / 2);
 }
 
+void drop_top_level(DecodedTexture& t) {
+    if (std::max(t.w, t.h) >= 512) halve_decoded(t);
+}
+
 DecodedTexture decode_texture_2d(const casc::Storage& store, const std::string& texture_root, const std::string& path, bool normal,
                                  bool triplanar, std::uint32_t max_dim) {
     DecodedTexture out;

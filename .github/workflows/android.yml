@@ -1,0 +1,38 @@
+name: Android
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  apk:
+    name: Debug APK (arm64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Install the NDK and CMake
+        run: |
+          set +o pipefail
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;26.3.11579264" "cmake;3.22.1" "platforms;android-34" > /dev/null
+
+      - name: Build the APK and check that it holds only the engine
+        working-directory: android
+        run: bash gradlew --no-daemon -q assembleDebug
+
+      - name: Keep the APK
+        if: github.event.repository.private
+        uses: actions/upload-artifact@v7
+        with:
+          name: overmindcore-apk
+          path: android/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+          retention-days: 14

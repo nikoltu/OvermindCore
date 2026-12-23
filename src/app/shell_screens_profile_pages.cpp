@@ -8,6 +8,7 @@
 #include <map>
 #include <utility>
 
+#include "omc/app/player_profile.hpp"
 #include "omc/app/portrait_catalog.hpp"
 #include "omc/app/shell_retail.hpp"
 
@@ -47,6 +48,7 @@ bool ach_art_old() { return art_off("OMC_ACH_ART_OLD"); }
 bool ladder_art_old() { return art_off("OMC_LADDER_ART_OLD"); }
 bool summary_art_old() { return art_off("OMC_PROFILE_SUMMARY_ART_OLD"); }
 bool frame_old() { return art_off("OMC_PROFILE_FRAME_OLD"); }
+bool stats_old() { return art_off("OMC_PROFILE_STATS_OLD"); }
 
 const theme::Rgb kNavy{8, 15, 30};
 const theme::Rgb kNavyEdge{22, 58, 108};
@@ -362,6 +364,11 @@ void value_row(Ui& ui, const Rect& r, const std::string& label, const std::strin
     line(ui, Rect{r.x0, r.y1 - 1, r.x1, r.y1});
 }
 
+std::string tabs_upper(std::string s) {
+    for (char& c : s) c = char(std::toupper(static_cast<unsigned char>(c)));
+    return s;
+}
+
 int race_matches(const std::vector<MatchRecord>& log, const std::string& race, bool wins_only) {
     int n = 0;
     for (const MatchRecord& m : log)
@@ -377,7 +384,8 @@ void page_summary(Ui& ui, ShellCtx& ctx) {
     for (int i = 0; i < 4; ++i)
         if (kRaceCell[i] == ctx.settings.profile_race()) cell = i;
     navy_panel(ui, ui.at(rp(508, 183, 798, 330)), "profile/panel/season");
-    ui.text(ui.at(rp(520, 196, 340, 26)), season_title(), v2::kH3, v2::kTextHi);
+    const bool local = !stats_old();
+    ui.text(ui.at(rp(520, 196, 340, 26)), local ? std::string("LOCAL RECORD") : season_title(), v2::kH3, v2::kTextHi);
     static const char* const kTabTpl[4] = {"StandardSmallButtonTemplates/StandardSmallTabButtonLeftTemplate", "StandardSmallButtonTemplates/StandardSmallTabButtonMiddleTemplate",
                                            "StandardSmallButtonTemplates/StandardSmallTabButtonMiddleTemplate", "StandardSmallButtonTemplates/StandardSmallTabButtonRightTemplate"};
     for (int i = 0; i < 4; ++i) {
@@ -389,17 +397,35 @@ void page_summary(Ui& ui, ShellCtx& ctx) {
     }
     template_at(ui, ctx, "LadderTemplates/LeagueIcon_Placement", ui.at(rp(528, 300, 120, 130)), "", ui::FrameLook{});
     int& mode = st.num["profile/mode"];
-    ui.dropdown("profile/mode", ui.at(rp(681, 245, 293, 26)), {"1V1", "Team"}, mode);
-    const std::vector<std::string> info = wrap(ui, "Must complete a series of Ranked matches to determine initial league placement.", ui.px(rp(0, 0, 285, 0).w), v2::kSmall, 3);
+    if (local) ui.dropdown("profile/mode", ui.at(rp(681, 245, 293, 26)), {"All Matches", "1V1", "Team"}, mode);
+    else ui.dropdown("profile/mode", ui.at(rp(681, 245, 293, 26)), {"1V1", "Team"}, mode);
+    const std::vector<std::string> info = wrap(ui, local ? "Matches finished on this device, without campaign missions. League placement needs a connection." : "Must complete a series of Ranked matches to determine initial league placement.", ui.px(rp(0, 0, 285, 0).w), v2::kSmall, 3);
     text_lines(ui, info, ui.at(rp(681, 283, 295, 54)), ui.px(rp(0, 0, 0, 16).h), v2::kSmall, kPale);
-    ui.text(ui.at(rp(681, 405, 250, 20)), "THIS SEASON", v2::kLabel, v2::kTextHi);
-    const std::vector<MatchRecord> log = ctx.settings.match_log();
     const std::string race = cell < 3 ? kRaceName[cell] : std::string();
-    value_row(ui, ui.at(rp(681, 437, 293, 26)), "Games Played", std::to_string(race_matches(log, race, false)));
-    value_row(ui, ui.at(rp(681, 467, 293, 26)), (race.empty() ? std::string("Random") : race) + " Wins", std::to_string(race_matches(log, race, true)));
     ui.text(ui.at(rp(1000, 249, 250, 20)), "ALL TIME", v2::kLabel, v2::kTextHi);
-    value_row(ui, ui.at(rp(1000, 284, 293, 26)), "Total Career Games", std::to_string(ctx.settings.get_int(ShellSettings::kProfileMatchesKey, 0)));
-    value_row(ui, ui.at(rp(1000, 316, 293, 26)), (race.empty() ? std::string("Random") : race) + " Level", "-");
+    if (local) {
+        MatchFilter filter;
+        filter.campaign = false;
+        filter.mode = MatchFilter::Mode(std::max(0, std::min(2, mode)));
+        const MatchStats shown = match_stats(match_history(ctx.settings).entries(), filter);
+        const MatchStats career = match_stats(match_history(ctx.settings).entries(), MatchFilter{});
+        const MatchTally& own = race.empty() ? shown.total : shown.race[race_index(race[0])];
+        ui.text(ui.at(rp(681, 375, 250, 20)), race.empty() ? std::string("ALL RACES") : "PLAYED AS " + tabs_upper(race), v2::kLabel, v2::kTextHi);
+        value_row(ui, ui.at(rp(681, 407, 293, 26)), "Games Played", std::to_string(own.played));
+        value_row(ui, ui.at(rp(681, 437, 293, 26)), "Wins", std::to_string(own.wins));
+        value_row(ui, ui.at(rp(681, 467, 293, 26)), "Win Rate", own.win_rate());
+        ui.publish_region("profile/local_record", ui.at(rp(681, 407, 293, 86)), std::to_string(own.played) + "|" + std::to_string(own.wins) + "|" + own.win_rate());
+        const int matches = ctx.settings.get_int(ShellSettings::kProfileMatchesKey, 0), wins = ctx.settings.get_int(ShellSettings::kProfileWinsKey, 0);
+        value_row(ui, ui.at(rp(1000, 284, 293, 26)), "Total Career Games", std::to_string(std::max(matches, career.total.played)));
+        value_row(ui, ui.at(rp(1000, 316, 293, 26)), "Total Career Wins", std::to_string(std::max(wins, career.total.wins)));
+    } else {
+        ui.text(ui.at(rp(681, 405, 250, 20)), "THIS SEASON", v2::kLabel, v2::kTextHi);
+        const std::vector<MatchRecord> log = ctx.settings.match_log();
+        value_row(ui, ui.at(rp(681, 437, 293, 26)), "Games Played", std::to_string(race_matches(log, race, false)));
+        value_row(ui, ui.at(rp(681, 467, 293, 26)), (race.empty() ? std::string("Random") : race) + " Wins", std::to_string(race_matches(log, race, true)));
+        value_row(ui, ui.at(rp(1000, 284, 293, 26)), "Total Career Games", std::to_string(ctx.settings.get_int(ShellSettings::kProfileMatchesKey, 0)));
+        value_row(ui, ui.at(rp(1000, 316, 293, 26)), (race.empty() ? std::string("Random") : race) + " Level", "-");
+    }
     for (int i = 0; i < 2; ++i) {
         const Rect r = ui.at(rp(1000, 363.0f + 73.0f * float(i), 293, 52));
         ui.fill(r, theme::Rgb{6, 20, 44}, 255);
@@ -424,15 +450,15 @@ void page_summary(Ui& ui, ShellCtx& ctx) {
         ui.picture(ring, ctx.glue_image("@UI/SC2_UI_UserProfile_Summary_Coop_AscensionBase"), draw::Fit::Contain);
         ui.publish_region("profile/coop/ascension", ring);
         ui.text(ui.at(rp(853, 592, 120, 18)), "Total Bounties", v2::kSmall, kPale);
-        ui.text(ui.at(rp(853, 606, 120, 24)), "0", theme::Type{22, 0.06f, theme::Face::HeaderExtended}, v2::kTextHi);
+        ui.text(ui.at(rp(853, 606, 120, 24)), local ? "-" : "0", theme::Type{22, 0.06f, theme::Face::HeaderExtended}, v2::kTextHi);
         text_lines(ui, wrap(ui, "Earn Mastery levels to show them off", ui.px(rp(0, 0, 112, 0).w), v2::kSmall, 2), ui.at(rp(853, 678, 118, 40)), ui.px(rp(0, 0, 0, 14).h), v2::kSmall, kPale);
     } else {
         ui.text(ui.at(rp(780, 580, 190, 18)), "Total Bounties", v2::kSmall, kPale);
-        ui.text(ui.at(rp(780, 598, 190, 22)), "0", v2::kH3, v2::kTextHi);
+        ui.text(ui.at(rp(780, 598, 190, 22)), local ? "-" : "0", v2::kH3, v2::kTextHi);
     }
     ui.edge(co, kLine, 1.0f);
     ui.text(ui.at(rp(534, 696, 200, 16)), "Last Played", v2::kSmall, kPale);
-    ui.text(ui.at(rp(534, 710, 300, 24)), "COMMANDER", v2::kH3, v2::kTextHi);
+    ui.text(ui.at(rp(534, 710, 300, 24)), local ? "NONE YET" : "COMMANDER", v2::kH3, v2::kTextHi);
 
     navy_panel(ui, ui.at(rp(988, 523, 318, 218)));
     ui.text(ui.at(rp(1000, 531, 250, 26)), "CAMPAIGN", v2::kH3, v2::kTextHi);
@@ -455,12 +481,13 @@ void page_summary(Ui& ui, ShellCtx& ctx) {
             }
         }
         const std::string sub = total == 0 ? std::string("Not started")
+                                           : done == total && local ? "All " + std::to_string(total) + " missions"
                                            : done == total ? std::string("All ") + kLevels[std::max(0, std::min(3, ctx.campaign_difficulty() - 1))] + " Missions"
                                                            : std::to_string(done) + " of " + std::to_string(total) + " missions";
         if (!summary_art_old()) {
             static const char* const kIcon[3] = {"WoL", "HotS", "LotV"};
             const bool full = total > 0 && done == total;
-            const std::string state = full ? std::string("_") + kLevels[std::max(0, std::min(3, ctx.campaign_difficulty() - 1))] : std::string("_Empty");
+            const std::string state = full && local ? std::string("_Normal") : full ? std::string("_") + kLevels[std::max(0, std::min(3, ctx.campaign_difficulty() - 1))] : std::string("_Empty");
             const Rect ic{r.x0 + ui.px(rp(0, 0, 6, 0).w), r.y0 + ui.px(rp(0, 0, 0, 12).h), r.x0 + ui.px(rp(0, 0, 44, 0).w), r.y0 + ui.px(rp(0, 0, 0, 50).h)};
             ui.picture(ic, ctx.glue_image(std::string("@UI/SC2_UI_UserProfile_Campaign_Icon_") + kIcon[row] + state), draw::Fit::Contain);
             ui.publish_region("profile/campaign_icon/" + std::to_string(row), ic);
@@ -683,9 +710,12 @@ void page_history(Ui& ui, ShellCtx& ctx) {
     const char* const heads[4] = {"Map Name", "Type", "Result", "Match Date"};
     ui.fill(ui.at(rp(510, 224, 794, 27)), theme::Rgb{4, 14, 30}, 255);
     for (int i = 0; i < 4; ++i) ui.text(ui.at(rp(cols[i], 227, 150, 20)), heads[i], v2::kLabel, v2::kTextHi);
-    std::vector<MatchRecord> rows;
-    for (const MatchRecord& m : ctx.settings.match_log())
-        if (type == 0 || m.type == kTypes[std::max(0, std::min(3, type))]) rows.push_back(m);
+    MatchFilter filter;
+    filter.type = kTypes[std::max(0, std::min(3, type))];
+    const std::vector<MatchEntry>& log = match_history(ctx.settings).entries();
+    std::vector<const MatchEntry*> rows;
+    for (std::size_t i = log.size(); i-- > 0;)
+        if (filter.accepts(log[i])) rows.push_back(&log[i]);
     if (rows.empty()) {
         ui.text(ui.at(rp(508, 420, 798, 24)), "No matches yet", v2::kH3, v2::kTextHi, Align::Centre);
         ui.text(ui.at(rp(508, 448, 798, 20)), "Every finished match is listed here.", v2::kSmall, kPale, Align::Centre);
@@ -695,15 +725,16 @@ void page_history(Ui& ui, ShellCtx& ctx) {
     int sel = -1;
     const Ui::Range rg = ui.list("profile/hist/list", vp, int(rows.size()), ui.px(rp(0, 0, 0, 30.3f).h), ui.px(rp(0, 0, 0, 27).h), 1, sel);
     for (int i = rg.first; i < rg.first + rg.count; ++i) {
-        const MatchRecord& m = rows[std::size_t(i)];
+        const MatchEntry& m = *rows[std::size_t(i)];
         const Rect r = ui.list_item_rect(i);
+        ui.publish_region("profile/hist/" + std::to_string(i), r, m.map + "|" + m.type + "|" + m.result);
         ui.fill(r, theme::Rgb{4, 14, 30}, 255);
         const auto col = [&](float x0, float x1, const std::string& s, theme::Rgb c) {
             ui.text(Rect{ui.at(rp(x0, 0, 0, 0)).x0, r.y0, ui.at(rp(x1, 0, 0, 0)).x0, r.y1}, s, v2::kSmall, c);
         };
         col(527, 800, m.map.empty() ? std::string("-") : m.map, v2::kTextHi);
         col(804, 960, m.type, theme::Rgb{90, 130, 180});
-        col(962, 1100, m.result, m.result == "Win" ? theme::Rgb{40, 220, 70} : theme::Rgb{235, 40, 40});
+        col(962, 1100, m.result, m.result == "Win" ? theme::Rgb{40, 220, 70} : m.result == "Draw" ? kPale : theme::Rgb{235, 40, 40});
         col(1104, 1280, ago(m.when), theme::Rgb{90, 130, 180});
     }
     ui.list_end();
@@ -712,7 +743,7 @@ void page_history(Ui& ui, ShellCtx& ctx) {
 
 void page_ladder_summary(Ui& ui, ShellCtx& ctx) {
     navy_panel(ui, ui.at(rp(508, 179, 798, 320)));
-    ui.text(ui.at(rp(526, 186, 300, 22)), season_title(), v2::kLabel, v2::kTextHi);
+    ui.text(ui.at(rp(526, 186, 300, 22)), stats_old() ? season_title() : std::string("Ladder Summary"), v2::kLabel, v2::kTextHi);
     for (int i = 0; i < 3; ++i) {
         const float x = 516.0f + 264.0f * float(i);
         const Rect card = ui.at(rp(x, 226, 255, 246));
@@ -733,6 +764,117 @@ void page_ladder_summary(Ui& ui, ShellCtx& ctx) {
     ui.text(ui.at(rp(692, 558, 150, 18)), "Team", v2::kLabel, v2::kTextHi);
     ui.text(ui.at(rp(1100, 558, 190, 18)), "Remaining", v2::kLabel, v2::kTextHi, Align::Right);
     ui.text(ui.at(rp(508, 640, 798, 20)), "Placement matches need a connection", v2::kSmall, kPale, Align::Centre);
+}
+
+struct Column {
+    float x, w;
+    const char* head;
+    Align align;
+};
+
+const Column kTallyColumns[6] = {{525, 300, "", Align::Left},          {830, 80, "Played", Align::Right}, {915, 80, "Wins", Align::Right},
+                                 {1000, 80, "Losses", Align::Right}, {1085, 80, "Draws", Align::Right}, {1170, 105, "Win Rate", Align::Right}};
+
+void column_heads(Ui& ui, float y, const char* first) {
+    ui.fill(ui.at(rp(510, y, 794, 27)), theme::Rgb{4, 14, 30}, 255);
+    for (int i = 0; i < 6; ++i) ui.text(ui.at(rp(kTallyColumns[i].x, y + 3, kTallyColumns[i].w, 20)), i ? kTallyColumns[i].head : first, v2::kLabel, v2::kTextHi, kTallyColumns[i].align);
+}
+
+void tally_row(Ui& ui, const std::string& id, const Rect& r, const std::string& label, const MatchTally& t) {
+    ui.fill(r, theme::Rgb{4, 14, 30}, 255);
+    const std::string cells[6] = {label, std::to_string(t.played), std::to_string(t.wins), std::to_string(t.losses), std::to_string(t.draws), t.win_rate()};
+    std::string all;
+    for (int i = 0; i < 6; ++i) {
+        const Rect c = ui.at(rp(kTallyColumns[i].x, 0, kTallyColumns[i].w, 0));
+        ui.text(Rect{c.x0, r.y0, c.x1, r.y1}, cells[i], v2::kSmall, i == 0 || t.played > 0 ? v2::kTextHi : kPale, kTallyColumns[i].align);
+        all += (i ? "|" : "") + cells[i];
+    }
+    ui.publish_region(id, r, all);
+}
+
+std::string play_time(long long seconds) {
+    const long long minutes = seconds / 60;
+    if (seconds <= 0) return "-";
+    return minutes >= 60 ? std::to_string(minutes / 60) + " h " + std::to_string(minutes % 60) + " min" : std::to_string(minutes) + " min";
+}
+
+bool report_frame(Ui& ui, const char* title, const MatchStats& stats, bool with_campaign) {
+    const Rect box = ui.at(rp(508, 179, 798, 563));
+    if (stats.total.played == 0) {
+        page_empty(ui, box, title, "No matches yet", with_campaign ? "Every finished match is counted here." : "Finished matches outside the campaign are counted here.");
+        return false;
+    }
+    navy_panel(ui, box);
+    ui.text(ui.at(rp(522, 189, 400, 28)), title, v2::kH3, v2::kTextHi);
+    ui.text(ui.at(rp(922, 193, 370, 20)), "Matches finished on this device", v2::kSmall, kPale, Align::Right);
+    return true;
+}
+
+void page_career(Ui& ui, ShellCtx& ctx) {
+    const std::vector<MatchEntry>& log = match_history(ctx.settings).entries();
+    const MatchStats all = match_stats(log, MatchFilter{});
+    if (!report_frame(ui, "Career Summary", all, true)) return;
+    column_heads(ui, 224, "Game Type");
+    static const char* const kTypes[3] = {"Versus A.I.", "Custom", "Campaign"};
+    for (int i = 0; i < 4; ++i) {
+        MatchFilter f;
+        if (i < 3) f.type = kTypes[i];
+        tally_row(ui, "profile/career/" + std::to_string(i), ui.at(rp(515, 256.0f + 30.3f * float(i), 782, 27)), i < 3 ? kTypes[i] : "All Types", match_stats(log, f).total);
+    }
+    value_row(ui, ui.at(rp(517, 400, 380, 26)), "Longest Winning Streak", std::to_string(all.best_streak));
+    value_row(ui, ui.at(rp(517, 432, 380, 26)), "Game Time", play_time(all.total.ticks / std::max(1, ctx.ticks_per_second())));
+}
+
+void page_race_report(Ui& ui, ShellCtx& ctx) {
+    MatchFilter f;
+    f.campaign = false;
+    const MatchStats stats = match_stats(match_history(ctx.settings).entries(), f);
+    if (!report_frame(ui, "Race Report", stats, false)) return;
+    static const char* const kNames[3] = {"Terran", "Zerg", "Protoss"};
+    column_heads(ui, 224, "Played As");
+    for (int i = 0; i < 3; ++i)
+        tally_row(ui, "profile/race_report/" + std::to_string(i), ui.at(rp(515, 256.0f + 30.3f * float(i), 782, 27)), kNames[i], stats.race[race_index(kNames[i][0])]);
+    ui.text(ui.at(rp(522, 366, 500, 20)), "1V1, WINS - LOSSES", v2::kLabel, v2::kTextHi);
+    ui.fill(ui.at(rp(510, 390, 794, 27)), theme::Rgb{4, 14, 30}, 255);
+    for (int i = 0; i < 3; ++i) ui.text(ui.at(rp(780.0f + 170.0f * float(i), 393, 160, 20)), std::string("vs ") + kNames[i], v2::kLabel, v2::kTextHi, Align::Right);
+    for (int i = 0; i < 3; ++i) {
+        const Rect r = ui.at(rp(515, 422.0f + 30.3f * float(i), 782, 27));
+        ui.fill(r, theme::Rgb{4, 14, 30}, 255);
+        ui.text(Rect{ui.at(rp(525, 0, 0, 0)).x0, r.y0, r.x1, r.y1}, kNames[i], v2::kSmall, v2::kTextHi);
+        std::string all = kNames[i];
+        for (int k = 0; k < 3; ++k) {
+            const MatchTally& t = stats.versus[race_index(kNames[i][0])][race_index(kNames[k][0])];
+            const std::string cell = t.played ? std::to_string(t.wins) + " - " + std::to_string(t.losses) : std::string("-");
+            const Rect c = ui.at(rp(780.0f + 170.0f * float(k), 0, 160, 0));
+            ui.text(Rect{c.x0, r.y0, c.x1, r.y1}, cell, v2::kSmall, t.played ? v2::kTextHi : kPale, Align::Right);
+            all += "|" + cell;
+        }
+        ui.publish_region("profile/race_versus/" + std::to_string(i), r, all);
+    }
+}
+
+void page_map_report(Ui& ui, ShellCtx& ctx) {
+    MatchFilter f;
+    f.campaign = false;
+    const MatchStats stats = match_stats(match_history(ctx.settings).entries(), f);
+    if (!report_frame(ui, "Map Report", stats, false)) return;
+    column_heads(ui, 224, "Map Name");
+    const Rect vp = ui.at(rp(515, 255, 770, 484));
+    int sel = -1;
+    const Ui::Range rg = ui.list("profile/maps/list", vp, int(stats.maps.size()), ui.px(rp(0, 0, 0, 30.3f).h), ui.px(rp(0, 0, 0, 27).h), 1, sel);
+    for (int i = rg.first; i < rg.first + rg.count; ++i)
+        tally_row(ui, "profile/map_report/" + std::to_string(i), ui.list_item_rect(i), stats.maps[std::size_t(i)].first, stats.maps[std::size_t(i)].second);
+    ui.list_end();
+    ui.scrollbar("profile/maps/list", ui.at(rp(1289, 255, 6, 484)));
+}
+
+bool page_local_report(Ui& ui, ShellCtx& ctx, int ladder) {
+    if (stats_old()) return false;
+    if (ladder == 4) page_career(ui, ctx);
+    else if (ladder == 5) page_race_report(ui, ctx);
+    else if (ladder == 6) page_map_report(ui, ctx);
+    else return false;
+    return true;
 }
 
 }  // namespace
@@ -813,6 +955,7 @@ bool screen_profile_window(Ui& ui, ShellCtx& ctx) {
         }
         st.scroll_px["profile/ach/list"] = 0;
         st.scroll_px["profile/hist/list"] = 0;
+        st.scroll_px["profile/maps/list"] = 0;
     }
 
     if (page == 0) page_summary(ui, ctx);
@@ -822,7 +965,8 @@ bool screen_profile_window(Ui& ui, ShellCtx& ctx) {
         if (match_history_old()) page = 0;
         else page_history(ui, ctx);
     } else if (page == 4) page_ladder_summary(ui, ctx);
-    else if (page == 5) page_empty(ui, ui.at(rp(508, 179, 798, 563)), entries.empty() ? std::string() : entries[std::size_t(std::max(0, st.num["profile/ladder"]))].label, "Not connected",
+    else if (page == 5 && page_local_report(ui, ctx, st.num["profile/ladder"])) {
+    } else if (page == 5) page_empty(ui, ui.at(rp(508, 179, 798, 563)), entries.empty() ? std::string() : entries[std::size_t(std::max(0, st.num["profile/ladder"]))].label, "Not connected",
                                    "Ladder standings need a connection.");
     else if (page == 6) page_empty(ui, ui.at(rp(508, 179, 798, 563)), "Trophy Case", "No trophies yet", "Trophies you win are shown here.");
     else page_empty(ui, ui.at(rp(508, 179, 798, 563)), "Reviews", "No map reviews", "Reviews you write are shown here.");

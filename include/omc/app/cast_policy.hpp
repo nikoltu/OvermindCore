@@ -31,6 +31,7 @@ public:
     void set_cooldown_fold(CooldownFold f) { cd_fold_ = std::move(f); }
     using ButtonGate = std::function<bool(std::uint32_t caster, const std::string& requirement)>;
     void set_button_gate(ButtonGate f) { button_gate_ = std::move(f); }
+    std::uint64_t gate_epoch() const { return gate_open_ ? gate_epoch_ : 0; }
     Fixed player_cooldown(const sim::World& world, std::uint32_t caster_id, const std::string& abil_id, Fixed base) const {
         if (!cd_fold_ || base.raw() <= 0 || caster_id >= world.units().size()) return base;
         return cd_fold_(world.units()[caster_id].player, abil_id, base);
@@ -179,6 +180,29 @@ public:
             if (e.abil_id == abil_id) return autocast_on(unit, e.abil_id, e.autocast_default_on);
         return autocast_on(unit, abil_id, cat_->ability_autocast(abil_id).on_by_default);
     }
+    bool autocast_peek(const sim::World& world, std::uint32_t unit, const std::string& abil_id) const {
+        if (unit >= world.units().size()) return false;
+        const auto it = autocast_cache_.find(autocast_key(world.units()[unit]));
+        if (it != autocast_cache_.end())
+            for (const Entry& e : it->second)
+                if (e.abil_id == abil_id) return autocast_on(unit, e.abil_id, e.autocast_default_on);
+        return autocast_on(unit, abil_id, cat_->ability_autocast(abil_id).on_by_default);
+    }
+
+    using BookListener = std::function<void(const std::string&, const std::string&)>;
+    void set_book_listener(BookListener f) { book_listener_ = std::move(f); }
+    bool book(sim::World& world, const std::string& unit_id, const std::string& abil_id) {
+        return book_ability(world, unit_id, abil_id) != nullptr;
+    }
+    int32_t effect_of(const std::string& unit_id, const std::string& abil_id) const {
+        if (const auto it = ondemand_.find(unit_id + '\x1f' + abil_id); it != ondemand_.end())
+            return abils_.effect_of(it->second.slot);
+        if (const auto it = autocast_cache_.find(unit_id); it != autocast_cache_.end())
+            for (const Entry& e : it->second)
+                if (e.abil_id == abil_id) return abils_.effect_of(e.slot);
+        return -1;
+    }
+    void book_autocast(sim::World& world, const std::string& unit_id) { autocast_entries(world, unit_id); }
     void set_autocast(std::uint32_t unit, const std::string& abil_id, bool on) {
         autocast_toggle_[toggle_key(unit, abil_id)] = on;
     }
@@ -200,6 +224,7 @@ public:
     }
 
     int run_autocast(sim::World& world, int player, bool phased = false) {
+        const GateScope scope(*this);
         int casts = 0;
         const auto& units = world.units();
         for (std::uint32_t ci = 0; ci < units.size(); ++ci) {
@@ -229,7 +254,7 @@ public:
                     }
                 }
                 const sim::CastCost ac_cost = order_cost(world, ci, e.slot, e.abil_id);
-                if (abils_.try_cast(world, ci, e.slot, order_tgt, false,
+                if (gate_renew() && abils_.try_cast(world, ci, e.slot, order_tgt, false,
                                     sim::AbilitySystem::cost_at_order() ? nullptr : &ac_cost)) {
                     refold_cooldown(world, ci, e.slot, e.abil_id);
                     if (has_resume) world.issue(ci, resume,  true,  false);
@@ -267,6 +292,7 @@ public:
     }
 
     int run(sim::World& world, int player) {
+        const GateScope scope(*this);
         int casts = 0;
         const auto& units = world.units();
         for (std::uint32_t ci = 0; ci < units.size(); ++ci) {
@@ -285,17 +311,17 @@ public:
                 }
                 bool cast = false;
                 if (e.self_cast) {
-                    cast = enemy_within(world, u, e.engage_range) && abils_.try_cast(world, ci, e.slot, ci);
+                    cast = enemy_within(world, u, e.engage_range) && gate_renew() && abils_.try_cast(world, ci, e.slot, ci);
                 } else if (e.support) {
                     const std::uint32_t tgt = wounded_ally(world, u, e.engage_range, e.heal_vital);
-                    cast = tgt != sim::kNoTarget && abils_.try_cast(world, ci, e.slot, tgt);
+                    cast = tgt != sim::kNoTarget && gate_renew() && abils_.try_cast(world, ci, e.slot, tgt);
                 } else if (e.point_cast) {
                     Fixed px, py;
-                    cast = best_point(world, u, e, px, py) &&
+                    cast = best_point(world, u, e, px, py) && gate_renew() &&
                            abils_.try_cast_point(world, ci, e.slot, px, py);
                 } else {
                     const std::uint32_t tgt = best_target(world, u, e);
-                    cast = tgt != sim::kNoTarget && abils_.try_cast(world, ci, e.slot, tgt);
+                    cast = tgt != sim::kNoTarget && gate_renew() && abils_.try_cast(world, ci, e.slot, tgt);
                 }
                 if (cast) {
                     ++casts;
@@ -490,6 +516,21 @@ private:
         AutoCastFilter autocast_filter;
     };
 
+    struct GateScope {
+        explicit GateScope(CastPolicy& p) : policy(p) {
+            ++policy.gate_epoch_;
+            policy.gate_open_ = true;
+        }
+        ~GateScope() { policy.gate_open_ = false; }
+        GateScope(const GateScope&) = delete;
+        GateScope& operator=(const GateScope&) = delete;
+        CastPolicy& policy;
+    };
+    bool gate_renew() {
+        ++gate_epoch_;
+        return true;
+    }
+
     bool button_allows(std::uint32_t caster, const Entry& e) const {
         return e.button_req.empty() || !button_gate_ || button_gate_(caster, e.button_req);
     }
@@ -596,7 +637,10 @@ private:
             e.autocast_not_behaviors = b->autocast_not_behaviors;
             out.push_back(std::move(e));
         }
-        return autocast_cache_.emplace(unit_id, std::move(out)).first->second;
+        const bool booked = !out.empty();
+        const std::vector<Entry>& kept = autocast_cache_.emplace(unit_id, std::move(out)).first->second;
+        if (booked && book_listener_) book_listener_(unit_id, std::string());
+        return kept;
     }
 
     Entry book_entry(sim::World& world, const std::string& unit_id, const AbilityBuild& b) {
@@ -627,7 +671,11 @@ private:
 
     const Entry* ensure_booked(sim::World& world, std::uint32_t caster_id, const std::string& abil_id) {
         if (caster_id >= world.units().size()) return nullptr;
-        const std::string& unit_id = world.units()[caster_id].catalog_id;
+        const std::string unit_id = world.units()[caster_id].catalog_id;
+        return book_ability(world, unit_id, abil_id);
+    }
+
+    const Entry* book_ability(sim::World& world, const std::string& unit_id, const std::string& abil_id) {
         if (unit_id.empty() || abil_id.empty()) return nullptr;
         const std::string key = unit_id + '\x1f' + abil_id;
         auto it = ondemand_.find(key);
@@ -636,7 +684,7 @@ private:
         if (const data::Catalog::Entry* re = cat_->find("CAbil", abil_id);
             !kRedirectBookOld && re && re->tag == "CAbilRedirectInstant") {
             const std::string handed = cat_->scalar("CAbil", abil_id, "Abil").value_or("");
-            if (!handed.empty() && cat_->find("CAbil", handed)) ensure_booked(world, caster_id, handed);
+            if (!handed.empty() && cat_->find("CAbil", handed)) book_ability(world, unit_id, handed);
         }
         auto b = make_ability(*cat_, abil_id);
         note_reduced(abil_id, b);
@@ -703,7 +751,9 @@ private:
                 e.exc_rel = m;
             }
         }
-        return &(ondemand_[key] = std::move(e));
+        const Entry* kept = &(ondemand_[key] = std::move(e));
+        if (book_listener_) book_listener_(unit_id, abil_id);
+        return kept;
     }
 
     bool best_point(const sim::World& world, const sim::Unit& caster, const Entry& e, Fixed& out_x,
@@ -761,7 +811,10 @@ private:
 
     const data::Catalog* cat_;
     ButtonGate button_gate_;
+    std::uint64_t gate_epoch_ = 0;
+    bool gate_open_ = false;
     CooldownFold cd_fold_;
+    BookListener book_listener_;
     sim::AbilitySystem abils_;
     std::unordered_map<std::string, Entry> ondemand_;
     std::unordered_map<int32_t, std::string> effect_abil_;

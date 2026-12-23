@@ -1,5 +1,6 @@
 #pragma once
 
+#include <functional>
 #include <string>
 
 #include "omc/app/ui_icons.hpp"
@@ -24,8 +25,9 @@ inline constexpr char kCoreLayoutRoot[] = "mods/core.sc2mod/base.sc2data/";
 const ui::LayoutSet* layout_namespace(casc::Storage& store,
                                       const std::string& mod_prefix = kCoreLayoutRoot);
 
+using LayoutTick = std::function<void(int done, int total)>;
 const ui::LayoutSet* layout_namespace(casc::Storage& store, const std::string& mod_prefix,
-                                      const ui::ConstScope& scope);
+                                      const ui::ConstScope& scope, const LayoutTick& tick = LayoutTick{});
 
 const ui::StyleSet* style_namespace(casc::Storage& store);
 

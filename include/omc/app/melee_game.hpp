@@ -34,7 +34,9 @@
 #include "omc/render/fog_field.hpp"
 #include "omc/render/texture_decode.hpp"
 #include "omc/app/console_panel.hpp"
+#include "omc/app/hud_catalog_cache.hpp"
 #include "omc/app/hud_layout.hpp"
+#include "omc/app/hud_message_log.hpp"
 #include "omc/app/hud_buttons.hpp"
 #include "omc/app/hud_ui_state.hpp"
 #include "omc/app/game_clock.hpp"
@@ -48,6 +50,7 @@
 #include "omc/app/match.hpp"
 #include "omc/app/selection.hpp"
 #include "omc/app/tooltip.hpp"
+#include "omc/app/touch_controls.hpp"
 #include "omc/app/shell_retail.hpp"
 #include "omc/app/ui_icons.hpp"
 #include "omc/ui/layout.hpp"
@@ -91,6 +94,9 @@ class WasapiSink;
 
 namespace omc::app {
 
+class NetPlay;
+enum class NetExit : std::uint8_t;
+
 sim::World::AddonBodyFactory addon_body_factory(const data::Catalog& cat);
 
 int card_slot_for_key(const CommandCard& card, char key);
@@ -130,10 +136,11 @@ public:
     int play_event(const std::string& unit_catalog_id, data::UnitEvent ev, float gain = 1.0f,
                    float listener_distance = -1.0f, float listener_pan = 0.0f);
 
-    int play_clip(const std::string& key, const PcmClip& clip, float gain = 1.0f, double rate_factor = 1.0);
+    int play_clip(const std::string& key, const PcmClip& clip, float gain = 1.0f, double rate_factor = 1.0,
+                  const std::string& category = {});
     int play_clip_limited(const std::string& sound_id, int dupe_destroy, int dupe_mute, const std::string& key,
                           const PcmClip& clip, float gain = 1.0f, double rate_factor = 1.0, bool dupe_prevent = false,
-                          int priority = 32);
+                          int priority = 32, const std::string& category = {});
     float last_rolloff_gain() const { return last_rolloff_gain_; }
     int play_sound(const std::string& sound_id, float gain = 1.0f);
     int last_voice_id() const { return last_voice_id_; }
@@ -385,7 +392,7 @@ public:
         bool volumes(std::uint32_t id, std::vector<PickVolume>& out) const override;
         bool may_hit(std::uint32_t id, const float* o, const float* d) const override;
         bool broadphase = true;
-        mutable std::map<std::pair<const formats::Model*, int>, float> reach;
+        mutable std::map<std::pair<std::uint64_t, int>, float> reach;
     };
     void set_pick_broadphase(bool on) { pick_volumes_.broadphase = on; }
     const PickVolumes& pick_volumes_for_test() const { return pick_volumes_; }
@@ -597,6 +604,12 @@ public:
     };
     bool human_train(std::uint32_t producer, const std::string& unit_id);
     std::vector<std::uint32_t> producers_by_queue(std::uint32_t first) const;
+    std::uint32_t group_train_taker(std::uint32_t lead, const std::string& ability, const std::string& unit) const;
+    std::uint32_t group_warp_taker(std::uint32_t lead, const std::string& ability, const std::string& unit) const;
+    std::uint32_t armed_warp_gate() const;
+    bool research_unpowered(std::uint32_t id, const std::string& ability) const;
+    bool group_research_open(std::uint32_t lead, const std::string& ability) const;
+    bool refuse_supply(const std::string& unit);
     bool human_warp_train(std::uint32_t producer, const std::string& unit_id, sim::Fixed tx,
                           sim::Fixed ty);
     std::vector<TrainCardEntry> selection_train_card();
@@ -712,6 +725,18 @@ public:
     }
     std::vector<std::uint32_t> defer_busy(const std::vector<std::uint32_t>& ids, const std::string& cmd, bool shift);
     void run_deferred(std::uint32_t id, const std::string& cmd);
+    static bool card_queue_rest_old();
+    bool defer_at(std::uint32_t id, const std::string& cmd, sim::Fixed x, sim::Fixed y, bool shift);
+    bool issue_deferred(std::uint32_t id, const std::string& cmd, sim::Fixed x, sim::Fixed y);
+    bool run_deferred_action(const ClientAction& a);
+    std::string card_toggle_verb(const std::string& abil) const;
+    bool queue_card_ability(const std::string& abil, const std::string& command, bool shift);
+    bool lift_now(std::uint32_t id);
+    bool human_return_cargo(std::uint32_t worker);
+    void run_card_deferred(std::uint32_t id, const std::string& verb, std::string arg);
+    void begin_root_walk(std::uint32_t id, const std::string& abil, sim::Fixed x, sim::Fixed y);
+    void sync_root_holds();
+    std::vector<sim::Order> drawn_orders(std::uint32_t id) const;
     bool refuse_ability_press(const AbilityCardEntry& e, float cell_cooldown);
     static bool cast_queue_old() {
         static const bool v = std::getenv("OMC_CAST_QUEUE_OLD") != nullptr;
@@ -749,6 +774,10 @@ public:
     OrderLog current_replay_log() const {
         OrderLog snap = replay_log_;
         snap.total_ticks = world_.tick();
+        if (!replay_drive_) {
+            snap.has_state_hash = true;
+            snap.state_hash = match_.state_hash();
+        }
         return snap;
     }
     void set_replay_meta(std::string map_id, std::vector<std::int32_t> races, std::vector<std::int32_t> teams = {},
@@ -768,16 +797,32 @@ public:
     void resume_live() {
         if (!replay_drive_) return;
         replay_drive_ = false;
-        replay_log_.orders = replay_source_.orders;
+        replay_exact_now_ = false;
+        replay_log_.orders.assign(replay_source_.orders.begin(),
+                                  replay_source_.orders.begin() + std::ptrdiff_t(replay_cursor_));
+        replay_log_.exact_from = replay_source_.exact_from >= 0 ? replay_source_.exact_from : world_.tick();
         if (replay_log_.map_id.empty()) replay_log_.map_id = replay_source_.map_id;
         if (replay_log_.player_races.empty()) replay_log_.player_races = replay_source_.player_races;
         world_.set_order_sink(replay_recorder_.get());
+        finish_mission_feed();
     }
+    void start_mission_record(MissionRecord record, bool feed);
+    void finish_mission_feed();
+    void drop_mission_record() { replay_log_.has_mission = mission_feed_ = false; }
+    bool has_mission_record() const { return replay_log_.has_mission; }
+    const MissionSample& mission_sample(int tick);
+    bool mission_input(const MissionInput& in);
+    bool begin_fast_replay();
+    bool fast_replay(int max_ticks, ReplayTrace* trace = nullptr);
+    void end_fast_replay();
+    LogRecorder* order_recorder() const { return match_.recorder(); }
     int replay_total_ticks() const { return replay_total_; }
     ReplayTrace run_replay_to_end();
+    bool replay_diverged() const { return replay_diverged_; }
 
     MatchResult::Outcome outcome() const { return outcome_; }
     void surrender(int player);
+    void leave_match();
     int surrendered_player() const { return surrendered_player_; }
     bool viewer_defeated() const;
     void set_stalemate(sim::Fixed test_s, sim::Fixed warning_s) {
@@ -798,10 +843,24 @@ public:
     bool step(const render::InputState& in, float dt_ms,
               std::vector<render::SceneInstance>& scene, render::Camera& cam);
 
+    void attach_net(NetPlay* net);
+    NetPlay* net() const { return net_; }
+    struct NetExitRow {
+        std::int32_t player;
+        NetExit how;
+        std::int32_t tick;
+        double at_ms;
+    };
+    const std::vector<NetExitRow>& net_exits() const { return net_exits_; }
+    double clock_ms() const { return clock_ms_; }
+
+    int objectives_bottom() const { return objectives_bottom_; }
     void set_mission_text(std::function<MissionText(int)> f) { mission_text_ = std::move(f); }
+    void set_mission_portrait(MissionPortraitSource f) { mission_portrait_ = std::move(f); }
     void set_tick_hook(std::function<void(int)> f) { tick_hook_ = std::move(f); }
     void set_mission_presentation(const MissionPresentation& p) { presentation_ = p; }
     void set_cinematic_skip(std::function<bool()> f) { cinematic_skip_ = std::move(f); }
+    void set_mission_input(std::function<bool(const MissionInput&)> f) { mission_input_ = std::move(f); }
     const MissionPresentation& mission_presentation() const { return presentation_; }
     const std::string& mission_caption_shown() const { return caption_shown_; }
     int human_player() const { return cfg_.human_player; }
@@ -958,6 +1017,13 @@ public:
     const sim::ScanSweep& scan_sweep() const { return world_.scan_sweep(); }
 
     void set_speed(GameClock::Speed s) { clock_.set_speed(s); }
+    void set_speed_lock(std::function<bool()> f) { speed_lock_ = std::move(f); }
+    bool speed_locked() const { return speed_lock_ && !OMC_ENV_ONCE("OMC_SPEED_LOCK_OLD") && speed_lock_(); }
+    bool request_speed(GameClock::Speed s) {
+        if (speed_locked()) return false;
+        set_speed(s);
+        return true;
+    }
     GameClock::Speed speed() const { return clock_.speed(); }
     void set_paused(bool p) { clock_.set_paused(p); }
     void toggle_pause() { clock_.toggle_pause(); }
@@ -970,8 +1036,27 @@ public:
     void publish_alliance_tint() const;
     void refresh_hud_buttons(std::uint32_t view_w, std::uint32_t view_h);
     bool on_hud_button(const HudPress& press);
+    bool unit_is_hero(const sim::Unit& u);
+    void own_heroes(std::vector<std::uint32_t>& ids);
+    bool select_hero(std::size_t index);
+    void hero_buttons_refresh(std::uint32_t view_w, std::uint32_t view_h);
+    void hero_buttons_draw(std::uint32_t view_w, std::uint32_t view_h, std::vector<std::uint8_t>& out);
+    void hero_hotkey(const render::InputState& in);
+    std::string hero_key(std::size_t index) const;
     void hud_dispatch_hotkeys(const render::InputState& in);
     void open_pause_menu();
+    bool escape_closes_panel() const {
+        const HudMenuUi& m = hud_ui_.menu;
+        return pause_menu_open_ || m.help_open || m.social_open || m.chat_panel_open || m.message_log_open;
+    }
+    bool open_message_log();
+    bool message_log_available() const;
+    const MatchLog& message_log() const { return match_log_; }
+    bool message_log_input(const render::InputState& in);
+    void message_log_draw(std::uint32_t view_w, std::uint32_t view_h, std::vector<std::uint8_t>& out);
+    void message_log_captions();
+    void message_log_chat(int player, ChatRecipient to, const std::string& text);
+    void message_log_forward();
     bool hud_menu_on_button(const HudPress& press);
     bool hud_minimap_on_button(const HudPress& press);
     bool hud_selection_on_button(const HudPress& press);
@@ -1003,9 +1088,26 @@ public:
     void hud_menu_draw(std::uint32_t view_w, std::uint32_t view_h, std::vector<std::uint8_t>& out);
     void mission_text_draw(std::uint32_t view_w, std::uint32_t view_h, std::vector<std::uint8_t>& out, bool objectives = true);
     std::function<MissionText(int)> mission_text_;
+    int objectives_bottom_ = 0;
+    MissionPortraitSource mission_portrait_;
+    void mission_portrait_window(std::uint32_t view_w, std::uint32_t view_h, std::vector<std::uint8_t>& out, const HudRect& r,
+                                 const std::vector<MissionCaption>& captions);
+    MissionPortraitImage mission_portrait_image(const MissionCaption& speaker, int w, int h);
+    std::vector<MissionMark> mission_marks_;
+    void mission_marks_draw(std::uint32_t view_w, std::uint32_t view_h, std::vector<std::uint8_t>& out);
+    void mission_subtitles(std::uint32_t view_w, std::uint32_t view_h, std::vector<std::uint8_t>& out, const std::vector<MissionCaption>& captions);
     std::function<void(int)> tick_hook_;
     MissionPresentation presentation_;
     std::function<bool()> cinematic_skip_;
+    std::function<bool(const MissionInput&)> mission_input_;
+    bool mission_feed_ = false;
+    std::size_t mission_cursor_ = 0;
+    MissionSample mission_now_;
+    bool run_mission_input(const MissionInput& in);
+    void note_mission_input(const MissionInput& in);
+    struct FastReplay;
+    std::shared_ptr<FastReplay> fast_replay_;
+    std::function<bool()> speed_lock_;
     std::string caption_text_, caption_shown_;
     int caption_tick_ = 0;
     bool presentation_draw(std::uint32_t view_w, std::uint32_t view_h, std::vector<std::uint8_t>& out, bool console);
@@ -1015,7 +1117,11 @@ public:
     std::vector<std::uint32_t> idle_workers() const;
     bool alert_recall();
     void pause_rects(std::uint32_t view_w, std::uint32_t view_h, PauseRect& resume, PauseRect& quit) const { pause_menu_rects(view_w, view_h, resume, quit); }
-    struct PauseRects { PauseRect resume{}, quit{}, save{}, load{}, settings{}; bool has_save = false, has_load = false, has_settings = false; };
+    struct PauseRects { PauseRect resume{}, quit{}, save{}, load{}, settings{}, pause{}, messages{}; bool has_save = false, has_load = false, has_settings = false, has_pause = false, has_messages = false; };
+    enum class PauseRow { None, Messages, Settings, Save, Load, Pause, Quit, Resume };
+    PauseRow pause_row_at(const render::InputState& in);
+    bool pause_dialog_draw(std::uint32_t view_w, std::uint32_t view_h, std::vector<std::uint8_t>& out);
+    void set_mission_match(bool on) { mission_match_ = on; }
     PauseRects pause_rects_all(std::uint32_t view_w, std::uint32_t view_h) const;
     void set_pause_actions(std::function<void()> on_save, std::function<void()> on_load) { on_save_ = std::move(on_save); on_load_ = std::move(on_load); }
     void set_pause_settings_action(std::function<void()> on_settings) { on_settings_ = std::move(on_settings); }
@@ -1028,6 +1134,9 @@ public:
         card_page_ = 0;
     }
     const MessageLog& messages() const { return messages_; }
+    void show_save_result(bool saved) {
+        messages_.emit(saved ? MsgZone::Alert : MsgZone::Error, saved ? "Game saved" : "Game could not be saved", 5.0f);
+    }
     const sim::ScoreKeeper& score() const { return score_; }
     const SelectionGroups& subgroups() const { return sel_groups_; }
     std::uint32_t cast_lead() const { return human_lead_caster(); }
@@ -1060,15 +1169,20 @@ public:
         cy = float(sy / n);
         return true;
     }
-    void recall_double_tap(int slot) {
+    static constexpr int kHeroTapSlot = 1000;
+    bool take_double_tap(int slot) {
         if (last_recall_slot_ == slot && clock_ms_ - last_recall_ms_ <= kDoubleClickMs) {
-            float cx = 0.0f, cy = 0.0f;
-            if (control_group_center(groups_, slot, world_, cx, cy)) camctl_.focus = {cx, cy, ground_z_at(cx, cy)};
             last_recall_slot_ = -1;
-            return;
+            return true;
         }
         last_recall_slot_ = slot;
         last_recall_ms_ = clock_ms_;
+        return false;
+    }
+    void recall_double_tap(int slot) {
+        if (!take_double_tap(slot)) return;
+        float cx = 0.0f, cy = 0.0f;
+        if (control_group_center(groups_, slot, world_, cx, cy)) camctl_.focus = {cx, cy, ground_z_at(cx, cy)};
     }
     const render::ActorDriver& driver() const { return driver_; }
     float map_w() const { return map_w_; }
@@ -1157,6 +1271,12 @@ private:
     void ensure_minimap_terrain();
     void update_minimap_fog(int viewed);
     void update_camera(const render::InputState& in, float dt_s);
+    struct TouchView;
+    const render::InputState& touch_input(const render::InputState& in, render::InputState& out);
+    float edge_margin() const { return touch_on_ ? -1e9f : cfg_.edge_margin; }
+    TouchControls touch_;
+    bool touch_on_ = false, touch_box_ = false;
+    float touch_box_x_ = 0.0f, touch_box_y_ = 0.0f;
     void handle_commands(const render::InputState& in, float aspect);
     bool cancel_pending_modal();
     void pause_menu_rects(std::uint32_t view_w, std::uint32_t view_h, PauseRect& resume,
@@ -1170,6 +1290,22 @@ private:
         return tech_state_of(cfg_.human_player, producer);
     }
     data::TechState tech_state_of(int player, std::uint32_t producer = sim::kNoTarget) const;
+    struct InnateLink {
+        std::string id;
+        std::vector<bool> on_creep;
+    };
+    struct GateTech {
+        std::uint64_t epoch = 0;
+        int player = -1;
+        std::uint32_t caster = sim::kNoTarget;
+        data::TechState st;
+        std::vector<std::uint32_t> ammo;
+        std::unordered_map<std::string, std::vector<InnateLink>> innate;
+    };
+    GateTech gate_tech_;
+    std::vector<InnateLink> innate_links(const std::string& unit_id) const;
+    void add_producer_tech(data::TechState& st, std::uint32_t producer, GateTech* gate = nullptr) const;
+    const data::TechState& gate_tech_state(std::uint64_t epoch, std::uint32_t caster);
 
     const std::string& behavior_id_of_tag(std::uint32_t tag) const;
     mutable std::unordered_map<std::uint32_t, std::string> behavior_tags_;
@@ -1220,7 +1356,41 @@ private:
     OrderLog replay_source_;
     std::size_t replay_cursor_ = 0;
     int replay_total_ = 0;
-    void inject_replay_orders(int tick);
+    bool replay_exact_now_ = false;
+    bool replay_finished_ = false;
+    bool replay_diverged_ = false;
+    void finish_replay();
+    void feed_replay(ReplayPhase phase);
+    void apply_replay_order(const TimedOrder& t);
+    void apply_replay_note(const TimedOrder& t);
+    void name_replay_cast(TimedOrder& t);
+    void rebuild_replay_proto(std::int32_t player, sim::Unit& proto) const;
+    void replay_tier_morph(std::uint32_t id, const std::string& unit_type);
+    bool launch_nova(std::uint32_t caster, sim::Fixed x, sim::Fixed y);
+    Match::Localized localize_command(std::int32_t player, TimedOrder& t);
+    bool localize_train(std::int32_t player, TimedOrder& t) const;
+    bool localize_build(std::int32_t player, TimedOrder& t) const;
+    bool execute_charged_build(std::int32_t player, const TimedOrder& t);
+    struct NetBinding;
+    struct NetBuild {
+        std::uint32_t worker;
+        int minerals;
+        int gas;
+    };
+    bool net_step(float dt_ms);
+    bool net_menu_frame(const render::InputState& in, float dt_ms, std::vector<render::SceneInstance>& scene,
+                        render::Camera& cam);
+    void net_toggle_pause();
+    bool net_quit();
+    bool net_build_sent(std::uint32_t worker) const;
+    int net_build_minerals() const;
+    int net_build_gas() const;
+    bool net_send_charged_build(std::uint32_t caster, sim::Fixed x, sim::Fixed y);
+    bool net_send_nova(std::uint32_t caster, sim::Fixed x, sim::Fixed y);
+    NetPlay* net_ = nullptr;
+    bool net_quit_ = false;
+    std::vector<NetBuild> net_builds_;
+    std::vector<NetExitRow> net_exits_;
     void snap_build_site(sim::Fixed& wx, sim::Fixed& wy) const;
     bool build_site_on_grid(sim::Fixed wx, sim::Fixed wy) const;
     bool on_live_gas_node(sim::Fixed wx, sim::Fixed wy) const {
@@ -1257,6 +1427,10 @@ private:
     std::string error_sound_id(sim::CmdError e) const;
     std::vector<HudGroupButton> hud_group_buttons_;
     HudButtons hud_buttons_;
+    std::vector<std::uint32_t> hud_heroes_;
+    double hud_heroes_ms_ = -1.0;
+    std::size_t hud_heroes_units_ = 0;
+    std::unordered_map<std::string, bool> hero_types_;
     HudRect hud_empty_group_tab_{0, 0, 0, 0};
     HudUiState hud_ui_;
     std::vector<HudAlertItem> hud_alert_items_;
@@ -1393,6 +1567,9 @@ private:
         std::vector<std::uint8_t> img;
     };
     PortraitCache portrait_cache_;
+    PortraitCache mission_portrait_cache_;
+    std::string mission_portrait_key_;
+    double mission_portrait_start_ms_ = 0.0;
     bool portrait_async_ = false;
     std::uint32_t prefetch_tick_ = 0;
     bool mem_marked_ = false;
@@ -1428,13 +1605,17 @@ private:
     CommandCard compose_command_card_cached(std::vector<BuildCardEntry>& builds, std::vector<AbilityCardEntry>& abils,
                                             std::vector<TrainCardEntry>& trains, std::vector<SubmenuCardEntry>& submenus);
     std::unordered_map<std::string, float> display_h_cache_;
-    std::unordered_map<const formats::Model*, WireMask> wire_mask_cache_;
-    std::unordered_map<const formats::Model*, float> model_diam_cache_;
-    std::unordered_map<const formats::Model*, bool> self_lit_cache_;
-    std::unordered_map<const formats::Model*, float> ref_z_cache_;
+    mutable HudCatalogCache hud_catalog_;
+    std::unordered_map<std::uint64_t, WireMask> wire_mask_cache_;
+    std::unordered_map<std::uint64_t, float> model_diam_cache_;
+    std::unordered_map<std::uint32_t, double> blob_born_ms_;
+    std::unordered_map<std::string, bool> blob_allowed_cache_;
+    std::unordered_map<std::uint64_t, bool> self_lit_cache_;
+    std::unordered_map<std::uint64_t, float> ref_z_cache_;
     void clear_model_caches() {
         wire_mask_cache_.clear();
         model_diam_cache_.clear();
+        blob_allowed_cache_.clear();
         self_lit_cache_.clear();
         ref_z_cache_.clear();
     }
@@ -1465,7 +1646,6 @@ private:
     float map_w_ = 0, map_h_ = 0;
     float playable_x0_ = -1.0f, playable_y0_ = -1.0f, playable_x1_ = -1.0f, playable_y1_ = -1.0f;
     float cam_left_ = 0.0f, cam_right_ = 0.0f, cam_bottom_ = 0.0f;
-    float fps_smooth_ = 0.0f;
     sim::VisionGrid vision_;
     render::FogOverlay fog_;
     std::vector<std::uint8_t> minimap_terrain_;
@@ -1487,6 +1667,8 @@ private:
     render::UnitOverlay unit_overlay_;
     ControlGroups groups_;
     MessageLog messages_;
+    MatchLog match_log_;
+    MatchLogWindow message_log_window_;
     AlertWatcher alerts_;
     sim::ScoreKeeper score_;
     std::vector<std::uint8_t> death_seen_;
@@ -1519,7 +1701,7 @@ private:
     };
     std::vector<DoodadDraw> doodad_draw_;
     std::vector<DoodadDraw> fluff_draw_;
-    std::unordered_map<const formats::Model*, render::VariationTakes> stand_takes_;
+    std::unordered_map<std::uint64_t, render::VariationTakes> stand_takes_;
     std::optional<data::Catalog::HallucinationLook> halluc_look_;
     bool halluc_look_resolved_ = false;
     std::uint32_t halluc_tag_ = 0;
@@ -1533,6 +1715,7 @@ private:
         std::uint64_t frame = 0;
         int seq = -1;
         float attack_ms = 0.0f, hold_ms = 0.0f, decay_ms = 0.0f;
+        float end_ms = -1.0f;
     };
     std::unordered_map<std::string, FxDecal> fx_decals_;
     std::uint64_t fx_decal_frame_ = 0;
@@ -1544,8 +1727,12 @@ private:
         float yaw = 0.0f;
         float scale = 1.0f;
         int player = -1;
+        std::uint32_t host = 0xffffffffu;
+        float host_dyaw = 0.0f;
     };
+    static constexpr std::uint32_t kNoFxHost = 0xffffffffu;
     std::vector<ImpactFx> impact_fx_;
+    void place_launch_fx(const sim::Unit& shooter, ImpactFx& fx);
     struct EffectDoodad {
         const formats::Model* model = nullptr;
         std::string model_id;
@@ -1684,7 +1871,7 @@ private:
     bool minimap_place_armed(sim::Fixed wx, sim::Fixed wy, bool queued);
     void place_pending_build(sim::Fixed wx, sim::Fixed wy, bool have, bool shift);
     bool root_site(const std::string& abil, std::uint32_t id, sim::Fixed& x, sim::Fixed& y) const;
-    bool root_order(sim::Fixed wx, sim::Fixed wy);
+    bool root_order(sim::Fixed wx, sim::Fixed wy, bool queued = false);
     void step_root_walks();
     CommandCard compose_subgroup_card(std::vector<BuildCardEntry>& builds, std::vector<AbilityCardEntry>& abils,
                                       std::vector<TrainCardEntry>& trains, std::vector<SubmenuCardEntry>& submenus);
@@ -1864,6 +2051,8 @@ private:
     bool prev_num_[10] = {};
 
     bool pause_menu_open_ = false;
+    bool mission_match_ = false;
+    bool pause_held_ = false;
     std::function<void()> on_save_, on_load_, on_settings_;
     bool prev_esc_ = false;
     bool esc_card_ = false;

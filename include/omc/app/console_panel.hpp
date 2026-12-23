@@ -55,6 +55,10 @@ inline PortraitDof& portrait_dof() {
     static PortraitDof d;
     return d;
 }
+inline std::string& portrait_sequence() {
+    static std::string name;
+    return name;
+}
 inline int& portrait_load_mode() {
     static int m = 0;
     return m;

@@ -52,7 +52,7 @@ bool World::point_visible_to(int32_t player, Fixed x, Fixed y) const {
     if (player < 0) return true;
     if (scan_reveals(player, x, y, false)) return true;
     for (const Unit& a : units_) {
-        if (!a.alive || a.sight.raw() <= 0) continue;
+        if (!a.alive || a.sight.raw() <= 0 || aboard_unseeing(a)) continue;
         const bool by_team = are_allied(a.player, player);
         const bool by_grant = a.vision_player >= 0 && are_allied(a.vision_player, player);
         if (!by_team && !by_grant) continue;

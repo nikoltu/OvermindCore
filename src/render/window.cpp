@@ -31,6 +31,8 @@
 #include "omc/casc/storage.hpp"
 #include "omc/formats/dds.hpp"
 #include "omc/render/anim.hpp"
+#include "omc/render/depth_format.hpp"
+#include "omc/render/image_limit.hpp"
 #include "omc/render/vk_helpers.hpp"
 #include "omc/render/vk_raii.hpp"
 #include "omc/render/wsi_device.hpp"
@@ -177,7 +179,7 @@ WindowResult render_window(const std::vector<SceneInstance>& instances,
     std::vector<VkImage> swap_images(nimg);
     vkGetSwapchainImagesKHR(dev, rawSwap, &nimg, swap_images.data());
 
-    const VkFormat kDepth = VK_FORMAT_D32_SFLOAT;
+    const VkFormat kDepth = pick_depth_format(pd);
     std::vector<Unique<VkImageView>> swap_views(nimg);
     std::vector<Image> depths(nimg);
     for (uint32_t i = 0; i < nimg; ++i) {
@@ -207,7 +209,7 @@ WindowResult render_window(const std::vector<SceneInstance>& instances,
                                const char* usage, int def) -> int {
         if (const formats::M3Layer* layer = layer_ptr_of(m, material, usage)) {
             if (!layer->inline_rgba.empty() && layer->inline_w && layer->inline_h &&
-                layer->inline_w <= 16384 && layer->inline_h <= 16384 &&
+                (!image_limit_old() || (layer->inline_w <= 16384 && layer->inline_h <= 16384)) &&
                 layer->inline_rgba.size() >= size_t(layer->inline_w) * layer->inline_h * 4) {
                 auto it = inline_index.find(layer);
                 if (it != inline_index.end()) return it->second;
@@ -326,6 +328,9 @@ WindowResult render_window(const std::vector<SceneInstance>& instances,
     const VkFormat kTexColor = VK_FORMAT_R8G8B8A8_UNORM;
     std::vector<Image> textures;
     std::vector<Buffer> staging;
+    const uint32_t limit = image_limit(pd);
+    for (TexData& td : texdata)
+        if (td.w > limit || td.h > limit) td.rgba = fit_rgba(td.rgba, td.w, td.h, 1, limit);
     for (const auto& td : texdata) {
         textures.push_back(make_image(pd, dev, kTexColor,
                                       VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,

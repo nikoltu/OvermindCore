@@ -2,6 +2,7 @@
 #include <cmath>
 #include <cstdlib>
 
+#include "omc/app/map_list.hpp"
 #include "omc/app/shell_page.hpp"
 
 namespace omc::app::shell {
@@ -125,10 +126,25 @@ bool custom_page(Ui& ui, ShellCtx& ctx, Tab tab) {
         Opts o;
         o.enabled = enabled_ui;
         o.hint = tab == Tab::Melee ? "Type to filter the maps by name." : "Needs the online service.";
-        const float right = tab == Tab::Lobbies ? 648.0f : (tab == Tab::Campaigns ? 683.0f : 532.0f);
+        const float right = tab == Tab::Lobbies ? 648.0f : (tab == Tab::Campaigns ? 683.0f : (tab == Tab::Melee && !map_kinds_old() ? 385.0f : 532.0f));
         if (ui.text_field(std::string("custom/search") + std::to_string(ti), g.x(95.0f, 207.0f, right, 231.0f), search, 40, search_hint[ti], o)) st.scroll_px["custom/maps"] = 0;
     }
     int sort = int(st.num["custom/sort"]);
+    int kind = 0;
+    static const MapKind kKinds[] = {MapKind::Melee, MapKind::Ladder, MapKind::Custom, MapKind::Ums, MapKind::Arcade, MapKind::Campaign};
+    if (tab == Tab::Melee && !map_kinds_old()) {
+        std::vector<std::string> names = {"All kinds"};
+        for (const MapKind k : kKinds) names.push_back(map_kind_label(k));
+        Opts o;
+        o.enabled = enabled_ui;
+        o.hint = "Show one kind of map. The first use reads the maps, so the list fills up over a moment.";
+        kind = std::clamp(st.num["custom/kind"], 0, int(names.size()) - 1);
+        if (ui.dropdown("custom/kind", g.x(396.0f, 207.0f, 534.0f, 231.0f), names, kind, o)) {
+            st.num["custom/kind"] = kind;
+            st.scroll_px["custom/maps"] = 0;
+        }
+        if (kind > 0 && ui.input()) ctx.warm_map_kinds(1);
+    }
     if (tab == Tab::Melee) {
         Opts o;
         o.hint = "Every listed map plays in the current expansion.";
@@ -164,19 +180,20 @@ bool custom_page(Ui& ui, ShellCtx& ctx, Tab tab) {
         std::vector<int> order;
         const std::string needle = lower(search);
         for (std::size_t i = 0; i < maps.size(); ++i)
-            if (!maps[i].path.empty() && (needle.empty() || lower(maps[i].name).find(needle) != std::string::npos)) order.push_back(int(i));
+            if (!maps[i].path.empty() && (kind == 0 || (ctx.map_kind_known(int(i)) && ctx.map_kind(int(i)) == kKinds[kind - 1])) && (needle.empty() || lower(maps[i].name).find(needle) != std::string::npos)) order.push_back(int(i));
         if (sort == 1) std::sort(order.begin(), order.end(), [&maps](int a, int b) { return lower(maps[std::size_t(a)].name) < lower(maps[std::size_t(b)].name); });
         for (std::size_t i = 0; i < maps.size(); ++i)
-            if (maps[i].path.empty() && ctx.has_arena() && (needle.empty() || std::string("test arena (built-in)").find(needle) != std::string::npos)) order.push_back(int(i));
+            if (kind == 0 && maps[i].path.empty() && ctx.has_arena() && (needle.empty() || std::string("test arena (built-in)").find(needle) != std::string::npos)) order.push_back(int(i));
         ui.text(g.x(145.0f, 252.0f, 400.0f, 270.0f), "MAP", v2::kLabel, v2::kTextHi);
         ui.text(g.x(693.0f, 252.0f, 820.0f, 270.0f), "AUTHOR", v2::kLabel, v2::kTextHi);
         const Rect vp = g.x(95.0f, 278.0f, 827.0f, 713.0f);
-        const int pitch = p(29.0f), row_h = p(26.0f);
+        const int row_h = ui.touch_row(p(26.0f)), pitch = p(29.0f) + row_h - p(26.0f);
+        const int filled = row_h == p(26.0f) ? 15 : (vp.h() + pitch - row_h) / pitch;
         int sel_row = -1;
         for (std::size_t i = 0; i < order.size(); ++i)
             if (order[i] == selected) sel_row = int(i);
         int moved = sel_row;
-        const Ui::Range rgn = ui.list("custom/maps", vp, std::max(int(order.size()), 15), pitch, row_h, 1, moved);
+        const Ui::Range rgn = ui.list("custom/maps", vp, std::max(int(order.size()), filled), pitch, row_h, 1, moved);
         if (lobby_open) moved = sel_row;
         if (moved != sel_row && moved >= 0 && moved < int(order.size())) {
             sel_row = moved;
@@ -215,7 +232,7 @@ bool custom_page(Ui& ui, ShellCtx& ctx, Tab tab) {
             const platform::MapEntry& e = maps[std::size_t(selected)];
             name = e.path.empty() ? std::string("Test arena") : ctx.map_display_name(selected);
             sub = e.path.empty() ? std::string("Built in") : ctx.map_doc_info(selected, "Author");
-            info = std::to_string(ctx.map_start_count(selected)) + " players | Melee";
+            info = std::to_string(ctx.map_start_count(selected)) + " players | " + (map_kinds_old() || e.path.empty() ? "Melee" : map_kind_label(ctx.map_kind(selected)));
             body = ctx.map_doc_info(selected, "DescLong");
             if (body.empty()) body = ctx.map_doc_info(selected, "DescShort");
             preview = ctx.map_preview(selected);
@@ -254,6 +271,12 @@ bool custom_page(Ui& ui, ShellCtx& ctx, Tab tab) {
         m.why_disabled = "Mods are not part of this client yet.";
         ui.button("custom/create_mod", g.x(306.0f, 740.0f, 505.0f, 782.0f), "CREATE WITH MOD", ButtonKind::Normal, m);
         if (ui.button("custom/map_info", g.x(527.0f, 740.0f, 725.0f, 782.0f), "MAP INFO", ButtonKind::Normal, mi) && mi.enabled) ctx.router.follow("MapInfoButton");
+        if (!map_kinds_old() && ctx.can_import_maps()) {
+            Opts im;
+            im.enabled = enabled_ui;
+            im.hint = "Copy maps of other players from a folder into this client's own map folder.";
+            if (ui.button("custom/import", g.x(747.0f, 740.0f, 845.0f, 782.0f), "IMPORT", ButtonKind::Normal, im) && im.enabled) ctx.import_maps();
+        }
     } else if (tab == Tab::Lobbies) {
         Opts j;
         j.enabled = false;

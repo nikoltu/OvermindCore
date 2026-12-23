@@ -1,6 +1,7 @@
 #include "omc/net/turn_scheduler.hpp"
 
 #include <algorithm>
+#include <cstdlib>
 #include <set>
 
 namespace omc::net {
@@ -8,6 +9,35 @@ namespace omc::net {
 double TurnConfig::interval_for(int32_t turn_ticks, double ticks_per_second) {
     if (ticks_per_second <= 0.0) return 0.0;
     return double(turn_ticks) * 1000.0 / ticks_per_second;
+}
+
+int32_t PauseBook::count(int32_t slot) const {
+    const auto it = used.find(slot);
+    return it == used.end() ? 0 : it->second;
+}
+
+std::vector<uint8_t> PauseBook::rule(const NetCommand& c, double now_ms, int32_t limit, double hold_ms) {
+    const bool on = c.kind == NetCommandKind::Pause;
+    const bool granted = on ? may_pause(c.slot, limit) : may_resume(c.slot, now_ms, hold_ms);
+    if (granted && on) {
+        ++used[c.slot];
+        by = c.slot;
+        since = now_ms;
+    }
+    if (granted) paused = on;
+    return {uint8_t(granted ? 1 : 0), uint8_t(count(c.slot))};
+}
+
+bool PauseBook::follow(const NetCommand& c, double now_ms, int32_t limit) {
+    if (c.bytes.size() != 2 || c.bytes[0] > 1 || int32_t(c.bytes[1]) > limit) return false;
+    used[c.slot] = c.bytes[1];
+    if (c.bytes[0] == 0) return true;
+    paused = c.kind == NetCommandKind::Pause;
+    if (paused) {
+        by = c.slot;
+        since = now_ms;
+    }
+    return true;
 }
 
 TurnHost::TurnHost(TurnConfig cfg, std::vector<int32_t> playing_slots) : cfg_(cfg) {
@@ -52,6 +82,55 @@ void TurnHost::leave(int32_t slot) {
     settle_hashes();
 }
 
+void TurnHost::purge(int32_t slot) {
+    incoming_.erase(std::remove_if(incoming_.begin(), incoming_.end(), [&](const NetCommand& c) { return c.slot == slot; }),
+                    incoming_.end());
+}
+
+void TurnHost::drop(int32_t slot) {
+    auto it = slots_.find(slot);
+    if (it == slots_.end() || it->second.gone) return;
+    it->second.gone = true;
+    it->second.playing = false;
+    it->second.queued = 0;
+    NetCommand end{slot, 0, NetCommandKind::Drop, {}};
+    for (const NetCommand& c : incoming_)
+        if (c.slot == slot && (c.kind == NetCommandKind::Leave || c.kind == NetCommandKind::Surrender))
+            end = NetCommand{slot, c.seq, NetCommandKind::Leave, {}};
+    purge(slot);
+    injected_.push_back(std::move(end));
+    settle_hashes();
+}
+
+void TurnHost::resume_at(uint32_t turn, bool paused, int32_t slot, uint32_t next_seq) {
+    next_turn_ = turn;
+    paused_ = paused;
+    auto it = slots_.find(slot);
+    if (it == slots_.end()) return;
+    it->second.ack = int64_t(turn) - 1;
+    it->second.next_seq = next_seq;
+}
+
+bool TurnHost::waiting_for(int32_t slot) const {
+    auto it = slots_.find(slot);
+    return it != slots_.end() && it->second.playing && it->second.ack < int64_t(next_turn_) - 1;
+}
+
+bool TurnHost::held_up_by(int32_t slot) const {
+    auto it = slots_.find(slot);
+    return it != slots_.end() && it->second.playing && it->second.ack < int64_t(next_turn_) - cfg_.sync_limit;
+}
+
+int64_t TurnHost::last_ack(int32_t slot) const {
+    auto it = slots_.find(slot);
+    return it == slots_.end() ? -1 : it->second.ack;
+}
+
+bool TurnHost::playing(int32_t slot) const {
+    auto it = slots_.find(slot);
+    return it != slots_.end() && it->second.playing;
+}
+
 void TurnHost::remove_slot(Slot& s) {
     s.kicked = true;
     s.playing = false;
@@ -94,6 +173,12 @@ Turn TurnHost::emit() {
     std::set<int32_t> blocked;
     std::deque<NetCommand> leftover;
     int32_t estimated = 16;
+    std::vector<int32_t> left;
+    for (NetCommand& c : injected_) {
+        estimated += 13 + int32_t(c.bytes.size());
+        t.cmds.push_back(std::move(c));
+    }
+    injected_.clear();
     while (!incoming_.empty()) {
         NetCommand c = std::move(incoming_.front());
         incoming_.pop_front();
@@ -114,12 +199,26 @@ Turn TurnHost::emit() {
         estimated += size;
         auto it = slots_.find(c.slot);
         if (it != slots_.end() && it->second.queued > 0) --it->second.queued;
-        if (c.kind == NetCommandKind::Pause) paused_ = true;
-        if (c.kind == NetCommandKind::Resume) paused_ = false;
+        const bool pausing = c.kind == NetCommandKind::Pause || c.kind == NetCommandKind::Resume;
+        if (pausing && cfg_.max_pauses_per_slot > 0) {
+            c.bytes = pauses_.rule(c, clock_ms_, cfg_.max_pauses_per_slot, cfg_.pause_hold_ms);
+            paused_ = pauses_.paused;
+        } else if (pausing) {
+            paused_ = c.kind == NetCommandKind::Pause;
+        }
+        if (c.kind == NetCommandKind::Leave) {
+            left.push_back(c.slot);
+            blocked.insert(c.slot);
+        }
         t.cmds.push_back(std::move(c));
     }
     incoming_ = std::move(leftover);
-    t.ticks = paused_ ? 0 : cfg_.turn_ticks;
+    for (const int32_t slot : left) {
+        purge(slot);
+        slots_[slot].gone = true;
+        leave(slot);
+    }
+    t.ticks = (paused_ || desync_halt_) ? 0 : cfg_.turn_ticks;
     return t;
 }
 
@@ -127,6 +226,7 @@ std::vector<Turn> TurnHost::poll(double now_ms) {
     std::vector<Turn> out;
     if (!started_ || cfg_.turn_interval_ms <= 0.0) return out;
     const double interval = cfg_.turn_interval_ms;
+    clock_ms_ = now_ms;
     while (now_ms >= next_due_) {
         if (!can_release(next_turn_)) {
             if (stalled_since_ < 0) stalled_since_ = now_ms;
@@ -135,7 +235,7 @@ std::vector<Turn> TurnHost::poll(double now_ms) {
         }
         out.push_back(emit());
         stalled_since_ = -1.0;
-        next_due_ += paused_ ? std::max(interval, cfg_.paused_turn_ms) : interval;
+        next_due_ += (paused_ || desync_halt_) ? std::max(interval, cfg_.paused_turn_ms) : interval;
         if (now_ms - next_due_ > 2.0 * interval) next_due_ = now_ms + interval;
     }
     return out;
@@ -152,16 +252,40 @@ void TurnHost::compare_turn(uint32_t turn) {
     const auto& book = found->second;
     for (const auto& [id, s] : slots_)
         if (s.playing && book.find(id) == book.end()) return;
-    uint64_t first = 0;
-    bool any = false;
+    std::vector<DesyncGroup> groups;
     for (const auto& [id, h] : book) {
         auto it = slots_.find(id);
         if (it == slots_.end() || !it->second.playing) continue;
-        if (!any) {
-            first = h;
-            any = true;
-        } else if (h != first && desync_turn_ < 0) {
-            desync_turn_ = int64_t(turn);
+        bool placed = false;
+        for (DesyncGroup& g : groups)
+            if (g.hash == h) {
+                g.slots.push_back(id);
+                placed = true;
+                break;
+            }
+        if (!placed) groups.push_back(DesyncGroup{h, {id}});
+    }
+    if (groups.size() > 1 && desync_turn_ < 0) {
+        desync_turn_ = int64_t(turn);
+        static const bool kReportOld = std::getenv("OMC_DESYNC_REPORT_OLD") != nullptr;
+        if (!kReportOld) {
+            desync_.turn = turn;
+            desync_.groups = groups;
+            std::size_t best = 0;
+            bool tie = false;
+            for (std::size_t i = 1; i < groups.size(); ++i) {
+                if (groups[i].slots.size() > groups[best].slots.size()) {
+                    best = i;
+                    tie = false;
+                } else if (groups[i].slots.size() == groups[best].slots.size()) {
+                    tie = true;
+                }
+            }
+            for (std::size_t i = 0; i < groups.size(); ++i)
+                if (tie || i != best)
+                    for (int32_t id : groups[i].slots) desync_.minority.push_back(id);
+            std::sort(desync_.minority.begin(), desync_.minority.end());
+            desync_halt_ = true;
         }
     }
     hashes_.erase(turn);

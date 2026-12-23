@@ -44,8 +44,8 @@ void ramp_color(float t, float& r, float& g, float& b) {
 }
 
 uint8_t clamp8(float v) {
-    int iv = int(v + 0.5f);
-    return uint8_t(iv < 0 ? 0 : (iv > 255 ? 255 : iv));
+    if (!(v > 0.0f)) return 0;
+    return uint8_t(v >= 255.0f ? 255 : int(v + 0.5f));
 }
 
 }

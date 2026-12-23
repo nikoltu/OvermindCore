@@ -29,6 +29,7 @@ public:
     void pump(double now_ms);
     bool take(Frame& out);
     void close(const std::string& reason);
+    void set_silence_ms(double ms) { timings_.silence_ms = ms; }
     bool closed() const { return closed_; }
     bool connecting() const { return socket_.pending(); }
     bool greeted() const { return greeted_; }

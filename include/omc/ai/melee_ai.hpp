@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "omc/ai/combat.hpp"
+#include "omc/ai/hunt_sweep.hpp"
 #include "omc/sim/vision.hpp"
 #include "omc/sim/world.hpp"
 
@@ -90,6 +91,9 @@ struct MeleeBase {
     uint32_t expansion_mineral = sim::kNoTarget;
 };
 
+bool sort_tiebreak_old();
+void order_hunt_sites(std::vector<std::pair<sim::Fixed, sim::Fixed>>& sites, sim::Fixed ex, sim::Fixed ey);
+
 class MeleeAI {
 public:
     MeleeAI(int player, MeleeConfig cfg);
@@ -163,6 +167,7 @@ private:
     int patches_near(const sim::World& w, sim::Fixed x, sim::Fixed y, sim::Fixed radius) const;
     uint32_t nearest_mineral(const sim::World& w, sim::Fixed x, sim::Fixed y) const;
     bool enemy_target(const sim::World& w, sim::Fixed& tx, sim::Fixed& ty) const;
+    bool wave_target(const sim::World& w, const std::vector<uint32_t>& army, sim::Fixed& tx, sim::Fixed& ty);
     int32_t target_player(const sim::World& w, bool* several = nullptr) const;
 
     int player_;
@@ -198,7 +203,7 @@ private:
     bool expand_builder_walking(const sim::World& w) const;
     bool hunting_ = false;
     int hunt_scan_tick_ = -1000000;
-    struct Seen { uint32_t id; sim::Fixed x, y; };
+    struct Seen { uint32_t id; sim::Fixed x, y; bool flying = false; };
     std::vector<Seen> seen_;
     struct HuntPoint { sim::Fixed x, y; bool done = false; int since = -1; bool site = false; int done_tick = 0; };
     std::vector<HuntPoint> hunt_points_;
@@ -211,9 +216,21 @@ private:
     bool train_worker_spread(sim::World& w);
     uint32_t mineral_for_worker(const sim::World& w, uint32_t& hall) const;
     void run_multi_expand(sim::World& w);
+    int mining_room(const sim::World& w) const;
+    int spent_bases(const sim::World& w) const;
+    int next_site(const sim::World& w) const;
+    bool supply_allows_hall(const sim::World& w) const;
+    bool hall_due(const sim::World& w) const;
     void run_larva_macro(sim::World& w);
     void run_hunt_scan(sim::World& w);
     void run_hunt(sim::World& w, const std::vector<uint32_t>& army);
+    void run_hunt_points(sim::World& w, const std::vector<uint32_t>& army);
+    void run_hunt_sweep(sim::World& w, const std::vector<uint32_t>& army);
+    HuntSweep sweeps_[2];
+    std::uint32_t regions_revision_ = 0;
+    std::vector<int32_t> regions_;
+    int regions_w_ = 0, regions_h_ = 0;
+    int32_t region_at(const sim::World& w, sim::Fixed x, sim::Fixed y);
     bool has_gas_source(const sim::World& w) const;
     bool free_geyser_near_hall(const sim::World& w) const;
     int last_worker_train_tick_ = -1000000;

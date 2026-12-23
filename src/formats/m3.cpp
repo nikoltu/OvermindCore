@@ -30,6 +30,24 @@ float rd_f32(const uint8_t* p) {
     return f;
 }
 
+size_t section_size(const M3& m, uint32_t index) {
+    const M3Section* s = m.section_by_index(index);
+    if (!s) return 0;
+    size_t end = m.index_offset;
+    for (const M3Section& o : m.sections)
+        if (o.offset > s->offset && o.offset < end) end = o.offset;
+    return end > m.data.size() || end < s->offset ? 0 : end - s->offset;
+}
+
+struct SharedBudget {
+    size_t left;
+    explicit SharedBudget(size_t file_size) : left(file_size * 64 + (size_t(1) << 20)) {}
+    void take(size_t n) {
+        if (n > left) throw std::runtime_error("m3: records share too much data");
+        left -= n;
+    }
+};
+
 void route_extra_uv_sets(Model& m, const std::vector<float>& uv2, const std::vector<float>& uv3) {
     const std::size_t want = std::size_t(m.vertex_count) * 2;
     const bool has2 = uv2.size() >= want, has3 = uv3.size() >= want;
@@ -207,12 +225,14 @@ Model M3::decode_model() const {
     m.particles = decode_particles();
     m.lights = decode_lights();
     m.ribbons = decode_ribbons();
+    SharedBudget budget(data.size());
     for (uint32_t si = 0; si < sections.size(); ++si) {
         if (m3_tag(sections[si].tag) != "BBSC" || sections[si].version != 0) continue;
         const M3Section& s = sections[si];
         for (uint32_t i = 0; i < s.count; ++i) {
             const size_t base = size_t(s.offset) + size_t(i) * 48;
             if (base + 48 > data.size()) break;
+            budget.take(48);
             Model::Billboard bb;
             bb.bone = uint16_t(data[base + 12] | (data[base + 13] << 8));
             bb.type = uint16_t(data[base + 14] | (data[base + 15] << 8));
@@ -439,10 +459,15 @@ void M3::decode_materials(Model& m) const {
     const M3Section* modl = section_by_index(modl_index);
     if (!modl) return;
     size_t mo = modl->offset;
+    SharedBudget budget(data.size());
 
-    auto read_char = [&](const M3Ref& r) { return char_ref(r); };
+    auto read_char = [&](const M3Ref& r) {
+        std::string text = char_ref(r);
+        budget.take(text.size());
+        return text;
+    };
     auto find_tag = [&](const char* tag4) { return first_section_with_tag(tag4); };
-    size_t modl_span = section_bytes(modl_index).size();
+    size_t modl_span = section_size(*this, modl_index);
     auto find_ref_to = [&](uint32_t idx) -> M3Ref {
         if (idx == UINT32_MAX || modl_span < 12) return {};
         for (size_t off = mo + 4; off + 12 <= mo + modl_span; off += 4) {
@@ -478,7 +503,7 @@ void M3::decode_materials(Model& m) const {
         layer.layr_version = ls->version;
         {
             const size_t base = ls->offset;
-            const size_t rec = ls->count ? section_bytes(lr.index).size() / ls->count : 0;
+            const size_t rec = ls->count ? section_size(*this, lr.index) / ls->count : 0;
             auto ref = [&](size_t off, uint16_t& interp, uint16_t& flags, uint32_t& id, float* init, int n) {
                 if (off + 8 + size_t(n) * 4 > rec || base + off + 8 + size_t(n) * 4 > data.size()) return;
                 interp = rd16(&data[base + off]);
@@ -516,9 +541,11 @@ void M3::decode_materials(Model& m) const {
             }
         }
         {
-            const size_t rec = ls->count ? section_bytes(lr.index).size() / ls->count : 0;
-            if (rec && ls->offset + rec <= data.size())
+            const size_t rec = ls->count ? section_size(*this, lr.index) / ls->count : 0;
+            if (rec && ls->offset + rec <= data.size()) {
+                budget.take(rec);
                 layer.raw_record.assign(data.begin() + ls->offset, data.begin() + ls->offset + rec);
+            }
         }
         return true;
     };
@@ -529,7 +556,7 @@ void M3::decode_materials(Model& m) const {
     if (const uint32_t ci = find_tag("CREP"); ci != UINT32_MAX) {
         const M3Section* cs = section_by_index(ci);
         constexpr size_t kCrepBytes = 28;
-        if (cs && section_bytes(ci).size() >= size_t(cs->count) * kCrepBytes)
+        if (cs && section_size(*this, ci) >= size_t(cs->count) * kCrepBytes)
             for (uint32_t k = 0; k < cs->count; ++k) {
                 const size_t b = cs->offset + size_t(k) * kCrepBytes;
                 if (b + kCrepBytes > data.size()) break;
@@ -555,7 +582,7 @@ void M3::decode_materials(Model& m) const {
     M3Ref mat_ref = find_ref_to(mat_idx);
     uint32_t mat_count = mat_ref.count ? mat_ref.count : mats->count;
     if (mat_count == 0) return;
-    size_t mat_span = section_bytes(mat_idx).size();
+    size_t mat_span = section_size(*this, mat_idx);
 
     std::vector<const char*> slots;
     for (const LayerSlot& s : kLayerSlots)
@@ -665,7 +692,7 @@ void M3::decode_materials(Model& m) const {
     static const bool kDisplace = std::getenv("OMC_NO_DISPLACEMENT") == nullptr;
     if (const uint32_t di = find_tag("DIS_"); kDisplace && di != UINT32_MAX) {
         const M3Section* ds = section_by_index(di);
-        if (ds && ds->version == 4 && section_bytes(di).size() >= size_t(ds->count) * 68)
+        if (ds && ds->version == 4 && section_size(*this, di) >= size_t(ds->count) * 68)
             for (uint32_t k = 0; k < ds->count; ++k) {
                 const size_t b = ds->offset + size_t(k) * 68;
                 if (b + 68 > data.size()) break;
@@ -687,11 +714,12 @@ void M3::decode_materials(Model& m) const {
     m.displacement_materials = dis_material;
 
     auto composite_first_standard = [&](uint32_t cmp_index) -> int {
+        budget.take(sections.size());
         const uint32_t ci = find_tag("CMP_");
         if (ci == UINT32_MAX) return -1;
         const M3Section* cs = section_by_index(ci);
         if (!cs || cmp_index >= cs->count) return -1;
-        const size_t span = section_bytes(ci).size(), rec = span / std::max<uint32_t>(cs->count, 1);
+        const size_t span = section_size(*this, ci), rec = span / std::max<uint32_t>(cs->count, 1);
         const size_t base = cs->offset + size_t(cmp_index) * rec;
         if (std::getenv("OMC_BAT_TRACE")) {
             std::fprintf(stderr, "CMP_ count %u rec %zu ver %u refs:", cs->count, rec, cs->version);
@@ -702,11 +730,12 @@ void M3::decode_materials(Model& m) const {
             const M3Ref r = read_ref(off);
             if (r.count == 0 || r.index >= sections.size() || m3_tag(sections[r.index].tag) != "CMS_") continue;
             const M3Section* ks = section_by_index(r.index);
-            const size_t kspan = section_bytes(r.index).size();
+            const size_t kspan = section_size(*this, r.index);
             const size_t krec = kspan >= size_t(ks->count) * 24 ? size_t(24) : kspan / std::max<uint32_t>(ks->count, 1);
             for (uint32_t k = 0; k < ks->count; ++k) {
                 const size_t ko = ks->offset + size_t(k) * krec;
-                if (ko + 4 > data.size()) break;
+                if (krec == 0 || ko + 4 > data.size()) break;
+                budget.take(krec);
                 const uint32_t mref = rd32(&data[ko]);
                 if (mref < m.material_refs.size() && m.material_refs[mref].type == 1 &&
                     m.material_refs[mref].index < m.materials.size())
@@ -718,7 +747,7 @@ void M3::decode_materials(Model& m) const {
     };
     if (const uint32_t ci = find_tag("CMP_"); ci != UINT32_MAX) {
         const M3Section* cs = section_by_index(ci);
-        const size_t span = section_bytes(ci).size();
+        const size_t span = section_size(*this, ci);
         const size_t rec = cs && span >= size_t(cs->count) * 28 ? size_t(28) : 0;
         for (uint32_t c = 0; rec && c < cs->count; ++c) {
             const size_t base = cs->offset + size_t(c) * rec;
@@ -728,10 +757,11 @@ void M3::decode_materials(Model& m) const {
             cmp.word12 = rd32(&data[base + 12]);
             const M3Ref kr = read_ref(base + 16);
             const M3Section* ks = kr.count && kr.index < sections.size() ? section_by_index(kr.index) : nullptr;
-            if (ks && m3_tag(ks->tag) == "CMS_" && section_bytes(kr.index).size() >= size_t(ks->count) * 24) {
+            if (ks && m3_tag(ks->tag) == "CMS_" && section_size(*this, kr.index) >= size_t(ks->count) * 24) {
                 for (uint32_t k = 0; k < ks->count && k < kr.count; ++k) {
                     const size_t ko = ks->offset + size_t(k) * 24;
                     if (ko + 24 > data.size()) break;
+                    budget.take(24);
                     M3CompositeChild ch;
                     ch.matref = rd32(&data[ko]);
                     ch.alpha_interp = rd16(&data[ko + 4]);
@@ -784,10 +814,19 @@ void M3::decode_animation(Model& m) const {
     const M3Section* modl = section_by_index(modl_index);
     if (!modl) return;
     size_t mo = modl->offset;
+    SharedBudget budget(data.size());
 
-    auto read_char = [&](const M3Ref& r) { return char_ref(r); };
+    auto read_char = [&](const M3Ref& r) {
+        std::string text = char_ref(r);
+        budget.take(text.size());
+        return text;
+    };
     auto find_tag = [&](const char* tag4) { return first_section_with_tag(tag4); };
-    auto read_u32_array = [&](const M3Ref& r) { return u32_array(r); };
+    auto read_u32_array = [&](const M3Ref& r) {
+        std::vector<uint32_t> values = u32_array(r);
+        budget.take(values.size() * 4);
+        return values;
+    };
     auto read_anim_ref = [&](size_t off, int comps) {
         M3AnimRef a;
         a.interp = rd16(&data[off]);
@@ -885,6 +924,7 @@ void M3::decode_animation(Model& m) const {
                 for (uint32_t e = 0; e < sdref.count; ++e) {
                     size_t b = sd->offset + size_t(e) * 32;
                     if (b + 32 > data.size()) break;
+                    budget.take(32);
                     M3Track tr;
                     tr.comps = uint8_t(comps);
                     M3Ref kref = read_ref(b);
@@ -893,7 +933,8 @@ void M3::decode_animation(Model& m) const {
                     if (ks)
                         for (uint32_t j = 0; j < kref.count; ++j) {
                             size_t o = ks->offset + size_t(j) * 4;
-                            if (o + 4 <= data.size()) tr.keys.push_back(int32_t(rd32(&data[o])));
+                            if (o + 4 > data.size()) break;
+                            tr.keys.push_back(int32_t(rd32(&data[o])));
                         }
                     const M3Section* vs = section_by_index(vref.index);
                     tr.slot = uint8_t(slot);
@@ -923,6 +964,7 @@ void M3::decode_animation(Model& m) const {
                                 const uint32_t u = rd32(&data[o]);
                                 tr.values.push_back(vt == "I32_" ? float(int32_t(u)) : float(u));
                             } else {
+                                if (!rd(vs->offset + size_t(j) * size_t(comps) * 4, 4)) break;
                                 for (int k = 0; k < comps; ++k) {
                                     const size_t o = vs->offset + (size_t(j) * size_t(comps) + size_t(k)) * 4;
                                     if (rd(o, 4)) tr.values.push_back(rd_f32(&data[o]));
@@ -930,15 +972,17 @@ void M3::decode_animation(Model& m) const {
                             }
                         }
                     }
+                    budget.take((tr.keys.size() + tr.values.size()) * 4);
                     if (slot == 0 && vs && vref.count > 0) {
                         const uint32_t erec =
                             vs->version >= 2 ? 108 : (vs->version == 1 ? 104 : 100);
                         for (uint32_t e = 0; e < vref.count; ++e) {
                             size_t base = vs->offset + size_t(e) * erec;
                             if (base + erec > data.size()) break;
+                            budget.take(erec);
                             M3Event ev;
-                            std::string nm = char_ref(read_ref(base));
-                            if (!is_printable(nm)) nm = char_ref(read_ref(base + 4));
+                            std::string nm = read_char(read_ref(base));
+                            if (!is_printable(nm)) nm = read_char(read_ref(base + 4));
                             ev.name = nm;
                             int bi = int16_t(rd16(&data[base + 18]));
                             if (bi < 0 || bi >= int(m.bones.size())) {
@@ -1069,7 +1113,7 @@ void M3::decode_animation(Model& m) const {
         };
         const uint32_t ssgs = find_tag("SSGS");
         size_t fref = 0;
-        const size_t modl_span = section_bytes(modl_index).size();
+        const size_t modl_span = section_size(*this, modl_index);
         if (ssgs != UINT32_MAX) {
             for (size_t off = mo + 4; off + 12 <= mo + modl_span; off += 4) {
                 const M3Ref r = read_ref(off);
@@ -1093,6 +1137,7 @@ void M3::decode_animation(Model& m) const {
                 const M3Section* fs = section_by_index(ssgs);
                 for (uint32_t i = 0; fs && i < fs->count; ++i) {
                     M3HitShape s;
+                    if (size_t(fs->offset) + (size_t(i) + 1) * 108 > data.size()) break;
                     if (read_shape(size_t(fs->offset) + size_t(i) * 108, s)) m.hit_fuzzy.push_back(s);
                 }
             }
@@ -1325,11 +1370,12 @@ std::string light_flag_names(uint32_t flags) {
 
 std::vector<M3Light> M3::decode_lights() const {
     std::vector<M3Light> out;
+    SharedBudget budget(data.size());
     for (uint32_t si = 0; si < sections.size(); ++si) {
         if (m3_tag(sections[si].tag) != "LITE") continue;
         const M3Section& s = sections[si];
         if (s.count == 0) continue;
-        const size_t span = section_bytes(si).size();
+        const size_t span = section_size(*this, si);
         if (span < s.count) continue;
         uint32_t rec = s.version == 7 ? 212u : 0u;
         if (rec == 0 || size_t(s.count) * rec > span || span - size_t(s.count) * rec >= 16)
@@ -1342,6 +1388,7 @@ std::vector<M3Light> M3::decode_lights() const {
         for (uint32_t i = 0; i < s.count; ++i) {
             const size_t base = size_t(s.offset) + size_t(i) * rec;
             if (base + rec > data.size()) break;
+            budget.take(rec);
             M3Light l;
             l.version = s.version;
             l.type = data[base];
@@ -1390,18 +1437,20 @@ std::vector<M3Light> M3::decode_lights() const {
 
 std::vector<M3Projector> M3::decode_projectors() const {
     std::vector<M3Projector> out;
+    SharedBudget budget(data.size());
     const uint32_t matm = first_section_with_tag("MATM");
     const uint32_t stbm = first_section_with_tag("STBM");
     for (uint32_t si = 0; si < sections.size(); ++si) {
         if (m3_tag(sections[si].tag) != "PROJ") continue;
         const M3Section& s = sections[si];
         if (s.count == 0 || (s.version != 4 && s.version != 5)) continue;
-        const size_t span = section_bytes(si).size();
+        const size_t span = section_size(*this, si);
         const size_t rec = 388;
         if (size_t(s.count) * rec > span) continue;
         for (uint32_t i = 0; i < s.count; ++i) {
             const size_t base = size_t(s.offset) + size_t(i) * rec;
             if (base + rec > data.size()) break;
+            budget.take(rec);
             M3Projector p;
             p.version = s.version;
             p.type = rd32(&data[base]);
@@ -1414,6 +1463,12 @@ std::vector<M3Projector> M3::decode_projectors() const {
             p.x_right = rd_f32(&data[base + 256]);
             p.y_front = rd_f32(&data[base + 276]);
             p.y_back = rd_f32(&data[base + 296]);
+            for (int k = 0; k < 6; ++k) {
+                const size_t at = base + 188 + size_t(k) * 20;
+                p.box_interp[k] = rd16(&data[at]);
+                p.box_flags[k] = rd16(&data[at + 2]);
+                p.box_id[k] = rd32(&data[at + 4]);
+            }
             p.layer = rd32(&data[base + 372]);
             if (s.version == 5) {
                 p.life_attack = std::max(0.0f, rd_f32(&data[base + 324]));
@@ -1439,6 +1494,7 @@ std::vector<M3Projector> M3::decode_projectors() const {
                     const M3Section* ls = section_by_index(lr.index);
                     if (!ls || m3_tag(ls->tag) != "LAYR" || ls->offset + 16 > data.size()) continue;
                     *dst[k] = char_ref(read_ref(ls->offset + 4));
+                    budget.take(dst[k]->size());
                 }
             }
             out.push_back(std::move(p));
@@ -1449,11 +1505,12 @@ std::vector<M3Projector> M3::decode_projectors() const {
 
 std::vector<M3Ribbon> M3::decode_ribbons() const {
     std::vector<M3Ribbon> out;
+    SharedBudget budget(data.size());
     for (uint32_t si = 0; si < sections.size(); ++si) {
         if (m3_tag(sections[si].tag) != "RIB_") continue;
         const M3Section& s = sections[si];
         if (s.count == 0) continue;
-        const size_t span = section_bytes(si).size();
+        const size_t span = section_size(*this, si);
         struct Lay { uint32_t rec, speed, width, col[3], div, sides, srib; };
         Lay L{};
         bool known = true;
@@ -1470,6 +1527,7 @@ std::vector<M3Ribbon> M3::decode_ribbons() const {
         for (uint32_t i = 0; i < s.count; ++i) {
             const size_t base = size_t(s.offset) + size_t(i) * rec;
             if (base + rec > data.size()) break;
+            budget.take(rec + 272);
             M3Ribbon r;
             r.version = s.version;
             r.bone = rd32(&data[base]);
@@ -1510,6 +1568,7 @@ std::vector<M3Ribbon> M3::decode_ribbons() const {
 
 std::vector<M3Particle> M3::decode_particles() const {
     std::vector<M3Particle> out;
+    SharedBudget budget(data.size());
     for (uint32_t si = 0; si < sections.size(); ++si) {
         if (m3_tag(sections[si].tag) != "PAR_") continue;
         const M3Section& s = sections[si];
@@ -1517,7 +1576,7 @@ std::vector<M3Particle> M3::decode_particles() const {
 
         uint32_t rec = par_record_size(s.version);
         if (rec == 0) {
-            size_t span = section_bytes(si).size();
+            size_t span = section_size(*this, si);
             if (span < s.count) continue;
             rec = uint32_t((span + s.count / 2) / s.count);
         }
@@ -1531,6 +1590,7 @@ std::vector<M3Particle> M3::decode_particles() const {
         for (uint32_t i = 0; i < s.count; ++i) {
             size_t base = size_t(s.offset) + size_t(i) * rec;
             if (base + 8 > data.size()) break;
+            budget.take(rec);
             M3Particle p;
             p.version = s.version;
             p.bone = rd32(&data[base]);

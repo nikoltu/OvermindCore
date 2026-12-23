@@ -2,6 +2,8 @@
 #include <cstring>
 #include "omc/render/frame_prof.hpp"
 #include "omc/app/hud_render.hpp"
+#include "omc/app/hud_equipment.hpp"
+#include "omc/app/hud_frame.hpp"
 
 #include "omc/app/overlay_draw.hpp"
 
@@ -12,10 +14,25 @@
 #include <string>
 
 #include "omc/app/console_panel.hpp"
+#include "omc/app/hud_mission_ui.hpp"
 #include "omc/sim/world.hpp"
 #include "omc/ui/font.hpp"
 
 namespace omc::app {
+
+struct HudFrameMarks {
+    static HudFrame*& target() {
+        static HudFrame* frame = nullptr;
+        return frame;
+    }
+    static void add(int x0, int y0, int x1, int y1) {
+        if (HudFrame* f = target()) f->mark(x0, y0, x1, y1);
+    }
+    explicit HudFrameMarks(HudFrame* frame) { target() = frame; }
+    ~HudFrameMarks() { target() = nullptr; }
+    HudFrameMarks(const HudFrameMarks&) = delete;
+    HudFrameMarks& operator=(const HudFrameMarks&) = delete;
+};
 
 namespace {
 
@@ -77,6 +94,7 @@ void blend(std::vector<std::uint8_t>& img, std::uint32_t w, std::uint32_t h, int
 void fill_rect(std::vector<std::uint8_t>& img, std::uint32_t w, std::uint32_t h,
                int x0, int y0, int x1, int y1,
                std::uint8_t r, std::uint8_t g, std::uint8_t b, float a) {
+    HudFrameMarks::add(x0, y0, x1, y1);
     for (int y = y0; y < y1; ++y)
         for (int x = x0; x < x1; ++x) blend(img, w, h, x, y, r, g, b, a);
 }
@@ -85,6 +103,7 @@ void stroke_rect(std::vector<std::uint8_t>& img, std::uint32_t w, std::uint32_t 
                  int x0, int y0, int x1, int y1,
                  std::uint8_t r, std::uint8_t g, std::uint8_t b, float a) {
     if (x1 <= x0 || y1 <= y0) return;
+    HudFrameMarks::add(x0, y0, x1, y1);
     for (int x = x0; x < x1; ++x) {
         blend(img, w, h, x, y0, r, g, b, a);
         blend(img, w, h, x, y1 - 1, r, g, b, a);
@@ -110,9 +129,37 @@ void draw_line(std::vector<std::uint8_t>& img, std::uint32_t w, std::uint32_t h,
     }
 }
 
+void mark_text(int x, int y, const std::string& text, int scale, int cx0, int cy0, int cx1, int cy1) {
+    if (!HudFrameMarks::target()) return;
+    int x0 = x, y0 = y, x1 = x, y1 = y;
+    auto grow = [&](int a, int b, int c, int d, int shadow) {
+        x0 = std::min(x0, a + std::min(0, shadow));
+        y0 = std::min(y0, b + std::min(0, shadow));
+        x1 = std::max(x1, c + std::max(0, shadow));
+        y1 = std::max(y1, d + std::max(0, shadow));
+    };
+    const render::OverlayFont* font = draw::active_font();
+    int pen = x;
+    if (font && font->valid()) {
+        const int px = draw::font_px_for(scale);
+        const int baseline = y + font->ascent_px(px);
+        for (char c : text) {
+            const render::GlyphBitmap& g = font->glyph(c, px);
+            const int gx = pen + g.bearing_x, gy = baseline - g.bearing_y;
+            grow(gx, gy, gx + g.width, gy + g.height, draw::text_shadow_px());
+            pen += g.advance;
+        }
+    } else {
+        pen += int(text.size()) * (ui::kFontW + 1) * scale;
+        grow(x, y, pen, y + ui::kFontH * scale, scale);
+    }
+    HudFrameMarks::add(std::max(x0, cx0), std::max(y0, cy0), std::min(x1, cx1), std::min(y1, cy1));
+}
+
 int draw_text(std::vector<std::uint8_t>& img, std::uint32_t w, std::uint32_t h, int x, int y,
               const std::string& text, int scale, std::uint8_t r, std::uint8_t g,
               std::uint8_t b, int cx0, int cy0, int cx1, int cy1) {
+    mark_text(x, y, text, scale, cx0, cy0, cx1, cy1);
     return draw::text(img, w, h, x, y, text, scale, r, g, b, cx0, cy0, cx1, cy1);
 }
 
@@ -329,7 +376,7 @@ HudRect hud_cargo_slot(std::uint32_t out_w, std::uint32_t out_h, int slot, const
 HudRect hud_queue_slot(std::uint32_t out_w, std::uint32_t out_h, int slot, const ConsolePanel* console) {
     (void)out_w;
     if (slot >= 0 && slot < 8 && console && console->authored && console->authored->ok && console->authored->info.ok() &&
-        out_h > 0 && !std::getenv("OMC_QUEUE_SLOTS_SOLVED")) {
+        out_h > 0 && !OMC_ENV_ONCE("OMC_QUEUE_SLOTS_SOLVED")) {
         const double s = double(out_h) / double(ref_height());
         const double left = double(console->authored->info.x1) - 201.0 - (4.0 * 64.0 + 3.0 * 2.0) * 0.5;
         const double top = double(console->authored->info.y0) + 63.0;
@@ -497,6 +544,40 @@ void HudRender::render_into(std::vector<std::uint8_t>& img, const HudContent& co
                             const sim::World& world, float map_w, float map_h,
                             std::uint32_t out_w, std::uint32_t out_h, const CameraFootprint* cam,
                             const MinimapBackdrop* backdrop, const ConsolePanel* console) {
+    paint(img, content, world, map_w, map_h, out_w, out_h, cam, backdrop, console, nullptr);
+}
+
+bool HudRender::render_frame(HudFrame& frame, const HudContent& content, const sim::World& world,
+                             float map_w, float map_h, std::uint32_t out_w, std::uint32_t out_h,
+                             const CameraFootprint* cam, const MinimapBackdrop* backdrop,
+                             const ConsolePanel* console) {
+    if (OMC_ENV_ONCE("OMC_HUD_REDRAW_OLD") || out_w == 0 || out_h == 0) {
+        frame.key_.clear();
+        paint(frame.pixels_, content, world, map_w, map_h, out_w, out_h, cam, backdrop, console, nullptr);
+        frame.spans_.assign(out_h, HudSpan{0, int(out_w)});
+        ++frame.paints_;
+        return true;
+    }
+    hud_frame_key(frame.next_, content, world, map_w, map_h, out_w, out_h, cam, backdrop, console);
+    if (frame.next_.same(frame.key_)) return false;
+    frame.base_ready_ = frame.next_.same_base(frame.key_);
+    frame.minimap_ready_ = frame.next_.same_minimap(frame.key_) && frame.minimap_ready_;
+    frame.key_.clear();
+    {
+        const HudFrameMarks marks(nullptr);
+        paint(frame.pixels_, content, world, map_w, map_h, out_w, out_h, cam, backdrop, console, &frame);
+    }
+    frame.join_spans();
+    std::swap(frame.key_, frame.next_);
+    ++frame.paints_;
+    return true;
+}
+
+void HudRender::paint(std::vector<std::uint8_t>& img, const HudContent& content,
+                      const sim::World& world, float map_w, float map_h,
+                      std::uint32_t out_w, std::uint32_t out_h, const CameraFootprint* cam,
+                      const MinimapBackdrop* backdrop, const ConsolePanel* console,
+                      HudFrame* frame) {
     const std::size_t img_bytes = std::size_t(out_w) * out_h * 4;
     if (out_w == 0 || out_h == 0) {
         img.assign(img_bytes, 0);
@@ -507,12 +588,14 @@ void HudRender::render_into(std::vector<std::uint8_t>& img, const HudContent& co
     const int ph = hud_panel_height(out_w, out_h, console);
     const int panel_y0 = H - ph;
 
-    if (console && console->ok()) {
+    if (frame && frame->base_ready()) {
+        frame->restore_base();
+    } else if (console && console->ok()) {
         static std::vector<std::uint8_t> s_base;
         static std::uint32_t s_w = 0, s_h = 0, s_tw = 0, s_th = 0;
         static const void* s_px = nullptr;
         static std::size_t s_sz = 0;
-        const bool base_hit = s_px == static_cast<const void*>(console->rgba->data()) &&
+        const bool base_hit = !frame && s_px == static_cast<const void*>(console->rgba->data()) &&
                               s_sz == console->rgba->size() && s_w == out_w && s_h == out_h &&
                               s_tw == std::uint32_t(console->tw) && s_th == std::uint32_t(console->th) &&
                               s_base.size() == img_bytes;
@@ -528,17 +611,23 @@ void HudRender::render_into(std::vector<std::uint8_t>& img, const HudContent& co
                 if (band_y0 >= 0 && band_y0 < H) fill_rect(img, out_w, out_h, 0, band_y0, W, H, 14, 16, 22, 1.0f);
             }
             composite_console(img, out_w, out_h, console->rgba->data(), console->tw, console->th);
-            s_base = img;
-            s_px = static_cast<const void*>(console->rgba->data());
-            s_sz = console->rgba->size();
-            s_w = out_w; s_h = out_h;
-            s_tw = std::uint32_t(console->tw); s_th = std::uint32_t(console->th);
+            if (!frame) {
+                s_base = img;
+                s_px = static_cast<const void*>(console->rgba->data());
+                s_sz = console->rgba->size();
+                s_w = out_w; s_h = out_h;
+                s_tw = std::uint32_t(console->tw); s_th = std::uint32_t(console->th);
+            }
         }
         render::frame_prof_add("hud.console_composite", std::chrono::duration_cast<std::chrono::duration<double, std::milli>>(std::chrono::steady_clock::now() - t_cc0).count());
     } else {
         img.assign(img_bytes, 0);
         fill_rect(img, out_w, out_h, 0, panel_y0, W, H, 14, 16, 22, 0.72f);
         for (int x = 0; x < W; ++x) blend(img, out_w, out_h, x, panel_y0, 90, 120, 160, 0.85f);
+    }
+    if (frame) {
+        if (!frame->base_ready()) frame->keep_base(out_w, out_h);
+        HudFrameMarks::target() = frame;
     }
 
     const std::string clock = hud_clock_text(content.game_seconds);
@@ -625,7 +714,12 @@ void HudRender::render_into(std::vector<std::uint8_t>& img, const HudContent& co
         std::vector<MmTexel> t;
     };
     static MmCache mmc;
-    if (have_terrain && mm.w() > 1 && mm.h() > 1 && !mm_uncached) {
+    HudFrameMarks::add(mm.x0, mm.y0, mm.x1, mm.y1);
+    const bool keep_minimap = frame && have_terrain && mm.w() > 1 && mm.h() > 1 && mm.x0 >= 0 && mm.y0 >= 0 &&
+                              mm.x1 <= W && mm.y1 <= H;
+    const bool kept_minimap = keep_minimap && frame->paste_minimap(mm);
+    if (kept_minimap) {
+    } else if (have_terrain && mm.w() > 1 && mm.h() > 1 && !mm_uncached) {
         const int mw = mm.w(), mh = mm.h();
         static const bool mm_nearest_c = std::getenv("OMC_MINIMAP_NEAREST") != nullptr;
         const std::vector<std::uint8_t>& tv = *backdrop->terrain;
@@ -794,9 +888,9 @@ void HudRender::render_into(std::vector<std::uint8_t>& img, const HudContent& co
     } else {
         fill_rect(img, out_w, out_h, mm.x0, mm.y0, mm.x1, mm.y1, 8, 10, 14, 0.92f);
     }
-    if (!(console && console->authored) || OMC_ENV_ONCE("OMC_MINIMAP_BOX"))
+    if (!kept_minimap && (!(console && console->authored) || OMC_ENV_ONCE("OMC_MINIMAP_BOX")))
         stroke_rect(img, out_w, out_h, mm.x0, mm.y0, mm.x1, mm.y1, 70, 90, 120, 0.9f);
-    if (content.minimap_creep && content.creep_alpha > 0.0f && content.creep_w > 0 && content.creep_h > 0 &&
+    if (!kept_minimap && content.minimap_creep && content.creep_alpha > 0.0f && content.creep_w > 0 && content.creep_h > 0 &&
         content.creep_cell > 0.0f && content.minimap_creep->size() >= std::size_t(content.creep_w) * std::size_t(content.creep_h) &&
         mm.w() > 1 && mm.h() > 1 && mext.ok()) {
         const int mw = mm.w(), mh = mm.h();
@@ -831,6 +925,7 @@ void HudRender::render_into(std::vector<std::uint8_t>& img, const HudContent& co
             }
         }
     }
+    if (keep_minimap && !kept_minimap) frame->keep_minimap(mm);
     if (map_w > 0.0f && map_h > 0.0f && mm.w() > 1 && mm.h() > 1) {
         const auto t_bl0 = std::chrono::steady_clock::now();
         std::vector<std::uint32_t> blip_order;
@@ -1042,6 +1137,8 @@ void HudRender::render_into(std::vector<std::uint8_t>& img, const HudContent& co
                 }
         }
 
+        minimap_marks_draw(img, out_w, out_h, mm, mext, content.marks);
+
         if (cam && cam->valid) {
             int px[4], py[4];
             for (int k = 0; k < 4; ++k) {
@@ -1059,8 +1156,9 @@ void HudRender::render_into(std::vector<std::uint8_t>& img, const HudContent& co
         for (int q = 0; q < equip_n; ++q) {
             const HudRect ec = hud_equipment_cell(out_w, out_h, q, console, equip_n);
             if (ec.w() <= 0) break;
+            if (!equipment_cell_backed(content.equipment[std::size_t(q)])) continue;
             fill_rect(img, out_w, out_h, ec.x0, ec.y0, ec.x1, ec.y1, 10, 12, 16, 0.85f);
-            if (std::getenv("OMC_NO_EQUIPMENT_BORDER")) stroke_rect(img, out_w, out_h, ec.x0, ec.y0, ec.x1, ec.y1, 60, 70, 80, 0.9f);
+            if (OMC_ENV_ONCE("OMC_NO_EQUIPMENT_BORDER")) stroke_rect(img, out_w, out_h, ec.x0, ec.y0, ec.x1, ec.y1, 60, 70, 80, 0.9f);
         }
     } else if (!content.equipment.empty() || content.lead_kills > 0) {
         HudRect ep;
@@ -1161,12 +1259,7 @@ void HudRender::render_into(std::vector<std::uint8_t>& img, const HudContent& co
         };
         const int err_px_h = msg_px(content.error_style);
         const int warn_px_h = msg_px(content.warning_style);
-        auto fade_of = [](const HudMessageLine& m, float fade_s) {
-            if (fade_s <= 0.0f || m.ttl0 <= 0.0f || m.ttl <= 0.0f) return 1.0f;
-            if (m.ttl >= fade_s) return 1.0f;
-            const float f = m.ttl / fade_s;
-            return f < 0.0f ? 0.0f : f;
-        };
+        const auto fade_of = hud_message_fade;
         auto dim = [](std::uint8_t c, float f) { return std::uint8_t(float(c) * f + 0.5f); };
         static const bool kMsgOld = std::getenv("OMC_HUD_MESSAGE_STYLE_OLD") != nullptr;
         const bool saved_shadow_off = draw::text_shadow_off();

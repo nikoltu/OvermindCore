@@ -1,3 +1,4 @@
+#include "omc/app/shell_mission_panel.hpp"
 #include "omc/app/shell_screens.hpp"
 
 #include <algorithm>
@@ -18,8 +19,7 @@ bool mission_loading_layout(Ui& ui, ShellCtx& ctx, const ShellCtx::LoadView& v, 
     const campaign::MissionInfo& m = *v.mission;
     chrome(ui, ctx, "", kChromeBare, "");
     const Rect full = ui.view();
-    ui.fill(full, theme::Rgb{0, 0, 0});
-    ui.picture(full, ctx.data_image(m.loading_image), draw::Fit::Contain);
+    mission_loading_picture(ui, full, ctx.data_image(m.loading_image));
     ui.publish_region("loading/mission_image", full, m.loading_image);
     const float frac = v.total ? float(v.done) / float(v.total) : 0.0f;
     const std::map<std::string, std::string> text = {{"CampaignTitleLabel", m.title},

@@ -484,7 +484,7 @@ const MenuRow kMenuRows[] = {
     {"HelpButton", "menu/Help", "The help pages."},
     {"TutorialButton", "menu/Tutorial", "The tutorial entry page."},
     {"CreditsButton", "menu/Credits", "What this is, which build, licences."},
-    {"LanButton", "menu/Lan", "A preview of the LAN lobby. Network play arrives in version 0.4."},
+    {"LanButton", "menu/Lan", "Host or join a game on the local network."},
     {"QuitButton", "", "Leave the client (asks first)."},
     {"CloseButton", "", "Close the menu (Esc)."},
 };
@@ -824,11 +824,14 @@ void toasts(Ui& ui, ShellCtx& ctx) {
     social_overlay(ui, ctx);
     if (!ui.painting()) return;
     const std::vector<ShellFx::Toast>& ts = ctx.fx.toasts();
-    int y = ui.at(0, 112, 0, 0).y0;
+    const Rect win = ui.window();
+    int y = win.y0 + ui.at(0, 112, 0, 0).y0;
     const int h = ui.px(64.0f), pad = ui.px(32.0f), gap = ui.px(8.0f);
+    const ui::PaintSpan span = ui::paint_span();
+    ui::paint_span().on = false;
     for (const ShellFx::Toast& t : ts) {
-        const int tw = std::min(int(ui.view_w()) - pad * 2, ui.text_width(t.text, v2::kBody) + pad * 2);
-        const int x0 = (int(ui.view_w()) - tw) / 2;
+        const int tw = std::min(win.w() - pad * 2, ui.text_width(t.text, v2::kBody) + pad * 2);
+        const int x0 = win.x0 + (win.w() - tw) / 2;
         const Rect r{x0, y, x0 + tw, y + h};
         const float fade = t.ttl_ms < 400.0f ? t.ttl_ms / 400.0f : 1.0f;
         ui.fill(r, v2::kSurface2, std::uint8_t(255.0f * fade));
@@ -836,6 +839,7 @@ void toasts(Ui& ui, ShellCtx& ctx) {
         if (fade > 0.5f) ui.text(r.inset(ui.px(12.0f)), t.text, v2::kBody, t.error ? v2::kErr : v2::kTextBody, Align::Centre);
         y += h + gap;
     }
+    ui::paint_span() = span;
 }
 
 Confirm confirm(Ui& ui, const std::string& id, const std::string& title, const std::string& body, const std::string& no_label,

@@ -20,6 +20,8 @@ namespace {
 constexpr uint32_t kMarSignature = 0x0052414D;
 constexpr uint32_t kLastCKeyEntry = 0x80000000u;
 constexpr uint32_t kInvalidIndex = 0xFFFFFFFFu;
+constexpr int kMaxChildDepth = 16;
+constexpr size_t kMaxNameLength = 4096;
 
 struct KthBitTable {
     std::array<uint8_t, 0x800> t{};
@@ -101,7 +103,7 @@ public:
 
 private:
     void need(size_t n) const {
-        if (pos_ + n > size_) throw std::runtime_error("mndx: read past end");
+        if (pos_ > size_ || n > size_ - pos_) throw std::runtime_error("mndx: read past end");
     }
     const uint8_t* buf_;
     size_t size_;
@@ -321,6 +323,7 @@ struct SparseArray {
                 edx -= zb24;
             }
         }
+        if (edx >= 8) throw std::runtime_error("mndx: bad select index");
         edx <<= 0x08;
         bit_group &= 0xFF;
         return g_kth_bit.t[bit_group + size_t(edx)] + item_index;
@@ -397,6 +400,7 @@ struct SparseArray {
             }
         }
         bit_group &= 0xFF;
+        if (dist >= 8) throw std::runtime_error("mndx: bad select index");
         dist <<= 0x08;
         return g_kth_bit.t[bit_group + size_t(dist)] + item_index;
     }
@@ -417,6 +421,7 @@ struct PathFragmentTable {
         } else {
             while (off < fragments.size() && !marks.is_item_present(off)) out.push_back(char(fragments[off++]));
         }
+        if (out.size() > kMaxNameLength) throw std::runtime_error("mndx: name too long");
     }
 };
 
@@ -439,7 +444,8 @@ struct FileNameDatabase {
     uint32_t field_214 = 0;
     uint32_t bitmask = 0;
 
-    void load_from_stream(Stream& s) {
+    void load_from_stream(Stream& s, int depth = 0) {
+        if (depth > kMaxChildDepth) throw std::runtime_error("mndx: name tables nested too deep");
         collision.load(s);
         file_name_indexes.load(s);
         collision_hibits.load(s);
@@ -449,7 +455,7 @@ struct FileNameDatabase {
 
         if (collision_hibits.valid != 0 && pathfrag.fragments.empty()) {
             child = std::make_unique<FileNameDatabase>();
-            child->load_from_stream(s);
+            child->load_from_stream(s, depth + 1);
         }
 
         uint64_t n = s.begin_array(12);
@@ -474,24 +480,26 @@ struct FileNameDatabase {
     }
     uint32_t path_fragment_offset1(uint32_t index_lobits) const {
         uint32_t ih = collision_hibits.get_item_value_at(index_lobits);
-        return (hibits.get_item(ih) << 8) | lobits[index_lobits];
+        return (hibits.get_item(ih) << 8) | lobits.at(index_lobits);
     }
     uint32_t path_fragment_offset2(uint32_t& hibits_state, uint32_t index_lobits) const {
         if (hibits_state == kInvalidIndex)
             hibits_state = collision_hibits.get_item_value_at(index_lobits);
         else
             hibits_state += 1;
-        return (hibits.get_item(hibits_state) << 8) | lobits[index_lobits];
+        return (hibits.get_item(hibits_state) << 8) | lobits.at(index_lobits);
     }
 
-    void copy_fragment_by_index(std::string& out, uint32_t table_index) const {
+    void copy_fragment_by_index(std::string& out, uint32_t table_index, size_t& steps) const {
+        if (hash.empty()) throw std::runtime_error("mndx: name table has no hash");
         for (;;) {
+            if (++steps > kMaxNameLength) throw std::runtime_error("mndx: name too long");
             uint32_t he = table_index & hash_mask;
             if (table_index == hash[he].next) {
                 uint32_t frag = hash[he].frag;
                 if (!is_single_char(frag)) {
                     if (child)
-                        child->copy_fragment_by_index(out, frag);
+                        child->copy_fragment_by_index(out, frag, steps);
                     else
                         pathfrag.copy_fragment(out, frag);
                 } else {
@@ -503,11 +511,11 @@ struct FileNameDatabase {
                 if (is_path_fragment_string(table_index)) {
                     uint32_t frag_off = path_fragment_offset1(table_index);
                     if (child)
-                        child->copy_fragment_by_index(out, frag_off);
+                        child->copy_fragment_by_index(out, frag_off, steps);
                     else
                         pathfrag.copy_fragment(out, frag_off);
                 } else {
-                    out.push_back(char(lobits[table_index]));
+                    out.push_back(char(lobits.at(table_index)));
                 }
                 if (table_index <= field_214) return;
                 table_index = kInvalidIndex - table_index +
@@ -536,6 +544,7 @@ void enumerate_db(const FileNameDatabase& db, Cb&& cb) {
     std::vector<PathStop> stops;
     std::string path;
     size_t item_count;
+    size_t nodes_left = coll.item_bits.size() * 32;
 
     stops.emplace_back(0, 0, 0);
     item_count = 1;
@@ -551,17 +560,20 @@ void enumerate_db(const FileNameDatabase& db, Cb&& cb) {
         bool present = coll.is_item_present(ps.field_4);
         ps.field_4 += 1;
         if (present) {
+            if (nodes_left-- == 0) throw std::runtime_error("mndx: name tree does not end");
             ++item_count;
             if (db.is_path_fragment_string(ps.lo_bits_index)) {
                 uint32_t frag_off =
                     db.path_fragment_offset2(ps.hibits_pathfrag, ps.lo_bits_index);
+                size_t steps = 0;
                 if (db.child)
-                    db.child->copy_fragment_by_index(path, frag_off);
+                    db.child->copy_fragment_by_index(path, frag_off, steps);
                 else
                     db.pathfrag.copy_fragment(path, frag_off);
             } else {
-                path.push_back(char(lobits[ps.lo_bits_index]));
+                path.push_back(char(lobits.at(ps.lo_bits_index)));
             }
+            if (path.size() > kMaxNameLength) throw std::runtime_error("mndx: name too long");
             ps.count = uint32_t(path.size());
             if (fni.is_item_present(ps.lo_bits_index)) {
                 if (ps.field_10 == kInvalidIndex)
@@ -666,7 +678,8 @@ void Mndx::parse(const std::vector<uint8_t>& root_blob) {
         std::memcpy(ckeys[i].ckey.data(), buf + o + 4, 16);
     }
 
-    std::vector<uint32_t> f2c(size_t(hdr.file_name_count) + 1, 0);
+    const uint32_t name_room = std::min(hdr.file_name_count, hdr.ckey_entries_count);
+    std::vector<uint32_t> f2c(size_t(name_room) + 1, 0);
     {
         uint32_t fi = 1;
         for (uint32_t i = 0; i < hdr.ckey_entries_count; ++i) {
@@ -687,7 +700,7 @@ void Mndx::parse(const std::vector<uint8_t>& root_blob) {
     const uint32_t n_entries = hdr.ckey_entries_count;
     enumerate_db(stripped_db, [&](const std::string& stripped, uint32_t nindex) {
         if (nindex >= hdr.file_name_count) return;
-        uint32_t i = f2c[nindex];
+        uint32_t i = nindex <= name_room ? f2c[nindex] : 0;
         while (i < n_entries) {
             uint32_t flags = ckeys[i].flags;
             auto it = packages.find(flags & 0x00FFFFFFu);
@@ -703,8 +716,8 @@ void Mndx::parse(const std::vector<uint8_t>& root_blob) {
     });
 
     FileNameDatabase full_db = load_mar(buf, size, mar[2].offset, mar[2].size);
-    entries_.reserve(hdr.file_name_count);
-    by_path_.reserve(hdr.file_name_count * 2);
+    entries_.reserve(name_room);
+    by_path_.reserve(size_t(name_room) * 2);
     static const CKey kZeroKey{};
     enumerate_db(full_db, [&](const std::string& name, uint32_t) {
         auto it = lc_to_ckey.find(to_lower_latin1(name));
@@ -774,7 +787,7 @@ void Mndx::parse(const std::vector<uint8_t>& root_blob) {
 namespace {
 std::uint32_t get_varint(const std::vector<std::uint8_t>& b, std::size_t& p) {
     std::uint32_t v = 0;
-    for (int shift = 0; p < b.size(); shift += 7) {
+    for (int shift = 0; p < b.size() && shift < 35; shift += 7) {
         const std::uint8_t c = b[p++];
         v |= std::uint32_t(c & 0x7f) << shift;
         if (!(c & 0x80)) break;
@@ -898,6 +911,11 @@ bool Mndx::load_cache(const std::string& path, const std::string& key) {
         !cache_get(in, at, end, by_hash) || !cache_get(in, at, end, resolve_ck))
         return false;
     if (at != end || by_hash.size() != count[0] || resolve_ck.size() != count[0]) return false;
+    if (restart.size() != (by_hash.size() + kRestart - 1) / kRestart) return false;
+    for (const std::uint32_t p : restart)
+        if (p >= fc.size()) return false;
+    for (const auto& e : by_hash)
+        if (e.second >= by_hash.size()) return false;
     entries_.clear();
     by_path_.clear();
     fc_ = std::move(fc);

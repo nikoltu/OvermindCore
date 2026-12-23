@@ -79,7 +79,7 @@ bool MissionScript::skip_cinematic() {
     if (flag("OMC_CINEMATIC_SKIP_OLD") || !skippable()) return false;
     const Skippable sk = skippable_;
     skippable_ = Skippable{};
-    if (!rt_.vm().unwind(sk.thread, sk.depth)) return false;
+    if (!rt_.unwind(sk.thread, sk.depth)) return false;
     ++skips_;
     rt_.log("skip", "skippable section ended by the player");
     if (sk.on_skip)

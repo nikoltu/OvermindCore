@@ -12,7 +12,9 @@
 
 #include "omc/app/spawn.hpp"
 #include "omc/core/xml.hpp"
+#include "omc/data/behavior_layers.hpp"
 #include "omc/data/economy.hpp"
+#include "omc/sim/fixed_math.hpp"
 #include "omc/sim/weapon.hpp"
 
 namespace omc::app {
@@ -269,6 +271,15 @@ static void bind_cast_times(const data::Catalog& cat, const std::string& abil_id
     b.def.abil_tag = behavior_id_hash(abil_id);
     if (auto rs = cat.scalar("CAbil", abil_id, "RangeSlop"); rs && !rs->empty()) b.def.range_slop = Fixed::parse(*rs);
     else b.def.range_slop = Fixed::from_int(1);
+    static const bool kCastArcOld = std::getenv("OMC_CAST_ARC_OLD") != nullptr;
+    if (const data::Catalog::Entry* e = cat.find("CAbil", abil_id);
+        !kCastArcOld && e && e->tag.rfind("CAbilEffectTarget", 0) == 0) {
+        Fixed arc, slop;
+        if (auto a = cat.scalar("CAbil", abil_id, "Arc"); a && !a->empty()) arc = Fixed::parse(*a);
+        if (auto s = cat.scalar("CAbil", abil_id, "ArcSlop"); s && !s->empty()) slop = Fixed::parse(*s);
+        else if (auto d = cat.tag_default_scalar("CAbilEffect", "ArcSlop"); d && !d->empty()) slop = Fixed::parse(*d);
+        if (arc < Fixed::from_int(360)) b.def.face_arc = arc + slop;
+    }
     b.def.uninterruptible = 0;
     b.def.cancel_effect_prep = sim::kNoEffect;
     for (const core::XmlNode& c : cat.resolved("CAbil", abil_id)) {
@@ -378,10 +389,23 @@ static double fold_field(const data::UpgradeCatalog& up, const std::vector<std::
     return data::fold_upgrade_field(up, researched, catalog, entry, field, base);
 }
 
+static void fold_unit_upgrades(const data::Catalog& cat, const data::UpgradeCatalog& up, const std::string& unit_name,
+                               const std::vector<std::string>& researched, sim::Unit& u);
+
 void apply_unit_upgrades(const data::Catalog& cat, const data::UpgradeCatalog& up,
                          const std::string& unit_name, const std::vector<std::string>& researched,
                          sim::Unit& u) {
     if (researched.empty()) return;
+    const bool swapped = u.burrowed_wpn_on && !OMC_ENV_ONCE("OMC_BURROW_UPGRADE_OLD");
+    if (swapped) u.swap_burrow_weapon();
+    fold_unit_upgrades(cat, up, unit_name, researched, u);
+    if (swapped) u.swap_burrow_weapon();
+    fold_burrowed_weapon(cat, up, researched, u);
+    fold_toggled_weapon(cat, up, researched, u);
+}
+
+static void fold_unit_upgrades(const data::Catalog& cat, const data::UpgradeCatalog& up, const std::string& unit_name,
+                               const std::vector<std::string>& researched, sim::Unit& u) {
     std::vector<std::string> weapons;
     for (const std::string& w : cat.equipped_weapons(unit_name))
         if (cat.weapon_damage(w)) weapons.push_back(w);
@@ -398,11 +422,9 @@ void apply_unit_upgrades(const data::Catalog& cat, const data::UpgradeCatalog& u
     if (weapons.size() >= 2) fold_weapon(weapons[1], u.wpn2_damage);
 
     if (!weapons.empty())
-        weapon_attribute_bonus(cat, weapons[0], u.wpn_bonus_attr, u.wpn_bonus_amount, &up,
-                               &researched);
+        fold_live_attribute_bonus(cat, up, weapons[0], researched, u.wpn_bonus_attr, u.wpn_bonus_amount);
     if (weapons.size() >= 2)
-        weapon_attribute_bonus(cat, weapons[1], u.wpn2_bonus_attr, u.wpn2_bonus_amount, &up,
-                               &researched);
+        fold_live_attribute_bonus(cat, up, weapons[1], researched, u.wpn2_bonus_attr, u.wpn2_bonus_amount);
 
     u.armor = Fixed::from_double(fold_field(up, researched, "Unit", unit_name, "LifeArmor",
                                             u.armor.to_double()));
@@ -497,7 +519,11 @@ static UpgradeRevert snapshot_revert(std::uint32_t id, const sim::Unit& u) {
     return UpgradeRevert{id, u.wpn_damage, u.wpn2_damage, u.armor, u.speed, u.shield_armor,
                          u.hp_max, u.hp, u.energy_max, u.energy, u.wpn_range, u.wpn2_range,
                          u.wpn_period, u.wpn2_period, u.wpn_bonus_amount, u.shields_max, u.shields,
-                         u.acquire_range, u.speed_mult_creep, u.burrow_speed, u.wpn_bonus_attr, u.accel};
+                         u.acquire_range, u.speed_mult_creep, u.burrow_speed, u.wpn_bonus_attr, u.accel, u.burrowed_wpn, u.toggle_wpn};
+}
+static bool block_differs(const sim::Unit::BurrowWeapon& a, const sim::Unit::BurrowWeapon& b) {
+    return a.damage != b.damage || a.period != b.period || a.range != b.range || a.acquire != b.acquire ||
+           a.bonus_attr != b.bonus_attr || a.bonus_amount != b.bonus_amount;
 }
 static bool revert_differs(const UpgradeRevert& r, const sim::Unit& u) {
     return r.wpn_damage != u.wpn_damage || r.wpn2_damage != u.wpn2_damage || r.armor != u.armor ||
@@ -508,7 +534,8 @@ static bool revert_differs(const UpgradeRevert& r, const sim::Unit& u) {
            r.wpn_bonus_amount != u.wpn_bonus_amount || r.wpn_bonus_attr != u.wpn_bonus_attr ||
            r.shields_max != u.shields_max || r.shields != u.shields || r.acquire_range != u.acquire_range ||
            r.speed_mult_creep != u.speed_mult_creep || r.burrow_speed != u.burrow_speed ||
-           r.accel != u.accel;
+           r.accel != u.accel || block_differs(r.burrowed_wpn, u.burrowed_wpn) ||
+           block_differs(r.toggle_wpn, u.toggle_wpn);
 }
 
 std::size_t apply_upgrade_to_live(sim::World& w, const data::Catalog& cat,
@@ -600,6 +627,8 @@ void revert_live_upgrade(sim::World& w, std::vector<UpgradeRevert>& revert, std:
         u.burrow_speed = r.burrow_speed;
         u.can_burrow_move = r.burrow_speed.raw() > 0;
         u.accel = r.accel;
+        u.burrowed_wpn = r.burrowed_wpn;
+        u.toggle_wpn = r.toggle_wpn;
     }
 }
 
@@ -2241,7 +2270,9 @@ int32_t build_effect_node(const data::Catalog& cat, const std::string& eff, Abil
                 if (comma != std::string::npos) {
                     const double ox = std::strtod(off.substr(0, comma).c_str(), nullptr);
                     const double oy = std::strtod(off.substr(comma + 1).c_str(), nullptr);
-                    dist = std::sqrt(ox * ox + oy * oy);
+                    dist = sim::fixed_math_old()
+                               ? std::sqrt(ox * ox + oy * oy)
+                               : sim::fixed_length(sim::Fixed::from_double(ox), sim::Fixed::from_double(oy)).to_double();
                 }
                 const std::string se = cat.scalar("CEffect", eff, "SpawnEffect").value_or("");
                 std::vector<std::string> parts{se};
@@ -3758,6 +3789,23 @@ const char* innate_timed_stand_in(const std::string& beh) {
     return nullptr;
 }
 
+bool plain_damage_response(const data::Catalog& cat, const std::string& beh, const data::Catalog::DamageResponse& dmg) {
+    if (dmg.modify_limit != 0.0 || dmg.cooldown > 0.0) return false;
+    auto read = [](const core::XmlNode& dr, const char* name) {
+        if (const std::string* v = dr.attr(name)) return *v;
+        for (const core::XmlNode& c : dr.children)
+            if (c.name == name) return c.attr_or("value", "");
+        return std::string();
+    };
+    for (const core::XmlNode& dr : cat.resolved("CBehavior", beh)) {
+        if (dr.name != "DamageResponse") continue;
+        if (const std::string c = read(dr, "Chance"); !c.empty() && std::strtod(c.c_str(), nullptr) != 1.0) return false;
+        if (read(dr, "Location") == "Attacker" || !read(dr, "ValidatorArray").empty()) return false;
+        if (const std::string f = read(dr, "TargetFilters"); f.find_first_not_of("-;,") != std::string::npos) return false;
+    }
+    return true;
+}
+
 sim::EffectRef innate_behavior_node(const data::Catalog& cat, sim::World& world, const std::string& beh,
                                     std::vector<std::string>* gaps_out = nullptr) {
     AbilityBuild t;
@@ -3835,10 +3883,31 @@ sim::EffectRef innate_behavior_node(const data::Catalog& cat, sim::World& world,
             else rv_built = false;
         }
         if (rv_built) {
-            if (const auto bb = cat.behavior_buff(beh)) {
+            if (auto bb = cat.behavior_buff(beh)) {
+                data::fold_modification_layers(cat, beh, *bb);
                 fill_buff_fields(*bb, n);
                 n.beh_cloak = bb->cloak;
+                if (!sim::innate_stats_old()) {
+                    n.beh_food = sim::Fixed::from_double(bb->food);
+                    n.beh_life_max = sim::Fixed::from_double(bb->life_max_bonus);
+                }
             }
+            if (const data::Catalog::DamageResponse dmg = cat.behavior_damage_response(beh);
+                dmg.fraction != 1.0 && !sim::innate_stats_old()) {
+                if (plain_damage_response(cat, beh, dmg)) n.beh_resp_fraction = sim::Fixed::from_double(dmg.fraction);
+                else if (gaps_out) gaps_out->push_back("the damage fraction of " + beh + " depends on a condition");
+            }
+            if (const data::Catalog::DamageResponse dmg = cat.behavior_damage_response(beh);
+                dmg.modify_amount < 0.0 && !OMC_ENV_ONCE("OMC_INNATE_RESPONSE_AMOUNT_OLD")) {
+                if (plain_damage_response(cat, beh, dmg)) {
+                    n.beh_resp_amount = sim::Fixed::from_double(dmg.modify_amount);
+                    n.beh_resp_kinds = dmg.kinds;
+                } else if (gaps_out) {
+                    gaps_out->push_back("the damage reduction of " + beh + " depends on a condition");
+                }
+            }
+            if (!OMC_ENV_ONCE("OMC_INNATE_DURATION_OLD"))
+                n.beh_update_disabled = cat.behavior_buff_flag(beh, "UpdateDurationWhileDisabled");
             n.beh_remove_ops = std::move(rv_ops);
             n.beh_remove_roots = std::move(rv_roots);
             n.beh_innate_full = true;

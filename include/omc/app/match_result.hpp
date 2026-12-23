@@ -24,4 +24,6 @@ struct MatchResult {
     static std::string banner_text(Outcome o, const data::StringTable* strings);
 };
 
+bool draw_result_old();
+
 }

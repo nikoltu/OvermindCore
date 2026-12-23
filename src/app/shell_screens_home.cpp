@@ -279,7 +279,7 @@ bool screen_home(Ui& ui, ShellCtx& ctx) {
         {L::kReplaysAndSaves, "ReplaysRow", "Replays and saves", "ReplayButton", 'R', "Watch a recorded match or resume a saved one.", ""},
         {L::kProfile, "ProfileRow", "Profile", "ProfileButton", 'P', "Your name, race, portrait and record.", ""},
         {L::kSettings, "SettingsRow", "Settings", "menu/Options", 'O', "Gameplay, video, audio and controls.", ""},
-        {L::kLanGame, "LanGameRow", "LAN game", "LanButton", 0, "A preview of the LAN lobby. Network play arrives in version 0.4.", "SOON"},
+        {L::kLanGame, "LanGameRow", "LAN game", "LanButton", 0, "Host or join a game on the local network.", ""},
         {L::kCampaign, "CampaignRow", "Campaign", "CampaignSoonButton", 0, "The story campaigns come after version 1.0.", "SOON"},
         {L::kQuit, "Quit game", "Quit", "", 'Q', "Leave the client (asks first).", ""},
     };
@@ -315,7 +315,7 @@ bool screen_home(Ui& ui, ShellCtx& ctx) {
         } else {
             const bool won = last.outcome == "victory";
             ui.image(ui.at(L::kMapThumb), ctx.map_preview(ctx.map_by_title(last.map)), draw::Fit::Contain, "No preview", 2.0f);
-            ui.text(Rect{tr.x0, top, tr.x1, top + lh}, std::string(won ? "VICTORY" : "DEFEAT") + "  -  " + last.map, v2::kH2, won ? v2::kOk : v2::kTextMuted);
+            ui.text(Rect{tr.x0, top, tr.x1, top + lh}, std::string(won ? "VICTORY" : last.outcome == "draw" ? "DRAW" : "DEFEAT") + "  -  " + last.map, v2::kH2, won ? v2::kOk : v2::kTextMuted);
             std::string line = std::string(race_word(Race(last.race[0]))) + " vs " + race_word(Race(last.race[1])) + " A.I.";
             if (last.tier > 0) line += std::string(" (") + ShellSettings::difficulty_name(last.tier) + ")";
             line += " - " + clock_text(last.ticks, ctx.ticks_per_second());

@@ -6,6 +6,7 @@
 #include "omc/render/frame_prof.hpp"
 #include "omc/render/quality.hpp"
 #include "omc/render/scene_kept.hpp"
+#include "omc/render/gpu_report.hpp"
 #include "omc/render/scene_renderer.hpp"
 
 #include <algorithm>
@@ -25,6 +26,9 @@
 
 static const uint32_t kSceneVertSpv[] =
 #include "scene.vert.spv.h"
+    ;
+static const uint32_t kSceneNoAoFragSpv[] =
+#include "scene_no_ao.frag.spv.h"
     ;
 static const uint32_t kSceneFragSpv[] =
 #include "scene.frag.spv.h"
@@ -72,12 +76,14 @@ struct PoseKey {
     std::uint32_t time_bits = 0;
     int turret_bone = -1;
     std::uint32_t yaw_bits = 0;
+    std::vector<std::uint32_t> extra;
     bool operator<(const PoseKey& o) const {
         if (model != o.model) return model < o.model;
         if (seq != o.seq) return seq < o.seq;
         if (time_bits != o.time_bits) return time_bits < o.time_bits;
         if (turret_bone != o.turret_bone) return turret_bone < o.turret_bone;
-        return yaw_bits < o.yaw_bits;
+        if (yaw_bits != o.yaw_bits) return yaw_bits < o.yaw_bits;
+        return extra < o.extra;
     }
 };
 inline std::uint32_t float_bits(float f) {
@@ -286,7 +292,7 @@ std::vector<Mat4> instance_bones_world(const SceneInstance& inst, const std::vec
 }
 
 struct BirthPoseKey {
-    const formats::Model* model;
+    std::uint64_t model;
     const void* bones;
     std::size_t nbones;
     std::uint32_t seq;
@@ -297,7 +303,7 @@ struct BirthPoseKey {
 };
 struct BirthPoseKeyHash {
     std::size_t operator()(const BirthPoseKey& k) const {
-        std::size_t h = std::hash<const void*>()(k.model) ^ (std::hash<const void*>()(k.bones) << 1);
+        std::size_t h = std::hash<std::uint64_t>()(k.model) ^ (std::hash<const void*>()(k.bones) << 1);
         h = h * 1000003u ^ k.nbones;
         h = h * 1000003u ^ std::size_t(k.seq);
         h = h * 1000003u ^ std::size_t(std::uint32_t(k.q));
@@ -306,7 +312,7 @@ struct BirthPoseKeyHash {
 };
 const std::vector<Mat4>& birth_pose_cached(const formats::Model& m, std::uint32_t seq, int q, float tq, double& misses) {
     static std::unordered_map<BirthPoseKey, std::vector<Mat4>, BirthPoseKeyHash> cache;
-    const BirthPoseKey key{&m, m.bones.data(), m.bones.size(), seq, q};
+    const BirthPoseKey key{SceneRenderer::model_key(m), m.bones.data(), m.bones.size(), seq, q};
     auto it = cache.find(key);
     if (it != cache.end()) return it->second;
     if (cache.size() >= 8192) cache.clear();
@@ -439,7 +445,7 @@ void SceneRenderer::apply_environment(Tunables& tun, const data::EnvLight& env) 
                 std::fprintf(stderr, "env fog: start %.3f (engine z, offset %.3f) density %.4f falloff %.3f\n", double(tun.fog_start), double(zoff),
                              double(tun.fog_density), double(tun.fog_falloff));
         }
-        tun.height_fog = en > 0.5f && tun.fog_density > 0.0f && !std::getenv("OMC_NO_HEIGHT_FOG");
+        tun.height_fog = en > 0.5f && tun.fog_density > 0.0f && !OMC_ENV_ONCE("OMC_NO_HEIGHT_FOG");
         for (int k = 0; k < 3; ++k) {
             const float c = std::max(0.0f, rgb[k]) / 255.0f;
             tun.fog_color[k] = tun.gamma_space ? c : std::pow(c, 2.2f);
@@ -457,7 +463,7 @@ void SceneRenderer::apply_environment(Tunables& tun, const data::EnvLight& env) 
 
 void SceneRenderer::set_environment(const data::EnvLight& env) { apply_environment(tun_, env); }
 
-void SceneRenderer::one_time(const std::function<void(VkCommandBuffer)>& rec) {
+void SceneRenderer::one_time(const std::function<void(VkCommandBuffer)>& rec, Buffer* keep, std::size_t keep_bytes) {
     VkCommandBufferAllocateInfo ab{};
     ab.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
     ab.commandPool = cmdPool_.get();
@@ -471,6 +477,13 @@ void SceneRenderer::one_time(const std::function<void(VkCommandBuffer)>& rec) {
     check(vkBeginCommandBuffer(cb, &bi), "vkBeginCommandBuffer(one_time)");
     rec(cb);
     check(vkEndCommandBuffer(cb), "vkEndCommandBuffer(one_time)");
+    if (keep && !UploadQueue::old()) {
+        std::vector<Buffer> kept;
+        kept.push_back(std::move(*keep));
+        uploads_.submit(dev_, queue_, cmdPool_.get(), cb, std::move(kept), keep_bytes);
+        if (!upload_limit_old()) limit_uploads();
+        return;
+    }
     VkSubmitInfo si{};
     si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
     si.commandBufferCount = 1;
@@ -480,17 +493,46 @@ void SceneRenderer::one_time(const std::function<void(VkCommandBuffer)>& rec) {
     vkFreeCommandBuffers(dev_, cmdPool_.get(), 1, &cb);
 }
 
+static bool color_sync_old() {
+    static const bool old = std::getenv("OMC_SCENE_COLOR_SYNC_OLD") != nullptr;
+    return old;
+}
+
+static bool depth_sync_old() {
+    static const bool old = std::getenv("OMC_SCENE_DEPTH_SYNC_OLD") != nullptr;
+    return old;
+}
+
+void SceneTargets::clear() {
+    for (Image* i : {&color, &copy, &ldr, &depth, &depth_copy, &bloom_a, &bloom_b, &bloom_c}) *i = Image{};
+    ++generation;
+}
+
+static Image borrowed(const Image& i) {
+    Image b;
+    b.img = Unique<VkImage>(i.img.get(), nullptr);
+    b.view = Unique<VkImageView>(i.view.get(), nullptr);
+    return b;
+}
+
+void SceneRenderer::ensure_targets() {
+    if (tun_.shared_targets && (targets_generation_ != tun_.shared_targets->generation || !tun_.shared_targets->filled())) create_targets();
+}
+
 void SceneRenderer::create_targets() {
+    const GpuUseScope use(GpuUse::Targets);
     VkDevice dev = dev_;
-    hdrColor_ = make_image(pd_, dev_, kHdr,
+    SceneTargets* const shared = tun_.shared_targets.get();
+    const bool have = shared && shared->filled();
+    hdrColor_ = have ? borrowed(shared->color) : make_image(pd_, dev_, kHdr,
                            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
                            VK_IMAGE_ASPECT_COLOR_BIT, width_, height_);
     static const bool kHalfCopy = std::getenv("OMC_SCENE_COPY_HALF") != nullptr;
     copy_w_ = kHalfCopy ? (width_ > 1 ? width_ / 2 : 1) : width_;
     copy_h_ = kHalfCopy ? (height_ > 1 ? height_ / 2 : 1) : height_;
-    sceneCopy_ = make_image(pd_, dev_, kHdr, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+    sceneCopy_ = have ? borrowed(shared->copy) : make_image(pd_, dev_, kHdr, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
                             VK_IMAGE_ASPECT_COLOR_BIT, copy_w_, copy_h_);
-    one_time([&](VkCommandBuffer cb) {
+    if (!have) one_time([&](VkCommandBuffer cb) {
         VkImageMemoryBarrier b{};
         b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
         b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -511,12 +553,13 @@ void SceneRenderer::create_targets() {
         sw.pImageInfo = &sci;
         vkUpdateDescriptorSets(dev_, 1, &sw, 0, nullptr);
     }
-    ldrColor_ = make_image(pd_, dev_, ldr_format_, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+    ldrColor_ = have ? borrowed(shared->ldr) : make_image(pd_, dev_, ldr_format_, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
                            VK_IMAGE_ASPECT_COLOR_BIT, width_, height_);
-    depth_ = make_image(pd_, dev_, kDepthF, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+    depth_ = have ? borrowed(shared->depth) : make_image(pd_, dev_, depthF_, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
                         VK_IMAGE_ASPECT_DEPTH_BIT, width_, height_);
-    depthCopy_ = make_image(pd_, dev_, kDepthF, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_ASPECT_DEPTH_BIT, width_, height_);
-    one_time([&](VkCommandBuffer cb) {
+    const VkImageUsageFlags copy_use = depth_sync_old() ? 0u : VkImageUsageFlags(VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT);
+    depthCopy_ = have ? borrowed(shared->depth_copy) : make_image(pd_, dev_, depthF_, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | copy_use, VK_IMAGE_ASPECT_DEPTH_BIT, width_, height_);
+    if (!have) one_time([&](VkCommandBuffer cb) {
         VkImageMemoryBarrier b{};
         b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
         b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -529,7 +572,7 @@ void SceneRenderer::create_targets() {
         vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
     });
     if (global_set_ != VK_NULL_HANDLE) {
-        VkDescriptorImageInfo dci{fogSampler_.get(), depthCopy_.view.get(), VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL};
+        VkDescriptorImageInfo dci{depthSampler_.get(), depthCopy_.view.get(), VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL};
         VkWriteDescriptorSet dw = vk_init<VkWriteDescriptorSet>(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET);
         dw.dstSet = global_set_;
         dw.dstBinding = 6;
@@ -583,10 +626,10 @@ void SceneRenderer::create_targets() {
     {
         bloom_w_ = width_ >= 4 ? width_ / 4 : 1;
         bloom_h_ = height_ >= 4 ? height_ / 4 : 1;
-        bloomA_ = make_image(pd_, dev_, kHdr, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT, bloom_w_, bloom_h_);
-        bloomB_ = make_image(pd_, dev_, kHdr, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT, bloom_w_, bloom_h_);
-        bloomC_ = make_image(pd_, dev_, kHdr, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT, bloom_w_, bloom_h_);
-        one_time([&](VkCommandBuffer cb) {
+        bloomA_ = have ? borrowed(shared->bloom_a) : make_image(pd_, dev_, kHdr, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT, bloom_w_, bloom_h_);
+        bloomB_ = have ? borrowed(shared->bloom_b) : make_image(pd_, dev_, kHdr, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT, bloom_w_, bloom_h_);
+        bloomC_ = have ? borrowed(shared->bloom_c) : make_image(pd_, dev_, kHdr, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT, bloom_w_, bloom_h_);
+        if (!have) one_time([&](VkCommandBuffer cb) {
             VkImageMemoryBarrier b[3]{};
             for (int k = 0; k < 3; ++k) {
                 b[k].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
@@ -645,16 +688,33 @@ void SceneRenderer::create_targets() {
     w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
     w.pImageInfo = &dii;
     vkUpdateDescriptorSets(dev_, 1, &w, 0, nullptr);
-    VkDescriptorImageInfo ddi{sampler_.get(), depth_.view.get(), VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL};
+    VkDescriptorImageInfo ddi{depth_linear_ ? sampler_.get() : depthSampler_.get(), depth_.view.get(), VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL};
     VkWriteDescriptorSet dw = w;
     dw.dstBinding = 1;
     dw.pImageInfo = &ddi;
     vkUpdateDescriptorSets(dev_, 1, &dw, 0, nullptr);
+    if (!shared) return;
+    if (!have) {
+        const auto lend = [](Image& mine, Image& theirs) {
+            theirs = std::move(mine);
+            mine = borrowed(theirs);
+        };
+        lend(sceneCopy_, shared->copy);
+        lend(ldrColor_, shared->ldr);
+        lend(depth_, shared->depth);
+        lend(depthCopy_, shared->depth_copy);
+        lend(bloomA_, shared->bloom_a);
+        lend(bloomB_, shared->bloom_b);
+        lend(bloomC_, shared->bloom_c);
+        lend(hdrColor_, shared->color);
+    }
+    targets_generation_ = shared->generation;
 }
 
 void SceneRenderer::resize(uint32_t w, uint32_t h) {
     if (w == 0 || h == 0 || (w == width_ && h == height_)) return;
     vkDeviceWaitIdle(dev_);
+    tun_.shared_targets.reset();
     width_ = w;
     height_ = h;
     create_targets();
@@ -672,7 +732,8 @@ void SceneRenderer::set_shadow_dim(uint32_t dim) {
     if (tun_.shared_shadow || !shadowPass_.get()) return;
     vkQueueWaitIdle(queue_);
     tun_.shadow_dim = dim;
-    shadowMap_ = make_image(pd_, dev_, kDepthF, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_DEPTH_BIT, dim, dim);
+    const GpuUseScope use(GpuUse::Shadow);
+    shadowMap_ = make_image(pd_, dev_, depthF_, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_DEPTH_BIT, dim, dim);
     shadow_ = &shadowMap_;
     VkImageView view = shadowMap_.view.get();
     VkFramebufferCreateInfo fbi{};
@@ -728,7 +789,7 @@ void SceneRenderer::flush_pending_fog(VkCommandBuffer cmd) {
         fog_w_ = w;
         fog_h_ = h;
     }
-    fog_stage_ = make_buffer(pd_, dev_, fog_pending_.size(), VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+    fog_stage_ = make_mapped_buffer(pd_, dev_, fog_pending_.size(), VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
                              fog_pending_.data());
     VkImageMemoryBarrier b{};
     b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
@@ -784,7 +845,7 @@ void SceneRenderer::upload_fog_image(uint32_t w, uint32_t h, const std::vector<u
         fog_w_ = w;
         fog_h_ = h;
     }
-    Buffer stg = make_buffer(pd_, dev_, rgba.size(), VK_BUFFER_USAGE_TRANSFER_SRC_BIT, const_cast<uint8_t*>(rgba.data()));
+    Buffer stg = make_mapped_buffer(pd_, dev_, rgba.size(), VK_BUFFER_USAGE_TRANSFER_SRC_BIT, const_cast<uint8_t*>(rgba.data()));
     one_time([&](VkCommandBuffer cb) {
         VkImageMemoryBarrier b{};
         b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
@@ -843,6 +904,7 @@ void SceneRenderer::ensure_fx_capacity(uint32_t records) {
 void SceneRenderer::upload_creep_image(uint32_t w, uint32_t h, const std::vector<uint8_t>& r8) {
     const bool recreate = !creepImg_.img.get() || w != creep_w_ || h != creep_h_;
     if (recreate) {
+        uploads_.retire(true);
         creepImg_ = make_image(pd_, dev_, kTexColor, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
                                VK_IMAGE_ASPECT_COLOR_BIT, w, h);
         creep_w_ = w;
@@ -850,7 +912,7 @@ void SceneRenderer::upload_creep_image(uint32_t w, uint32_t h, const std::vector
     }
     std::vector<uint8_t> rgba(size_t(w) * h * 4, 0);
     for (size_t i = 0; i < r8.size() && i < size_t(w) * h; ++i) rgba[i * 4] = rgba[i * 4 + 1] = rgba[i * 4 + 2] = rgba[i * 4 + 3] = r8[i];
-    Buffer stg = make_buffer(pd_, dev_, rgba.size(), VK_BUFFER_USAGE_TRANSFER_SRC_BIT, rgba.data());
+    Buffer stg = make_mapped_buffer(pd_, dev_, rgba.size(), VK_BUFFER_USAGE_TRANSFER_SRC_BIT, rgba.data());
     one_time([&](VkCommandBuffer cb) {
         VkImageMemoryBarrier b{};
         b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
@@ -860,7 +922,7 @@ void SceneRenderer::upload_creep_image(uint32_t w, uint32_t h, const std::vector
         b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
         b.srcAccessMask = 0;
         b.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
+        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
         VkBufferImageCopy rgn{};
         rgn.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
         rgn.imageExtent = {w, h, 1};
@@ -870,7 +932,7 @@ void SceneRenderer::upload_creep_image(uint32_t w, uint32_t h, const std::vector
         b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
         b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
         vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
-    });
+    }, &stg, rgba.size());
     if (recreate && global_set_ != VK_NULL_HANDLE) {
         VkDescriptorImageInfo ci{fogSampler_.get(), creepImg_.view.get(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
         VkWriteDescriptorSet cw = vk_init<VkWriteDescriptorSet>(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET);
@@ -885,7 +947,7 @@ void SceneRenderer::upload_creep_image(uint32_t w, uint32_t h, const std::vector
 
 void SceneRenderer::bind_cloak_tile(int idx) {
     if (idx < 0 || std::size_t(idx) >= textures_.size() || idx == cloak_tile_idx_ || global_set_ == VK_NULL_HANDLE) return;
-    if (cloak_tile_idx_ >= 0) vkQueueWaitIdle(queue_);
+    if (cloak_tile_idx_ >= 0 && UploadQueue::old()) vkQueueWaitIdle(queue_);
     VkDescriptorImageInfo ii{sampler_.get(), textures_[std::size_t(idx)].view.get(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
     VkWriteDescriptorSet w = vk_init<VkWriteDescriptorSet>(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET);
     w.dstSet = global_set_;
@@ -935,20 +997,24 @@ void SceneRenderer::set_fog(const FogField& fog) {
 }
 
 int SceneRenderer::upload_texture(uint32_t w, uint32_t h, const std::vector<uint8_t>& rgba, bool srgb) {
-    if (w == 0 || h == 0 || w > 16384 || h > 16384 || rgba.size() < size_t(w) * h * 4)
+    if (w == 0 || h == 0 || (image_limit_old() && (w > 16384 || h > 16384)) || rgba.size() < size_t(w) * h * 4)
         throw std::runtime_error("upload_texture: rgba bytes do not cover w*h*4");
-    int idx = int(textures_.size());
+    if (w > image_limit_ || h > image_limit_) {
+        const std::vector<uint8_t> small = fit_rgba(rgba, w, h, 1, image_limit_);
+        return upload_texture(w, h, small, srgb);
+    }
     uint32_t mips = 1;
     for (uint32_t d = (w > h ? w : h); d > 1; d >>= 1) ++mips;
+    const GpuUseScope use(GpuUse::Textures);
     Image img = make_image(pd_, dev_, srgb ? kTexColorSrgb : kTexColor,
                            VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
                            VK_IMAGE_ASPECT_COLOR_BIT, w, h, mips);
-    Buffer stg = make_buffer(pd_, dev_, rgba.size(), VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+    Buffer stg = make_mapped_buffer(pd_, dev_, rgba.size(), VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
                              const_cast<uint8_t*>(rgba.data()));
     static const bool kUnbatched = std::getenv("OMC_UPLOAD_UNBATCHED") != nullptr;
     const bool batched = upload_batch_ > 0 && !kUnbatched;
     auto submit = [&](const std::function<void(VkCommandBuffer)>& rec) {
-        if (!batched) { one_time(rec); return; }
+        if (!batched) { one_time(rec, &stg, rgba.size()); return; }
         if (batch_cb_ == VK_NULL_HANDLE) {
             VkCommandBufferAllocateInfo ab{};
             ab.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
@@ -1013,8 +1079,18 @@ int SceneRenderer::upload_texture(uint32_t w, uint32_t h, const std::vector<uint
         vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
                              0, 0, nullptr, 0, nullptr, 1, &b);
     });
-    textures_.push_back(std::move(img));
-    texture_bytes_ += std::size_t(w) * h * 4 * 4 / 3;
+    const std::size_t bytes = std::size_t(w) * h * 4 * 4 / 3;
+    int idx = int(textures_.size());
+    if (free_textures_.empty()) {
+        textures_.push_back(std::move(img));
+        texture_size_.push_back(bytes);
+    } else {
+        idx = free_textures_.back();
+        free_textures_.pop_back();
+        textures_[std::size_t(idx)] = std::move(img);
+        texture_size_[std::size_t(idx)] = bytes;
+    }
+    texture_bytes_ += bytes;
     if (batched) {
         batch_keep_.push_back(std::move(stg));
         batch_keep_bytes_ += rgba.size();
@@ -1024,9 +1100,23 @@ int SceneRenderer::upload_texture(uint32_t w, uint32_t h, const std::vector<uint
     return idx;
 }
 
+void SceneRenderer::limit_uploads() {
+    const std::size_t budget = tun_.upload_batch_mb * 1048576u;
+    if (budget && uploads_.bytes() >= budget) {
+        OMC_PROF_SCOPE("sr.upload_wait");
+        uploads_.retire(true);
+    }
+}
+
 void SceneRenderer::flush_upload_batch() {
     if (batch_cb_ == VK_NULL_HANDLE) return;
     check(vkEndCommandBuffer(batch_cb_), "vkEndCommandBuffer(upload batch)");
+    if (!UploadQueue::old()) {
+        uploads_.submit(dev_, queue_, cmdPool_.get(), std::exchange(batch_cb_, VkCommandBuffer(VK_NULL_HANDLE)), std::exchange(batch_keep_, {}), std::exchange(batch_keep_bytes_, 0));
+        limit_uploads();
+        frame_prof_count("upload.batches", 1.0);
+        return;
+    }
     VkSubmitInfo si{};
     si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
     si.commandBufferCount = 1;
@@ -1071,7 +1161,7 @@ void SceneRenderer::keep_decoded(const std::string& key, const std::shared_ptr<D
 std::size_t SceneRenderer::gpu_bytes_estimate() const {
     std::size_t b = texture_bytes_;
     if (shadow_ == &shadowMap_) b += std::size_t(tun_.shadow_dim) * tun_.shadow_dim * 4;
-    b += std::size_t(width_) * height_ * (8 + 8 + 4 + 4 + 4) + std::size_t(bloom_w_) * bloom_h_ * 8 * 3;
+    if (!tun_.shared_targets) b += std::size_t(width_) * height_ * (8 + 8 + 4 + 4 + 4) + std::size_t(bloom_w_) * bloom_h_ * 8 * 3;
     return b;
 }
 
@@ -1090,7 +1180,7 @@ struct ModelTexReq {
     std::string key, path;
     bool normal = false, tri = false, env = false;
 };
-static std::vector<ModelTexReq> model_texture_reqs(const formats::Model& m, uint32_t max_dim) {
+static std::vector<ModelTexReq> model_texture_reqs(const formats::Model& m, uint32_t max_dim, bool top_off) {
     std::vector<ModelTexReq> out;
     static const char* const kUsages[] = {"Diffuse", "Normal", "Emissive", "Specular", "AlphaMask", "EnvironmentVIOMask",
                                           "Decal", "AmbientOcclusion", "AlphaMask2", "Emissive2"};
@@ -1103,7 +1193,7 @@ static std::vector<ModelTexReq> model_texture_reqs(const formats::Model& m, uint
             if (r.path.empty()) continue;
             r.normal = std::string(usage) == "Normal";
             r.tri = layer_triplanar(m, mat, usage);
-            r.key = texture_key_2d(r.path, r.normal, r.tri, max_dim);
+            r.key = texture_key_2d(r.path, r.normal, r.tri, max_dim) + (top_off ? "#low" : "");
             out.push_back(std::move(r));
         }
         ModelTexReq e;
@@ -1116,9 +1206,9 @@ static std::vector<ModelTexReq> model_texture_reqs(const formats::Model& m, uint
     return out;
 }
 
-static std::vector<std::string> model_texture_keys(const formats::Model& m, uint32_t max_dim) {
+static std::vector<std::string> model_texture_keys(const formats::Model& m, uint32_t max_dim, bool top_off) {
     std::vector<std::string> keys;
-    for (ModelTexReq& r : model_texture_reqs(m, max_dim)) keys.push_back(std::move(r.key));
+    for (ModelTexReq& r : model_texture_reqs(m, max_dim, top_off)) keys.push_back(std::move(r.key));
     return keys;
 }
 
@@ -1127,7 +1217,8 @@ bool SceneRenderer::request_model_textures(const formats::Model& m, const casc::
     if (!storage) return true;
     TextureDecodePool& pool = TextureDecodePool::instance();
     bool ready = true;
-    for (const ModelTexReq& r : model_texture_reqs(m, max_dim)) {
+    const bool top_off = max_dim == 0 && world_top_level_off();
+    for (const ModelTexReq& r : model_texture_reqs(m, max_dim, top_off)) {
         if (pool.ready(r.key)) continue;
         ready = false;
         const std::string root = texture_root, path = r.path;
@@ -1135,7 +1226,11 @@ bool SceneRenderer::request_model_textures(const formats::Model& m, const casc::
         if (r.env)
             pool.request(r.key, [storage, root, path] { return decode_texture_env(*storage, root, path); });
         else
-            pool.request(r.key, [storage, root, path, normal, tri, max_dim] { return decode_texture_2d(*storage, root, path, normal, tri, max_dim); });
+            pool.request(r.key, [storage, root, path, normal, tri, max_dim, top_off] {
+                DecodedTexture d = decode_texture_2d(*storage, root, path, normal, tri, max_dim);
+                if (top_off) drop_top_level(d);
+                return d;
+            });
     }
     return ready;
 }
@@ -1151,12 +1246,13 @@ int SceneRenderer::resolve_texture(const formats::Model& m, int material, const 
     const bool srgb = u == "Diffuse" || u == "Emissive" || u == "Decal" || u == "LightMap" || (kSpecSrgb && u == "Specular");
     if (const formats::M3Layer* layer = layer_ptr_of(m, material, usage)) {
         if (!layer->inline_rgba.empty() && layer->inline_w && layer->inline_h &&
-            layer->inline_w <= 16384 && layer->inline_h <= 16384 &&
+            (!image_limit_old() || (layer->inline_w <= 16384 && layer->inline_h <= 16384)) &&
             layer->inline_rgba.size() >= size_t(layer->inline_w) * layer->inline_h * 4) {
-            auto it = inline_index_.find(layer);
+            const std::pair<std::uint64_t, const void*> inline_key{model_key_old() ? 0 : model_key(m), layer};
+            auto it = inline_index_.find(inline_key);
             if (it != inline_index_.end()) return it->second;
             int idx = upload_texture(layer->inline_w, layer->inline_h, layer->inline_rgba, srgb);
-            inline_index_[layer] = idx;
+            inline_index_[inline_key] = idx;
             return idx;
         }
     }
@@ -1181,7 +1277,7 @@ int SceneRenderer::resolve_texture(const formats::Model& m, int material, const 
     static const bool kDecodeOld = std::getenv("OMC_TEX_DECODE_OLD") != nullptr;
     if (!kDecodeOld) {
         const bool normal = u == "Normal";
-        const std::string pool_key = texture_key_2d(path, normal, triplanar, tun_.max_texture_dim) + (tun_.halve_textures ? "#half" : "");
+        const std::string pool_key = texture_key_2d(path, normal, triplanar, tun_.max_texture_dim) + (tun_.halve_textures ? "#half" : "") + (top_off_ ? "#low" : "");
         std::shared_ptr<DecodedTexture> taken = take_decoded(pool_key);
         if (!taken) {
             OMC_PROF_SCOPE("sr.sync_decode");
@@ -1189,6 +1285,7 @@ int SceneRenderer::resolve_texture(const formats::Model& m, int material, const 
             if (OMC_ENV_ONCE("OMC_TEX_TRACE")) std::fprintf(stderr, "texsync %s %s\n", usage ? usage : "", pool_key.c_str());
             taken = std::make_shared<DecodedTexture>(decode_texture_2d(*storage_, texture_root_, path, normal, triplanar, tun_.max_texture_dim));
             if (tun_.halve_textures) halve_decoded(*taken);
+            if (top_off_) drop_top_level(*taken);
             keep_decoded(pool_key, taken);
         }
         const DecodedTexture& d = *taken;
@@ -1548,16 +1645,106 @@ bool SceneRenderer::preload_model_textures(const formats::Model& m, std::size_t 
     return done;
 }
 
+bool SceneRenderer::model_key_old() {
+    static const bool old = std::getenv("OMC_MODEL_KEY_OLD") != nullptr;
+    return old;
+}
+
+std::unordered_map<std::uint64_t, SceneRenderer::Mesh>::iterator SceneRenderer::drop_mesh(std::unordered_map<std::uint64_t, Mesh>::iterator it) {
+    for (VkDescriptorSet s : it->second.draw_set)
+        if (s != VK_NULL_HANDLE) free_mat_sets_.push_back(s);
+    if (const auto at = mesh_at_.find(it->second.at); at != mesh_at_.end() && at->second == it->first) mesh_at_.erase(at);
+    return mesh_cache_.erase(it);
+}
+
+static bool scene_release_old() {
+    static const bool old = std::getenv("OMC_SCENE_RELEASE_OLD") != nullptr;
+    return old || SceneRenderer::model_key_old();
+}
+
+bool SceneRenderer::drop_dead_models() {
+    if (model_key_old()) return false;
+    const bool any = std::any_of(mesh_cache_.begin(), mesh_cache_.end(), [](const auto& e) { return e.second.alive.expired(); }) ||
+                     std::any_of(splat_cache_.begin(), splat_cache_.end(), [](const auto& e) { return e.second.alive.expired(); });
+    if (!any) return false;
+    uploads_.retire(true);
+    std::set<int> dead;
+    for (auto it = mesh_cache_.begin(); it != mesh_cache_.end();) {
+        if (!it->second.alive.expired()) {
+            ++it;
+            continue;
+        }
+        if (!scene_release_old()) {
+            auto own = inline_index_.lower_bound({it->first, nullptr});
+            for (; own != inline_index_.end() && own->first.first == it->first; ++own)
+                if (own->second != cloak_tile_idx_) dead.insert(own->second);
+        }
+        it = drop_mesh(it);
+    }
+    if (!dead.empty()) drop_textures(dead);
+    bool ground_gone = false;
+    for (auto it = splat_cache_.begin(); it != splat_cache_.end();) {
+        if (!it->second.alive.expired()) {
+            ++it;
+            continue;
+        }
+        free_splat_sets_.push_back(it->second.set);
+        it = splat_cache_.erase(it);
+        ground_gone = true;
+    }
+    return ground_gone;
+}
+
+void SceneRenderer::drop_textures(const std::set<int>& dead) {
+    for (auto it = tex_index_.begin(); it != tex_index_.end();) it = dead.count(it->second) ? tex_index_.erase(it) : std::next(it);
+    for (auto it = inline_index_.begin(); it != inline_index_.end();) it = dead.count(it->second) ? inline_index_.erase(it) : std::next(it);
+    for (const int i : dead) {
+        env_sphere_tex_.erase(i);
+        textures_[std::size_t(i)] = Image{};
+        texture_bytes_ -= texture_size_[std::size_t(i)];
+        texture_size_[std::size_t(i)] = 0;
+        free_textures_.push_back(i);
+    }
+}
+
+void SceneRenderer::drop_unused(const std::vector<const SceneInstance*>& live) {
+    if (scene_release_old()) return;
+    OMC_PROF_SCOPE("sr.release");
+    check(vkQueueWaitIdle(queue_), "vkQueueWaitIdle(scene release)");
+    std::set<std::uint64_t> wanted;
+    for (const SceneInstance* p : live)
+        if (p->model) wanted.insert(model_key(*p->model));
+    std::set<int> dead;
+    for (int i = 0; i < int(textures_.size()); ++i) dead.insert(i);
+    for (const int i : free_textures_) dead.erase(i);
+    for (const int i : {kDefaultWhite, kDefaultNormal, kDefaultEmissive, kDefaultSpecular, kDefaultClear, cloak_tile_idx_}) dead.erase(i);
+    for (auto it = mesh_cache_.begin(); it != mesh_cache_.end();) {
+        if (!wanted.count(it->first)) {
+            it = drop_mesh(it);
+            continue;
+        }
+        for (const std::array<int, 11>& used : it->second.draw_tex)
+            for (const int i : used) dead.erase(i);
+        ++it;
+    }
+    drop_textures(dead);
+    bonebufs_.clear();
+    bone_cap_.clear();
+    if (tun_.live_quality) release_portrait_scenes();
+    frame_prof_count("sr.released_textures", double(dead.size()));
+}
+
 SceneRenderer::Mesh& SceneRenderer::ensure_mesh(const formats::Model& m, std::uint64_t version) {
-    auto it = mesh_cache_.find(&m);
+    const std::uint64_t key = model_key(m);
+    auto it = mesh_cache_.find(key);
     if (it != mesh_cache_.end()) {
         if (it->second.version == version) return it->second;
-        for (VkDescriptorSet s : it->second.draw_set)
-            if (s != VK_NULL_HANDLE) free_mat_sets_.push_back(s);
-        mesh_cache_.erase(it);
+        drop_mesh(it);
     }
     Mesh mesh;
     mesh.version = version;
+    mesh.at = &m;
+    mesh.alive = m.identity.watch();
     std::vector<uint32_t> tri;
     std::vector<Vertex> verts;
     {
@@ -1601,13 +1788,13 @@ SceneRenderer::Mesh& SceneRenderer::ensure_mesh(const formats::Model& m, std::ui
         explicit BatchScope(SceneRenderer& rr, const formats::Model& mm) : r(rr), m(mm) {
             r.begin_upload_batch();
             std::set<std::string> once;
-            for (const ModelTexReq& q : model_texture_reqs(m, r.tun_.max_texture_dim))
+            for (const ModelTexReq& q : model_texture_reqs(m, r.tun_.max_texture_dim, r.top_off_))
                 if (!once.insert(q.key).second) r.batch_shared_keys_.insert(q.key);
         }
         ~BatchScope() {
             try { r.end_upload_batch(); } catch (...) {}
             if (TextureDecodePool* pool = TextureDecodePool::existing())
-                for (const std::string& k : model_texture_keys(m, r.tun_.max_texture_dim)) pool->erase(k);
+                for (const std::string& k : model_texture_keys(m, r.tun_.max_texture_dim, r.top_off_)) pool->erase(k);
         }
     } batch_scope(*this, m);
     for (size_t i = 0; i < mesh.draws.size(); ++i) {
@@ -1698,9 +1885,9 @@ SceneRenderer::Mesh& SceneRenderer::ensure_mesh(const formats::Model& m, std::ui
         }
     {
         OMC_PROF_SCOPE("sr.mesh_upload");
-        mesh.vbuf = make_buffer(pd_, dev_, sizeof(Vertex) * verts.size(),
+        mesh.vbuf = make_mapped_buffer(pd_, dev_, sizeof(Vertex) * verts.size(),
                                 VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, verts.data());
-        mesh.ibuf = make_buffer(pd_, dev_, sizeof(uint32_t) * tri.size(),
+        mesh.ibuf = make_mapped_buffer(pd_, dev_, sizeof(uint32_t) * tri.size(),
                                 VK_BUFFER_USAGE_INDEX_BUFFER_BIT, tri.data());
     }
     mesh.draw_uvx.assign(mesh.draws.size(), 0);
@@ -1967,26 +2154,31 @@ SceneRenderer::Mesh& SceneRenderer::ensure_mesh(const formats::Model& m, std::ui
         }
         VkDescriptorImageInfo dii[11];
         VkWriteDescriptorSet w[11];
+        uint32_t nw = 0;
         for (int s = 0; s < 11; ++s) {
+            if (s == 8 && !ao_layer_) continue;
             dii[s] = {sampler_.get(), textures_[mesh.draw_tex[d][s]].view.get(),
                       VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-            w[s] = vk_init<VkWriteDescriptorSet>(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET);
-            w[s].dstSet = mesh.draw_set[d];
-            w[s].dstBinding = uint32_t(s);
-            w[s].descriptorCount = 1;
-            w[s].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-            w[s].pImageInfo = &dii[s];
+            VkWriteDescriptorSet& wd = w[nw++];
+            wd = vk_init<VkWriteDescriptorSet>(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET);
+            wd.dstSet = mesh.draw_set[d];
+            wd.dstBinding = uint32_t(s);
+            wd.descriptorCount = 1;
+            wd.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            wd.pImageInfo = &dii[s];
         }
-        vkUpdateDescriptorSets(dev_, 11, w, 0, nullptr);
+        vkUpdateDescriptorSets(dev_, nw, w, 0, nullptr);
     }
-    return mesh_cache_.emplace(&m, std::move(mesh)).first->second;
+    mesh_at_[&m] = key;
+    return mesh_cache_.emplace(key, std::move(mesh)).first->second;
 }
 
 static constexpr float kTerrainBumpGain = 1.0f;
 
 SceneRenderer::TerrainSplat* SceneRenderer::ensure_splat(const formats::Model& m) {
     if (!m.has_splat_payload() || !splatPipeline_.get()) return nullptr;
-    auto it = splat_cache_.find(&m);
+    const std::uint64_t key = model_key(m);
+    auto it = splat_cache_.find(key);
     if (it != splat_cache_.end()) return &it->second;
 
     constexpr uint32_t kLayers = 8;
@@ -2022,9 +2214,11 @@ SceneRenderer::TerrainSplat* SceneRenderer::ensure_splat(const formats::Model& m
         }
     }
 
+    const GpuUseScope use(GpuUse::Terrain);
     TerrainSplat ts;
     ts.extent[0] = m.splat_extent_x;
     ts.extent[1] = m.splat_extent_y;
+    ts.alive = m.identity.watch();
     auto upload_array = [&](VkFormat fmt, uint32_t w, uint32_t h, uint32_t bpp,
                             const uint8_t* bytes, size_t len, uint32_t layers = 0, bool mipped = false) -> Image {
         if (layers == 0) layers = kLayers;
@@ -2035,7 +2229,7 @@ SceneRenderer::TerrainSplat* SceneRenderer::ensure_splat(const formats::Model& m
                                      VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
                                          (mips > 1 ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : 0),
                                      w, h, layers, mips);
-        Buffer stg = make_buffer(pd_, dev_, len, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+        Buffer stg = make_mapped_buffer(pd_, dev_, len, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
                                  const_cast<uint8_t*>(bytes));
         one_time([&](VkCommandBuffer cb) {
             VkImageMemoryBarrier b{};
@@ -2086,11 +2280,14 @@ SceneRenderer::TerrainSplat* SceneRenderer::ensure_splat(const formats::Model& m
             b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
             vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
                                  0, 0, nullptr, 0, nullptr, 1, &b);
-        });
+        }, &stg, len);
         (void)bpp;
         return img;
     };
-    ts.diffuse_arr = upload_array(kTexColorSrgb, tw, th, 4, diff.data(), diff.size(), 0, true);
+    uint32_t aw = tw, ah = th;
+    const bool low_ground = top_off_ && std::max(tw, th) >= 512;
+    if (low_ground) diff = shrink_rgba(diff, aw, ah, kLayers, aw > 1 ? 2 : 1, ah > 1 ? 2 : 1);
+    ts.diffuse_arr = upload_array(kTexColorSrgb, aw, ah, 4, diff.data(), diff.size(), 0, true);
     {
         const size_t plane = size_t(m.splat_w) * m.splat_h;
         const size_t planes = m.splat_weights.size() / plane;
@@ -2101,7 +2298,9 @@ SceneRenderer::TerrainSplat* SceneRenderer::ensure_splat(const formats::Model& m
                 uint8_t* dst = packed.data() + q * plane * 4 + c;
                 for (size_t t = 0; t < plane; ++t) dst[t * 4] = src[t];
             }
-        ts.weight_arr = upload_array(VK_FORMAT_R8G8B8A8_UNORM, m.splat_w, m.splat_h, 4, packed.data(), packed.size(), 3);
+        uint32_t ww = m.splat_w, wh = m.splat_h;
+        if (ww > image_limit_ || wh > image_limit_) packed = fit_rgba(packed, ww, wh, 3, image_limit_);
+        ts.weight_arr = upload_array(VK_FORMAT_R8G8B8A8_UNORM, ww, wh, 4, packed.data(), packed.size(), 3);
     }
     {
         std::vector<uint8_t> nrm(size_t(tw) * th * 4 * kLayers);
@@ -2120,17 +2319,17 @@ SceneRenderer::TerrainSplat* SceneRenderer::ensure_splat(const formats::Model& m
                     }
                 }
         }
-        ts.normal_arr = upload_array(kTexColor, tw, th, 4, nrm.data(), nrm.size(), 0, true);
+        uint32_t nw = tw, nh = th;
+        if (low_ground) nrm = shrink_rgba(nrm, nw, nh, kLayers, nw > 1 ? 2 : 1, nh > 1 ? 2 : 1);
+        ts.normal_arr = upload_array(kTexColor, nw, nh, 4, nrm.data(), nrm.size(), 0, true);
     }
 
-    VkDescriptorSetAllocateInfo dsa{};
-
-    dsa.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
-    dsa.descriptorPool = splatPool_.get();
-    dsa.descriptorSetCount = 1;
-    VkDescriptorSetLayout sl = splatLayout_.get();
-    dsa.pSetLayouts = &sl;
-    check(vkAllocateDescriptorSets(dev_, &dsa, &ts.set), "vkAllocateDescriptorSets(splat)");
+    if (!free_splat_sets_.empty()) {
+        ts.set = free_splat_sets_.back();
+        free_splat_sets_.pop_back();
+    } else {
+        ts.set = alloc_set(splatPool_, splatPoolsExtra_, splatLayout_.get(), VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 3, 4, "splat");
+    }
     VkDescriptorImageInfo dii[3] = {
         {splat_sampler(), ts.diffuse_arr.view.get(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
         {sampler_.get(), ts.weight_arr.view.get(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
@@ -2145,7 +2344,7 @@ SceneRenderer::TerrainSplat* SceneRenderer::ensure_splat(const formats::Model& m
         w[s].pImageInfo = &dii[s];
     }
     vkUpdateDescriptorSets(dev_, 3, w, 0, nullptr);
-    return &splat_cache_.emplace(&m, std::move(ts)).first->second;
+    return &splat_cache_.emplace(key, std::move(ts)).first->second;
 }
 
 SceneRenderer::SceneRenderer(VkPhysicalDevice pd, VkDevice dev, VkQueue queue,
@@ -2156,12 +2355,20 @@ SceneRenderer::SceneRenderer(VkPhysicalDevice pd, VkDevice dev, VkQueue queue,
       height_(height), ldr_format_(ldr_format), storage_(storage),
       texture_root_(std::move(texture_root)), tun_(tun) {
     tun_.light_dir = normalize(tun_.light_dir);
+    pipelines_ = SharedPipelines::of(dev_);
+    depthF_ = pick_depth_format(pd_);
+    image_limit_ = image_limit(pd_);
+    if (tun_.live_quality) {
+        top_off_ = tun_.max_texture_dim == 0 && !texture_choice(pd_).top_level;
+        world_top_level_off() = top_off_;
+    }
     if (const char* sd = std::getenv("OMC_SHADOW_DIM")) {
         const int v = std::atoi(sd);
         if (v >= 1024 && v <= 8192) tun_.shadow_dim = uint32_t(v);
     }
+    tun_.shadow_dim = std::min(tun_.shadow_dim, image_limit_);
     base_shadow_dim_ = tun_.shadow_dim;
-    if (tun_.gpu_timing) gpu_.init(pd_, dev_, gfx_family_, tun_.gpu_timing == 1 ? "gpu.frame" : "gpu.portrait", tun_.gpu_timing == 1);
+    if (tun_.gpu_timing) gpu_.init(pd_, dev_, gfx_family_, tun_.gpu_timing == 2 ? "gpu.portrait" : "gpu.frame", tun_.gpu_timing == 1, tun_.gpu_timing == 3);
 
     VkCommandPoolCreateInfo cpi{};
     cpi.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
@@ -2192,8 +2399,9 @@ SceneRenderer::SceneRenderer(VkPhysicalDevice pd, VkDevice dev, VkQueue queue,
     ssmi.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
     {
         VkFormatProperties sfp{};
-        vkGetPhysicalDeviceFormatProperties(pd_, kDepthF, &sfp);
+        vkGetPhysicalDeviceFormatProperties(pd_, depthF_, &sfp);
         const bool linear_ok = (sfp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) != 0;
+        depth_linear_ = linear_ok || std::getenv("OMC_DEPTH_SAMPLER_OLD") != nullptr;
         ssmi.magFilter = ssmi.minFilter = (linear_ok && !std::getenv("OMC_SHADOW_NEAREST")) ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
     }
     ssmi.compareEnable = VK_TRUE;
@@ -2204,6 +2412,18 @@ SceneRenderer::SceneRenderer(VkPhysicalDevice pd, VkDevice dev, VkQueue queue,
     VkSampler rawShadowSampler = VK_NULL_HANDLE;
     check(vkCreateSampler(dev_, &ssmi, nullptr, &rawShadowSampler), "vkCreateSampler(shadow)");
     shadowSampler_ = Unique<VkSampler>(rawShadowSampler, [dev](VkSampler s) { vkDestroySampler(dev, s, nullptr); });
+    {
+        VkSamplerCreateInfo dsmi = smi;
+        dsmi.anisotropyEnable = VK_FALSE;
+        dsmi.maxAnisotropy = 1.0f;
+        if (!std::getenv("OMC_DEPTH_SAMPLER_OLD")) {
+            dsmi.magFilter = dsmi.minFilter = VK_FILTER_NEAREST;
+            dsmi.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+        }
+        VkSampler rawDepthSampler = VK_NULL_HANDLE;
+        check(vkCreateSampler(dev_, &dsmi, nullptr, &rawDepthSampler), "vkCreateSampler(depth)");
+        depthSampler_ = Unique<VkSampler>(rawDepthSampler, [dev](VkSampler s) { vkDestroySampler(dev, s, nullptr); });
+    }
     VkSamplerCreateInfo fsmi{};
     fsmi.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
     fsmi.magFilter = fsmi.minFilter = VK_FILTER_LINEAR;
@@ -2214,16 +2434,21 @@ SceneRenderer::SceneRenderer(VkPhysicalDevice pd, VkDevice dev, VkQueue queue,
     fogSampler_ = Unique<VkSampler>(rawFogSampler, [dev](VkSampler s) { vkDestroySampler(dev, s, nullptr); });
     upload_fog_image(1, 1, {0, 0, 0, 0});
 
+    const uint32_t most_pictures = std::min(props.limits.maxPerStageDescriptorSamplers, props.limits.maxPerStageDescriptorSampledImages);
+    ao_layer_ = std::getenv("OMC_AO_BINDING_OLD") != nullptr || (std::getenv("OMC_AO_LAYER") != nullptr && most_pictures >= 17);
     VkDescriptorSetLayoutBinding texb[11]{};
+    uint32_t ntexb = 0;
     for (int s = 0; s < 11; ++s) {
-        texb[s].binding = uint32_t(s);
-        texb[s].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-        texb[s].descriptorCount = 1;
-        texb[s].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+        if (s == 8 && !ao_layer_) continue;
+        VkDescriptorSetLayoutBinding& tb = texb[ntexb++];
+        tb.binding = uint32_t(s);
+        tb.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        tb.descriptorCount = 1;
+        tb.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
     }
     VkDescriptorSetLayoutCreateInfo texli{};
     texli.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-    texli.bindingCount = 11;
+    texli.bindingCount = ntexb;
     texli.pBindings = texb;
     VkDescriptorSetLayout rawTexLayout = VK_NULL_HANDLE;
     check(vkCreateDescriptorSetLayout(dev_, &texli, nullptr, &rawTexLayout), "vkCreateDescriptorSetLayout(tex)");
@@ -2316,7 +2541,8 @@ SceneRenderer::SceneRenderer(VkPhysicalDevice pd, VkDevice dev, VkQueue queue,
     if (tun_.shared_shadow) {
         shadow_ = tun_.shared_shadow.get();
     } else {
-        shadowMap_ = make_image(pd_, dev_, kDepthF,
+        const GpuUseScope use(GpuUse::Shadow);
+        shadowMap_ = make_image(pd_, dev_, depthF_,
                                 VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
                                 VK_IMAGE_ASPECT_DEPTH_BIT, tun_.shadow_dim, tun_.shadow_dim);
         shadow_ = &shadowMap_;
@@ -2373,7 +2599,8 @@ SceneRenderer::SceneRenderer(VkPhysicalDevice pd, VkDevice dev, VkQueue queue,
     }
 
     const uint32_t kMaxMeshSets = 512, kMaxBoneSets = 4096, kMaxPartSets = 256;
-    VkDescriptorPoolSize matSize{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 5 * kMaxMeshSets};
+    const uint32_t mat_samplers = std::getenv("OMC_MATERIAL_POOL_OLD") ? 5 : 11;
+    VkDescriptorPoolSize matSize{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, mat_samplers * kMaxMeshSets};
     VkDescriptorPoolCreateInfo matdpi{};
     matdpi.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
     matdpi.maxSets = kMaxMeshSets;
@@ -2419,7 +2646,7 @@ SceneRenderer::SceneRenderer(VkPhysicalDevice pd, VkDevice dev, VkQueue queue,
     att[0].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
     att[0].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     att[0].finalLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-    att[1].format = kDepthF;
+    att[1].format = depthF_;
     att[1].samples = VK_SAMPLE_COUNT_1_BIT;
     att[1].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
     att[1].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
@@ -2441,6 +2668,21 @@ SceneRenderer::SceneRenderer(VkPhysicalDevice pd, VkDevice dev, VkQueue queue,
     sdep.dstStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
     sdep.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
     sdep.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    const bool copy_sync = std::getenv("OMC_SCENE_COPY_SYNC_OLD") == nullptr;
+    if (copy_sync) {
+        sdep.dstStageMask |= VK_PIPELINE_STAGE_TRANSFER_BIT;
+        sdep.dstAccessMask |= VK_ACCESS_TRANSFER_READ_BIT;
+    }
+    if (!color_sync_old()) {
+        sdep.dstStageMask |= VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        sdep.dstAccessMask |= VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    }
+    if (!depth_sync_old()) {
+        sdep.srcStageMask |= VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+        sdep.srcAccessMask |= VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+        sdep.dstStageMask |= VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+        sdep.dstAccessMask |= VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+    }
     VkRenderPassCreateInfo rpi{};
     rpi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
     rpi.attachmentCount = 2;
@@ -2524,8 +2766,8 @@ SceneRenderer::SceneRenderer(VkPhysicalDevice pd, VkDevice dev, VkQueue queue,
     ms.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
     ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
 
-    vs_ = make_shader(dev_, kSceneVertSpv, sizeof(kSceneVertSpv));
-    fs_ = make_shader(dev_, kSceneFragSpv, sizeof(kSceneFragSpv));
+    vs_ = pipelines_->shader(kSceneVertSpv, sizeof(kSceneVertSpv));
+    fs_ = ao_layer_ ? pipelines_->shader(kSceneFragSpv, sizeof(kSceneFragSpv)) : pipelines_->shader(kSceneNoAoFragSpv, sizeof(kSceneNoAoFragSpv));
     {
         VkPipelineShaderStageCreateInfo stages[2]{};
         stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
@@ -2562,9 +2804,7 @@ SceneRenderer::SceneRenderer(VkPhysicalDevice pd, VkDevice dev, VkQueue queue,
         gpi.pColorBlendState = &cb;
         gpi.layout = rawLayout;
         gpi.renderPass = litPass_.get();
-        VkPipeline rawPipeline = VK_NULL_HANDLE;
-        check(vkCreateGraphicsPipelines(dev_, VK_NULL_HANDLE, 1, &gpi, nullptr, &rawPipeline), "vkCreateGraphicsPipelines(lit)");
-        litPipeline_ = Unique<VkPipeline>(rawPipeline, [dev](VkPipeline p) { vkDestroyPipeline(dev, p, nullptr); });
+        litPipeline_ = pipelines_->pipeline(gpi, "vkCreateGraphicsPipelines(lit)");
 
         ds.depthWriteEnable = VK_FALSE;
         cba.blendEnable = VK_TRUE;
@@ -2575,9 +2815,7 @@ SceneRenderer::SceneRenderer(VkPhysicalDevice pd, VkDevice dev, VkQueue queue,
         auto make_blended = [&](VkBlendFactor src, VkBlendFactor dst, const char* what) {
             cba.srcColorBlendFactor = src;
             cba.dstColorBlendFactor = dst;
-            VkPipeline p = VK_NULL_HANDLE;
-            check(vkCreateGraphicsPipelines(dev_, VK_NULL_HANDLE, 1, &gpi, nullptr, &p), what);
-            return Unique<VkPipeline>(p, [dev](VkPipeline q) { vkDestroyPipeline(dev, q, nullptr); });
+            return pipelines_->pipeline(gpi, what);
         };
         addPipeline_ = make_blended(VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE, "vkCreateGraphicsPipelines(lit add)");
         alphaAddPipeline_ = make_blended(VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_ONE,
@@ -2626,7 +2864,7 @@ SceneRenderer::SceneRenderer(VkPhysicalDevice pd, VkDevice dev, VkQueue queue,
         check(vkCreatePipelineLayout(dev_, &spli, nullptr, &rawSpl), "vkCreatePipelineLayout(splat)");
         splatPipeLayout_ = Unique<VkPipelineLayout>(rawSpl, [dev](VkPipelineLayout l) { vkDestroyPipelineLayout(dev, l, nullptr); });
 
-        splatfs_ = make_shader(dev_, kTerrainSplatFragSpv, sizeof(kTerrainSplatFragSpv));
+        splatfs_ = pipelines_->shader(kTerrainSplatFragSpv, sizeof(kTerrainSplatFragSpv));
         VkPipelineShaderStageCreateInfo stages[2]{};
         stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
         stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
@@ -2636,6 +2874,10 @@ SceneRenderer::SceneRenderer(VkPhysicalDevice pd, VkDevice dev, VkQueue queue,
         stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
         stages[1].module = splatfs_.get();
         stages[1].pName = "main";
+        const VkBool32 branch_lod = std::getenv("OMC_TERRAIN_LOD_OLD") ? VK_TRUE : VK_FALSE;
+        const VkSpecializationMapEntry lod_entry{0, 0, sizeof(branch_lod)};
+        const VkSpecializationInfo lod_info{1, &lod_entry, sizeof(branch_lod), &branch_lod};
+        stages[1].pSpecializationInfo = &lod_info;
         VkPipelineDepthStencilStateCreateInfo ds{};
         ds.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
         ds.depthTestEnable = VK_TRUE;
@@ -2662,19 +2904,15 @@ SceneRenderer::SceneRenderer(VkPhysicalDevice pd, VkDevice dev, VkQueue queue,
         gpi.pColorBlendState = &cb;
         gpi.layout = rawSpl;
         gpi.renderPass = litPass_.get();
-        VkPipeline rawPipeline = VK_NULL_HANDLE;
-        check(vkCreateGraphicsPipelines(dev_, VK_NULL_HANDLE, 1, &gpi, nullptr, &rawPipeline), "vkCreateGraphicsPipelines(splat)");
-        splatPipeline_ = Unique<VkPipeline>(rawPipeline, [dev](VkPipeline p) { vkDestroyPipeline(dev, p, nullptr); });
+        splatPipeline_ = pipelines_->pipeline(gpi, "vkCreateGraphicsPipelines(splat)");
         if (tun_.live_quality) {
             const uint32_t* q_code[2] = {kTerrainSplatQ1FragSpv, kTerrainSplatQ2FragSpv};
             const std::size_t q_size[2] = {sizeof(kTerrainSplatQ1FragSpv), sizeof(kTerrainSplatQ2FragSpv)};
             const float q_aniso[2] = {4.0f, 1.0f};
             for (int q = 0; q < 2; ++q) {
-                splatfsQ_[q] = make_shader(dev_, q_code[q], q_size[q]);
+                splatfsQ_[q] = pipelines_->shader(q_code[q], q_size[q]);
                 stages[1].module = splatfsQ_[q].get();
-                VkPipeline rawQ = VK_NULL_HANDLE;
-                check(vkCreateGraphicsPipelines(dev_, VK_NULL_HANDLE, 1, &gpi, nullptr, &rawQ), "vkCreateGraphicsPipelines(splat quality)");
-                splatPipelineQ_[q] = Unique<VkPipeline>(rawQ, [dev](VkPipeline p) { vkDestroyPipeline(dev, p, nullptr); });
+                splatPipelineQ_[q] = pipelines_->pipeline(gpi, "vkCreateGraphicsPipelines(splat quality)");
                 VkSamplerCreateInfo qsi = smi;
                 qsi.anisotropyEnable = (smi.anisotropyEnable && q_aniso[q] > 1.0f) ? VK_TRUE : VK_FALSE;
                 qsi.maxAnisotropy = qsi.anisotropyEnable ? std::min(smi.maxAnisotropy, q_aniso[q]) : 1.0f;
@@ -2697,7 +2935,7 @@ SceneRenderer::SceneRenderer(VkPhysicalDevice pd, VkDevice dev, VkQueue queue,
     }
 
     VkAttachmentDescription satt{};
-    satt.format = kDepthF;
+    satt.format = depthF_;
     satt.samples = VK_SAMPLE_COUNT_1_BIT;
     satt.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
     satt.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
@@ -2749,7 +2987,7 @@ SceneRenderer::SceneRenderer(VkPhysicalDevice pd, VkDevice dev, VkQueue queue,
         check(vkCreateFramebuffer(dev_, &sfbi, nullptr, &rawShadowFb), "vkCreateFramebuffer(shadow)");
         shadowFb_ = Unique<VkFramebuffer>(rawShadowFb, [dev](VkFramebuffer f) { vkDestroyFramebuffer(dev, f, nullptr); });
     }
-    svs_ = make_shader(dev_, kShadowVertSpv, sizeof(kShadowVertSpv));
+    svs_ = pipelines_->shader(kShadowVertSpv, sizeof(kShadowVertSpv));
     {
         VkPipelineShaderStageCreateInfo sstage{};
         sstage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
@@ -2802,10 +3040,8 @@ SceneRenderer::SceneRenderer(VkPhysicalDevice pd, VkDevice dev, VkQueue queue,
         sgpi.pColorBlendState = &scb;
         sgpi.layout = rawLayout;
         sgpi.renderPass = rawShadowPass;
-        VkPipeline rawShadowPipeline = VK_NULL_HANDLE;
-        check(vkCreateGraphicsPipelines(dev_, VK_NULL_HANDLE, 1, &sgpi, nullptr, &rawShadowPipeline), "vkCreateGraphicsPipelines(shadow)");
-        shadowPipeline_ = Unique<VkPipeline>(rawShadowPipeline, [dev](VkPipeline p) { vkDestroyPipeline(dev, p, nullptr); });
-        sfs_ = make_shader(dev_, kShadowFragSpv, sizeof(kShadowFragSpv));
+        shadowPipeline_ = pipelines_->pipeline(sgpi, "vkCreateGraphicsPipelines(shadow)");
+        sfs_ = pipelines_->shader(kShadowFragSpv, sizeof(kShadowFragSpv));
         VkPipelineShaderStageCreateInfo cstages[2]{};
         cstages[0] = sstage;
         cstages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
@@ -2814,9 +3050,7 @@ SceneRenderer::SceneRenderer(VkPhysicalDevice pd, VkDevice dev, VkQueue queue,
         cstages[1].pName = "main";
         sgpi.stageCount = 2;
         sgpi.pStages = cstages;
-        VkPipeline rawCut = VK_NULL_HANDLE;
-        check(vkCreateGraphicsPipelines(dev_, VK_NULL_HANDLE, 1, &sgpi, nullptr, &rawCut), "vkCreateGraphicsPipelines(shadow cutout)");
-        shadowCutoutPipeline_ = Unique<VkPipeline>(rawCut, [dev](VkPipeline p) { vkDestroyPipeline(dev, p, nullptr); });
+        shadowCutoutPipeline_ = pipelines_->pipeline(sgpi, "vkCreateGraphicsPipelines(shadow cutout)");
     }
 
     {
@@ -2831,8 +3065,8 @@ SceneRenderer::SceneRenderer(VkPhysicalDevice pd, VkDevice dev, VkQueue queue,
         VkPipelineLayout rawPartPipeLayout = VK_NULL_HANDLE;
         check(vkCreatePipelineLayout(dev_, &ppli, nullptr, &rawPartPipeLayout), "vkCreatePipelineLayout(particle)");
         partPipeLayout_ = Unique<VkPipelineLayout>(rawPartPipeLayout, [dev](VkPipelineLayout l) { vkDestroyPipelineLayout(dev, l, nullptr); });
-        pvs_ = make_shader(dev_, kParticleVertSpv, sizeof(kParticleVertSpv));
-        pfs_ = make_shader(dev_, kParticleFragSpv, sizeof(kParticleFragSpv));
+        pvs_ = pipelines_->shader(kParticleVertSpv, sizeof(kParticleVertSpv));
+        pfs_ = pipelines_->shader(kParticleFragSpv, sizeof(kParticleFragSpv));
         VkPipelineShaderStageCreateInfo pstages[2]{};
         pstages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
         pstages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
@@ -2891,9 +3125,7 @@ SceneRenderer::SceneRenderer(VkPhysicalDevice pd, VkDevice dev, VkQueue queue,
         auto make_part = [&](VkBlendFactor src, VkBlendFactor dst, const char* what) {
             pcba.srcColorBlendFactor = src;
             pcba.dstColorBlendFactor = dst;
-            VkPipeline raw = VK_NULL_HANDLE;
-            check(vkCreateGraphicsPipelines(dev_, VK_NULL_HANDLE, 1, &pgpi, nullptr, &raw), what);
-            return Unique<VkPipeline>(raw, [dev](VkPipeline p) { vkDestroyPipeline(dev, p, nullptr); });
+            return pipelines_->pipeline(pgpi, what);
         };
         partPipeline_ = make_part(VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_ONE, "vkCreateGraphicsPipelines(particle)");
         partAddPipeline_ = make_part(VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE, "vkCreateGraphicsPipelines(particle add)");
@@ -2926,6 +3158,15 @@ SceneRenderer::SceneRenderer(VkPhysicalDevice pd, VkDevice dev, VkQueue queue,
     tmrpi.pAttachments = &tmatt;
     tmrpi.subpassCount = 1;
     tmrpi.pSubpasses = &tmsubp;
+    VkSubpassDependency tmdep{};
+    tmdep.srcSubpass = 0;
+    tmdep.dstSubpass = VK_SUBPASS_EXTERNAL;
+    tmdep.srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    tmdep.dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
+    tmdep.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    tmdep.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT;
+    tmrpi.dependencyCount = std::getenv("OMC_TONEMAP_SYNC_OLD") ? 0u : 1u;
+    tmrpi.pDependencies = &tmdep;
     VkRenderPass rawTmPass = VK_NULL_HANDLE;
     check(vkCreateRenderPass(dev_, &tmrpi, nullptr, &rawTmPass), "vkCreateRenderPass(tonemap)");
     tmPass_ = Unique<VkRenderPass>(rawTmPass, [dev](VkRenderPass p) { vkDestroyRenderPass(dev, p, nullptr); });
@@ -2976,6 +3217,15 @@ SceneRenderer::SceneRenderer(VkPhysicalDevice pd, VkDevice dev, VkQueue queue,
         aorpi.pAttachments = &aoatt;
         aorpi.subpassCount = 1;
         aorpi.pSubpasses = &aosubp;
+        VkSubpassDependency aodep{};
+        aodep.srcSubpass = 0;
+        aodep.dstSubpass = VK_SUBPASS_EXTERNAL;
+        aodep.srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        aodep.dstStageMask = VK_PIPELINE_STAGE_TRANSFER_BIT;
+        aodep.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        aodep.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        aorpi.dependencyCount = copy_sync ? 1u : 0u;
+        aorpi.pDependencies = &aodep;
         VkRenderPass rawAoPass = VK_NULL_HANDLE;
         check(vkCreateRenderPass(dev_, &aorpi, nullptr, &rawAoPass), "vkCreateRenderPass(ssao)");
         aoPass_ = Unique<VkRenderPass>(rawAoPass, [dev](VkRenderPass p) { vkDestroyRenderPass(dev, p, nullptr); });
@@ -3008,12 +3258,18 @@ SceneRenderer::SceneRenderer(VkPhysicalDevice pd, VkDevice dev, VkQueue queue,
         blrpi.pAttachments = &blatt;
         blrpi.subpassCount = 1;
         blrpi.pSubpasses = &blsubp;
-        blrpi.dependencyCount = 1;
-        blrpi.pDependencies = &bldep;
+        VkSubpassDependency bldeps[2] = {bldep, VkSubpassDependency{}};
+        bldeps[1].srcSubpass = VK_SUBPASS_EXTERNAL;
+        bldeps[1].dstSubpass = 0;
+        bldeps[1].srcStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+        bldeps[1].dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        bldeps[1].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        blrpi.dependencyCount = std::getenv("OMC_BLOOM_SYNC_OLD") ? 1u : 2u;
+        blrpi.pDependencies = bldeps;
         VkRenderPass rawBlPass = VK_NULL_HANDLE;
         check(vkCreateRenderPass(dev_, &blrpi, nullptr, &rawBlPass), "vkCreateRenderPass(bloom)");
         bloomPass_ = Unique<VkRenderPass>(rawBlPass, [dev](VkRenderPass p) { vkDestroyRenderPass(dev, p, nullptr); });
-        VkDescriptorPoolSize blsize{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 12};
+        VkDescriptorPoolSize blsize{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 16};
         VkDescriptorPoolCreateInfo bldpi{};
         bldpi.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
         bldpi.maxSets = 4;
@@ -3043,8 +3299,8 @@ SceneRenderer::SceneRenderer(VkPhysicalDevice pd, VkDevice dev, VkQueue queue,
         VkPipelineLayout rawTmPipeLayout = VK_NULL_HANDLE;
         check(vkCreatePipelineLayout(dev_, &tmpli, nullptr, &rawTmPipeLayout), "vkCreatePipelineLayout(tonemap)");
         tmPipeLayout_ = Unique<VkPipelineLayout>(rawTmPipeLayout, [dev](VkPipelineLayout l) { vkDestroyPipelineLayout(dev, l, nullptr); });
-        tmvs_ = make_shader(dev_, kOverlayVertSpv, sizeof(kOverlayVertSpv));
-        tmfs_ = make_shader(dev_, kTonemapFragSpv, sizeof(kTonemapFragSpv));
+        tmvs_ = pipelines_->shader(kOverlayVertSpv, sizeof(kOverlayVertSpv));
+        tmfs_ = pipelines_->shader(kTonemapFragSpv, sizeof(kTonemapFragSpv));
         VkPipelineShaderStageCreateInfo tmstages[2]{};
         tmstages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
         tmstages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
@@ -3054,6 +3310,10 @@ SceneRenderer::SceneRenderer(VkPhysicalDevice pd, VkDevice dev, VkQueue queue,
         tmstages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
         tmstages[1].module = tmfs_.get();
         tmstages[1].pName = "main";
+        const VkBool32 raw_reads = std::getenv("OMC_HDR_CLAMP_OLD") ? VK_TRUE : VK_FALSE;
+        const VkSpecializationMapEntry raw_entry{0, 0, sizeof(raw_reads)};
+        const VkSpecializationInfo raw_info{1, &raw_entry, sizeof(raw_reads), &raw_reads};
+        tmstages[1].pSpecializationInfo = &raw_info;
         VkPipelineVertexInputStateCreateInfo tmvin{};
         tmvin.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
         VkPipelineColorBlendAttachmentState tmcba{};
@@ -3076,17 +3336,14 @@ SceneRenderer::SceneRenderer(VkPhysicalDevice pd, VkDevice dev, VkQueue queue,
         tmgpi.pColorBlendState = &tmcb;
         tmgpi.layout = rawTmPipeLayout;
         tmgpi.renderPass = tmPass_.get();
-        VkPipeline rawTmPipeline = VK_NULL_HANDLE;
-        check(vkCreateGraphicsPipelines(dev_, VK_NULL_HANDLE, 1, &tmgpi, nullptr, &rawTmPipeline), "vkCreateGraphicsPipelines(tonemap)");
-        tmPipeline_ = Unique<VkPipeline>(rawTmPipeline, [dev](VkPipeline p) { vkDestroyPipeline(dev, p, nullptr); });
-        bloomfs_ = make_shader(dev_, kBloomFragSpv, sizeof(kBloomFragSpv));
+        tmPipeline_ = pipelines_->pipeline(tmgpi, "vkCreateGraphicsPipelines(tonemap)", ldr_format_);
+        bloomfs_ = pipelines_->shader(kBloomFragSpv, sizeof(kBloomFragSpv));
         tmstages[1].module = bloomfs_.get();
         tmgpi.renderPass = bloomPass_.get();
-        VkPipeline rawBloom = VK_NULL_HANDLE;
-        check(vkCreateGraphicsPipelines(dev_, VK_NULL_HANDLE, 1, &tmgpi, nullptr, &rawBloom), "vkCreateGraphicsPipelines(bloom)");
-        bloomPipeline_ = Unique<VkPipeline>(rawBloom, [dev](VkPipeline p) { vkDestroyPipeline(dev, p, nullptr); });
-        aofs_ = make_shader(dev_, kSsaoFragSpv, sizeof(kSsaoFragSpv));
+        bloomPipeline_ = pipelines_->pipeline(tmgpi, "vkCreateGraphicsPipelines(bloom)");
+        aofs_ = pipelines_->shader(kSsaoFragSpv, sizeof(kSsaoFragSpv));
         tmstages[1].module = aofs_.get();
+        tmstages[1].pSpecializationInfo = nullptr;
         tmgpi.renderPass = aoPass_.get();
         tmcba.blendEnable = VK_TRUE;
         tmcba.colorBlendOp = VK_BLEND_OP_ADD;
@@ -3096,19 +3353,18 @@ SceneRenderer::SceneRenderer(VkPhysicalDevice pd, VkDevice dev, VkQueue queue,
         tmcba.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
         tmcba.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
         tmcba.colorWriteMask = VK_COLOR_COMPONENT_A_BIT;
-        VkPipeline rawAo = VK_NULL_HANDLE;
-        check(vkCreateGraphicsPipelines(dev_, VK_NULL_HANDLE, 1, &tmgpi, nullptr, &rawAo), "vkCreateGraphicsPipelines(ssao A)");
-        aoPipelineA_ = Unique<VkPipeline>(rawAo, [dev](VkPipeline p) { vkDestroyPipeline(dev, p, nullptr); });
+        aoPipelineA_ = pipelines_->pipeline(tmgpi, "vkCreateGraphicsPipelines(ssao A)");
         tmcba.dstColorBlendFactor = VK_BLEND_FACTOR_DST_ALPHA;
         tmcba.dstAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
         tmcba.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
-        rawAo = VK_NULL_HANDLE;
-        check(vkCreateGraphicsPipelines(dev_, VK_NULL_HANDLE, 1, &tmgpi, nullptr, &rawAo), "vkCreateGraphicsPipelines(ssao B)");
-        aoPipelineB_ = Unique<VkPipeline>(rawAo, [dev](VkPipeline p) { vkDestroyPipeline(dev, p, nullptr); });
+        aoPipelineB_ = pipelines_->pipeline(tmgpi, "vkCreateGraphicsPipelines(ssao B)");
     }
 }
 
 void SceneRenderer::prepare(const std::vector<const SceneInstance*>& live, const std::vector<const SceneInstance*>* light_only) {
+    uploads_.retire(false);
+    if (drop_dead_models()) drop_unused(live);
+    if (tun_.live_quality) report_gpu_memory(pd_, pipelines_.use_count());
     for (const SceneInstance* p : live)
         if (p->fx.kind == FxKind::Creep && p->coverage && p->coverage->w && p->coverage->h &&
             p->coverage->alpha.size() == size_t(p->coverage->w) * p->coverage->h) {
@@ -3337,6 +3593,12 @@ void SceneRenderer::record(VkCommandBuffer cmd, const std::vector<const SceneIns
     const bool env_no_unshaded = OMC_ENV_ONCE("OMC_NO_UNSHADED") != nullptr;
     const bool env_no_depth_prepass = OMC_ENV_ONCE("OMC_NO_DEPTH_PREPASS") != nullptr;
     gpu_.begin(cmd);
+    if (tun_.shared_targets) {
+        VkMemoryBarrier mb = vk_init<VkMemoryBarrier>(VK_STRUCTURE_TYPE_MEMORY_BARRIER);
+        mb.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+        mb.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+    }
     flush_pending_fog(cmd);
     gpu_.mark(cmd, "gpu.upload");
     Mat4 view_proj = cam.view_proj(float(width_) / float(height_));
@@ -3452,6 +3714,14 @@ void SceneRenderer::record(VkCommandBuffer cmd, const std::vector<const SceneIns
     globals.fogExtent[3] = kTeamPow;
     {
         std::vector<FrameLight> fl = frame_lights_;
+        static const bool kAnyLight = std::getenv("OMC_LIGHT_FINITE_OLD") != nullptr;
+        if (!kAnyLight)
+            fl.erase(std::remove_if(fl.begin(), fl.end(), [](const FrameLight& f) {
+                for (const float v : {f.pos.x, f.pos.y, f.pos.z, f.col.x, f.col.y, f.col.z, f.att_near, f.att_far, f.spot_dir.x, f.spot_dir.y, f.spot_dir.z,
+                                      f.cos_outer, f.cone_scale, f.spec_scale, f.spec_packed})
+                    if (!std::isfinite(v)) return true;
+                return false;
+            }), fl.end());
         std::sort(fl.begin(), fl.end(), [&](const FrameLight& a, const FrameLight& b) {
             const float da = (a.pos.x - cam.center.x) * (a.pos.x - cam.center.x) + (a.pos.y - cam.center.y) * (a.pos.y - cam.center.y) + (a.pos.z - cam.center.z) * (a.pos.z - cam.center.z);
             const float db = (b.pos.x - cam.center.x) * (b.pos.x - cam.center.x) + (b.pos.y - cam.center.y) * (b.pos.y - cam.center.y) + (b.pos.z - cam.center.z) * (b.pos.z - cam.center.z);
@@ -3471,7 +3741,7 @@ void SceneRenderer::record(VkCommandBuffer cmd, const std::vector<const SceneIns
             globals.lightSpot[i][0] = fl[i].spot_dir.x; globals.lightSpot[i][1] = fl[i].spot_dir.y; globals.lightSpot[i][2] = fl[i].spot_dir.z;
             globals.lightSpot[i][3] = fl[i].cos_outer;
             globals.lightCone[i][0] = fl[i].cone_scale;
-            globals.lightCone[i][1] = fl[i].cone_scale > 0.0f && !std::getenv("OMC_NO_SPOT_CONE") ? 1.0f : 0.0f;
+            globals.lightCone[i][1] = fl[i].cone_scale > 0.0f && !OMC_ENV_ONCE("OMC_NO_SPOT_CONE") ? 1.0f : 0.0f;
             globals.lightCone[i][2] = fl[i].spec_scale;
             globals.lightCone[i][3] = fl[i].spec_packed;
         }
@@ -3853,18 +4123,15 @@ void SceneRenderer::record(VkCommandBuffer cmd, const std::vector<const SceneIns
     auto alloc_bone_set = [&](const std::vector<float>& flat) -> VkDescriptorSet {
         const VkDeviceSize need = VkDeviceSize(flat.size()) * 4;
         if (bidx >= bonebufs_.size()) {
-            bonebufs_.push_back(make_buffer(pd_, dev_, need, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+            bonebufs_.push_back(make_mapped_buffer(pd_, dev_, need, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
                                             const_cast<float*>(flat.data())));
             bone_cap_.push_back(need == 0 ? 4 : need);
         } else if (need > bone_cap_[bidx]) {
-            bonebufs_[bidx] = make_buffer(pd_, dev_, need, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+            bonebufs_[bidx] = make_mapped_buffer(pd_, dev_, need, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
                                           const_cast<float*>(flat.data()));
             bone_cap_[bidx] = need;
         } else if (need > 0) {
-            void* p = nullptr;
-            check(vkMapMemory(dev_, bonebufs_[bidx].mem.get(), 0, need, 0, &p), "vkMapMemory(bone)");
-            std::memcpy(p, flat.data(), size_t(need));
-            vkUnmapMemory(dev_, bonebufs_[bidx].mem.get());
+            std::memcpy(bonebufs_[bidx].at, flat.data(), size_t(need));
         }
         Buffer& slot = bonebufs_[bidx];
         ++bidx;
@@ -3894,24 +4161,53 @@ void SceneRenderer::record(VkCommandBuffer cmd, const std::vector<const SceneIns
     const auto t_bone0 = std::chrono::steady_clock::now();
     std::map<PoseKey, VkDescriptorSet> pose_cache;
     std::size_t pose_hits = 0;
+    std::size_t layered_hits = 0;
     std::size_t posed = 0;
     for (size_t i = 0; i < live.size(); ++i) {
         const SceneInstance& inst = *live[i];
         if (!(inst.seq >= 0 && !inst.model->bones.empty())) { bone_set[i] = shared_static; continue; }
         ++posed;
-        const bool blending = inst.blend_weight > 0.0f && inst.blend_seq >= 0 && inst.blend_seq != inst.seq;
+        static const bool kBlendFromOld = std::getenv("OMC_ANIM_BLEND_FROM_OLD") != nullptr;
+        const bool blending = inst.blend_weight > 0.0f && inst.blend_seq >= 0 && (inst.blend_seq != inst.seq || !kBlendFromOld);
         static const bool kBillboards = std::getenv("OMC_NO_BILLBOARDS") == nullptr;
         const bool billboarded = kBillboards && !inst.model->billboards.empty();
         static const bool kGlBones = std::getenv("OMC_NO_GLOBAL_LAYER_BONES") == nullptr;
         const ClipLayers* glb = kGlBones && !inst.global_layers.empty() ? &inst.global_layers : nullptr;
         const LookAims* lka = inst.look.empty() ? nullptr : &inst.look;
-        const bool cacheable_inst = inst.beam_bone < 0 && inst.reach_tip_bone < 0 && !blending && !billboarded && !glb && !lka;
+        static const bool kPoseCacheOld = std::getenv("OMC_ANIM_POSE_CACHE_OLD") != nullptr;
+        const bool cacheable_inst = inst.beam_bone < 0 && inst.reach_tip_bone < 0 && !billboarded && !lka &&
+                                    (kPoseCacheOld ? (!blending && !glb) : true);
         PoseKey pkey{};
         if (cacheable_inst) {
             pkey = PoseKey{static_cast<const void*>(inst.model), inst.seq,
-                           float_bits(inst.time_ms), inst.turret_bone, float_bits(inst.turret_yaw)};
+                           float_bits(inst.time_ms), inst.turret_bone, float_bits(inst.turret_yaw), {}};
+            const auto put_layers = [&](const ClipLayers& ls) {
+                pkey.extra.push_back(std::uint32_t(ls.size()));
+                for (const ClipLayer& l : ls) {
+                    pkey.extra.push_back(l.seq);
+                    pkey.extra.push_back(float_bits(l.time_ms));
+                    pkey.extra.push_back(float_bits(l.weight));
+                }
+            };
+            if (glb) put_layers(*glb);
+            if (blending) {
+                pkey.extra.push_back(0xb1e0dU);
+                pkey.extra.push_back(std::uint32_t(inst.blend_seq));
+                pkey.extra.push_back(float_bits(inst.blend_time_ms));
+                pkey.extra.push_back(float_bits(inst.blend_weight));
+                put_layers(inst.blend_layers);
+                pkey.extra.push_back(std::uint32_t(inst.blend2_seq));
+                pkey.extra.push_back(float_bits(inst.blend2_time_ms));
+                pkey.extra.push_back(float_bits(inst.blend2_weight));
+                put_layers(inst.blend2_layers);
+            }
             auto hit = pose_cache.find(pkey);
-            if (hit != pose_cache.end()) { bone_set[i] = hit->second; ++pose_hits; continue; }
+            if (hit != pose_cache.end()) {
+                bone_set[i] = hit->second;
+                ++pose_hits;
+                if (glb || blending) ++layered_hits;
+                continue;
+            }
         }
         std::vector<Mat4> bone_mats = pose(*inst.model, uint32_t(inst.seq), inst.time_ms, inst.turret_bone, inst.turret_yaw, glb, lka);
         if (bone_mats.empty()) bone_mats.push_back(Mat4::identity());
@@ -3981,12 +4277,24 @@ void SceneRenderer::record(VkCommandBuffer cmd, const std::vector<const SceneIns
                 }
             }
         }
-        if (inst.blend_weight > 0.0f && inst.blend_seq >= 0 && inst.blend_seq != inst.seq) {
-            const std::vector<Mat4> prev = pose(*inst.model, uint32_t(inst.blend_seq), inst.blend_time_ms, inst.turret_bone, inst.turret_yaw, nullptr, lka);
+        if (blending) {
+            const ClipLayers* pgl = kBlendFromOld || !kGlBones || inst.blend_layers.empty() ? nullptr : &inst.blend_layers;
+            const std::vector<Mat4> prev = pose(*inst.model, uint32_t(inst.blend_seq), inst.blend_time_ms, inst.turret_bone, inst.turret_yaw, pgl, lka);
             const float w = std::min(1.0f, std::max(0.0f, inst.blend_weight));
+            const bool second = !kBlendFromOld && inst.blend2_weight > 0.0f && inst.blend2_seq >= 0;
+            const float w2 = second ? std::min(1.0f - w, std::max(0.0f, inst.blend2_weight)) : 0.0f;
+            std::vector<Mat4> prev2;
+            if (second) {
+                const ClipLayers* pgl2 = !kGlBones || inst.blend2_layers.empty() ? nullptr : &inst.blend2_layers;
+                prev2 = pose(*inst.model, uint32_t(inst.blend2_seq), inst.blend2_time_ms, inst.turret_bone, inst.turret_yaw, pgl2, lka);
+            }
             for (size_t b = 0; b < bone_mats.size() && b < prev.size(); ++b)
-                for (int k = 0; k < 16; ++k)
-                    bone_mats[b].m[k] = bone_mats[b].m[k] * (1.0f - w) + prev[b].m[k] * w;
+                for (int k = 0; k < 16; ++k) {
+                    float v = bone_mats[b].m[k] * (1.0f - w - w2) + prev[b].m[k] * w;
+                    if (b < prev2.size()) v += prev2[b].m[k] * w2;
+                    else v += bone_mats[b].m[k] * w2;
+                    bone_mats[b].m[k] = v;
+                }
         }
         std::vector<float> flat;
         flat.reserve(bone_mats.size() * 16);
@@ -3998,6 +4306,7 @@ void SceneRenderer::record(VkCommandBuffer cmd, const std::vector<const SceneIns
     frame_prof_add("rec.bone_pose", std::chrono::duration_cast<std::chrono::duration<double, std::milli>>(std::chrono::steady_clock::now() - t_bone0).count());
     frame_prof_count("bone.posed_instances", double(posed));
     frame_prof_count("bone.pose_hits", double(pose_hits));
+    frame_prof_count("bone.layered_hits", double(layered_hits));
     frame_prof_count("bone.distinct_poses", double(pose_cache.size()));
     frame_prof_count("bone.live_instances", double(live.size()));
     frame_prof_count("lit.drawn", double(lit_drawn_));
@@ -4006,9 +4315,19 @@ void SceneRenderer::record(VkCommandBuffer cmd, const std::vector<const SceneIns
     const bool draw_particles = !pverts.empty() && !pgroups.empty();
     std::vector<VkDescriptorSet> part_set;
     if (draw_particles) {
-        partbuf_ = make_buffer(pd_, dev_, sizeof(ParticleVertex) * pverts.size(),
-                               VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
-                               const_cast<ParticleVertex*>(pverts.data()));
+        const VkDeviceSize part_bytes = sizeof(ParticleVertex) * pverts.size();
+        if (UploadQueue::old()) {
+            partbuf_ = make_buffer(pd_, dev_, part_bytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, pverts.data());
+        } else {
+            if (part_bytes > partbuf_size_) {
+                const VkDeviceSize room = std::max<VkDeviceSize>(part_bytes + part_bytes / 2, 65536);
+                partbuf_size_ = 0;
+                partbuf_ = make_buffer(pd_, dev_, room, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, nullptr);
+                check(vkMapMemory(dev_, partbuf_.mem.get(), 0, room, 0, &partbuf_at_), "vkMapMemory(particles)");
+                partbuf_size_ = room;
+            }
+            std::memcpy(partbuf_at_, pverts.data(), std::size_t(part_bytes));
+        }
         vkResetDescriptorPool(dev_, partPool_.get(), 0);
         for (auto& p : partPoolsExtra_) vkResetDescriptorPool(dev_, p.get(), 0);
         part_set.assign(pgroups.size(), VK_NULL_HANDLE);
@@ -4026,7 +4345,7 @@ void SceneRenderer::record(VkCommandBuffer cmd, const std::vector<const SceneIns
             VkDescriptorImageInfo dii[5] = {{sampler_.get(), textures_[ti].view.get(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
                                             {sampler_.get(), textures_[mi].view.get(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
                                             {sampler_.get(), textures_[m2].view.get(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
-                                            {sampler_.get(), depthCopy_.view.get(), VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL},
+                                            {depthSampler_.get(), depthCopy_.view.get(), VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL},
                                             {sampler_.get(), textures_[et].view.get(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}};
             if (pgroups[g].displace) dii[0] = {fogSampler_.get(), sceneCopy_.view.get(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
             VkWriteDescriptorSet w[5]{};
@@ -4071,7 +4390,7 @@ void SceneRenderer::record(VkCommandBuffer cmd, const std::vector<const SceneIns
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, shadowPipeline_.get());
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout_.get(), 2, 1, &global_set_, 0, nullptr);
     VkPipeline bound_shadow = shadowPipeline_.get();
-    const bool gpu_shadow_groups = gpu_.on();
+    const bool gpu_shadow_groups = gpu_.grouped();
     int gpu_shadow_group = -1;
     static const bool kShadowCullOld = std::getenv("OMC_SHADOW_CULL_OLD") != nullptr;
     auto outside_light_box = [&](size_t li) -> bool {
@@ -4274,7 +4593,7 @@ void SceneRenderer::record(VkCommandBuffer cmd, const std::vector<const SceneIns
         return false;
     };
     lit_drawn_ = lit_culled_ = 0;
-    const bool gpu_groups = gpu_.on();
+    const bool gpu_groups = gpu_.grouped();
     int gpu_group = -1;
     for (size_t i = 0; i < live.size(); ++i) {
         const SceneInstance& inst = *live[i];
@@ -4446,6 +4765,7 @@ void SceneRenderer::record(VkCommandBuffer cmd, const std::vector<const SceneIns
     }
     gpu_.mark(cmd, "gpu.terrain.ground");
     if (need_copy || ssao_on || need_depth) {
+        const VkPipelineStageFlags late_tests = depth_sync_old() ? 0u : VkPipelineStageFlags(VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT);
         vkCmdEndRenderPass(cmd);
         if (need_depth) {
             VkImageMemoryBarrier zb[2]{};
@@ -4476,7 +4796,8 @@ void SceneRenderer::record(VkCommandBuffer cmd, const std::vector<const SceneIns
             zb[1].newLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
             zb[1].srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
             zb[1].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0,
+            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                 VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | late_tests, 0, 0, nullptr, 0,
                                  nullptr, 2, zb);
         }
         if (ssao_on) {
@@ -4534,7 +4855,7 @@ void SceneRenderer::record(VkCommandBuffer cmd, const std::vector<const SceneIns
             db2.newLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
             db2.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
             db2.dstAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
-            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT, 0, 0, nullptr, 0, nullptr, 1, &db2);
+            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | late_tests, 0, 0, nullptr, 0, nullptr, 1, &db2);
         }
         if (need_copy) {
         VkImageMemoryBarrier cbv{};
@@ -4567,7 +4888,13 @@ void SceneRenderer::record(VkCommandBuffer cmd, const std::vector<const SceneIns
         hb.newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
         hb.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
         hb.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0, nullptr, 0, nullptr, 1, &hb);
+        VkPipelineStageFlags hb_from = VK_PIPELINE_STAGE_TRANSFER_BIT;
+        if (!color_sync_old()) {
+            hb_from |= VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+            hb.srcAccessMask |= VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+            hb.dstAccessMask |= VK_ACCESS_COLOR_ATTACHMENT_READ_BIT;
+        }
+        vkCmdPipelineBarrier(cmd, hb_from, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0, nullptr, 0, nullptr, 1, &hb);
         VkRenderPassBeginInfo rb2{};
         rb2.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
         rb2.renderPass = litPassB_.get();
@@ -4649,7 +4976,7 @@ void SceneRenderer::record(VkCommandBuffer cmd, const std::vector<const SceneIns
                 rc[0].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
                 rc[0].newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
                 rc[0].srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-                rc[0].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+                rc[0].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | (color_sync_old() ? 0u : VkAccessFlags(VK_ACCESS_COLOR_ATTACHMENT_READ_BIT));
                 rc[1].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
                 rc[1].newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
                 rc[1].srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
@@ -4912,7 +5239,7 @@ void SceneRenderer::record(VkCommandBuffer cmd, const std::vector<const SceneIns
                 inv[c * 4 + 1] /= fog_world_h_;
             }
             std::memcpy(tm.fog_from_ndc, inv, sizeof(inv));
-            tm.fog_on = std::getenv("OMC_FOW_VEILS_VOID") ? 2 : 1;
+            tm.fog_on = OMC_ENV_ONCE("OMC_FOW_VEILS_VOID") ? 2 : 1;
             tm.pad_[1] = int32_t(std::lround(cam.center.z * 256.0f)) + 1048576;
         }
         if (!tm.fog_on && cam.dof_amount > 0.0f && cam.dof_end > cam.dof_start && cam.dof_radius_px > 0.0f && !cam.orthographic) {
@@ -5328,11 +5655,14 @@ void build_particles(SceneRenderer& sr, const std::vector<const SceneInstance*>&
             float iscale = kParScale ? std::sqrt(inst.world.m[0] * inst.world.m[0] + inst.world.m[1] * inst.world.m[1] + inst.world.m[2] * inst.world.m[2]) : 1.0f;
             static const bool kParBoneScale = std::getenv("OMC_PARTICLE_INSTANCE_SCALE") == nullptr;
             static const bool kParStaticBoneScale = std::getenv("OMC_PARTICLE_STATIC_BONE_SCALE_OLD") == nullptr;
+            static const bool kStaticGrowOld = std::getenv("OMC_PARTICLE_STATIC_BONE_GROW_OLD") != nullptr;
             if (kParScale && kParBoneScale && pe.bone < bw.size() && pe.bone < m.bones.size() && (kParStaticBoneScale || m.bones[pe.bone].scale.anim_flags != 0)) {
                 const float sx = std::sqrt(mb.m[0] * mb.m[0] + mb.m[1] * mb.m[1] + mb.m[2] * mb.m[2]);
                 const float sy = std::sqrt(mb.m[4] * mb.m[4] + mb.m[5] * mb.m[5] + mb.m[6] * mb.m[6]);
                 const float sz = std::sqrt(mb.m[8] * mb.m[8] + mb.m[9] * mb.m[9] + mb.m[10] * mb.m[10]);
-                iscale = (sx + sy + sz) / 3.0f;
+                const float bone_scale = (sx + sy + sz) / 3.0f;
+                const bool is_static = m.bones[pe.bone].scale.anim_flags == 0;
+                iscale = !kStaticGrowOld && is_static ? std::min(iscale, bone_scale) : bone_scale;
             }
             formats::M3AnimRef rate_ref;
             rate_ref.interp = pe.rate_interp;

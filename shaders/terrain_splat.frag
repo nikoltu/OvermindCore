@@ -151,7 +151,15 @@ vec3 height_fog(vec3 rgb) {
     return mix(rgb, g.heightFogColor.rgb, clamp(f, 0.0, 1.0));
 }
 
+layout(constant_id = 0) const bool kBranchLod = false;
+vec4 layer_at(sampler2DArray s, float layer, vec2 dx, vec2 dy, float bias) {
+    if (kBranchLod) return texture(s, vec3(vUV, layer), bias);
+    const float k = exp2(bias);
+    return textureGrad(s, vec3(vUV, layer), dx * k, dy * k);
+}
+
 void main() {
+    const vec2 uvDx = dFdx(vUV), uvDy = dFdy(vUV);
     vec2 maskUV = g.terrainExtent.xy != vec2(0.0)
                       ? vWorldPos.xy / g.terrainExtent.xy
                       : vec2(0.0);
@@ -180,7 +188,7 @@ void main() {
     for (int L = 0; L < 8; ++L) {
         nrmHave[L] = false;
         if (heightBlend && lw[L] > 0.0 && g.terrainHeight[L].z > 0.5) {
-            nrm[L] = texture(layerNormal, vec3(vUV, float(L)), kLodBias);
+            nrm[L] = layer_at(layerNormal, float(L), uvDx, uvDy, kLodBias);
             nrmHave[L] = true;
             lw[L] *= max(nrm[L].a * g.terrainHeight[L].x + g.terrainHeight[L].y, 0.0);
         }
@@ -215,18 +223,18 @@ void main() {
     for (int L = 0; L < 8; ++L) {
         const float w = lw[L];
         if (w <= 0.0) continue;
-        const vec4 ld = texture(layerDiffuse, vec3(vUV, float(L)), kLodBias + g.terrainColorize2.w);
+        const vec4 ld = layer_at(layerDiffuse, float(L), uvDx, uvDy, kLodBias + g.terrainColorize2.w);
         acc += w * (g.keySpec.w > 0.5 ? to_gamma(ld.rgb) : ld.rgb);
         sacc += w * ld.a;
 #if TQ != 2
-        const vec3 ln = (nrmReuse && nrmHave[L]) ? nrm[L].xyz : texture(layerNormal, vec3(vUV, float(L)), kLodBias + g.terrainColorize2.w).xyz;
+        const vec3 ln = (nrmReuse && nrmHave[L]) ? nrm[L].xyz : layer_at(layerNormal, float(L), uvDx, uvDy, kLodBias + g.terrainColorize2.w).xyz;
         nacc += w * (ln * 2.0 - 1.0);
 #endif
         wsum += w;
     }
     vec3 diff = acc / max(wsum, 1e-30);
     if (!(wsum > 0.0)) {
-        diff = texture(layerDiffuse, vec3(vUV, 0.0)).rgb;
+        diff = layer_at(layerDiffuse, 0.0, uvDx, uvDy, 0.0).rgb;
         if (g.keySpec.w > 0.5) diff = to_gamma(diff);
     }
     const float tintV = texture(layerWeight, vec3(maskUV, 2.0)).r;

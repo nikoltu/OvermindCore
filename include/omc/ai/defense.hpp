@@ -1,7 +1,9 @@
 #pragma once
 
 #include <cstdint>
+#include <vector>
 
+#include "omc/ai/assess.hpp"
 #include "omc/sim/world.hpp"
 
 namespace omc::ai {
@@ -53,6 +55,34 @@ inline std::uint32_t threatened_base(const sim::World& world, int32_t player, si
             enemy_out = e;
             return u.id;
         }
+    }
+    return sim::kNoTarget;
+}
+
+inline std::uint32_t intruder_at_base(const sim::World& world, int32_t player, sim::Fixed radius,
+                                      const std::vector<std::uint32_t>& army) {
+    using sim::Fixed;
+    bool hits[2] = {false, false};
+    for (std::uint32_t id : army)
+        for (int plane = 0; plane < 2; ++plane)
+            if (can_hit(world.units()[id], plane != 0)) hits[plane] = true;
+    std::vector<std::uint32_t> foes;
+    for (const sim::Unit& e : world.units())
+        if (e.alive && !sim::World::is_neutral(e.player) && !world.are_allied(e.player, player) && hits[e.flying ? 1 : 0] &&
+            !hidden_from(world, player, e))
+            foes.push_back(e.id);
+    for (const sim::Unit& u : world.units()) {
+        if (!u.alive || u.player != player || u.speed.raw() != 0) continue;
+        std::uint32_t best = sim::kNoTarget;
+        Fixed best_d2 = radius * radius;
+        for (std::uint32_t id : foes) {
+            const sim::Unit& e = world.units()[id];
+            const Fixed dx = e.x - u.x, dy = e.y - u.y, d2 = dx * dx + dy * dy;
+            if (d2 > best_d2 || (best != sim::kNoTarget && d2 == best_d2)) continue;
+            best = id;
+            best_d2 = d2;
+        }
+        if (best != sim::kNoTarget) return best;
     }
     return sim::kNoTarget;
 }

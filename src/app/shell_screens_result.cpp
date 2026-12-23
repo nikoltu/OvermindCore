@@ -223,7 +223,7 @@ bool screen_result(Ui& ui, ShellCtx& ctx) {
     ui.fluid_centred(L::kPlayAgain.x, L::kMainMenu.x + L::kMainMenu.w);
 
     const Rect vr = ui.at(L::kDisplay);
-    ui.text(vr, v.victory ? "VICTORY" : "DEFEAT", v2::kDisplay, v.victory ? v2::kTextHi : v2::kTextMuted, Align::Centre);
+    ui.text(vr, v.victory ? "VICTORY" : v.draw ? "DRAW" : "DEFEAT", v2::kDisplay, v.victory ? v2::kTextHi : v2::kTextMuted, Align::Centre);
     const int rule_w = ui.px(480.0f);
     ui.fill(Rect{(vr.x0 + vr.x1 - rule_w) / 2, vr.y1 + ui.px(4.0f), (vr.x0 + vr.x1 + rule_w) / 2, vr.y1 + ui.px(8.0f)}, v.victory ? v2::kAccent : v2::kLine3);
     {
@@ -286,8 +286,8 @@ bool screen_result(Ui& ui, ShellCtx& ctx) {
     if (!many) {
         const Rect card = ui.at(L::kOpponentCard);
         ui.panel(card);
-        if (!v.victory) ui.edge(card, v2::kAccent);
-        const Rect frame = v.victory ? ui.at(L::kPortrait125x191) : ui.at(L::kPortrait125x191.x, L::kPortrait170x258.y, 170, 258);
+        if (!v.victory && !v.draw) ui.edge(card, v2::kAccent);
+        const Rect frame = v.victory || v.draw ? ui.at(L::kPortrait125x191) : ui.at(L::kPortrait125x191.x, L::kPortrait170x258.y, 170, 258);
         ui.image(frame, ctx.ai_avatar(), draw::Fit::Contain, "A.I.", 1.0f);
         if (have1) ui.fill(Rect{frame.x0, frame.y1, frame.x1, frame.y1 + ui.px(6.0f)}, tc1);
         ui.publish_region("result/ai_portrait", frame);
@@ -295,9 +295,9 @@ bool screen_result(Ui& ui, ShellCtx& ctx) {
         const Rect nr{frame.x1 + ui.px(24.0f), base.y0, base.x1, base.y1};
         std::string name = "A.I.";
         if (v.tier > 0) name += std::string(" - ") + ShellSettings::difficulty_name(v.tier);
-        ui.text(nr, name, v2::kH3, v.victory ? v2::kTextMuted : v2::kTextHi);
+        ui.text(nr, name, v2::kH3, v.victory || v.draw ? v2::kTextMuted : v2::kTextHi);
         ui.text(Rect{nr.x0, nr.y1 + ui.px(12.0f), nr.x1, nr.y1 + ui.px(40.0f)}, race_word(v.race[1]), v2::kBody, v2::kTextBody);
-        if (!v.victory) ui.text(Rect{nr.x0, nr.y1 + ui.px(56.0f), nr.x1, nr.y1 + ui.px(80.0f)}, "WINNER", v2::kLabel, v2::kOk);
+        if (!v.victory && !v.draw) ui.text(Rect{nr.x0, nr.y1 + ui.px(56.0f), nr.x1, nr.y1 + ui.px(80.0f)}, "WINNER", v2::kLabel, v2::kOk);
     }
 
     {

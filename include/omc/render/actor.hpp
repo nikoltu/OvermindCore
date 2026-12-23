@@ -99,6 +99,7 @@ struct ActorChild {
     float offset[3] = {0.0f, 0.0f, 0.0f};
     std::vector<std::pair<std::string, std::vector<std::string>>> pending;
     float alive_ms = 0.0f;
+    bool look_sent = false;
 };
 
 struct ActorInstance {
@@ -121,6 +122,16 @@ struct ActorInstance {
     float prev_time_ms = 0;
     float blend_left_ms = 0, blend_total_ms = 0;
     int noted_seq = -1;
+    float noted_time_ms = 0.0f;
+    bool noted_loops = false;
+    bool prev_loops = false;
+    ClipLayers noted_layers;
+    ClipLayers prev_layers;
+    int prev2_seq = -1;
+    float prev2_time_ms = 0.0f;
+    bool prev2_loops = false;
+    float prev2_share = 0.0f;
+    ClipLayers prev2_layers;
     bool turret_bound = false;
     bool reach_bound = false;
     int reach_tip = -1, reach_root = -1, reach_weapon = -1;
@@ -153,10 +164,14 @@ struct ActorInstance {
     bool turret_target_set = false;
     void lookat_verb(const std::string& target, const std::string& verb);
     void advance_lookats(float dt_ms);
-    void note_pose(int seq, float time_ms);
-    float blend_weight() const {
+    void note_pose(int seq, float time_ms, const ClipLayers* layers = nullptr);
+    void reset_blend();
+    void advance_base(float dt_ms, bool collect);
+    float blend_out() const {
         return (prev_seq >= 0 && blend_total_ms > 0.0f && blend_left_ms > 0.0f) ? blend_left_ms / blend_total_ms : 0.0f;
     }
+    float blend_weight() const { return blend_out() * (prev2_seq >= 0 ? 1.0f - prev2_share : 1.0f); }
+    float blend2_weight() const { return prev2_seq >= 0 ? blend_out() * prev2_share : 0.0f; }
     float walk_scale = 1.0f;
     uint32_t swing = 0;
     int cached_seq[kAnimStateCount] = {-2, -2, -2, -2, -2, -2, -2, -2, -2, -2, -2};
@@ -185,6 +200,8 @@ struct ActorInstance {
     std::vector<ActorEvent> queued;
     std::size_t bus_overflow = 0;
     std::size_t unhandled_verbs = 0;
+    std::map<std::string, std::size_t> dropped_verbs;
+    void drop_verb(const ActorEventRule& r);
     float bus_tint[3] = {1.0f, 1.0f, 1.0f};
     bool bus_tint_set = false;
     struct TintLayer {
@@ -213,6 +230,12 @@ struct ActorInstance {
     bool bus_visible = true;
     bool bus_visible_set = false;
     float opacity_from = 1.0f, opacity_to = 1.0f, opacity_blend_ms = 0.0f, opacity_left_ms = 0.0f;
+    void advance_opacity(float dt_ms);
+    bool unit_body = false;
+    bool look_touched = false;
+    std::vector<std::pair<std::string, std::vector<std::string>>> look_sends;
+    void forward_look(const std::string& verb, const std::vector<std::string>& args);
+    bool hides_for_good(const ActorEventRule& r) const;
     int route_sends = 0;
     std::vector<ActorEventRule> outbox;
     void send(const std::string& verb, const std::vector<std::string>& args);
@@ -256,6 +279,8 @@ struct ActorInstance {
     std::vector<Mat4> pose_now();
     bool attachment(const std::string& name, Mat4& out);
 };
+
+void trace_drops(const std::string& actor, const std::map<std::string, std::size_t>& dropped);
 
 struct ActorDriver {
     std::function<std::vector<ActorEventRule>(const std::string&)> unit_rules;
@@ -321,6 +346,9 @@ struct ActorDriver {
         std::uint32_t fidget_count = 0;
         bool turn_active = false;
         float turn_target = 0.0f;
+        std::int32_t sim_facing_raw = 0;
+        bool sim_facing_seen = false;
+        bool sim_facing_follow = false;
         bool loaded = false;
         std::string cargo_ability;
         std::vector<std::string> cooldown_live;
@@ -359,6 +387,7 @@ struct ActorDriver {
     }
     std::vector<char> placed;
     void observe(const sim::World& world, float dt_ms, bool sim_ticked = true);
+    std::map<std::string, std::map<std::string, std::size_t>> dropped_by_unit(const sim::World& world) const;
 };
 
 }

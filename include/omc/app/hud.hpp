@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "omc/app/hud_messages.hpp"
+#include "omc/app/mission_text.hpp"
 #include "omc/app/wireframe.hpp"
 
 namespace omc::sim {
@@ -68,6 +69,7 @@ struct HudContent {
         std::uint8_t r = 255, g = 0, b = 0;
     };
     std::vector<MinimapPing> pings;
+    std::vector<MissionMark> marks;
 
     struct MinimapIcon {
         float x = 0, y = 0;

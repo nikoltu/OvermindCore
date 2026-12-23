@@ -102,6 +102,9 @@ public:
     void bind(const data::Catalog* cat, ModelLookup models, SoundCue sound = {});
     void set_unit_send(UnitSend send) { unit_send_ = std::move(send); }
     bool bound() const { return cat_ != nullptr; }
+    void take_unit_looks(const sim::World& w, std::vector<render::ActorInstance>& units);
+    using DropTable = std::map<std::string, std::map<std::string, std::size_t>>;
+    DropTable dropped(const sim::World& w) const;
     void observe(const sim::World& w, float dt_ms, bool ticked = true);
     const UnitLook* look(std::uint32_t unit) const {
         if (looks_.empty()) return nullptr;
@@ -190,6 +193,8 @@ private:
     std::size_t action_damages_ = 0;
     std::vector<ActionReaction> reactions_;
     bool action_actors_ = true;
+    void note_dropped(const std::string& actor, const std::map<std::string, std::size_t>& verbs);
+    DropTable dropped_;
     std::uint64_t script_next_ = 1;
     bool validate_unit_ = true;
 };

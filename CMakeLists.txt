@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(overmindcore VERSION 0.2.124 LANGUAGES CXX)
+project(overmindcore VERSION 0.2.189 LANGUAGES CXX)
 
 set(OVERMINDCORE_STAGE "alpha")
 set(OMC_GENERATED_DIR ${CMAKE_CURRENT_BINARY_DIR}/generated)
@@ -92,11 +92,15 @@ add_library(omc_core STATIC
   src/app/glue_backdrop.cpp
   src/app/shell_screens_lobby_glue.cpp
   src/app/shell_screens_settings.cpp
+  src/app/shell_screens_settings_touch.cpp
+  src/app/settings_snapshot.cpp
   src/app/player_variables.cpp
   src/app/config_store.cpp
+  src/app/perf_overlay.cpp
   src/app/player_files.cpp
   src/app/shell_screens_profile.cpp
   src/app/profile_data.cpp
+  src/app/player_profile.cpp
   src/app/shell_screens_profile_pages.cpp
   src/app/shell_screens_social.cpp
   src/app/collection_data.cpp
@@ -104,15 +108,19 @@ add_library(omc_core STATIC
   src/app/shell_screens_collection_tabs.cpp
   src/app/shell_screens_coop_pages.cpp
   src/app/shell_screens_help.cpp
+  src/app/frame_monitor.cpp
+  src/app/map_list.cpp
   src/app/shell_screens_replays.cpp
   src/app/shell_screens_loadgame.cpp
   src/app/shell_screens_about.cpp
   src/app/shell_screens_data.cpp
   src/app/shell_screens_custom.cpp
   src/app/shell_screens_campaign.cpp
+  src/app/shell_mission_panel.cpp
   src/app/shell_screens_lan.cpp
   src/app/shell_screens_stubs.cpp
   src/app/shell_screens_versus.cpp
+  src/app/shell_scale.cpp
   src/app/shell_screens_custompages.cpp
   src/app/shell_screens_lobbywin.cpp
   src/app/shell_screens_widgets.cpp
@@ -136,6 +144,8 @@ add_library(omc_core STATIC
   src/casc/mndx.cpp
   src/casc/storage.cpp
   src/data/catalog.cpp
+  src/data/catalog_ingest.cpp
+  src/data/behavior_layers.cpp
   src/data/requirements.cpp
   src/data/production.cpp
   src/data/environment.cpp
@@ -148,14 +158,23 @@ add_library(omc_core STATIC
   src/data/audio.cpp
   src/data/sound_events.cpp
   src/sim/world.cpp
+  src/sim/linked_behavior.cpp
+  src/sim/innate_behaviors.cpp
+  src/sim/behavior_end.cpp
+  src/sim/unit_timers.cpp
+  src/sim/state_hash_wide.cpp
+  src/sim/order_hold.cpp
   src/sim/validator_ext.cpp
   src/sim/spatial_grid.cpp
   src/sim/hangar.cpp
+  src/sim/creep_morph.cpp
+  src/sim/relay_fire.cpp
   src/sim/vision.cpp
   src/sim/detection.cpp
   src/sim/trigger.cpp
   src/campaign/flow.cpp
   src/campaign/bank.cpp
+  src/campaign/bank_files.cpp
   src/campaign/mission_load.cpp
   src/campaign/triggers.cpp
   src/campaign/trigger_vm.cpp
@@ -164,6 +183,10 @@ add_library(omc_core STATIC
   src/campaign/mission_natives.cpp
   src/campaign/mission_cinematic.cpp
   src/campaign/mission_world.cpp
+  src/campaign/mission_objects.cpp
+  src/campaign/mission_state.cpp
+  src/campaign/mission_pings.cpp
+  src/campaign/mission_hash.cpp
   src/campaign/conversation_state.cpp
   src/campaign/sound_lengths.cpp
   src/script/lexer.cpp
@@ -171,14 +194,24 @@ add_library(omc_core STATIC
   src/script/compiler.cpp
   src/script/vm.cpp
   src/script/runtime.cpp
+  src/script/state.cpp
+  src/script/object_state.cpp
+  src/script/runtime_state.cpp
   src/ai/melee_ai.cpp
+  src/ai/hunt_sweep.cpp
   src/ai/hd_builds.cpp
   src/app/spawn.cpp
   src/app/mission_overlay.cpp
   src/app/ability.cpp
+  src/app/stowed_weapon_upgrades.cpp
   src/app/install.cpp
   src/app/boot.cpp
+  src/app/start_maps.cpp
+  src/app/start_maps_cache.cpp
+  src/app/start_menu.cpp
   src/app/melee_commands.cpp
+  src/app/net_commands.cpp
+  src/app/melee_net.cpp
   src/app/melee_hangar.cpp
   src/app/match_result.cpp
   src/app/replay.cpp
@@ -188,23 +221,46 @@ add_library(omc_core STATIC
   src/sim/ruleset.cpp
   ${OMC_BUILD_ID_CPP}
   src/app/replay_orders.cpp
+  src/app/mission_record.cpp
+  src/app/mission_rerun.cpp
   src/app/control.cpp
   src/app/melee.cpp
   src/app/match.cpp
+  src/app/hud_card_group.cpp
+  src/app/auto_rally.cpp
+  src/app/build_effects.cpp
+  src/app/match_leave.cpp
+  src/app/menu_frame.cpp
+  src/app/score_pages.cpp
+  src/app/shell_screens_result_windows.cpp
+  src/app/match_rules.cpp
   src/app/melee_game.cpp
+  src/app/card_queue.cpp
+  src/app/touch_controls.cpp
+  src/app/touch_match.cpp
   src/app/order_cues.cpp
   src/app/effect_actor_host.cpp
+  src/app/death_filters.cpp
   src/app/front_end.cpp
+  src/app/front_end_saves.cpp
+  src/app/front_end_net.cpp
   src/app/shipping_wiring.cpp
   src/app/hud.cpp
   src/app/hud_render.cpp
+  src/app/hud_frame.cpp
+  src/app/hud_catalog_cache.cpp
   src/app/hud_layout.cpp
   src/app/hud_buttons.cpp
   src/app/hud_menu_ui.cpp
+  src/app/hud_message_log.cpp
+  src/app/hud_pause_ui.cpp
   src/app/hud_minimap_ui.cpp
   src/app/hud_selection_ui.cpp
   src/app/hud_topbar_ui.cpp
   src/app/hud_chat_ui.cpp
+  src/app/hud_mission_ui.cpp
+  src/app/mission_portrait.cpp
+  src/app/hud_hero_ui.cpp
   src/app/ui_layout_source.cpp
   src/app/console_panel.cpp
   src/app/menu.cpp
@@ -224,14 +280,20 @@ add_library(omc_core STATIC
   src/asset/manager.cpp
   src/app/melee_models.cpp
   src/ui/layout.cpp
+  src/ui/layout_anim.cpp
   src/ui/layout_paint.cpp
   src/ui/interact.cpp
+  src/audio/device_loop.cpp
   src/audio/mixer.cpp
   src/audio/ogg.cpp
+  src/audio/output_gate.cpp
+  src/audio/variant.cpp
   src/audio/vorbis.cpp
   src/audio/wasapi.cpp
   src/platform/file_desktop.cpp
   src/platform/touch_gestures.cpp
+  src/platform/touch_input.cpp
+  src/platform/text_input_desktop.cpp
 )
 add_library(omc::core ALIAS omc_core)
 add_dependencies(omc_core omc_build_id)
@@ -245,15 +307,20 @@ if(ANDROID)
 endif()
 
 if(WIN32)
-  set(OMC_SOCKET_SOURCE src/platform/socket_win32.cpp)
+  set(OMC_SOCKET_SOURCE src/platform/socket_win32.cpp src/platform/udp_socket_win32.cpp)
 else()
-  set(OMC_SOCKET_SOURCE src/platform/socket_posix.cpp)
+  set(OMC_SOCKET_SOURCE src/platform/socket_posix.cpp src/platform/udp_socket_posix.cpp)
 endif()
 add_library(omc_net STATIC
   src/net/turn_scheduler.cpp
+  src/net/hold_up.cpp
   src/net/loopback.cpp
   src/net/wire.cpp
+  src/net/desync.cpp
   src/net/tcp_link.cpp
+  src/net/discovery.cpp
+  src/net/lobby.cpp
+  src/app/net_session.cpp
   ${OMC_SOCKET_SOURCE})
 add_library(omc::net ALIAS omc_net)
 target_link_libraries(omc_net PUBLIC omc_core)
@@ -276,6 +343,14 @@ if(Vulkan_FOUND AND Vulkan_GLSLC_EXECUTABLE)
       VERBATIM)
     list(APPEND OMC_SHADER_HEADERS ${SHADER_OUT}/${shader}.spv.h)
   endforeach()
+  add_custom_command(
+    OUTPUT ${SHADER_OUT}/scene_no_ao.frag.spv.h
+    COMMAND ${Vulkan_GLSLC_EXECUTABLE} -DNO_AO_LAYER=1 ${CMAKE_CURRENT_SOURCE_DIR}/shaders/scene.frag
+            -mfmt=c -o ${SHADER_OUT}/scene_no_ao.frag.spv.h
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/shaders/scene.frag
+    COMMENT "glslc scene.frag NO_AO_LAYER=1"
+    VERBATIM)
+  list(APPEND OMC_SHADER_HEADERS ${SHADER_OUT}/scene_no_ao.frag.spv.h)
   foreach(tq 1 2)
     add_custom_command(
       OUTPUT ${SHADER_OUT}/terrain_splat_q${tq}.frag.spv.h
@@ -343,8 +418,8 @@ if(OMC_HAVE_VULKAN AND ANDROID)
   target_include_directories(omc_core PUBLIC ${ANDROID_NDK}/sources/android/native_app_glue)
   set_source_files_properties(tools/overmindcore.cpp PROPERTIES COMPILE_DEFINITIONS main=omc_client_main)
   target_compile_definitions(overmindcore PRIVATE OMC_HAVE_API=0)
-  target_link_libraries(overmindcore PRIVATE omc_render omc_core android log aaudio)
-  target_link_options(overmindcore PRIVATE -u ANativeActivity_onCreate)
+  target_link_libraries(overmindcore PRIVATE omc_render omc_net omc_core android log aaudio)
+  target_link_options(overmindcore PRIVATE -u ANativeActivity_onCreate "LINKER:-z,max-page-size=16384,-z,common-page-size=16384")
 elseif(OMC_HAVE_VULKAN)
   set(OVERMINDCORE_SOURCES tools/overmindcore.cpp src/app/platform_win32.cpp)
   if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/assets/overmindcore.ico")
@@ -352,7 +427,7 @@ elseif(OMC_HAVE_VULKAN)
     list(APPEND OVERMINDCORE_SOURCES assets/overmindcore.rc)
   endif()
   add_executable(overmindcore ${OVERMINDCORE_SOURCES})
-  target_link_libraries(overmindcore PRIVATE omc_render omc_core ole32 shell32 ws2_32)
+  target_link_libraries(overmindcore PRIVATE omc_render omc_net omc_core ole32 shell32 ws2_32)
   target_link_options(overmindcore PRIVATE -mwindows)
   set_target_properties(overmindcore PROPERTIES
     OUTPUT_NAME "overmindcore_v${PROJECT_VERSION}-${OVERMINDCORE_STAGE}")

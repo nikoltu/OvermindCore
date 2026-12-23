@@ -4,6 +4,8 @@
 
 namespace omc::app {
 
+bool draw_result_old() { return std::getenv("OMC_DRAW_RESULT_OLD") != nullptr; }
+
 bool MatchResult::sole_player_rule() {
     return std::getenv("OMC_MELEE_SOLE_PLAYER_WIN") != nullptr;
 }

@@ -56,6 +56,8 @@ struct TriggerObj : Object {
     int eval_count = 0;
 };
 
+void register_script_objects(ObjectTypes& types);
+
 struct EventReg {
     std::int64_t trigger = 0;
     std::string event;
@@ -88,6 +90,7 @@ class ScriptRuntime {
 
     std::int64_t resolve_unitref(std::int64_t ref) const;
     bool fire_registration(std::size_t index, const EventContext& ev);
+    bool unwind(std::uint32_t thread, std::size_t depth);
 
     const std::vector<EventReg>& registrations() const { return regs_; }
     std::vector<TimelineEntry>& timeline() { return timeline_; }
@@ -122,11 +125,20 @@ class ScriptRuntime {
     bool speed_locked() const { return speed_locked_; }
     std::int64_t time_to_ticks(std::int64_t fixed_raw, std::int64_t time_type) const;
 
+    bool save_state(std::vector<std::uint8_t>& out, std::string& error) const;
+    bool restore_state(const std::vector<std::uint8_t>& in, std::string& error);
+    struct State;
+    bool write_state(StateWriter& w, std::string& error) const;
+    bool read_state(StateReader& r, State& s, std::string& error) const;
+    void adopt(State&& s);
+
   private:
     void bind_core();
+    std::vector<std::uint32_t> trigger_threads(std::int64_t trig) const;
     void run_trigger_thread(std::int64_t trig, const EventContext& ev, bool test_conds);
     void on_thread_done(Thread& t);
     void advance_queue();
+    bool queue_owner_live();
 
     Vm vm_;
     std::vector<EventReg> regs_;
@@ -142,6 +154,7 @@ class ScriptRuntime {
     std::function<bool(int, PointObj&)> point_lookup_;
     std::unordered_map<std::uint32_t, std::int64_t> thread_trigger_;
     std::uint32_t queue_owner_ = 0;
+    std::size_t queue_owner_frames_ = 0;
     bool queue_paused_ = false;
     std::deque<std::uint32_t> queue_;
     std::int64_t last_timer_ = 0;
@@ -152,6 +165,30 @@ class ScriptRuntime {
     void rescale_real_time(int old_index, int new_index);
     int speed_request_ = -1;
     bool speed_locked_ = false;
+};
+
+struct ScriptRuntime::State {
+    Vm::State machine;
+    std::vector<EventReg> regs;
+    std::vector<std::int64_t> triggers;
+    std::vector<std::int64_t> timers;
+    std::vector<TimelineEntry> timeline;
+    std::size_t external_hits = 0;
+    std::size_t external_misses = 0;
+    std::vector<std::pair<std::string, Value>> global_table;
+    std::unordered_map<std::uint32_t, std::vector<std::pair<std::string, Value>>> local_tables;
+    std::unordered_map<std::uint32_t, std::int64_t> thread_trigger;
+    std::uint32_t queue_owner = 0;
+    std::size_t queue_owner_frames = 0;
+    bool queue_paused = false;
+    std::deque<std::uint32_t> queue;
+    std::int64_t last_timer = 0;
+    std::uint64_t rng = 1;
+    bool started = false;
+    int speed_index = 2;
+    std::unordered_map<std::uint32_t, std::int64_t> real_waits;
+    int speed_request = -1;
+    bool speed_locked = false;
 };
 
 }

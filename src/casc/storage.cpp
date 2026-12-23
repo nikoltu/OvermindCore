@@ -2,7 +2,9 @@
 #include "omc/casc/storage.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -17,7 +19,42 @@ namespace fs = std::filesystem;
 
 namespace omc::casc {
 
+static std::atomic<uint64_t> g_bytes_read{0};
+
+uint64_t storage_bytes_read() { return g_bytes_read.load(std::memory_order_relaxed); }
+
 static constexpr size_t kBlobHeaderSize = 30;
+static constexpr uint32_t kCheckedReadSize = 16u << 20;
+
+static std::string& default_cache_dir() {
+    static std::string dir;
+    return dir;
+}
+
+void set_default_cache_dir(const std::string& dir) { default_cache_dir() = dir; }
+
+std::string cache_dir() {
+    if (const char* forced = std::getenv("OMC_CASC_CACHE_DIR")) return forced;
+    return std::getenv("OMC_CASC_CACHE_OLD") ? std::string() : default_cache_dir();
+}
+
+static void prune_cache(const std::string& dir, const std::string& keep) {
+    std::error_code ec;
+    std::vector<std::pair<fs::file_time_type, fs::path>> others;
+    const fs::file_time_type now = fs::file_time_type::clock::now();
+    for (auto it = fs::directory_iterator(omc::platform::u8path(dir), ec); !ec && it != fs::directory_iterator(); it.increment(ec)) {
+        const std::string name = omc::platform::u8string(it->path().filename());
+        if (name.compare(0, 5, "mndx_") != 0 || name == keep) continue;
+        std::error_code tc;
+        const fs::file_time_type at = fs::last_write_time(it->path(), tc);
+        if (tc) continue;
+        const bool part = name.size() > 4 && name.compare(name.size() - 4, 4, ".tmp") == 0;
+        if (!part) others.emplace_back(at, it->path());
+        else if (now - at > std::chrono::hours(1)) fs::remove(it->path(), tc);
+    }
+    std::sort(others.begin(), others.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+    for (std::size_t i = 1; i < others.size(); ++i) fs::remove(others[i].second, ec);
+}
 
 static std::string nth_hex(const std::string& text, const std::string& key,
                            int n) {
@@ -81,9 +118,10 @@ void Storage::open(const std::string& data_dir, const std::string& install_root)
     }
 
     if (has_encoding_ && !root_ckey_hex_.empty()) {
-        const char* cache_dir = std::getenv("OMC_CASC_CACHE_DIR");
-        const bool cacheable = cache_dir && cache_dir[0] && !casc_index_maps_old() && !std::getenv("OMC_CASC_NAMES_PLAIN");
-        const std::string cache_file = cacheable ? std::string(cache_dir) + "/mndx_" + root_ckey_hex_ + ".bin" : std::string();
+        const std::string dir = cache_dir();
+        const bool cacheable = !dir.empty() && !casc_index_maps_old() && !std::getenv("OMC_CASC_NAMES_PLAIN");
+        const std::string cache_name = "mndx_" + root_ckey_hex_ + ".bin";
+        const std::string cache_file = cacheable ? dir + "/" + cache_name : std::string();
         if (cacheable && mndx_.load_cache(cache_file, root_ckey_hex_)) {
             has_mndx_ = true;
             return;
@@ -92,7 +130,7 @@ void Storage::open(const std::string& data_dir, const std::string& install_root)
         if (root_blob.size() >= 4 && std::memcmp(root_blob.data(), "MNDX", 4) == 0) {
             mndx_.parse(root_blob);
             has_mndx_ = true;
-            if (cacheable) mndx_.save_cache(cache_file, root_ckey_hex_);
+            if (cacheable && mndx_.save_cache(cache_file, root_ckey_hex_) && dir == default_cache_dir()) prune_cache(dir, cache_name);
         }
     }
 }
@@ -104,8 +142,13 @@ std::string Storage::data_file_path(uint32_t file_index) const {
 }
 
 std::vector<uint8_t> Storage::read_blte_stream(const Location& loc) const {
-    auto blob = platform::read_file_at(data_file_path(loc.file_index), loc.offset,
-                                       loc.size);
+    const std::string path = data_file_path(loc.file_index);
+    if (loc.size > kCheckedReadSize) {
+        const uint64_t have = platform::file_size(path);
+        if (loc.offset > have || loc.size > have - loc.offset) throw std::runtime_error("storage: blob runs past its data file");
+    }
+    auto blob = platform::read_file_at(path, loc.offset, loc.size);
+    g_bytes_read.fetch_add(blob.size(), std::memory_order_relaxed);
     auto is_blte = [&](size_t at) {
         return blob.size() >= at + 4 && blob[at] == 'B' && blob[at + 1] == 'L' &&
                blob[at + 2] == 'T' && blob[at + 3] == 'E';
@@ -309,15 +352,40 @@ std::size_t Storage::memory_bytes(std::size_t* idx, std::size_t* enc, std::size_
     return a + b + c + d;
 }
 
-std::vector<uint8_t> Storage::read_by_name(const std::string& path) const {
+std::vector<uint8_t> Storage::read_by_name(const std::string& path, bool* lost) const {
     const std::string alt = alternate_name(path);
     if (!alt.empty()) {
         try {
             return read_by_name_exact(alt);
         } catch (const std::exception&) {
+            if (lost && holds(alt)) *lost = true;
         }
     }
-    return read_by_name_exact(path);
+    try {
+        return read_by_name_exact(path);
+    } catch (const std::exception&) {
+        if (lost && holds(path)) *lost = true;
+        throw;
+    }
+}
+
+bool Storage::holds(const std::string& path) const {
+    CKey key{};
+    {
+        std::lock_guard<std::mutex> lk(names_lock_.m);
+        if (overlay_find(path)) return true;
+        if (!has_mndx_ || !has_encoding_) return false;
+        const CKey* ck = mndx_.resolve(path);
+        if (!ck)
+            if (const std::string* canon = resolve_name_ci_locked(path)) ck = mndx_.resolve(*canon);
+        if (!ck) return false;
+        key = *ck;
+    }
+    const EKey* ek = encoding_.find(key);
+    if (!ek) return false;
+    EKey9 k9;
+    std::copy_n(ek->begin(), k9.size(), k9.begin());
+    return idx_.find(k9) != nullptr;
 }
 
 std::vector<uint8_t> Storage::read_by_name_exact(const std::string& path) const {

@@ -1,5 +1,6 @@
 #include "omc/app/ui_layout_source.hpp"
 
+#include <atomic>
 #include <cstdlib>
 #include <exception>
 #include <map>
@@ -8,6 +9,7 @@
 #include <vector>
 
 #include "omc/casc/storage.hpp"
+#include "omc/core/par_rows.hpp"
 #include "omc/data/catalog.hpp"
 #include "omc/ui/layout.hpp"
 
@@ -27,7 +29,7 @@ const ui::LayoutSet* layout_namespace(casc::Storage& store, const std::string& m
 }
 
 const ui::LayoutSet* layout_namespace(casc::Storage& store, const std::string& mod_prefix,
-                                      const ui::ConstScope& scope) {
+                                      const ui::ConstScope& scope, const LayoutTick& tick) {
     static std::map<std::pair<const casc::Storage*, std::string>, SetCache> cache;
     SetCache& c = cache[{&store, mod_prefix + "|" + scope.race + "|" + scope.skin}];
     if (c.tried) return c.set.get();
@@ -49,12 +51,25 @@ const ui::LayoutSet* layout_namespace(casc::Storage& store, const std::string& m
                 return std::string(b.begin(), b.end());
             };
         }
-        for (const std::string& inc : incs) {
-            try {
-                set->add_xml(inc, read(mod_prefix + inc));
-                set->drop_frames(set->docs.back());
-            } catch (const std::exception&) {
+        std::vector<std::unique_ptr<ui::Layout>> parsed(incs.size());
+        std::atomic<int> done{0};
+        const auto parse = [&](int from, int to) {
+            for (int i = from; i < to; ++i) {
+                try {
+                    parsed[std::size_t(i)] = std::make_unique<ui::Layout>(ui::parse_layout(read(mod_prefix + incs[std::size_t(i)])));
+                    if (set->reader) std::vector<ui::Frame>().swap(parsed[std::size_t(i)]->frames);
+                } catch (const std::exception&) {
+                    parsed[std::size_t(i)].reset();
+                }
+                if (tick) tick(done.fetch_add(1) + 1, int(incs.size()));
             }
+        };
+        if (std::getenv("OMC_LAYOUT_SERIAL_OLD")) parse(0, int(incs.size()));
+        else core::RowPool::instance().run(0, int(incs.size()), 1, parse);
+        for (std::size_t i = 0; i < incs.size(); ++i) {
+            if (!parsed[i]) continue;
+            set->add(incs[i], std::move(*parsed[i]));
+            set->drop_frames(set->docs.back());
         }
         if (set->doc_count() == 0) return nullptr;
         set->set_const_scope(scope);

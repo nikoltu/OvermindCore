@@ -71,6 +71,7 @@ std::string MeleeGame::chat_sender_name(int player) const {
 
 void MeleeGame::hud_chat_send(int player, ChatRecipient to, const std::string& text) {
     if (text.empty()) return;
+    message_log_chat(player, to, text);
     HudChatUi& c = hud_ui_.chat;
     float ttl = 15.0f;
     int cap = 16;

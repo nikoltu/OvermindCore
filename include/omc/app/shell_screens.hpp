@@ -2,6 +2,7 @@
 #include <functional>
 #include <map>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "omc/app/platform.hpp"
@@ -20,9 +21,16 @@ class Catalog;
 namespace omc::app {
 class FrontEnd;
 class RetailGlue;
+enum class MapKind;
 class PortraitCatalog;
 struct PortraitRef;
 struct ScoreRow;
+struct ChallengeInfo {
+    std::string name, tip;
+    int category = 0;
+};
+struct UnitTally;
+enum class ScorePage;
 struct MissionPanelRows {
     bool shown = false;
     std::map<std::string, std::string> text;
@@ -87,7 +95,7 @@ struct ShellCtx {
     };
     LoadView loading() const;
     struct ResultView {
-        bool decided = false, victory = false;
+        bool decided = false, victory = false, draw = false, undecided = false;
         std::string map, replay;
         long long ticks = 0;
         Race race[2] = {Race::Terran, Race::Terran};
@@ -109,6 +117,8 @@ struct ShellCtx {
     bool custom_lobby_open() const;
     void set_custom_lobby_open(bool open);
     const std::vector<std::string>& campaign_titles();
+    using ChallengeEntry = ChallengeInfo;
+    const std::vector<ChallengeEntry>& challenges();
     const std::vector<campaign::CampaignFlow>& campaign_flows();
     AchievementCatalog& achievements();
     CollectionCatalog& collection();
@@ -134,6 +144,8 @@ struct ShellCtx {
         bool foreign = false;  // a file of the installed game in the player's own folder: listed, not playable here
         std::string kind;      // Campaign, Challenge, Multiplayer or empty
         std::string difficulty, image, version;
+        std::string reason;
+        bool autosave = false;
         bool old_build = false;
     };
     const IconAtlas::Icon* glue_image(const std::string& ref);
@@ -144,12 +156,21 @@ struct ShellCtx {
     const std::string& saves_dir() const;
     bool delete_recording(const std::string& path);
     void rescan_recordings();
-    bool resume_save(const std::string& path, const char* via);
+    bool resume_save(const std::string& path, const char* via, std::string* why = nullptr);
+    std::string save_as(const std::string& name, std::string* why);
+    bool saves_over_match() const;
+    std::string match_title() const;
+    bool copy_save_to_replays(const std::string& path);
     const std::string& about_notice() const;
     const std::string& config_file() const;
     bool open_folder(const std::string& path);
     bool has_folder_opener() const;
     int map_start_count(int index);
+    MapKind map_kind(int index);
+    bool map_kind_known(int index) const;
+    bool warm_map_kinds(int budget);
+    bool can_import_maps() const;
+    void import_maps();
     std::string player_name() const;
     Race player_default_race() const;
     const IconAtlas::Icon* player_portrait();
@@ -165,6 +186,13 @@ struct ShellCtx {
     bool in_match() const;
     bool result_over_match() const;
     void close_result_dialog();
+    float result_dialog_ms() const;
+    void return_to_game();
+    ScorePage score_page() const;
+    void set_score_page(ScorePage p);
+    const std::map<std::string, UnitTally>& score_units() const;
+    std::string unit_name(const std::string& id) const;
+    bool rename_last_replay(const std::string& name);
     const char* version() const;
     bool has_maps_folder_picker() const;
     bool has_arena() const;
@@ -203,6 +231,8 @@ inline std::string format_label(const std::vector<std::vector<int>>& cols) {
     return s;
 }
 
+const std::vector<std::pair<std::string, std::string>>& help_faq();
+
 using ScreenFn = bool (*)(Ui&, ShellCtx&);
 ScreenFn screen_fn(ScreenId id);
 
@@ -234,6 +264,7 @@ enum class Confirm { None, Yes, No };
 Confirm confirm(Ui& ui, const std::string& id, const std::string& title, const std::string& body, const std::string& no_label,
                 const std::string& yes_label, bool danger = false);
 
+bool save_window_old();
 bool data_setup_old();
 bool folder_buttons_old();
 bool screen_data_setup(Ui&, ShellCtx&);
@@ -243,6 +274,7 @@ bool screen_loading(Ui&, ShellCtx&);
 bool screen_result(Ui&, ShellCtx&);
 bool screen_score(Ui&, ShellCtx&);
 bool screen_result_dialog(Ui&, ShellCtx&);
+bool screen_result_windows(Ui&, ShellCtx&);
 bool result_dialog_old();
 bool screen_loading_glue(Ui&, ShellCtx&);
 bool loading_glue_old();

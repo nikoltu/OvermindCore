@@ -48,7 +48,18 @@ void window_frame(Ui& ui, RetailGlue* rg, const Px& p) {
     ui.publish_region("lobby/window", win);
     ui.fill(win.inset(p(8.0f)), theme::Rgb{2, 10, 24}, 238);
     if (out && rg) {
-        if (const RetailGlue::Scene* s = rg->scene("ScreenBattleLobby/ScreenBattleLobby", ui.view_w(), ui.view_h())) {
+        const PageBox box = page_box(ui.view_w(), ui.view_h());
+        const RetailGlue::Scene* s = rg->scene("ScreenBattleLobby/ScreenBattleLobby", box.w, box.h);
+        RetailGlue::Scene moved;
+        if (s && (box.x || box.y)) {
+            moved = *s;
+            for (ui::SolvedFrame& f : moved.frames) {
+                f.rect.x += float(box.x) / s->scale();
+                f.rect.y += float(box.y) / s->scale();
+            }
+            s = &moved;
+        }
+        if (s) {
             const int w = rg->find(*s, "ExtendedExperienceBG");
             if (w >= 0) {
                 struct Piece {
@@ -102,7 +113,7 @@ void section(Ui& ui, const Px& p, const Rect& r, const std::string& title) {
 bool lobby_window(Ui& ui, ShellCtx& ctx) {
     ctx.prepare_custom_lobby();
     RetailGlue* rg = ctx.retail();
-    const Px p = page_px(ui);
+    const Px p = window_px(ui);
     window_frame(ui, rg, p);
 
     const std::vector<platform::MapEntry>& maps = ctx.maps();
@@ -314,7 +325,7 @@ bool lobby_window(Ui& ui, ShellCtx& ctx) {
 bool screen_map_info(Ui& ui, ShellCtx& ctx) {
     chrome(ui, ctx, "MAP INFO", menu_chrome_flags(true), "");
     RetailGlue* rg = ctx.retail();
-    const Px p = page_px(ui);
+    const Px p = window_px(ui);
     const std::vector<platform::MapEntry>& maps = ctx.maps();
     const int sel = ctx.selected_map();
     const bool have = sel >= 0 && sel < int(maps.size());

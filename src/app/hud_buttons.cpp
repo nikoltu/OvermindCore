@@ -12,7 +12,8 @@ const char* hud_button_name(HudButtonId id) {
     static const char* const kNames[] = {
         "None", "MenuHelp", "MenuChat", "MenuSocial", "MenuMenu", "MinimapPing", "MinimapTerrain", "MinimapColor",
         "Alliance", "Idle", "Army", "Warp", "Group0", "Group1", "Group2", "Group3", "Group4", "Group5", "Group6",
-        "Group7", "Group8", "Group9", "Clock", "Resource0", "Resource1", "Supply", "Wireframe", "Portrait", "Progress"};
+        "Group7", "Group8", "Group9", "Clock", "Resource0", "Resource1", "Supply", "Wireframe", "Portrait", "Progress",
+        "Hero0", "Hero1", "Hero2", "Hero3", "Hero4", "Hero5", "Hero6", "Hero7"};
     const std::size_t i = std::size_t(id);
     return i < sizeof kNames / sizeof kNames[0] ? kNames[i] : "?";
 }
@@ -167,6 +168,7 @@ void MeleeGame::refresh_hud_buttons(std::uint32_t view_w, std::uint32_t view_h) 
         add(HudButtonId::MenuSocial, rect(bx0 + 110.0, by0, 36.0, 36.0), "UI/SocialButtonToolTip", "MenuSocial");
         add(HudButtonId::MenuMenu, rect(canvas_w - 10.0 - 70.0, by0, 70.0, 36.0), "UI/GameMenuButtonTooltip", "MenuGame");
     }
+    hero_buttons_refresh(view_w, view_h);
     add(HudButtonId::Group1, hud_empty_group_tab_, "UI/ControlGroupButtonEmptyToolTip");
     for (const HudGroupButton& g : hud_group_buttons_) {
         if (g.slot < 0 || g.slot > 9) continue;
@@ -178,10 +180,12 @@ void MeleeGame::refresh_hud_buttons(std::uint32_t view_w, std::uint32_t view_h) 
 
 void MeleeGame::open_pause_menu() {
     pause_menu_open_ = true;
-    clock_.set_paused(true);
+    if (!net_) clock_.set_paused(true);
 }
 
 bool MeleeGame::on_hud_button(const HudPress& p) {
+    if (p.id >= HudButtonId::Hero0 && p.id <= HudButtonId::Hero7)
+        return p.left && select_hero(std::size_t(p.id) - std::size_t(HudButtonId::Hero0));
     switch (p.id) {
         case HudButtonId::Warp: {
             if (!p.left) return false;
@@ -216,6 +220,7 @@ bool MeleeGame::on_hud_button(const HudPress& p) {
 }
 
 void MeleeGame::hud_dispatch_hotkeys(const render::InputState& in) {
+    hero_hotkey(in);
     static const bool legacy = std::getenv("OMC_HUD_BUTTONS_LEGACY") != nullptr;
     if (legacy || cfg_.human_player < 0 || !cat_ || cat_->hotkeys().empty()) return;
     const data::StringTable& hk = cat_->hotkeys();

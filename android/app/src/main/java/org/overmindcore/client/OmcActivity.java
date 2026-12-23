@@ -1,27 +1,148 @@
 package org.overmindcore.client;
 
 import android.app.AlertDialog;
+import android.app.Dialog;
 import android.app.NativeActivity;
 import android.content.ClipData;
 import android.content.ClipboardManager;
+import android.content.Context;
+import android.content.Intent;
+import android.content.res.ColorStateList;
+import android.graphics.Color;
+import android.graphics.drawable.ColorDrawable;
+import android.content.IntentFilter;
+import android.content.pm.ApplicationInfo;
+import android.net.wifi.WifiManager;
+import android.os.BatteryManager;
 import android.os.Bundle;
+import android.view.Gravity;
 import android.view.View;
+import android.view.Window;
+import android.view.ViewGroup;
+import android.os.PowerManager;
+import android.view.DisplayCutout;
+import android.view.WindowInsets;
 import android.view.WindowManager;
+import android.widget.ImageView;
+import android.widget.LinearLayout;
+import android.widget.ProgressBar;
+import android.widget.TextView;
 
 public class OmcActivity extends NativeActivity {
     private volatile int dialogResult = -1;
+    private AlertDialog dialog;
+    private Dialog loading;
+    private ProgressBar loadingBar;
+    private WifiManager.MulticastLock multicast;
+    private boolean multicastWanted;
+    private boolean started;
+    private final TypedText typed = new TypedText();
+    private TextInputView textInput;
 
     @Override
     protected void onCreate(Bundle state) {
         super.onCreate(state);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         hideBars();
+        showLoading();
+    }
+
+    private void showLoading() {
+        final float dp = getResources().getDisplayMetrics().density;
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setGravity(Gravity.CENTER);
+        box.setBackgroundColor(Color.rgb(0x0a, 0x0e, 0x16));
+        ImageView mark = new ImageView(this);
+        mark.setImageResource(R.mipmap.ic_launcher);
+        box.addView(mark, new LinearLayout.LayoutParams(Math.round(96 * dp), Math.round(96 * dp)));
+        TextView text = new TextView(this);
+        text.setText(R.string.loading);
+        text.setTextSize(16);
+        text.setTextColor(Color.rgb(0xd6, 0xe6, 0xf5));
+        text.setPadding(0, Math.round(18 * dp), 0, Math.round(10 * dp));
+        box.addView(text, new LinearLayout.LayoutParams(-2, -2));
+        loadingBar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        loadingBar.setMax(100);
+        loadingBar.setIndeterminate(true);
+        loadingBar.setProgressTintList(ColorStateList.valueOf(Color.rgb(0x2a, 0x8a, 0xff)));
+        loadingBar.setIndeterminateTintList(ColorStateList.valueOf(Color.rgb(0x2a, 0x8a, 0xff)));
+        box.addView(loadingBar, new LinearLayout.LayoutParams(Math.round(320 * dp), -2));
+        loading = new Dialog(this, android.R.style.Theme_Black_NoTitleBar_Fullscreen);
+        loading.setCancelable(false);
+        loading.setContentView(box);
+        Window w = loading.getWindow();
+        if (w != null) {
+            w.setFlags(WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE, WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE);
+            w.setBackgroundDrawable(new ColorDrawable(Color.rgb(0x0a, 0x0e, 0x16)));
+            w.getAttributes().layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+            w.getDecorView().setSystemUiVisibility(getWindow().getDecorView().getSystemUiVisibility());
+        }
+        loading.show();
+    }
+
+    public void setLoading(final int percent) {
+        runOnUiThread(() -> {
+            if (loading == null) return;
+            if (percent < 0) {
+                loading.dismiss();
+                loading = null;
+                return;
+            }
+            if (percent > 0) {
+                loadingBar.setIndeterminate(false);
+                loadingBar.setProgress(percent);
+            }
+        });
     }
 
     @Override
     public void onWindowFocusChanged(boolean focus) {
         super.onWindowFocusChanged(focus);
         if (focus) hideBars();
+    }
+
+    @Override
+    protected void onStart() {
+        super.onStart();
+        started = true;
+        applyMulticast();
+    }
+
+    @Override
+    protected void onStop() {
+        started = false;
+        applyMulticast();
+        super.onStop();
+    }
+
+    public void setMulticast(final boolean on) {
+        runOnUiThread(() -> {
+            multicastWanted = on;
+            applyMulticast();
+        });
+    }
+
+    private void applyMulticast() {
+        final boolean hold = multicastWanted && started;
+        if (hold && multicast == null) {
+            WifiManager wifi = (WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);
+            if (wifi == null) return;
+            multicast = wifi.createMulticastLock("overmindcore");
+            multicast.setReferenceCounted(false);
+        }
+        if (multicast == null || multicast.isHeld() == hold) return;
+        if (hold) multicast.acquire();
+        else multicast.release();
+    }
+
+    @Override
+    protected void onDestroy() {
+        if (dialog != null) dialog.dismiss();
+        dialog = null;
+        if (loading != null) loading.dismiss();
+        loading = null;
+        super.onDestroy();
     }
 
     private void hideBars() {
@@ -31,9 +152,70 @@ public class OmcActivity extends NativeActivity {
                 | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION);
     }
 
+    public void showTextInput() {
+        typed.clear();
+        runOnUiThread(() -> {
+            getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING);
+            if (textInput == null) {
+                textInput = new TextInputView(this, typed);
+                addContentView(textInput, new ViewGroup.LayoutParams(1, 1));
+            }
+            textInput.show();
+        });
+    }
+
+    public void hideTextInput() {
+        runOnUiThread(() -> {
+            if (textInput != null) textInput.hide();
+            typed.clear();
+            hideBars();
+        });
+    }
+
+    public String takeTypedText() {
+        return typed.take();
+    }
+
+    public int batteryTenths() {
+        Intent i = registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+        return i == null ? Integer.MIN_VALUE : i.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, Integer.MIN_VALUE);
+    }
+
+    public int thermalStatus() {
+        PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+        return pm == null ? -1 : pm.getCurrentThermalStatus();
+    }
+
+    public int[] safeInsets() {
+        WindowInsets w = getWindow().getDecorView().getRootWindowInsets();
+        DisplayCutout c = w == null ? null : w.getDisplayCutout();
+        if (c == null) return new int[] {0, 0, 0, 0};
+        return new int[] {c.getSafeInsetLeft(), c.getSafeInsetTop(), c.getSafeInsetRight(), c.getSafeInsetBottom()};
+    }
+
+    public int debuggable() {
+        return (getApplicationInfo().flags & ApplicationInfo.FLAG_DEBUGGABLE) != 0 ? 1 : 0;
+    }
+
     public String launchArgs() {
         String a = getIntent().getStringExtra("omc_args");
         return a == null ? "" : a;
+    }
+
+    public String dataFolder() {
+        DataFolder.Saved s = DataFolder.load(ImportActivity.savedFile(this));
+        return s == null ? "" : s.root.getPath();
+    }
+
+    public void openImporter(final String reason) {
+        final boolean choose = reason == null || reason.isEmpty();
+        runOnUiThread(() -> {
+            if (isFinishing() || isDestroyed()) return;
+            setLoading(-1);
+            Intent i = new Intent(this, ImportActivity.class).putExtra(ImportActivity.CHOOSE, choose);
+            if (!choose) i.putExtra(ImportActivity.REASON, reason);
+            startActivity(i);
+        });
     }
 
     public String clipboardText() {
@@ -47,10 +229,14 @@ public class OmcActivity extends NativeActivity {
     public void startDialog(final String title, final String message, final String yes, final String no) {
         dialogResult = -1;
         runOnUiThread(() -> {
+            if (isFinishing() || isDestroyed()) {
+                dialogResult = 0;
+                return;
+            }
             AlertDialog.Builder b = new AlertDialog.Builder(this).setTitle(title).setMessage(message).setCancelable(false)
                     .setPositiveButton(yes, (d, w) -> dialogResult = 1);
             if (no != null) b.setNegativeButton(no, (d, w) -> dialogResult = 0);
-            b.show();
+            dialog = b.show();
         });
     }
 

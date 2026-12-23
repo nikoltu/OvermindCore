@@ -26,4 +26,21 @@ inline bool actor_filter_answered(const std::string& key) {
     return false;
 }
 
+inline bool actor_filter_carried(const std::string& head, const std::string& key, bool negated) {
+    if (key == "ValidateUnit") return head == "Abil" || (!negated && (head == "ActorCreation" || head == "WeaponStart"));
+    if (key == "ValidatePlayer") return !negated && head == "ActorCreation";
+    if (key == "ValidateEffect") return head == "Effect";
+    if (key == "At") return head == "Effect" || head == "Behavior" || head == "Abil";
+    if (key == "Level") return head == "BehaviorLevel";
+    if (key == "AbilTrainProduced") return head == "AbilTrain";
+    if (key == "TimerName") return head == "TimerExpired";
+    if (key == "AnimName") return head == "AnimDone" || head == "AnimBracketState";
+    if (key == "AnimBracketExitReason") return head == "AnimBracketState";
+    if (key == "WeaponTargetElevation" || key == "WeaponTargetDistance") return head == "WeaponStart";
+    if (key == "MorphEdge") return head == "AbilMorph" || head == "UnitBirth";
+    if (key == "AbilKey" || key == "MorphFrom" || key == "MorphTo" || key == "FitMs") return head == "AbilMorph";
+    if (key == "ExactSub" || key == "ModelEventName") return false;
+    return actor_filter_answered(key);
+}
+
 }

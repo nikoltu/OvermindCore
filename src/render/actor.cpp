@@ -9,9 +9,11 @@
 
 #include "omc/data/catalog.hpp"
 #include "omc/render/actor_rules.hpp"
+#include "omc/render/actor_support.hpp"
 #include "omc/render/anim_select.hpp"
 #include "omc/render/audio_sink.hpp"
 #include "omc/render/frame_prof.hpp"
+#include "omc/render/quality.hpp"
 
 namespace omc::render {
 
@@ -147,6 +149,13 @@ bool filters_match(const ActorEventRule& r, const ActorEvent& ev, std::size_t* u
             truth = fkey == "HasStatus" ? have > 0 : have == want;
             if (truth == negated) return false;
             continue;
+        }
+        if (!quality_terms_old() && (fkey == "Option" || fkey == "ModelIsLowQuality")) {
+            const int q = quality_term(render_quality(), fkey, f.second);
+            if (q >= 0) {
+                if ((q == 1) == negated) return false;
+                continue;
+            }
         }
         if (fkey == "Option" && f.second.rfind("Effects ", 0) == 0) {
             const bool truth = f.second.substr(8) == "Ultra";
@@ -374,13 +383,66 @@ void ActorInstance::advance_lookats(float dt_ms) {
     }
 }
 
+static bool opacity_verb(const std::string& verb) {
+    return verb == "SetOpacity" || verb == "ClearOpacity" || verb == "SetVisibility";
+}
+
+static bool shows(const ActorEventRule& r) {
+    if (r.verb == "ClearOpacity") return true;
+    return !r.args.empty() && std::atof(r.args[0].c_str()) > 0.0;
+}
+
+static bool can_fire(const ActorEventRule& r) {
+    if (!actor_head_raised(r.head)) return false;
+    for (const auto& f : r.filters) {
+        const bool negated = !f.first.empty() && f.first[0] == '!';
+        const std::string key = negated ? f.first.substr(1) : f.first;
+        if (key == "Option" || key == "ModelIsLowQuality") {
+            if (key == "Option" && f.second.rfind("Effects ", 0) == 0) continue;
+            if (quality_terms_old() || quality_term(render_quality(), key, f.second) < 0) return false;
+        } else if (!actor_filter_carried(r.head, key, negated)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool ActorInstance::hides_for_good(const ActorEventRule& r) const {
+    if (!opacity_verb(r.verb) || shows(r)) return false;
+    bool shown_again = false;
+    for (const ActorEventRule& o : event_rules) {
+        if (o.target != r.target || !opacity_verb(o.verb) || !shows(o)) continue;
+        if ((o.verb == "SetVisibility") != (r.verb == "SetVisibility")) continue;
+        if (can_fire(o)) return false;
+        shown_again = true;
+    }
+    return shown_again;
+}
+
+void ActorInstance::forward_look(const std::string& verb, const std::vector<std::string>& args) {
+    constexpr std::size_t kMaxLookSends = 16;
+    if (look_sends.size() >= kMaxLookSends) look_sends.erase(look_sends.begin());
+    look_sends.emplace_back(verb, args);
+    look_touched = true;
+}
+
+void ActorInstance::drop_verb(const ActorEventRule& r) {
+    ++unhandled_verbs;
+    ++dropped_verbs[r.verb];
+}
+
+void ActorInstance::advance_opacity(float dt_ms) {
+    if (opacity_left_ms <= 0.0f) return;
+    opacity_left_ms = std::max(0.0f, opacity_left_ms - dt_ms);
+    const float f = opacity_blend_ms > 0.0f ? 1.0f - opacity_left_ms / opacity_blend_ms : 1.0f;
+    bus_opacity = opacity_from + (opacity_to - opacity_from) * f;
+}
+
 void ActorInstance::pump(float dt_ms) {
     if (tint_left_ms > 0.0f) advance_tint(dt_ms);
-    if (opacity_left_ms > 0.0f) {
-        opacity_left_ms = std::max(0.0f, opacity_left_ms - dt_ms);
-        const float f = opacity_blend_ms > 0.0f ? 1.0f - opacity_left_ms / opacity_blend_ms : 1.0f;
-        bus_opacity = opacity_from + (opacity_to - opacity_from) * f;
-    }
+    advance_opacity(dt_ms);
+    for (ActorChild& ch : children)
+        if (ch.look_sent && ch.rig) ch.rig->advance_opacity(dt_ms);
     if (event_rules.empty()) return;
 
     for (std::size_t i = 0; i < timers.size();) {
@@ -440,8 +502,11 @@ void ActorInstance::pump(float dt_ms) {
             if (!kBlendVerbOld && r.target.empty() && r.verb.rfind("Anim", 0) == 0) latched_blend_ms = bus_blend_ms;
             static const bool kTargetOnHost = std::getenv("OMC_ACTOR_TARGET_ON_HOST") != nullptr;
             if (!kTargetOnHost && !r.target.empty() && r.target != "::Host" && r.target != "::Self" && r.target != "::Main") {
+                static const bool kChildLookOld = std::getenv("OMC_CHILD_LOOK_VERBS_OLD") != nullptr;
+                bool taken = false;
                 for (std::size_t ci = 0; ci < children.size(); ++ci) {
                     if (children[ci].name != r.target) continue;
+                    taken = true;
                     if (r.verb == "Destroy" && r.args.empty()) {
                         children.erase(children.begin() + long(ci));
                     } else if (r.verb == "AnimPlay" && r.args.size() >= 2 && children[ci].rig) {
@@ -452,9 +517,24 @@ void ActorInstance::pump(float dt_ms) {
                             children[ci].rig->send(r.verb, r.args);
                         else
                             children[ci].pending.emplace_back(r.verb, r.args);
+                    } else if (!kChildLookOld && opacity_verb(r.verb) && !hides_for_good(r) &&
+                               (!children[ci].rig || children[ci].rig->host_owned)) {
+                        ActorChild& ch = children[ci];
+                        ch.look_sent = true;
+                        if (ch.rig) {
+                            ch.rig->send(r.verb, r.args);
+                        } else {
+                            ch.pending.erase(std::remove_if(ch.pending.begin(), ch.pending.end(),
+                                                            [&](const auto& pm) { return pm.first == r.verb; }),
+                                             ch.pending.end());
+                            ch.pending.emplace_back(r.verb, r.args);
+                        }
+                    } else {
+                        taken = false;
                     }
                     break;
                 }
+                if (!taken) ++dropped_verbs[r.verb + " -> " + r.target];
                 ++done;
                 continue;
             }
@@ -517,7 +597,7 @@ void ActorInstance::pump(float dt_ms) {
                         }
                         continue;
                     }
-                    ++unhandled_verbs;
+                    drop_verb(r);
                     continue;
                 }
                 auto split = [](const std::string& in) {
@@ -733,7 +813,7 @@ void ActorInstance::pump(float dt_ms) {
             } else if ((r.verb == "AnimSetPaused" && !r.args.empty()) || r.verb == "AnimSetPausedAll") {
                 static const bool kPause = std::getenv("OMC_NO_ANIM_PAUSE") == nullptr;
                 if (!kPause) {
-                    ++unhandled_verbs;
+                    drop_verb(r);
                     continue;
                 }
                 if (r.verb == "AnimSetPausedAll") {
@@ -787,8 +867,10 @@ void ActorInstance::pump(float dt_ms) {
                 if (bus_scale_set) bus_scale = 1.0f;
             } else if (host_owned && r.verb == "ModelSwap" && !r.args.empty()) {
                 if (bus_model_swap.empty()) bus_model_swap = r.args[0];
+            } else if (unit_body && opacity_verb(r.verb) && OMC_ENV_ONCE("OMC_UNIT_LOOK_VERBS_OLD") == nullptr && !hides_for_good(r)) {
+                forward_look(r.verb, r.args);
             } else {
-                ++unhandled_verbs;
+                drop_verb(r);
             }
         }
         for (std::size_t ci = 0; ci < children.size();) {
@@ -964,14 +1046,60 @@ void ActorInstance::set_activity(bool moving, bool gathering) {
                       : (gathering ? AnimState::Gather : AnimState::Stand);
 }
 
-void ActorInstance::note_pose(int seq, float time_ms) {
+static bool same_layer_clips(const ClipLayers& a, const ClipLayers& b) {
+    if (a.size() != b.size()) return false;
+    for (std::size_t i = 0; i < a.size(); ++i)
+        if (a[i].seq != b[i].seq || (a[i].weight > 0.0f) != (b[i].weight > 0.0f)) return false;
+    return true;
+}
+
+void ActorInstance::reset_blend() {
+    prev_seq = -1;
+    prev_time_ms = 0.0f;
+    blend_left_ms = 0.0f;
+    blend_total_ms = 0.0f;
+    noted_seq = -1;
+    noted_time_ms = 0.0f;
+    noted_loops = false;
+    prev_loops = false;
+    noted_layers.clear();
+    prev_layers.clear();
+    prev2_seq = -1;
+    prev2_time_ms = 0.0f;
+    prev2_loops = false;
+    prev2_share = 0.0f;
+    prev2_layers.clear();
+}
+
+void ActorInstance::note_pose(int seq, float time_ms, const ClipLayers* layers) {
+    static const bool kBlendFromOld = std::getenv("OMC_ANIM_BLEND_FROM_OLD") != nullptr;
     const float bt = latched_blend_ms >= 0.0f ? latched_blend_ms : bus_blend_ms >= 0.0f ? bus_blend_ms : blend_time_ms;
-    if (noted_seq >= 0 && seq != noted_seq && seq >= 0) {
+    static const ClipLayers kNone;
+    const ClipLayers& now_layers = layers ? *layers : kNone;
+    const bool seq_changed = seq != noted_seq;
+    const bool restarted = !kBlendFromOld && !seq_changed && !noted_loops && time_ms + 1.0f < noted_time_ms;
+    const bool layers_changed = !kBlendFromOld && !same_layer_clips(now_layers, noted_layers);
+    if (noted_seq >= 0 && seq >= 0 && (seq_changed || restarted || layers_changed)) {
         const bool bus_set = latched_blend_ms >= 0.0f || bus_blend_ms >= 0.0f;
         latched_blend_ms = -1.0f;
         if (bt > 0.0f) {
+            const float w1 = blend_weight(), w2 = blend2_weight();
+            if (!kBlendFromOld && w2 > w1) {
+                prev2_share = std::min(1.0f, std::max(0.0f, w2 / std::max(1e-6f, 1.0f - w1)));
+            } else if (!kBlendFromOld && w1 > 0.0f) {
+                prev2_seq = prev_seq;
+                prev2_time_ms = prev_time_ms;
+                prev2_loops = prev_loops;
+                prev2_layers = prev_layers;
+                prev2_share = std::min(1.0f, std::max(0.0f, w1 / std::max(1e-6f, 1.0f - w2)));
+            } else {
+                prev2_seq = -1;
+                prev2_layers.clear();
+            }
             prev_seq = noted_seq;
-            prev_time_ms = clock;
+            prev_time_ms = kBlendFromOld ? clock : noted_time_ms;
+            prev_loops = !kBlendFromOld && noted_loops;
+            if (!kBlendFromOld) prev_layers = noted_layers;
             blend_total_ms = bt;
             blend_left_ms = bt;
         } else if (bus_set) {
@@ -979,7 +1107,10 @@ void ActorInstance::note_pose(int seq, float time_ms) {
         }
     }
     noted_seq = seq;
-    (void)time_ms;
+    noted_time_ms = time_ms;
+    if (!kBlendFromOld) noted_layers = now_layers;
+    const AnimSlot* ts = top_slot();
+    noted_loops = ts ? ts->looping : !has_oneshot;
 }
 
 void ActorInstance::close_bracket_now(const std::string& name) {
@@ -1114,9 +1245,34 @@ void ActorInstance::advance(float dt_ms) {
         blend_left_ms -= dt_ms;
         if (model && prev_seq >= 0 && std::size_t(prev_seq) < model->sequences.size()) {
             const float len = float(model->sequences[std::size_t(prev_seq)].length_ms());
-            prev_time_ms = std::min(prev_time_ms + dt_ms, len);
+            prev_time_ms += dt_ms;
+            if (prev_loops && len > 0.0f && prev_time_ms >= len) prev_time_ms -= len * float(int(prev_time_ms / len));
+            if (prev_time_ms > len) prev_time_ms = len;
         }
-        if (blend_left_ms <= 0.0f) { blend_left_ms = 0.0f; prev_seq = -1; }
+        if (model)
+            for (ClipLayer& pl : prev_layers) {
+                const float len = clip_len(*model, int(pl.seq));
+                pl.time_ms += dt_ms;
+                if (len > 0.0f && pl.time_ms >= len) pl.time_ms -= len * float(int(pl.time_ms / len));
+            }
+        if (model && prev2_seq >= 0) {
+            const float len = clip_len(*model, prev2_seq);
+            prev2_time_ms += dt_ms;
+            if (prev2_loops && len > 0.0f && prev2_time_ms >= len) prev2_time_ms -= len * float(int(prev2_time_ms / len));
+            if (len > 0.0f && prev2_time_ms > len) prev2_time_ms = len;
+            for (ClipLayer& pl : prev2_layers) {
+                const float ll = clip_len(*model, int(pl.seq));
+                pl.time_ms += dt_ms;
+                if (ll > 0.0f && pl.time_ms >= ll) pl.time_ms -= ll * float(int(pl.time_ms / ll));
+            }
+        }
+        if (blend_left_ms <= 0.0f) {
+            blend_left_ms = 0.0f;
+            prev_seq = -1;
+            prev_layers.clear();
+            prev2_seq = -1;
+            prev2_layers.clear();
+        }
     }
     if (!model) return;
     for (AnimSlot& gl : slots) {
@@ -1148,6 +1304,8 @@ void ActorInstance::advance(float dt_ms) {
     if (paused_all) return;
     if (const AnimSlot* ps = top_slot(); ps && anim_paused(ps->name)) return;
     if (AnimSlot* sl = top_slot()) {
+        static const bool kBaseClockOld = std::getenv("OMC_ANIM_BASE_CLOCK_OLD") != nullptr;
+        if (!kBaseClockOld) advance_base(dt_ms, false);
         const float len = clip_len(*model, sl->sequence);
         const float from = sl->time_ms;
         float scale = 1.0f;
@@ -1217,14 +1375,19 @@ void ActorInstance::advance(float dt_ms) {
         }
         return;
     }
+    advance_base(dt_ms, true);
+}
+
+void ActorInstance::advance_base(float dt_ms, bool collect) {
+    if (!model) return;
     const int seq = sequence_of(current());
     const float len = clip_len(*model, seq);
     const float dt = (current() == AnimState::Walk) ? dt_ms * walk_scale : dt_ms;
     const float from = clock;
     const float to = clock + dt;
-    if (to <= len) {
+    if (collect && to <= len) {
         collect_events(*model, uint32_t(seq), from, to, last_events);
-    } else {
+    } else if (collect) {
         collect_events(*model, uint32_t(seq), from, len, last_events);
         if (!has_oneshot) {
             float rem = to - len;
@@ -1346,6 +1509,21 @@ static float wrap_pi(float a) {
     return a;
 }
 
+void trace_drops(const std::string& actor, const std::map<std::string, std::size_t>& dropped) {
+    static const bool kTrace = std::getenv("OMC_ACTOR_DROP_TRACE") != nullptr;
+    if (!kTrace) return;
+    static std::set<std::pair<std::string, std::string>> told;
+    for (const auto& d : dropped)
+        if (told.emplace(actor, d.first).second) std::fprintf(stderr, "[actordrop] %s: %s\n", actor.c_str(), d.first.c_str());
+}
+
+std::map<std::string, std::map<std::string, std::size_t>> ActorDriver::dropped_by_unit(const sim::World& world) const {
+    std::map<std::string, std::map<std::string, std::size_t>> out;
+    for (std::size_t i = 0; i < actors.size() && i < world.units().size(); ++i)
+        for (const auto& d : actors[i].dropped_verbs) out[world.units()[i].catalog_id][d.first] += d.second;
+    return out;
+}
+
 void ActorDriver::observe(const sim::World& world, float dt_ms, bool sim_ticked) {
     const std::vector<sim::Unit>& units = world.units();
     if (shadows.size() < units.size()) shadows.resize(units.size());
@@ -1399,6 +1577,7 @@ void ActorDriver::observe(const sim::World& world, float dt_ms, bool sim_ticked)
         }
 
         if (!s.known) {
+            a.unit_body = true;
             a.model = (u.id < models.size() && models[u.id]) ? models[u.id] : default_model;
             a.rules = (u.id < rules.size() && rules[u.id]) ? rules[u.id] : default_rules;
             a.seed = u.id + 1;
@@ -1463,6 +1642,8 @@ void ActorDriver::observe(const sim::World& world, float dt_ms, bool sim_ticked)
             for (int& c : a.cached_seq) c = -2;
             for (AnimSlot& sl : a.slots)
                 sl.sequence = select_sequence(*a.model, sl.props, a.seed);
+            static const bool kBlendFromOldSwap = std::getenv("OMC_ANIM_BLEND_FROM_OLD") != nullptr;
+            if (!kBlendFromOldSwap) a.reset_blend();
         }
 
         if (sim_ticked) {
@@ -1775,6 +1956,12 @@ void ActorDriver::observe(const sim::World& world, float dt_ms, bool sim_ticked)
                                 a.baseline_stopped = false;
                                 a.anim_groups.clear();
                                 a.birth_clips.clear();
+                                a.look_sends.clear();
+                                if (a.look_touched) {
+                                    a.forward_look("ClearOpacity", {});
+                                    a.forward_look("SetVisibility", {"1"});
+                                    a.look_touched = false;
+                                }
                                 for (int& cs : a.cached_seq) cs = -2;
                                 a.bind_event_rules(nr);
                                 a.raise("ActorCreation", cid, std::string(),
@@ -1809,7 +1996,17 @@ void ActorDriver::observe(const sim::World& world, float dt_ms, bool sim_ticked)
                 const double dx = immobile_placed ? 0.0 : (u.x - s.x).to_double();
                 const double dy = immobile_placed ? 0.0 : (u.y - s.y).to_double();
                 static const bool kKeepHeading = std::getenv("OMC_MINING_KEEPS_HEADING") != nullptr;
-                if (dx != 0.0 || dy != 0.0) {
+                static const bool kSimFacingOld = std::getenv("OMC_ANIM_SIM_FACING_OLD") != nullptr;
+                const bool mining = u.mine_cd.raw() > 0 && size_t(u.gather_target) < units.size() && !kKeepHeading;
+                if (mining) s.sim_facing_follow = false;
+                if (!kSimFacingOld && !immobile_placed && !mining && s.sim_facing_seen && u.facing.raw() != s.sim_facing_raw)
+                    s.sim_facing_follow = true;
+                static const bool kTurnHoldOld = std::getenv("OMC_FIDGET_TURN_HOLD_OLD") != nullptr;
+                const bool keep_idle_turn = !kTurnHoldOld && dx == 0.0 && dy == 0.0 && u.target == sim::kNoTarget && u.facing.raw() == s.sim_facing_raw;
+                if (!kSimFacingOld && !immobile_placed && !mining && s.sim_facing_follow && !keep_idle_turn) {
+                    a.facing = float(u.facing.to_double());
+                    a.facing_known = true;
+                } else if (dx != 0.0 || dy != 0.0) {
                     a.facing = std::atan2(float(dy), float(dx));
                     a.facing_known = true;
                 } else if (u.mine_cd.raw() > 0 && size_t(u.gather_target) < units.size() && !kKeepHeading) {
@@ -1828,6 +2025,8 @@ void ActorDriver::observe(const sim::World& world, float dt_ms, bool sim_ticked)
                         a.facing_known = true;
                     }
                 }
+                s.sim_facing_raw = std::int32_t(u.facing.raw());
+                s.sim_facing_seen = true;
             }
 
             s.alive = u.alive;
@@ -1938,6 +2137,7 @@ void ActorDriver::observe(const sim::World& world, float dt_ms, bool sim_ticked)
 
         a.advance(dt_ms);
         a.pump(dt_ms);
+        trace_drops(u.catalog_id, a.dropped_verbs);
         a.fit_next_ms = 0.0f;
         if (audio && !a.last_events.empty())
             emit_event_cues(*audio, a.last_events, u.id);

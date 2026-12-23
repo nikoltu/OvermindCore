@@ -12,8 +12,61 @@
 
 namespace omc::render {
 
+struct FrameProfSink {
+    void (*stage)(const char*, double) = nullptr;
+    void (*count)(const char*, double) = nullptr;
+    void (*tick)() = nullptr;
+    bool only = false;
+};
+
+enum class LiveSlot { None = -1, Wait, Sim, Input, Gpu, Count };
+
+struct FrameLive {
+    struct Cell {
+        double ms = 0.0;
+        int hits = 0;
+    };
+    bool on = false;
+    bool gpu = false;
+    std::uint64_t seq = 0;
+    double frame_ms = 0.0;
+    Cell done[std::size_t(LiveSlot::Count)];
+    Cell cur[std::size_t(LiveSlot::Count)];
+    std::chrono::steady_clock::time_point last{};
+    bool running = false;
+    int drawn = -1;
+    std::uint32_t width = 0, height = 0;
+
+    void add(LiveSlot slot, double ms) {
+        if (!on || slot == LiveSlot::None) return;
+        Cell& c = cur[std::size_t(slot)];
+        c.ms += ms;
+        ++c.hits;
+    }
+    void restart() {
+        running = false;
+        for (Cell& c : cur) c = Cell{};
+    }
+    void tick(std::chrono::steady_clock::time_point now) {
+        if (running) {
+            frame_ms = std::chrono::duration<double, std::milli>(now - last).count();
+            for (std::size_t i = 0; i < std::size_t(LiveSlot::Count); ++i) done[i] = cur[i];
+            ++seq;
+        }
+        restart();
+        last = now;
+        running = true;
+    }
+};
+
+inline FrameLive& frame_live() {
+    static FrameLive s;
+    return s;
+}
+
 struct FrameProfState {
     bool on = false;
+    FrameProfSink sink;
     int every = 60;
     int frame = 0;
     static constexpr std::size_t kMaxSamples = 4096;
@@ -150,6 +203,8 @@ inline void frame_prof_flush() { frame_prof().write_trace(); }
 inline void frame_prof_count(const char* name, double v) {
     FrameProfState& s = frame_prof();
     if (!s.on) return;
+    if (s.sink.count) s.sink.count(name, v);
+    if (s.sink.only) return;
     auto it = s.counts.find(name);
     if (it == s.counts.end()) {
         it = s.counts.emplace(name, std::vector<double>{}).first;
@@ -166,6 +221,8 @@ inline void frame_prof_count(const char* name, double v) {
 
 inline void frame_prof_add(const char* name, double ms) {
     FrameProfState& s = frame_prof();
+    if (s.sink.stage) s.sink.stage(name, ms);
+    if (s.sink.only) return;
     auto it = s.ms.find(name);
     if (it == s.ms.end()) {
         it = s.ms.emplace(name, std::vector<double>{}).first;
@@ -181,8 +238,11 @@ inline void frame_prof_add(const char* name, double ms) {
 }
 
 inline void frame_prof_tick() {
+    if (frame_live().on) frame_live().tick(std::chrono::steady_clock::now());
     FrameProfState& s = frame_prof();
     if (!s.on) return;
+    if (s.sink.tick) s.sink.tick();
+    if (s.sink.only) return;
     ++s.frame;
     if (!s.trace_path.empty()) {
         const auto now = std::chrono::steady_clock::now();
@@ -230,12 +290,14 @@ inline void frame_prof_tick() {
 
 class FrameProfScope {
 public:
-    explicit FrameProfScope(const char* name)
-        : name_(name), on_(frame_prof().on),
-          t0_(on_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{}) {}
+    explicit FrameProfScope(const char* name, LiveSlot slot = LiveSlot::None)
+        : name_(name), on_(frame_prof().on), slot_(slot != LiveSlot::None && frame_live().on ? slot : LiveSlot::None),
+          t0_(on_ || slot_ != LiveSlot::None ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{}) {}
     ~FrameProfScope() {
-        if (!on_) return;
+        if (!on_ && slot_ == LiveSlot::None) return;
         const auto dt = std::chrono::steady_clock::now() - t0_;
+        if (slot_ != LiveSlot::None) frame_live().add(slot_, std::chrono::duration<double, std::milli>(dt).count());
+        if (!on_) return;
         frame_prof_add(name_,
                        std::chrono::duration_cast<std::chrono::duration<double, std::milli>>(dt)
                            .count());
@@ -246,6 +308,7 @@ public:
 private:
     const char* name_;
     bool on_;
+    LiveSlot slot_;
     std::chrono::steady_clock::time_point t0_;
 };
 
@@ -271,3 +334,5 @@ private:
 #define OMC_PROF_CAT(a, b) OMC_PROF_CAT2(a, b)
 #define OMC_PROF_SCOPE(name) \
     ::omc::render::FrameProfScope OMC_PROF_CAT(omc_prof_, __LINE__)(name)
+#define OMC_PROF_SCOPE_LIVE(name, slot) \
+    ::omc::render::FrameProfScope OMC_PROF_CAT(omc_prof_, __LINE__)(name, ::omc::render::LiveSlot::slot)

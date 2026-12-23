@@ -1,14 +1,49 @@
 #pragma once
 
+#include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
 namespace omc::app {
 
+struct MissionObjective {
+    std::string text;
+    bool primary = true;
+    int state = 0;
+};
+
+struct MissionCaption {
+    std::string speaker;
+    std::string text;
+    std::string unit;
+    std::string model;
+    std::string animation;
+    std::int64_t start_tick = 0;
+    bool has_portrait() const { return !unit.empty() || !model.empty(); }
+};
+
+struct MissionMark {
+    float x = 0.0f, y = 0.0f;
+    float scale = 1.0f;
+    std::uint8_t r = 0, g = 0, b = 0;
+};
+
+struct MissionPortraitImage {
+    std::uint32_t w = 0, h = 0;
+    std::vector<std::uint8_t> rgba;
+    bool ok() const { return w && h && rgba.size() == std::size_t(w) * h * 4; }
+};
+
+using MissionPortraitSource = std::function<MissionPortraitImage(const MissionCaption& speaker, int w, int h)>;
+
 struct MissionText {
     std::vector<std::string> objectives;
     std::string speaker;
     std::string caption;
+    std::vector<MissionObjective> objective_rows;
+    std::vector<MissionCaption> captions;
+    std::vector<MissionMark> marks;
 };
 
 struct MissionPresentation {

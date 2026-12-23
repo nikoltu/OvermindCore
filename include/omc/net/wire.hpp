@@ -24,7 +24,24 @@ enum class MsgType : uint8_t {
     Leave = 27,
     Cmd = 40,
     TurnDone = 41,
+    Desync = 42,
+    DesyncDetail = 43,
+    Lag = 44,
     TurnMsg = 45,
+    LobbyJoin = 46,
+    LobbySnapshot = 47,
+    LobbyRefuse = 48,
+    MapReport = 49,
+    SlotRequest = 50,
+    SetRace = 51,
+    SetTeam = 52,
+    Ready = 53,
+    Chat = 54,
+    Countdown = 55,
+    Start = 56,
+    Loading = 57,
+    Loaded = 58,
+    Go = 59,
 };
 
 struct Frame {
@@ -70,6 +87,12 @@ struct TurnDone {
     uint64_t hash = 0;
 };
 
+struct SlotLag {
+    int32_t slot = -1;
+    uint32_t ms = 0;
+};
+inline constexpr std::size_t kMaxLagEntries = 16;
+
 std::vector<uint8_t> encode_hello(const Hello& h);
 bool decode_hello(const std::vector<uint8_t>& body, Hello& out);
 std::vector<uint8_t> encode_welcome(const Welcome& w);
@@ -84,6 +107,8 @@ std::vector<uint8_t> encode_turn(const Turn& t);
 bool decode_turn(const std::vector<uint8_t>& body, Turn& out);
 std::vector<uint8_t> encode_turn_done(const TurnDone& d);
 bool decode_turn_done(const std::vector<uint8_t>& body, TurnDone& out);
+std::vector<uint8_t> encode_lag(const std::vector<SlotLag>& lag);
+bool decode_lag(const std::vector<uint8_t>& body, std::vector<SlotLag>& out);
 
 using ProtoResolver = std::function<bool(const std::string& catalog_id, int32_t player, sim::Unit& out)>;
 

@@ -276,7 +276,7 @@ bool decode_command(const std::vector<uint8_t>& body, int32_t slot, NetCommand& 
     c.slot = slot;
     c.seq = r.u32();
     const uint8_t k = r.u8();
-    if (k > uint8_t(NetCommandKind::Resume)) return false;
+    if (k > uint8_t(kLastPeerCommand)) return false;
     c.kind = NetCommandKind(k);
     c.bytes = r.bytes();
     if (!r.ok) return false;
@@ -311,13 +311,40 @@ bool decode_turn(const std::vector<uint8_t>& body, Turn& out) {
         c.slot = r.i32();
         c.seq = r.u32();
         const uint8_t k = r.u8();
-        if (k > uint8_t(NetCommandKind::Resume)) return false;
+        if (k > uint8_t(kLastTurnCommand)) return false;
         c.kind = NetCommandKind(k);
         c.bytes = r.bytes();
         t.cmds.push_back(std::move(c));
     }
     if (!r.ok || t.ticks < 0) return false;
     out = std::move(t);
+    return true;
+}
+
+std::vector<uint8_t> encode_lag(const std::vector<SlotLag>& lag) {
+    std::vector<uint8_t> o;
+    Writer w{o};
+    w.u8(uint8_t(std::min<std::size_t>(lag.size(), kMaxLagEntries)));
+    for (std::size_t i = 0; i < lag.size() && i < kMaxLagEntries; ++i) {
+        w.i32(lag[i].slot);
+        w.u32(lag[i].ms);
+    }
+    return o;
+}
+
+bool decode_lag(const std::vector<uint8_t>& body, std::vector<SlotLag>& out) {
+    Reader r = reader_of(body);
+    const std::size_t n = r.u8();
+    if (n > kMaxLagEntries) return false;
+    std::vector<SlotLag> lag;
+    for (std::size_t i = 0; i < n && r.ok; ++i) {
+        SlotLag l;
+        l.slot = r.i32();
+        l.ms = r.u32();
+        lag.push_back(l);
+    }
+    if (!r.ok || r.p != r.end) return false;
+    out = std::move(lag);
     return true;
 }
 
@@ -566,6 +593,8 @@ bool wire_order_well_formed(const app::TimedOrder& t, int32_t slot) {
     if (c.player != slot && c.kind == sim::CommandKind::Research) return false;
     if (uses_proto(c.kind) && c.proto.player != slot) return false;
     if (c.count < 0 || c.count > 64 || c.mineral_cost < 0 || c.gas_cost < 0) return false;
+    const int64_t n = c.count > 1 ? c.count : 1;
+    if (c.mineral_cost * n > INT32_MAX || c.gas_cost * n > INT32_MAX) return false;
     return true;
 }
 

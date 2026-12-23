@@ -79,8 +79,14 @@ struct UiState {
     std::string last_click;
     float last_click_ms = -1.0e9f;
     float drag_grab = 0.0f;
+    bool text_input = false;
+    int text_dropped = 0;
     std::vector<Control> order;
     std::map<std::string, std::pair<int, int>> list_metrics;
+    struct DropScroll {
+        Rect area;
+        int pitch = 0, shown = 0, last_first = 0;
+    } drop;
     std::map<std::string, int> num;
     std::map<std::string, std::string> str;
     void reset_screen();
@@ -147,6 +153,15 @@ public:
     const std::vector<Remap>& remaps() const { return remaps_; }
     Rect band(float y, float h) const;
     Rect view() const { return Rect{0, 0, int(w_), int(h_)}; }
+    Rect window() const { return window_.empty() ? view() : window_; }
+    void set_window(Rect r) { window_ = r; }
+    void set_zoom(float z) {
+        scale_ *= z / zoom_;
+        zoom_ = z;
+    }
+    float zoom() const { return zoom_; }
+    void set_touch_row(int px) { touch_row_ = px; }
+    int touch_row(int row_px) const { return std::max(row_px, touch_row_); }
 
     bool button(const std::string& id, Rect r, const std::string& label, ButtonKind kind = ButtonKind::Normal, const Opts& o = {});
     bool hotspot(const std::string& id, Rect r, const std::string& label, const Opts& o = {});
@@ -249,6 +264,9 @@ private:
     std::vector<FluidSpan> spans_;
     std::vector<Remap> remaps_;
     int ox_ = 0, oy_ = 0;
+    Rect window_;
+    int touch_row_ = 0;
+    float zoom_ = 1.0f;
     double double_click_ms_ = 500.0;
     bool press_edge_ = false, release_edge_ = false;
     bool arrow_[4] = {false, false, false, false};

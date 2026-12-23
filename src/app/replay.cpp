@@ -1,23 +1,25 @@
-#include <cstdlib>
 #include "omc/app/replay.hpp"
 #include "omc/platform/file.hpp"
 
+#include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <system_error>
 
 namespace omc::app {
 
 void apply_timed_order(sim::World& w, const TimedOrder& t) { execute_timed_order(w, t); }
 
 bool execute_timed_order(sim::World& w, const TimedOrder& t) {
-    if (t.is_action) return false;
+    if (t.is_action || t.is_note()) return false;
     switch (record_kind(t)) {
         case RecordKind::Stop:
             w.stop(t.unit_id);
             return true;
         case RecordKind::Order:
-            return w.issue(t.unit_id, t.order, t.queued);
+            return w.issue(t.unit_id, t.order, t.queued, t.player_order, t.trigger_order);
         case RecordKind::Command:
             break;
     }
@@ -42,14 +44,22 @@ bool execute_timed_order(sim::World& w, const TimedOrder& t) {
             w.clear_rally(t.unit_id);
             return true;
         case sim::CommandKind::Research:
-            w.begin_research(c.player, c.research_id, c.build_time);
+            if (w.has_upgrade(c.player, c.research_id) || w.research_pending(c.player, c.research_id)) return true;
+            if (c.mineral_cost != 0 || c.gas_cost != 0) {
+                sim::Player& bank = w.player(c.player);
+                bank.minerals -= c.mineral_cost;
+                bank.gas -= c.gas_cost;
+            }
+            w.begin_research(c.player, c.research_id, c.build_time, c.producer, c.mineral_cost, c.gas_cost);
             return true;
     }
     return false;
 }
 
-ReplayTrace replay(const OrderLog& log) {
+ReplayTrace replay(const OrderLog& log, const std::function<void(sim::World&)>& prepare) {
     sim::World w(log.seed);
+    static const bool kPrepareOld = std::getenv("OMC_REPLAY_PREPARE_OLD") != nullptr;
+    if (prepare && !kPrepareOld) prepare(w);
     for (const sim::Unit& u : log.initial_units) w.add_unit(u);
 
     ReplayTrace trace;
@@ -129,7 +139,8 @@ void put_order(std::vector<uint8_t>& o, const sim::Order& r) {
 sim::Order get_order(Reader& r) {
     sim::Order o;
     const uint32_t kind = r.u32();
-    o.type = sim::OrderType(kind & 0x7FFFFFFFu);
+    if ((kind & 0x7FFFFFFFu) > uint32_t(sim::OrderType::Deferred)) r.ok = false;
+    o.type = sim::OrderType(r.ok ? kind & 0x7FFFFFFFu : 0u);
     o.lone = (kind & 0x80000000u) != 0;
     o.tx = r.fx();
     o.ty = r.fx();
@@ -140,7 +151,97 @@ sim::Order get_order(Reader& r) {
     return o;
 }
 
-void put_unit(std::vector<uint8_t>& o, const sim::Unit& u) {
+uint8_t order_extras(const sim::Order& r) {
+    return uint8_t((r.exact_arrival ? 1u : 0u) | (r.on_point ? 2u : 0u) | (r.contact ? 4u : 0u) | (r.walk_in ? 8u : 0u) |
+                   (r.evict ? 16u : 0u) | (r.approach_braked ? 32u : 0u) |
+                   (r.phase != 0 || r.phase_left.raw() != 0 ? 64u : 0u));
+}
+void put_order_extras(std::vector<uint8_t>& o, const sim::Order& r) {
+    const uint8_t bits = order_extras(r);
+    put_u8(o, bits);
+    if (bits & 64u) {
+        put_u8(o, r.phase);
+        put_fx(o, r.phase_left);
+    }
+}
+void get_order_extras(Reader& r, sim::Order& o) {
+    const uint8_t bits = r.u8();
+    if (bits & 128u) r.ok = false;
+    o.exact_arrival = (bits & 1u) != 0;
+    o.on_point = (bits & 2u) != 0;
+    o.contact = (bits & 4u) != 0;
+    o.walk_in = (bits & 8u) != 0;
+    o.evict = (bits & 16u) != 0;
+    o.approach_braked = (bits & 32u) != 0;
+    if (bits & 64u) {
+        o.phase = r.u8();
+        o.phase_left = r.fx();
+    }
+}
+
+void put_action(std::vector<uint8_t>& o, const ClientAction& a) {
+    put_u8(o, uint8_t(a.kind));
+    put_u32(o, uint32_t(a.units.size()));
+    for (const uint32_t id : a.units) put_u32(o, id);
+    put_str(o, a.abil);
+    put_str(o, a.arg);
+    put_u32(o, a.target);
+    put_u32(o, a.lead);
+    put_fx(o, a.x);
+    put_fx(o, a.y);
+    put_i32(o, a.page);
+    put_u8(o, a.flags);
+}
+ClientAction get_action(Reader& r) {
+    ClientAction a;
+    const uint8_t kind = r.u8();
+    if (kind > kActionKindLast) r.ok = false;
+    a.kind = ActionKind(kind);
+    const uint32_t n = r.u32();
+    for (uint32_t i = 0; i < n && r.ok; ++i) a.units.push_back(r.u32());
+    a.abil = r.str();
+    a.arg = r.str();
+    a.target = r.u32();
+    a.lead = r.u32();
+    a.x = r.fx();
+    a.y = r.fx();
+    a.page = r.i32();
+    a.flags = r.u8();
+    return a;
+}
+
+void put_note(std::vector<uint8_t>& o, const ReplayNote& n) {
+    put_u8(o, uint8_t(n.kind));
+    put_u32(o, n.unit);
+    put_u32(o, n.target);
+    put_u32(o, n.depot);
+    put_u8(o, n.gas ? 1 : 0);
+    put_i32(o, n.minerals);
+    put_i32(o, n.vespene);
+    put_fx(o, n.x);
+    put_fx(o, n.y);
+    put_str(o, n.unit_type);
+    put_str(o, n.abil);
+}
+ReplayNote get_note(Reader& r) {
+    ReplayNote n;
+    const uint8_t kind = r.u8();
+    if (kind == 0 || kind > kNoteKindLast) r.ok = false;
+    n.kind = NoteKind(kind);
+    n.unit = r.u32();
+    n.target = r.u32();
+    n.depot = r.u32();
+    n.gas = r.u8() != 0;
+    n.minerals = r.i32();
+    n.vespene = r.i32();
+    n.x = r.fx();
+    n.y = r.fx();
+    n.unit_type = r.str();
+    n.abil = r.str();
+    return n;
+}
+
+void put_unit(std::vector<uint8_t>& o, const sim::Unit& u, uint32_t version) {
     put_u32(o, u.id);
     put_i32(o, u.player);
     put_i32(o, u.type_id);
@@ -217,9 +318,14 @@ void put_unit(std::vector<uint8_t>& o, const sim::Unit& u) {
         put_i32(o, c.first);
         put_i32(o, c.second);
     }
+    if (version >= kOrderLogVersionExact) {
+        put_u32(o, u.upgrades_folded);
+        put_u32(o, u.gather_target);
+        put_u32(o, u.home_depot);
+        for (const sim::Order& r : u.orders) put_order_extras(o, r);
+    }
 }
-sim::Unit get_unit(Reader& r, uint32_t version) {
-    sim::Unit u;
+void read_unit(Reader& r, uint32_t version, sim::Unit& u) {
     u.id = r.u32();
     u.player = r.i32();
     u.type_id = r.i32();
@@ -302,12 +408,22 @@ sim::Unit get_unit(Reader& r, uint32_t version) {
             u.creep_check_offsets.push_back({int16_t(cx), int16_t(cy)});
         }
     }
+    if (version >= kOrderLogVersionExact) {
+        u.upgrades_folded = r.u32();
+        u.gather_target = r.u32();
+        u.home_depot = r.u32();
+        for (sim::Order& q : u.orders) get_order_extras(r, q);
+    }
+}
+sim::Unit get_unit(Reader& r, uint32_t version) {
+    sim::Unit u;
+    read_unit(r, version, u);
     return u;
 }
 
-void put_command(std::vector<uint8_t>& o, const sim::Command& c) {
+void put_command(std::vector<uint8_t>& o, const sim::Command& c, uint32_t version) {
     put_u8(o, uint8_t(c.kind));
-    put_unit(o, c.proto);
+    put_unit(o, c.proto, version);
     put_fx(o, c.x);
     put_fx(o, c.y);
     put_fx(o, c.build_time);
@@ -319,10 +435,13 @@ void put_command(std::vector<uint8_t>& o, const sim::Command& c) {
     put_u8(o, uint8_t(c.verb));
     put_str(o, c.research_id);
     put_i32(o, c.player);
+    if (version >= kOrderLogVersionExact) put_u32(o, c.producer);
 }
 sim::Command get_command(Reader& r, uint32_t version) {
     sim::Command c;
-    c.kind = sim::CommandKind(r.u8());
+    const uint8_t kind = r.u8();
+    if (kind > uint8_t(sim::CommandKind::Research)) r.ok = false;
+    c.kind = sim::CommandKind(kind);
     c.proto = get_unit(r, version);
     c.x = r.fx();
     c.y = r.fx();
@@ -332,9 +451,12 @@ sim::Command get_command(Reader& r, uint32_t version) {
     c.gas_cost = r.i32();
     c.count = r.i32();
     c.addon_kind = r.i32();
-    c.verb = sim::BuildVerb(r.u8());
+    const uint8_t verb = r.u8();
+    if (verb > uint8_t(sim::BuildVerb::Morph)) r.ok = false;
+    c.verb = sim::BuildVerb(verb);
     c.research_id = r.str();
     if (version >= 4) c.player = r.i32();
+    if (version >= kOrderLogVersionExact) c.producer = r.u32();
     return c;
 }
 
@@ -392,6 +514,73 @@ SessionIdentity get_session(Reader& r) {
     return s;
 }
 
+void put_ids(std::vector<uint8_t>& o, const std::vector<uint32_t>& ids) {
+    put_u32(o, uint32_t(ids.size()));
+    for (uint32_t id : ids) put_u32(o, id);
+}
+
+std::vector<uint32_t> get_ids(Reader& r) {
+    std::vector<uint32_t> ids;
+    const uint32_t n = r.u32();
+    for (uint32_t i = 0; i < n && r.ok; ++i) ids.push_back(r.u32());
+    return ids;
+}
+
+void put_mission(std::vector<uint8_t>& o, const MissionRecord& m) {
+    put_str(o, m.campaign);
+    put_str(o, m.mission);
+    put_u8(o, m.campaign_active ? 1 : 0);
+    put_i32(o, m.difficulty);
+    put_u32(o, uint32_t(m.banks.size()));
+    for (const auto& [file, text] : m.banks) {
+        put_str(o, file);
+        put_str(o, text);
+    }
+    put_u32(o, uint32_t(m.samples.size()));
+    for (const MissionSample& s : m.samples) {
+        put_i32(o, s.tick);
+        put_i32(o, s.speed);
+        put_ids(o, s.selection);
+    }
+    put_u32(o, m.unit_count);
+    put_u8(o, m.has_script_hash ? 1 : 0);
+    put_u64(o, m.script_hash);
+    put_i32(o, m.speed);
+    put_ids(o, m.selection);
+    put_fx(o, m.view_x);
+    put_fx(o, m.view_y);
+}
+
+MissionRecord get_mission(Reader& r) {
+    MissionRecord m;
+    m.campaign = r.str();
+    m.mission = r.str();
+    m.campaign_active = r.u8() != 0;
+    m.difficulty = r.i32();
+    const uint32_t banks = r.u32();
+    for (uint32_t i = 0; i < banks && r.ok; ++i) {
+        std::string file = r.str();
+        m.banks.emplace_back(std::move(file), r.str());
+    }
+    const uint32_t samples = r.u32();
+    for (uint32_t i = 0; i < samples && r.ok; ++i) {
+        MissionSample s;
+        s.tick = r.i32();
+        s.speed = r.i32();
+        s.selection = get_ids(r);
+        if (!m.samples.empty() && s.tick < m.samples.back().tick) r.ok = false;
+        m.samples.push_back(std::move(s));
+    }
+    m.unit_count = r.u32();
+    m.has_script_hash = r.u8() != 0;
+    m.script_hash = r.u64();
+    m.speed = r.i32();
+    m.selection = get_ids(r);
+    m.view_x = r.fx();
+    m.view_y = r.fx();
+    return m;
+}
+
 void put_timed(std::vector<uint8_t>& out, const TimedOrder& t, uint32_t version) {
     put_i32(out, t.tick);
     put_u32(out, t.unit_id);
@@ -410,8 +599,18 @@ void put_timed(std::vector<uint8_t>& out, const TimedOrder& t, uint32_t version)
             put_u8(out, t.order.pay.wait ? 1 : 0);
         }
     }
-    if (t.is_command) put_command(out, t.command);
+    if (t.is_command) put_command(out, t.command, version);
     if (version >= kOrderLogVersionSession) put_i32(out, t.player);
+    if (version >= kOrderLogVersionExact) {
+        put_u8(out, uint8_t(t.phase));
+        put_u8(out, uint8_t((t.player_order ? 1u : 0u) | (t.trigger_order ? 2u : 0u) |
+                            (t.scripted ? 4u : 0u)));
+        put_order_extras(out, t.order);
+        put_str(out, t.cast_abil);
+        put_u8(out, t.is_action ? 1 : t.is_note() ? 2 : 0);
+        if (t.is_action) put_action(out, t.action);
+        else if (t.is_note()) put_note(out, t.note);
+    }
 }
 
 TimedOrder get_timed(Reader& r, uint32_t version) {
@@ -433,14 +632,56 @@ TimedOrder get_timed(Reader& r, uint32_t version) {
     }
     if (t.is_command) t.command = get_command(r, version);
     if (version >= kOrderLogVersionSession) t.player = r.i32();
+    if (version >= kOrderLogVersionExact) {
+        const uint8_t phase = r.u8();
+        if (phase > kReplayPhaseLast) r.ok = false;
+        t.phase = ReplayPhase(phase);
+        const uint8_t issuer = r.u8();
+        if (issuer > 7) r.ok = false;
+        t.player_order = (issuer & 1u) != 0;
+        t.trigger_order = (issuer & 2u) != 0;
+        t.scripted = (issuer & 4u) != 0;
+        get_order_extras(r, t.order);
+        t.cast_abil = r.str();
+        const uint8_t body = r.u8();
+        if (body > 2) r.ok = false;
+        t.is_action = body == 1;
+        if (body == 1) t.action = get_action(r);
+        if (body == 2) t.note = get_note(r);
+    }
     return t;
 }
 
 }
 
+void overlay_recorded_unit(const sim::Unit& recorded, sim::Unit& base) {
+    std::vector<uint8_t> buf;
+    put_unit(buf, recorded, kOrderLogVersionExact);
+    base.orders.clear();
+    base.footprint_offsets.clear();
+    base.creep_check_offsets.clear();
+    Reader r{buf.data(), buf.data() + buf.size()};
+    read_unit(r, kOrderLogVersionExact, base);
+}
+
+bool recorded_unit_equal(const sim::Unit& a, const sim::Unit& b) {
+    std::vector<uint8_t> x, y;
+    put_unit(x, a, kOrderLogVersionExact);
+    put_unit(y, b, kOrderLogVersionExact);
+    return x == y;
+}
+
+uint64_t order_log_checksum(const uint8_t* p, size_t n) {
+    uint64_t h = 1469598103934665603ull;
+    for (size_t i = 0; i < n; ++i) h = (h ^ p[i]) * 1099511628211ull;
+    return h;
+}
+
 uint32_t order_log_write_version(const OrderLog& log) {
     static const bool kCostOld = std::getenv("OMC_REPLAY_COST_OLD") != nullptr;
     static const bool kSessionOld = std::getenv("OMC_ORDER_LOG_SESSION_OLD") != nullptr;
+    if (log.has_mission) return kOrderLogVersionMission;
+    if (log.needs_v9_exact()) return kOrderLogVersionExact;
     if (!kSessionOld && log.has_session) return kOrderLogVersionSession;
     if (!kCostOld && log.needs_v7_cost()) return kOrderLogVersion;
     if (log.needs_v6_header()) return kOrderLogVersionNoCost;
@@ -461,6 +702,7 @@ bool decode_timed_order(const uint8_t*& p, const uint8_t* end, uint32_t version,
 }
 
 void write_order_log(const OrderLog& log, std::vector<uint8_t>& out) {
+    const size_t begin = out.size();
     out.insert(out.end(), kOrderLogMagic, kOrderLogMagic + 8);
     const uint32_t version = order_log_write_version(log);
     const bool v6 = version >= kOrderLogVersionNoCost;
@@ -475,19 +717,51 @@ void write_order_log(const OrderLog& log, std::vector<uint8_t>& out) {
         put_u32(out, uint32_t(log.player_controllers.size()));
         for (int32_t c : log.player_controllers) put_i32(out, c);
     }
-    if (version >= kOrderLogVersionSession) put_session(out, log.session);
+    if (version >= kOrderLogVersionExact) {
+        put_u8(out, log.any_start_pair || log.needs_v6_header() ? 1 : 0);
+        put_u8(out, log.has_session ? 1 : 0);
+        put_i32(out, log.exact_from);
+        put_u8(out, log.has_difficulty ? 1 : 0);
+        put_i32(out, log.ai_difficulty);
+        put_u32(out, uint32_t(log.slot_difficulty.size()));
+        for (int32_t d : log.slot_difficulty) put_i32(out, d);
+        put_u8(out, log.has_state_hash ? 1 : 0);
+        put_u64(out, log.state_hash);
+    }
+    if (version >= kOrderLogVersionExact ? log.has_session : version >= kOrderLogVersionSession)
+        put_session(out, log.session);
+    if (version >= kOrderLogVersionMission) put_mission(out, log.mission);
     put_i32(out, log.total_ticks);
     put_u32(out, uint32_t(log.initial_units.size()));
-    for (const sim::Unit& u : log.initial_units) put_unit(out, u);
+    for (const sim::Unit& u : log.initial_units) put_unit(out, u, version);
     put_u32(out, uint32_t(log.orders.size()));
     for (const TimedOrder& t : log.orders) put_timed(out, t, version);
+    if (version >= kOrderLogVersionExact) put_u64(out, order_log_checksum(out.data() + begin, out.size() - begin));
 }
 
-bool read_order_log(const uint8_t* data, size_t len, OrderLog& out) {
-    if (len < 12 || std::memcmp(data, kOrderLogMagic, 8) != 0) return false;
+const char* log_read_text(LogRead r) {
+    switch (r) {
+        case LogRead::Ok: return "";
+        case LogRead::CannotOpen: return "The file cannot be opened.";
+        case LogRead::NotALog: return "The file is not a recording.";
+        case LogRead::NewerVersion: return "The file was made by a newer version.";
+        case LogRead::Damaged: break;
+    }
+    return "The file is damaged.";
+}
+
+LogRead check_order_log(const uint8_t* data, size_t len, OrderLog& out) {
+    if (len < 12 || std::memcmp(data, kOrderLogMagic, 8) != 0) return LogRead::NotALog;
     Reader r{data + 8, data + len};
     uint32_t version = r.u32();
-    if (version < 1 || version > kOrderLogVersionSession) return false;
+    if (version > kOrderLogVersionMission) return LogRead::NewerVersion;
+    if (version < 1) return LogRead::Damaged;
+    if (version >= kOrderLogVersionExact) {
+        if (len < 20) return LogRead::Damaged;
+        Reader tail{data + len - 8, data + len};
+        if (tail.u64() != order_log_checksum(data, len - 8)) return LogRead::Damaged;
+        r.end -= 8;
+    }
     OrderLog log;
     log.seed = r.u64();
     if (version >= 2) {
@@ -502,34 +776,78 @@ bool read_order_log(const uint8_t* data, size_t len, OrderLog& out) {
         uint32_t nc = r.u32();
         for (uint32_t i = 0; i < nc && r.ok; ++i) log.player_controllers.push_back(r.i32());
     }
-    if (version >= kOrderLogVersionSession) {
+    bool session = version >= kOrderLogVersionSession;
+    if (version >= kOrderLogVersionExact) {
+        log.any_start_pair = r.u8() != 0;
+        session = r.u8() != 0;
+        log.exact_from = r.i32();
+        log.has_difficulty = r.u8() != 0;
+        log.ai_difficulty = r.i32();
+        const uint32_t nd = r.u32();
+        for (uint32_t i = 0; i < nd && r.ok; ++i) log.slot_difficulty.push_back(r.i32());
+        log.has_state_hash = r.u8() != 0;
+        log.state_hash = r.u64();
+    }
+    if (session) {
         log.has_session = true;
         log.session = get_session(r);
+    }
+    if (version >= kOrderLogVersionMission) {
+        log.has_mission = true;
+        log.mission = get_mission(r);
     }
     log.total_ticks = r.i32();
     uint32_t nu = r.u32();
     for (uint32_t i = 0; i < nu && r.ok; ++i) log.initial_units.push_back(get_unit(r, version));
     uint32_t no = r.u32();
     for (uint32_t i = 0; i < no && r.ok; ++i) log.orders.push_back(get_timed(r, version));
-    if (!r.ok) return false;
+    if (!r.ok || log.total_ticks < 0) return LogRead::Damaged;
+    for (const TimedOrder& t : log.orders)
+        if (t.player >= kMaxLogPlayer || t.command.player >= kMaxLogPlayer) return LogRead::Damaged;
+    if (version >= kOrderLogVersionExact) {
+        if (r.p != r.end || log.exact_from < -1) return LogRead::Damaged;
+        int last = 0;
+        for (const TimedOrder& t : log.orders) {
+            if (t.tick < last || t.tick > log.total_ticks) return LogRead::Damaged;
+            last = t.tick;
+        }
+    }
     out = std::move(log);
-    return true;
+    return LogRead::Ok;
 }
+
+bool read_order_log(const uint8_t* data, size_t len, OrderLog& out) { return check_order_log(data, len, out) == LogRead::Ok; }
 
 bool write_order_log_file(const OrderLog& log, const std::string& path) {
     std::vector<uint8_t> buf;
     write_order_log(log, buf);
-    std::ofstream os(omc::platform::u8path(path), std::ios::binary);
-    if (!os) return false;
-    os.write(reinterpret_cast<const char*>(buf.data()), std::streamsize(buf.size()));
-    return bool(os);
+    const std::filesystem::path target = omc::platform::u8path(path), part = omc::platform::u8path(path + ".tmp");
+    std::error_code ec;
+    bool ok = false;
+    {
+        std::ofstream os(part, std::ios::binary | std::ios::trunc);
+        if (!os) return false;
+        os.write(reinterpret_cast<const char*>(buf.data()), std::streamsize(buf.size()));
+        os.flush();
+        ok = os.good();
+        os.close();
+        ok = ok && !os.fail();
+    }
+    if (ok) {
+        std::filesystem::rename(part, target, ec);
+        ok = !ec;
+    }
+    if (!ok) std::filesystem::remove(part, ec);
+    return ok;
 }
 
-bool read_order_log_file(const std::string& path, OrderLog& out) {
+LogRead check_order_log_file(const std::string& path, OrderLog& out) {
     std::ifstream is(omc::platform::u8path(path), std::ios::binary);
-    if (!is) return false;
+    if (!is) return LogRead::CannotOpen;
     std::vector<uint8_t> buf((std::istreambuf_iterator<char>(is)), std::istreambuf_iterator<char>());
-    return read_order_log(buf.data(), buf.size(), out);
+    return check_order_log(buf.data(), buf.size(), out);
 }
+
+bool read_order_log_file(const std::string& path, OrderLog& out) { return check_order_log_file(path, out) == LogRead::Ok; }
 
 }

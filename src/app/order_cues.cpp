@@ -730,7 +730,9 @@ void MeleeGame::emit_order_cues(std::vector<render::SceneInstance>& scene) {
             if (st.path_markers_drawn >= kMaxMarkers) break;
             if (id >= world_.units().size()) continue;
             const sim::Unit& u = world_.units()[id];
-            if (!u.alive || u.player != cfg_.human_player || u.orders.empty() || u.catalog_id.empty()) continue;
+            if (!u.alive || u.player != cfg_.human_player || u.catalog_id.empty()) continue;
+            const std::vector<sim::Order> plan = drawn_orders(id);
+            if (plan.empty()) continue;
             auto lit = st.looks.find(u.catalog_id);
             if (lit == st.looks.end()) {
                 std::array<OrderCueState::Look, OrderCueState::kKinds> looks;
@@ -757,7 +759,7 @@ void MeleeGame::emit_order_cues(std::vector<render::SceneInstance>& scene) {
                 }
                 lit = st.looks.emplace(u.catalog_id, looks).first;
             }
-            for (const sim::Order& o : u.orders) {
+            for (const sim::Order& o : plan) {
                 if (st.path_markers_drawn >= kMaxMarkers) break;
                 float tx = 0.0f, ty = 0.0f;
                 if (o.target != sim::kNoTarget || !order_point(world_, o, tx, ty)) continue;
@@ -876,17 +878,18 @@ void MeleeGame::draw_order_paths(std::uint32_t view_w, std::uint32_t view_h, std
     for (std::uint32_t id : selection_) {
         if (id >= world_.units().size()) continue;
         const sim::Unit& u = world_.units()[id];
-        if (u.alive && u.player == cfg_.human_player && !u.orders.empty()) ++pathed;
+        if (u.alive && u.player == cfg_.human_player && !drawn_orders(id).empty()) ++pathed;
     }
     const bool multi = pathed > 1;
     for (std::uint32_t id : selection_) {
         if (id >= world_.units().size()) continue;
         const sim::Unit& u = world_.units()[id];
-        if (!u.alive || u.player != cfg_.human_player || u.orders.empty() || u.catalog_id.empty()) continue;
+        if (!u.alive || u.player != cfg_.human_player || u.catalog_id.empty()) continue;
+        const std::vector<sim::Order> plan = drawn_orders(id);
         const auto lit = st.looks.find(u.catalog_id);
         float px = float(u.x.to_double()), py = float(u.y.to_double());
         int legs = 0;
-        for (const sim::Order& o : u.orders) {
+        for (const sim::Order& o : plan) {
             if (legs >= 16) break;
             float tx = 0.0f, ty = 0.0f;
             if (!order_point(world_, o, tx, ty)) continue;

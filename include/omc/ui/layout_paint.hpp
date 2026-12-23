@@ -25,6 +25,21 @@ inline PaintRegion& paint_region() {
     return r;
 }
 
+struct PaintSpan {
+    bool on = false;
+    int page_w = 0, x0 = 1 << 30, x1 = 0;
+    void note(int a, int b, bool always = false) {
+        if (!on || b <= a || (!always && b - a >= page_w / 10 * 9)) return;
+        x0 = a < x0 ? a : x0;
+        x1 = b > x1 ? b : x1;
+    }
+};
+
+inline PaintSpan& paint_span() {
+    static PaintSpan s;
+    return s;
+}
+
 struct PaintTarget {
     std::vector<std::uint8_t>* rgba = nullptr;
     std::uint32_t w = 0, h = 0;

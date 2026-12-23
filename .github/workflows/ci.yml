@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
     tags: ['v*']
+    paths-ignore: ['**.md', 'assets/branding/**', 'assets/screenshots/**', 'android/**']
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -23,11 +24,18 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        api: ['ON', 'OFF']
+        api: ${{ fromJSON((github.event.repository.private && github.event_name == 'push') && '["ON"]' || '["ON", "OFF"]') }}
     defaults:
       run:
         shell: msys2 {0}
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_MAXSIZE: 400M
     steps:
+      - name: Keep line endings
+        shell: pwsh
+        run: git config --global core.autocrlf false
+
       - uses: actions/checkout@v7
 
       - uses: msys2/setup-msys2@v2
@@ -35,6 +43,7 @@ jobs:
           msystem: UCRT64
           update: true
           install: >-
+            git
             mingw-w64-ucrt-x86_64-gcc
             mingw-w64-ucrt-x86_64-cmake
             mingw-w64-ucrt-x86_64-ninja
@@ -43,12 +52,35 @@ jobs:
             mingw-w64-ucrt-x86_64-vulkan-headers
             mingw-w64-ucrt-x86_64-vulkan-loader
             mingw-w64-ucrt-x86_64-shaderc
+            mingw-w64-ucrt-x86_64-ccache
+
+      - uses: actions/cache@v6
+        with:
+          path: .ccache
+          key: ccache-${{ matrix.api }}-${{ github.sha }}-${{ github.run_id }}
+          restore-keys: ccache-${{ matrix.api }}-
+
+      - name: Check the simulation uses no floating point math library
+        run: cmake -P cmake/check_sim_float.cmake
 
       - name: Configure
-        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DOMC_API=${{ matrix.api }}
+        run: |
+          git config --global --add safe.directory '*'
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DOMC_API=${{ matrix.api }} -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
 
       - name: Build client and shaders
         run: cmake --build build --target overmindcore
 
       - name: Check the client was built
-        run: ls -l build/overmindcore_v*.exe
+        run: |
+          ls -l build/overmindcore_v*.exe
+          ccache -s
+
+      - name: Keep the client
+        if: github.event.repository.private && matrix.api == 'ON'
+        uses: actions/upload-artifact@v7
+        with:
+          name: overmindcore-client
+          path: build/overmindcore_v*.exe
+          if-no-files-found: error
+          retention-days: 14

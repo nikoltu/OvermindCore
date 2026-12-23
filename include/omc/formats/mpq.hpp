@@ -12,7 +12,9 @@ public:
     static Mpq open(const std::vector<uint8_t>& bytes);
     static Mpq open(std::vector<uint8_t>&& bytes);
 
-    std::vector<uint8_t> read_file(const std::string& name) const;
+    std::vector<uint8_t> read_file(const std::string& name) const { return read_upto(name, SIZE_MAX); }
+    std::vector<uint8_t> read_head(const std::string& name, size_t bytes) const;
+    size_t file_size(const std::string& name) const;
 
     bool contains(const std::string& name) const;
 
@@ -40,6 +42,7 @@ private:
 
     void parse();
     long find(const std::string& name) const;
+    std::vector<uint8_t> read_upto(const std::string& name, size_t bytes) const;
 
     std::vector<uint8_t> image_;
     size_t base_ = 0;

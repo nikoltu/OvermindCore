@@ -7,6 +7,8 @@
 #include <string>
 #include <vector>
 
+#include "omc/formats/model_identity.hpp"
+
 namespace omc::formats {
 
 struct M3Section {
@@ -76,6 +78,9 @@ struct M3Projector {
     std::string diffuse, normal, specular;
     uint32_t version = 0;
     float life_attack = 0.0f, life_hold = 0.0f, life_decay = 0.0f;
+    uint16_t box_interp[6] = {0, 0, 0, 0, 0, 0};
+    uint16_t box_flags[6] = {0, 0, 0, 0, 0, 0};
+    uint32_t box_id[6] = {0, 0, 0, 0, 0, 0};
 };
 
 struct M3Ribbon {
@@ -608,6 +613,7 @@ struct Model {
     bool placement_tint = false;
     std::vector<std::uint8_t> vertex_shade;
     std::vector<std::uint8_t> vertex_ao;
+    ModelIdentity identity;
 };
 
 std::string m3_tag(uint32_t tag);

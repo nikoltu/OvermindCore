@@ -10,7 +10,9 @@
 #include <unordered_map>
 #include <vector>
 
+#include "omc/campaign/bank_files.hpp"
 #include "omc/campaign/conversation_state.hpp"
+#include "omc/campaign/mission_pings.hpp"
 #include "omc/campaign/sound_lengths.hpp"
 #include "omc/formats/placed_objects.hpp"
 #include "omc/formats/regions.hpp"
@@ -109,10 +111,23 @@ struct ActorObj : script::Object {
     std::int64_t region = 0;
 };
 
+struct SpeakerRef {
+    std::string unit;
+    std::string model;
+    std::string animation;
+    bool found() const { return !unit.empty() || !model.empty(); }
+};
+
+struct SpeakerSourceObj : script::Object {
+    SpeakerRef speaker;
+};
+
 struct UnitFilterObj : script::Object {
     std::uint32_t req[2] = {0, 0};
     std::uint32_t exc[2] = {0, 0};
 };
+
+void register_mission_objects(script::ObjectTypes& types);
 
 class MissionScript {
   public:
@@ -129,6 +144,10 @@ class MissionScript {
     bool start();
     void step_to(std::int64_t tick);
 
+    bool save_state(std::vector<std::uint8_t>& out, std::string& error) const;
+    bool restore_state(const std::vector<std::uint8_t>& in, std::string& error);
+    bool script_hash(std::uint64_t& out) const;
+
     std::int64_t unit_handle(std::uint32_t world_id) const { return std::int64_t(world_id) + 1; }
     std::int64_t handle_for_placed(int placed_id) const;
     const std::string& unit_type(std::int64_t handle) const;
@@ -142,6 +161,12 @@ class MissionScript {
     int difficulty() const { return difficulty_; }
     void set_sound_length(std::function<double(const std::string& sound, int index)> f) { sound_length_ = std::move(f); }
     void set_bank_dir(std::string dir) { bank_dir_ = std::move(dir); }
+    void set_bank_files(std::shared_ptr<const BankFiles> files) { bank_files_ = std::move(files); }
+    void set_bank_writes(bool on) {
+        bank_writes_ = on;
+        bank_rerun_ = bank_rerun_ || !on;
+    }
+    std::size_t bank_write_failures() const { return bank_write_failures_; }
     void set_map_from_install(bool v) { map_from_install_ = v; }
     bool map_from_install() const { return map_from_install_; }
     void attach(const MissionScriptLoad& ld);
@@ -238,6 +263,9 @@ class MissionScript {
     void bind();
     sim::Unit* unit(std::int64_t handle);
     std::int64_t new_group(std::vector<std::int64_t> units);
+    void note_unsupported(const std::string& what);
+    std::set<std::string> unsupported_;
+    bool carries_ability(const sim::Unit& u, const std::string& lower_name) const;
     void scan_deaths();
     void scan_regions();
     void scan_unit_events();
@@ -252,6 +280,15 @@ class MissionScript {
         sim::Fixed base_hp{}, base_sh{}, set_hp{}, set_sh{};
     };
     std::map<int, int> handicap_;
+    std::map<int, std::int64_t> supply_limits_;
+    bool in_step_ = false;
+    struct StepGuard {
+        bool& flag;
+        bool before;
+        explicit StepGuard(bool& f) : flag(f), before(f) { f = true; }
+        ~StepGuard() { flag = before; }
+    };
+    struct StateAccess;
     std::vector<HandicapSeen> handicap_seen_;
     struct Autocast {
         std::string ability;
@@ -304,8 +341,11 @@ class MissionScript {
     struct GroupLoop {
         std::vector<std::int64_t> units;
         std::size_t at = 0;
+        std::size_t depth = 0;
+        int fn = -1;
     };
     std::unordered_map<std::uint32_t, std::vector<GroupLoop>> loops_;
+    std::vector<GroupLoop>& thread_loops(const script::Thread& t);
     std::unordered_map<int, formats::PlacedCamera> cameras_;
     std::unordered_map<int, std::string> doodads_;
     std::unordered_map<int, std::array<float, 2>> doodad_pos_;
@@ -317,6 +357,14 @@ class MissionScript {
     int difficulty_ = 2;
     std::function<double(const std::string&, int)> sound_length_;
     std::string bank_dir_;
+    std::shared_ptr<const BankFiles> bank_files_;
+    bool bank_writes_ = true;
+    std::size_t bank_write_failures_ = 0;
+    bool bank_rerun_ = false;
+    std::map<std::string, std::string> rerun_banks_;
+    std::set<std::string> banks_compared_;
+    bool read_bank(const std::string& name, int player, std::string& xml);
+    void write_bank(const BankStore& b);
     bool map_from_install_ = true;
     std::map<std::string, BankStore> banks_;
     std::int64_t last_bank_ = 0;
@@ -325,16 +373,25 @@ class MissionScript {
         std::int64_t start_tick = 0;
         std::string speaker;
         std::string text;
+        SpeakerRef portrait;
     };
     std::vector<Transmission> transmissions_;
+    SpeakerRef speaker_from_args(const script::NativeCall& c, int first, int last) const;
+    MissionPings pings_;
     std::shared_ptr<SoundLengths> sounds_;
     std::string transmission_line(const std::string& sound, const std::string& given, std::string& speaker) const;
   public:
     struct Caption {
         std::string speaker;
         std::string text;
+        SpeakerRef portrait;
+        std::int64_t start_tick = 0;
     };
     bool caption(Caption& out) const;
+    std::vector<Caption> captions() const;
+    SpeakerRef conversation_speaker(const std::string& character) const;
+    MissionPings& pings() { return pings_; }
+    const MissionPings& pings() const { return pings_; }
     std::size_t transmissions_with_text() const;
     std::vector<std::string> overlay_lines() const;
     struct Objective {

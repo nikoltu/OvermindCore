@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -152,12 +153,20 @@ std::vector<SolvedFrame> solve_layout(const Frame& root, const Rect& canvas,
 
 using TextWidth = std::function<float(const std::string& text, const std::string& style_name)>;
 
+struct StateChoice {
+    std::string frame;
+    std::string group;
+    std::string state;
+};
+
 struct SolveOptions {
     TextResolver text;
     FrameCollapsed collapsed;
     DataResolver data;
     StyleHeight style_height;
     TextWidth text_width;
+    std::vector<StateChoice> states;
+    std::vector<const Frame*> outer;
 };
 
 struct PaintLayer {
@@ -167,6 +176,8 @@ struct PaintLayer {
     bool alpha_mask = false;
     float alpha = 1.0f;
     float u_off = 0.0f;
+    float left = 0.0f, top = 0.0f, right = 1.0f, bottom = 1.0f;
+    bool whole() const { return left == 0.0f && top == 0.0f && right == 1.0f && bottom == 1.0f; }
 };
 
 enum class LoopKind { Fade, X, Y, LayerU };
@@ -184,6 +195,45 @@ struct LoopTrack {
 
 float loop_value(const LoopTrack& track, double t_ms);
 
+enum class AnimChannel : std::uint8_t { Fade, Left, Right, Top, Bottom, LayerU, Visible };
+
+struct AnimTrack {
+    AnimChannel channel = AnimChannel::Fade;
+    int layer = 0;
+    float base = 0.0f;
+    bool loop = false;
+    std::string frame;
+    std::vector<LoopKey> keys;
+};
+
+enum class AnimAct : std::uint8_t { Play, Reset, Forward, Reverse };
+
+struct AnimCue {
+    std::string event;
+    std::string frame;
+    std::vector<AnimAct> acts;
+};
+
+struct AnimClip {
+    std::string name;
+    std::vector<AnimCue> cues;
+    std::vector<AnimTrack> tracks;
+    std::vector<std::string> unread;
+};
+
+struct StateEvent {
+    std::string frame;
+    std::string event;
+};
+
+struct ActiveState {
+    std::string group;
+    std::string state;
+    std::vector<StateEvent> events;
+};
+
+inline constexpr unsigned kAnchorLeft = 1, kAnchorRight = 2, kAnchorTop = 4, kAnchorBottom = 8, kAnchorAll = 15;
+
 struct PaintProps {
     static constexpr int kLayers = 4;
     PaintLayer layer[kLayers];
@@ -198,6 +248,7 @@ struct PaintProps {
     int priority = -1;
     bool hidden = false;
     float hover_alpha = -1.0f;
+    bool hover_image = false;
     float toggle_alpha = -1.0f;
     bool toggle_shows = false;
     bool image_layer = false;
@@ -205,6 +256,11 @@ struct PaintProps {
     bool masked = false;
     std::vector<LoopTrack> loops;
     int layer_count = 1;
+    std::shared_ptr<const std::vector<AnimClip>> clips;
+    std::vector<ActiveState> states;
+    unsigned anchored = 0;
+    float group_alpha = 1.0f;
+    bool hover_driven = false;
 };
 
 bool layers_old();

@@ -12,15 +12,11 @@
 #include <utility>
 #include <vector>
 
+#include "omc/render/gpu_memory.hpp"
 #include "omc/render/gpu_name.hpp"
 #include "omc/render/vk_raii.hpp"
 
 namespace omc::render {
-
-inline std::atomic<long long>* gpu_alloc_bytes() {
-    static std::atomic<long long> b[2] = {{0}, {0}};
-    return b;
-}
 
 inline void check(VkResult r, const char* what) {
     if (r != VK_SUCCESS)
@@ -39,6 +35,7 @@ inline uint32_t find_memory(VkPhysicalDevice pd, uint32_t bits, VkMemoryProperty
 struct Buffer {
     Unique<VkBuffer> buf;
     Unique<VkDeviceMemory> mem;
+    void* at = nullptr;
 };
 
 template <class T>
@@ -85,9 +82,11 @@ inline Buffer make_buffer(VkPhysicalDevice pd, VkDevice dev, VkDeviceSize size, 
     }
     if (rawmem == VK_NULL_HANDLE) check(vkAllocateMemory(dev, &ai, nullptr, &rawmem), "vkAllocateMemory(buffer)");
     gpu_alloc_bytes()[1] += (long long)req.size;
-    out.mem = Unique<VkDeviceMemory>(rawmem, [dev, sz = (long long)req.size](VkDeviceMemory m) {
+    gpu_use_bytes(buffer_use(usage)) += (long long)req.size;
+    out.mem = Unique<VkDeviceMemory>(rawmem, [dev, sz = (long long)req.size, use = buffer_use(usage)](VkDeviceMemory m) {
         vkFreeMemory(dev, m, nullptr);
         gpu_alloc_bytes()[1] -= sz;
+        gpu_use_bytes(use) -= sz;
     });
     check(vkBindBufferMemory(dev, raw, rawmem, 0), "vkBindBufferMemory");
     if (src && size) {
@@ -96,6 +95,41 @@ inline Buffer make_buffer(VkPhysicalDevice pd, VkDevice dev, VkDeviceSize size, 
         std::memcpy(p, src, size_t(size));
         vkUnmapMemory(dev, rawmem);
     }
+    return out;
+}
+
+inline Buffer make_mapped_buffer(VkPhysicalDevice pd, VkDevice dev, VkDeviceSize size, VkBufferUsageFlags usage, const void* src) {
+    VkBufferCreateInfo bi = vk_init<VkBufferCreateInfo>(VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO);
+    bi.size = size ? size : 4;
+    bi.usage = usage;
+    bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    VkBuffer raw = VK_NULL_HANDLE;
+    check(vkCreateBuffer(dev, &bi, nullptr, &raw), "vkCreateBuffer(mapped)");
+    Buffer out;
+    out.buf = Unique<VkBuffer>(raw, [dev](VkBuffer b) { vkDestroyBuffer(dev, b, nullptr); });
+    VkMemoryRequirements req;
+    vkGetBufferMemoryRequirements(dev, raw, &req);
+    const VkMemoryPropertyFlags host = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    const VkMemoryPropertyFlags bar = host | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+    VkPhysicalDeviceProperties props{};
+    vkGetPhysicalDeviceProperties(pd, &props);
+    VkPhysicalDeviceMemoryProperties mp{};
+    vkGetPhysicalDeviceMemoryProperties(pd, &mp);
+    const std::shared_ptr<GpuMemory> memory = GpuMemory::of(dev);
+    GpuRange range;
+    VkResult r = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    const bool near_gpu = props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU && !(usage & VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+    for (uint32_t i = 0; near_gpu && i < mp.memoryTypeCount; ++i)
+        if ((req.memoryTypeBits & (1u << i)) && (mp.memoryTypes[i].propertyFlags & bar) == bar) {
+            r = memory->take(i, req, GpuMemory::Buffers, buffer_use(usage), range);
+            break;
+        }
+    if (r != VK_SUCCESS) r = memory->take(find_memory(pd, req.memoryTypeBits, host), req, GpuMemory::Buffers, buffer_use(usage), range);
+    check(r, "vkAllocateMemory(mapped buffer)");
+    out.mem = std::move(range.mem);
+    out.at = range.at;
+    check(vkBindBufferMemory(dev, raw, out.mem.get(), range.offset), "vkBindBufferMemory(mapped)");
+    if (src && size) std::memcpy(out.at, src, size_t(size));
     return out;
 }
 
@@ -137,18 +171,11 @@ inline Image make_image(VkPhysicalDevice pd, VkDevice dev, VkFormat fmt, VkImage
     out.img = Unique<VkImage>(raw, [dev](VkImage i) { vkDestroyImage(dev, i, nullptr); });
     VkMemoryRequirements req;
     vkGetImageMemoryRequirements(dev, raw, &req);
-    VkMemoryAllocateInfo ai{};
-    ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-    ai.allocationSize = req.size;
-    ai.memoryTypeIndex = find_memory(pd, req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-    VkDeviceMemory rawmem = VK_NULL_HANDLE;
-    check(vkAllocateMemory(dev, &ai, nullptr, &rawmem), "vkAllocateMemory(image)");
-    gpu_alloc_bytes()[0] += (long long)req.size;
-    out.mem = Unique<VkDeviceMemory>(rawmem, [dev, sz = (long long)req.size](VkDeviceMemory m) {
-        vkFreeMemory(dev, m, nullptr);
-        gpu_alloc_bytes()[0] -= sz;
-    });
-    check(vkBindImageMemory(dev, raw, rawmem, 0), "vkBindImageMemory");
+    GpuRange range;
+    check(GpuMemory::of(dev)->take(find_memory(pd, req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT), req, GpuMemory::Pictures, image_use(usage), range),
+          "vkAllocateMemory(image)");
+    out.mem = std::move(range.mem);
+    check(vkBindImageMemory(dev, raw, out.mem.get(), range.offset), "vkBindImageMemory");
     VkImageViewCreateInfo vi{};
     vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
     vi.image = raw;
@@ -181,18 +208,11 @@ inline Image make_image_array(VkPhysicalDevice pd, VkDevice dev, VkFormat fmt,
     out.img = Unique<VkImage>(raw, [dev](VkImage i) { vkDestroyImage(dev, i, nullptr); });
     VkMemoryRequirements req;
     vkGetImageMemoryRequirements(dev, raw, &req);
-    VkMemoryAllocateInfo ai{};
-    ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-    ai.allocationSize = req.size;
-    ai.memoryTypeIndex = find_memory(pd, req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-    VkDeviceMemory rawmem = VK_NULL_HANDLE;
-    check(vkAllocateMemory(dev, &ai, nullptr, &rawmem), "vkAllocateMemory(image array)");
-    gpu_alloc_bytes()[0] += (long long)req.size;
-    out.mem = Unique<VkDeviceMemory>(rawmem, [dev, sz = (long long)req.size](VkDeviceMemory m) {
-        vkFreeMemory(dev, m, nullptr);
-        gpu_alloc_bytes()[0] -= sz;
-    });
-    check(vkBindImageMemory(dev, raw, rawmem, 0), "vkBindImageMemory(array)");
+    GpuRange range;
+    check(GpuMemory::of(dev)->take(find_memory(pd, req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT), req, GpuMemory::Pictures, image_use(usage), range),
+          "vkAllocateMemory(image array)");
+    out.mem = std::move(range.mem);
+    check(vkBindImageMemory(dev, raw, out.mem.get(), range.offset), "vkBindImageMemory(array)");
     VkImageViewCreateInfo vi{};
     vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
     vi.image = raw;

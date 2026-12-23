@@ -94,9 +94,17 @@ struct HudPauseRects {
     R panel, resume, quit;
     R save, load;
     R settings;
+    R achievements, messages, pause;
     bool ok = false;
 };
-const HudPauseRects* hud_pause_rects(casc::Storage& store, float aspect);
+enum class PauseQuitText { Surrender, AbortMission, QuitReplay };
+struct PauseMenuState {
+    bool paused = false;
+    PauseQuitText quit = PauseQuitText::Surrender;
+};
+bool pause_menu_old();
+void pause_menu_edit(ui::Frame& root, const PauseMenuState& state);
+const HudPauseRects* hud_pause_rects(casc::Storage& store, float aspect, bool replay = false);
 
 bool hud_console_color(casc::Storage& store, int race, const std::string& name, int rgb[3]);
 

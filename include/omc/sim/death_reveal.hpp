@@ -38,11 +38,13 @@ public:
         return false;
     }
 
-private:
     struct Reveal {
         Fixed x, y, radius, remaining;
         std::int32_t player;
     };
+    const std::vector<Reveal>& all() const { return reveals_; }
+
+private:
     std::vector<Reveal> reveals_;
 };
 

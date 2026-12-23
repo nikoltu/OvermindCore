@@ -175,6 +175,12 @@ bool set_config(const std::string& key, const std::string& value) {
     return false;
 }
 
+bool save_folder(const std::string& key, const std::string& folder, const char* done, std::string& note) {
+    const bool ok = set_config(key, folder);
+    note = ok ? std::string(done) : "The folder could not be saved. The settings file cannot be written: " + config_path();
+    return ok;
+}
+
 std::size_t config_stat_count() {
     Store& st = store();
     std::lock_guard<std::mutex> lock(st.mutex);

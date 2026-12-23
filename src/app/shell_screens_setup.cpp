@@ -141,7 +141,7 @@ bool map_picker(Ui& ui, ShellCtx& ctx, const std::string& key) {
     for (std::size_t i = 0; i < order.size(); ++i)
         if (order[i] == selected) sel_row = int(i);
     const Rect vp = ui.at(L::kMapListViewport);
-    const int pitch = ui.px(68.0f), row_h = ui.px(64.0f);
+    const int row_h = ui.touch_row(ui.px(64.0f)), pitch = ui.px(68.0f) + row_h - ui.px(64.0f);
     if (!st.num.count(key + "/primed")) {
         st.num[key + "/primed"] = 1;
         if (sel_row >= 0) st.scroll_px[key + "/maps"] = std::max(0, sel_row * pitch - (vp.h() - row_h) / 2);
@@ -180,7 +180,8 @@ bool map_picker(Ui& ui, ShellCtx& ctx, const std::string& key) {
                 sel_row = i;
                 start_now = ui.double_clicked();
             }
-            const Rect tr{r.x0 + pad * 2, r.y0 + pad, r.x0 + pad * 2 + thumb, r.y0 + pad + thumb};
+            const int ty = r.y0 + pad + (row_h - ui.px(64.0f)) / 2;
+            const Rect tr{r.x0 + pad * 2, ty, r.x0 + pad * 2 + thumb, ty + thumb};
             ui.image(tr, ctx.map_thumb(mi), draw::Fit::Contain, "", 1.0f);
             ui.text(Rect{tr.x1 + ui.px(16.0f), r.y0, r.x1 - ui.px(16.0f), r.y1}, arena ? std::string("TEST ARENA (built-in)") : e.name, v2::kBody,
                     i == sel_row ? v2::kTextHi : v2::kTextBody);

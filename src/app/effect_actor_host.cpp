@@ -10,6 +10,7 @@
 #include "omc/data/actor_model.hpp"
 #include "omc/data/catalog.hpp"
 #include "omc/render/anim.hpp"
+#include "omc/render/quality.hpp"
 
 namespace omc::app {
 
@@ -385,8 +386,16 @@ void EffectActorHost::deliver(const sim::World& w, const Edge& e, std::uint32_t 
                     a.inst.send(r.verb, r.args);
             }
         } else if (!r.target.empty() && r.target[0] != '_' && r.target.rfind("::", 0) != 0) {
+            bool taken = false;
             for (EffectActor& a : actors_)
-                if (a.actor == r.target && a.unit == unit) a.inst.send(r.verb, r.args);
+                if (a.actor == r.target && a.unit == unit) {
+                    a.inst.send(r.verb, r.args);
+                    taken = true;
+                }
+            if (!taken) {
+                const std::string from = !from_actor.empty() ? from_actor : unit_ok(w, unit) ? w.units()[unit].catalog_id : std::string();
+                note_dropped(from, {{r.verb + " -> " + r.target, 1}});
+            }
         } else if (r.verb.rfind("Anim", 0) == 0) {
             if (unit_send_ && unit != sim::kNoTarget) unit_send_(unit, r.verb, r.args);
         } else if (unit != sim::kNoTarget) {
@@ -395,6 +404,37 @@ void EffectActorHost::deliver(const sim::World& w, const Edge& e, std::uint32_t 
             L.bus.send(r.verb, r.args);
         }
     }
+}
+
+void EffectActorHost::take_unit_looks(const sim::World& w, std::vector<render::ActorInstance>& units) {
+    if (!cat_) return;
+    for (std::size_t id = 0; id < units.size(); ++id) {
+        render::ActorInstance& u = units[id];
+        if (u.look_sends.empty()) continue;
+        if (visuals_ && unit_ok(w, std::uint32_t(id))) {
+            render::ActorInstance& bus = looks_[std::uint32_t(id)].bus;
+            bus.host_owned = true;
+            for (const auto& m : u.look_sends) bus.send(m.first, m.second);
+        }
+        u.look_sends.clear();
+    }
+}
+
+void EffectActorHost::note_dropped(const std::string& actor, const std::map<std::string, std::size_t>& verbs) {
+    if (verbs.empty()) return;
+    std::map<std::string, std::size_t>& row = dropped_[actor];
+    for (const auto& v : verbs) row[v.first] += v.second;
+    render::trace_drops(actor, verbs);
+}
+
+EffectActorHost::DropTable EffectActorHost::dropped(const sim::World& w) const {
+    DropTable out = dropped_;
+    for (const EffectActor& a : actors_)
+        for (const auto& v : a.inst.dropped_verbs) out[a.actor][v.first] += v.second;
+    for (const auto& [unit, L] : looks_)
+        if (unit < w.units().size())
+            for (const auto& v : L.bus.dropped_verbs) out[w.units()[unit].catalog_id][v.first] += v.second;
+    return out;
 }
 
 void EffectActorHost::sync_glazes() {
@@ -609,7 +649,7 @@ void EffectActorHost::create(const sim::World& w, const Edge& e, const std::stri
     const std::string from = a.actor, from_model = a.cmodel;
     const std::uint32_t on = a.unit;
     if (const char* tr = std::getenv("OMC_FX_ACTOR_TRACE"); tr && fx_trace_match(tr, a.actor))
-        std::fprintf(stderr, "[fxactor] tick %d create %s model %s on %s.%s unit %u seq %d\n", w.tick(), a.actor.c_str(), a.cmodel.c_str(), e.head.c_str(), e.subject.c_str(), unsigned(a.unit), a.inst.current_sequence());
+        std::fprintf(stderr, "[fxactor] tick %d create %s model %s on %s.%s unit %u seq %d at %.2f %.2f scale %.3f %.3f %.3f model %d\n", w.tick(), a.actor.c_str(), a.cmodel.c_str(), e.head.c_str(), e.subject.c_str(), unsigned(a.unit), a.inst.current_sequence(), double(a.x), double(a.y), double(a.scale[0]), double(a.scale[1]), double(a.scale[2]), a.model ? 1 : 0);
     actors_.push_back(std::move(a));
     if (!sends.empty()) deliver(w, e, on, from, from_model, std::move(sends));
 }
@@ -668,6 +708,17 @@ void EffectActorHost::edge(const sim::World& w, const Edge& e) {
             if (f.first == "At") {
                 site = f.second;
                 continue;
+            }
+            if (!render::quality_terms_old()) {
+                const bool neg_term = !f.first.empty() && f.first[0] == '!';
+                const std::string term_key = neg_term ? f.first.substr(1) : f.first;
+                if (term_key == "Option" || term_key == "ModelIsLowQuality") {
+                    const int q = render::quality_term(render::render_quality(), term_key, f.second);
+                    if (q >= 0) {
+                        if ((q == 1) == neg_term) rejected = true;
+                        continue;
+                    }
+                }
             }
             const bool negated = f.first == "!ValidateUnit";
             if (validate_unit_ && (negated || f.first == "ValidateUnit")) {
@@ -1046,6 +1097,7 @@ void EffectActorHost::observe(const sim::World& w, float dt_ms, bool ticked) {
         }
         if (gone) {
             ++destroyed_total_;
+            note_dropped(a.actor, a.inst.dropped_verbs);
             if (const char* tr = std::getenv("OMC_FX_ACTOR_TRACE"); tr && fx_trace_match(tr, a.actor))
                 std::fprintf(stderr, "[fxactor] tick %d gone %s age %.0f ms seq %d clock %.0f\n", w.tick(), a.actor.c_str(), double(a.age_ms), a.seq, double(a.inst.clock));
             if (auto lit = looks_.find(a.unit); lit != looks_.end()) {
@@ -1071,6 +1123,7 @@ void EffectActorHost::observe(const sim::World& w, float dt_ms, bool ticked) {
     if (!looks_.empty()) {
         for (auto it = looks_.begin(); it != looks_.end();) {
             if (!unit_ok(w, it->first)) {
+                if (it->first < w.units().size()) note_dropped(w.units()[it->first].catalog_id, it->second.bus.dropped_verbs);
                 it = looks_.erase(it);
                 continue;
             }

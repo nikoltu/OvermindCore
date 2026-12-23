@@ -79,6 +79,10 @@ bool MeleeGame::hud_help_input(const render::InputState& in) {
 void MeleeGame::hud_menu_hotkeys(const render::InputState& in) {
     if (!cat_ || pause_menu_open_) return;
     if (!ui_hotkey_fires(cat_->hotkeys(), "PauseGame", in)) return;
+    if (net_) {
+        net_toggle_pause();
+        return;
+    }
     hud_ui_.menu.paused_by_key = !hud_ui_.menu.paused_by_key;
     clock_.set_paused(hud_ui_.menu.paused_by_key);
 }

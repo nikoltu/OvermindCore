@@ -12,14 +12,14 @@
 
 namespace omc::app {
 
+std::string ShellSettings::stored(const std::string& key) const {
+    if (get_) return get_(key);
+    auto it = mem_.find(key);
+    return it == mem_.end() ? std::string() : it->second;
+}
+
 std::string ShellSettings::get(const std::string& key) const {
-    std::string v;
-    if (get_) {
-        v = get_(key);
-    } else {
-        auto it = mem_.find(key);
-        if (it != mem_.end()) v = it->second;
-    }
+    std::string v = stored(key);
     if (!v.empty()) return v;
     auto d = defaults_.find(key);
     return d == defaults_.end() ? std::string() : d->second;
@@ -263,7 +263,21 @@ static render::RenderQuality quality_from(int shadows, int shadow_map, int terra
 }
 
 render::RenderQuality ShellSettings::scene_quality() const {
-    return quality_from(shadow_quality_level(), shadow_map_level(), terrain_quality_level(), doodad_density_level(), render_scale_level());
+    render::RenderQuality q =
+        quality_from(shadow_quality_level(), shadow_map_level(), terrain_quality_level(), doodad_density_level(), render_scale_level());
+    const auto picked = [&](const char* key, int top) {
+        const std::string v = get(key);
+        if (v.empty()) return -1;
+        return std::clamp(std::atoi(v.c_str()), 0, top);
+    };
+    if (!render::quality_terms_old()) {
+        const int models = picked("gfx.models", 2), effects = picked("gfx.effects", 3), shaders = picked("gfx.shaders", 3);
+        if (models >= 0) q.model_level = std::uint8_t(models);
+        if (effects >= 0) q.effects_level = std::uint8_t(effects);
+        if (shaders >= 0) q.shader_level = std::uint8_t(shaders);
+    }
+    if (!render::blob_shadow_old() && q.shadows == render::ShadowQuality::Off && picked("gfx.shadows", 3) == 0) q.blob_shadows = true;
+    return q;
 }
 
 render::RenderQuality ShellSettings::preset_quality(int preset) {
@@ -325,6 +339,25 @@ bool ShellSettings::apply_quality_spec(const std::string& spec, render::RenderQu
     return ok;
 }
 
+const std::vector<ShellSettings::Level>& ShellSettings::control_mode_levels() {
+    static const std::vector<Level> k = {{"KeyboardMouse", "Keyboard + Mouse", 0}, {"Touch", "Touch", 1}};
+    return k;
+}
+
+const std::vector<ShellSettings::Level>& ShellSettings::touch_layout_levels() {
+    static const std::vector<Level> k = {{"DoubleTap", "Double tap", 0}, {"Classic", "Classic", 1}, {"Smart", "Smart", 2}};
+    return k;
+}
+
+int ShellSettings::touch_pick_dp() const {
+    const int dp = get_int(kTouchPickKey, omc::platform::kTouchPickDefault);
+    return dp >= 0 && dp <= omc::platform::kTouchPickMax ? dp : omc::platform::kTouchPickDefault;
+}
+
+bool ShellSettings::set_touch_pick_dp(int dp) {
+    return dp >= 0 && dp <= omc::platform::kTouchPickMax && set(kTouchPickKey, std::to_string(dp));
+}
+
 int ShellSettings::level(const char* key, const std::vector<Level>& levels, int dflt) const {
     const std::string v = get(key);
     for (std::size_t i = 0; i < levels.size(); ++i)
@@ -349,9 +382,10 @@ void ShellSettings::cycle_profile_race(int dir) {
     const int i = (int(profile_race()) + dir + 4) % 4;
     set(kProfileRaceKey, std::to_string(i));
 }
-void ShellSettings::record_match(bool won) {
+void ShellSettings::record_match(bool won, bool drawn) {
     set(kProfileMatchesKey, std::to_string(get_int(kProfileMatchesKey, 0) + 1));
     if (won) set(kProfileWinsKey, std::to_string(get_int(kProfileWinsKey, 0) + 1));
+    if (drawn) set(kProfileDrawsKey, std::to_string(get_int(kProfileDrawsKey, 0) + 1));
 }
 
 bool ShellSettings::achievement_earned(const std::string& id, long long* when) const {

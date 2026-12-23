@@ -48,6 +48,8 @@
 #include "omc/render/overlay_pass.hpp"
 #include "omc/render/scene.hpp"
 #include "omc/render/scene_renderer.hpp"
+#include "omc/render/surface_choice.hpp"
+#include "omc/render/shared_pipelines.hpp"
 #include "omc/render/texture_decode.hpp"
 #include "omc/render/vk_helpers.hpp"
 #include "omc/render/vk_raii.hpp"
@@ -364,6 +366,13 @@ WindowResult run_game_window(const GameFrameFn& frame, const casc::Storage* stor
                              uint32_t width, uint32_t height,
                              const std::string& texture_root, uint32_t max_frames,
                              const std::function<data::EnvLight()>& env_provider, float shadow_clip, const std::function<const FogField*()>& fog_provider) {
+    struct DecodeGuard {
+        ~DecodeGuard() {
+            if (std::getenv("OMC_DECODE_DRAIN_OLD")) return;
+            if (TextureDecodePool* pool = TextureDecodePool::existing()) pool->drain();
+        }
+    } decode_guard;
+    (void)decode_guard;
 #if defined(__ANDROID__)
     if (!platform::host_wait_for_surface()) return WindowResult{};
     InputAccum accum;
@@ -407,36 +416,42 @@ WindowResult run_game_window(const GameFrameFn& frame, const casc::Storage* stor
         }
     } offer_guard{dev};
 
+    SurfaceFacts facts;
     {
         VkSurfaceCapabilitiesKHR caps0{};
         check(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(pd, rawSurf, &caps0),
               "vkGetPhysicalDeviceSurfaceCapabilitiesKHR");
-        VkExtent2D e0 = caps0.currentExtent;
-        if (e0.width == 0xFFFFFFFFu) {
-            e0.width = std::clamp(width, caps0.minImageExtent.width, caps0.maxImageExtent.width);
-            e0.height = std::clamp(height, caps0.minImageExtent.height, caps0.maxImageExtent.height);
-        }
+        const VkExtent2D e0 = choose_extent(caps0, width, height);
         if (e0.width == 0 || e0.height == 0) unavailable("surface extent is zero (minimized)");
         width = e0.width;
         height = e0.height;
+        facts.caps = caps0;
+        facts.extent = e0;
     }
     uint32_t nfmt = 0;
     vkGetPhysicalDeviceSurfaceFormatsKHR(pd, rawSurf, &nfmt, nullptr);
     if (nfmt == 0) unavailable("surface reports no formats");
     std::vector<VkSurfaceFormatKHR> fmts(nfmt);
     vkGetPhysicalDeviceSurfaceFormatsKHR(pd, rawSurf, &nfmt, fmts.data());
-    VkSurfaceFormatKHR fmt = fmts[0];
-    for (const auto& f : fmts)
-        if (f.format == VK_FORMAT_B8G8R8A8_UNORM && f.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) {
-            fmt = f;
-            break;
-        }
+    const VkSurfaceFormatKHR fmt = choose_surface_format(fmts, std::getenv("OMC_SURFACE_FORMAT_OLD") != nullptr);
+    {
+        VkPhysicalDeviceProperties props{};
+        vkGetPhysicalDeviceProperties(pd, &props);
+        VkFormatProperties depth{};
+        vkGetPhysicalDeviceFormatProperties(pd, VK_FORMAT_D32_SFLOAT, &depth);
+        facts.format = fmt;
+        facts.alpha = choose_composite_alpha(facts.caps.supportedCompositeAlpha, std::getenv("OMC_SURFACE_ALPHA_OLD") != nullptr);
+        facts.stage_samplers = props.limits.maxPerStageDescriptorSamplers;
+        facts.allocations = props.limits.maxMemoryAllocationCount;
+        facts.depth_linear = (depth.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) != 0;
+        std::fprintf(stderr, "%s\n", surface_line(facts).c_str());
+    }
 
     SceneRenderer::Tunables tun;
     tun.camera_fit_shadow = true;
     tun.shadow_clip = shadow_clip;
     tun.clear_color[0] = tun.clear_color[1] = tun.clear_color[2] = 0.0f;
-    tun.gpu_timing = gpu_prof_switch() ? 1 : 0;
+    tun.gpu_timing = gpu_prof_switch() ? 1 : 3;
     tun.live_quality = true;
     mem_mark("window: device + swapchain");
     SceneRenderer scene_renderer(pd, dev, queue, gfx, scaled_extent(width, render_quality().scale_pct),
@@ -584,7 +599,7 @@ WindowResult run_game_window(const GameFrameFn& frame, const casc::Storage* stor
     ovlGpi.layout = rawOvlLayout;
     ovlGpi.renderPass = rawPass;
     VkPipeline rawOvlPipeline = VK_NULL_HANDLE;
-    check(vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &ovlGpi, nullptr, &rawOvlPipeline),
+    check(vkCreateGraphicsPipelines(dev, SharedPipelines::of(dev)->cache(), 1, &ovlGpi, nullptr, &rawOvlPipeline),
           "vkCreateGraphicsPipelines(overlay)");
     Unique<VkPipeline> ovlPipeline(rawOvlPipeline, [dev](VkPipeline p) { vkDestroyPipeline(dev, p, nullptr); });
 
@@ -654,17 +669,38 @@ WindowResult run_game_window(const GameFrameFn& frame, const casc::Storage* stor
     uint32_t sc_w = width, sc_h = height;
     uint32_t ui_w = width, ui_h = height;
     int applied_vsync = 1;
+    const bool surface_lost_old = std::getenv("OMC_SURFACE_LOST_OLD") != nullptr;
+    int surface_losses = 0;
+    const bool device_results_old = std::getenv("OMC_DEVICE_RESULTS_OLD") != nullptr;
+    auto check_device = [device_results_old](VkResult r, const char* what) {
+        if (!device_results_old) check(r, what);
+    };
+
+    auto drop_surface = [&] {
+        vkDeviceWaitIdle(dev);
+        framebuffers.clear();
+        swap_views.clear();
+        submitSem.clear();
+        swap_images.clear();
+        swapchain.reset();
+        wsi.surface.reset();
+        rawSurf = VK_NULL_HANDLE;
+    };
+    auto surface_was_lost = [&](VkResult r) {
+        if (surface_lost_old || !surface_failed(r)) return false;
+        if (++surface_losses > kSurfaceTries) unavailable("the surface was lost and could not be made again");
+        std::fprintf(stderr, "[render] surface lost (%d), making a new one\n", int(r));
+        drop_surface();
+        return true;
+    };
 
     auto recreate_swapchain = [&]() -> bool {
         vkDeviceWaitIdle(dev);
         VkSurfaceCapabilitiesKHR caps{};
-        check(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(pd, rawSurf, &caps),
-              "vkGetPhysicalDeviceSurfaceCapabilitiesKHR(recreate)");
-        VkExtent2D extent = caps.currentExtent;
-        if (extent.width == 0xFFFFFFFFu) {
-            extent.width = std::clamp(sc_w, caps.minImageExtent.width, caps.maxImageExtent.width);
-            extent.height = std::clamp(sc_h, caps.minImageExtent.height, caps.maxImageExtent.height);
-        }
+        const VkResult caps_got = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(pd, rawSurf, &caps);
+        if (surface_was_lost(caps_got)) return false;
+        check(caps_got, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR(recreate)");
+        const VkExtent2D extent = choose_extent(caps, sc_w, sc_h);
         if (extent.width == 0 || extent.height == 0) return false;
 
         framebuffers.clear();
@@ -673,20 +709,18 @@ WindowResult run_game_window(const GameFrameFn& frame, const casc::Storage* stor
         swap_images.clear();
         VkSwapchainKHR old = swapchain.get();
 
-        uint32_t want_images = caps.minImageCount + 1;
-        if (caps.maxImageCount > 0 && want_images > caps.maxImageCount) want_images = caps.maxImageCount;
         VkSwapchainCreateInfoKHR sci{};
         sci.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR;
         sci.surface = rawSurf;
-        sci.minImageCount = want_images;
+        sci.minImageCount = choose_image_count(caps);
         sci.imageFormat = fmt.format;
         sci.imageColorSpace = fmt.colorSpace;
         sci.imageExtent = extent;
         sci.imageArrayLayers = 1;
         sci.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
         sci.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
-        sci.preTransform = caps.currentTransform;
-        sci.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+        sci.preTransform = choose_transform(caps);
+        sci.compositeAlpha = choose_composite_alpha(caps.supportedCompositeAlpha, std::getenv("OMC_SURFACE_ALPHA_OLD") != nullptr);
         {
             uint32_t pm_n = 0;
             vkGetPhysicalDeviceSurfacePresentModesKHR(pd, rawSurf, &pm_n, nullptr);
@@ -706,15 +740,16 @@ WindowResult run_game_window(const GameFrameFn& frame, const casc::Storage* stor
         sci.clipped = VK_TRUE;
         sci.oldSwapchain = old;
         VkSwapchainKHR rawSwap = VK_NULL_HANDLE;
-        if (vkCreateSwapchainKHR(dev, &sci, nullptr, &rawSwap) != VK_SUCCESS)
-            unavailable("vkCreateSwapchainKHR failed");
+        const VkResult made = vkCreateSwapchainKHR(dev, &sci, nullptr, &rawSwap);
+        if (surface_was_lost(made)) return false;
+        if (made != VK_SUCCESS) unavailable("vkCreateSwapchainKHR failed");
         swapchain = Unique<VkSwapchainKHR>(rawSwap, [dev](VkSwapchainKHR s) {
             if (s) vkDestroySwapchainKHR(dev, s, nullptr); });
 
         uint32_t n = 0;
-        vkGetSwapchainImagesKHR(dev, rawSwap, &n, nullptr);
+        check_device(vkGetSwapchainImagesKHR(dev, rawSwap, &n, nullptr), "vkGetSwapchainImagesKHR");
         swap_images.resize(n);
-        vkGetSwapchainImagesKHR(dev, rawSwap, &n, swap_images.data());
+        check_device(vkGetSwapchainImagesKHR(dev, rawSwap, &n, swap_images.data()), "vkGetSwapchainImagesKHR");
         nimg = n;
 
         swap_views.resize(nimg);
@@ -772,18 +807,12 @@ WindowResult run_game_window(const GameFrameFn& frame, const casc::Storage* stor
         return true;
     };
 
-    if (!recreate_swapchain()) unavailable("surface extent is zero (minimized)");
+    if (!recreate_swapchain()) unavailable(rawSurf == VK_NULL_HANDLE ? "the surface was lost at the start" : "surface extent is zero (minimized)");
 
 #if defined(__ANDROID__)
     platform::host_on_surface_lost([&] {
-        vkDeviceWaitIdle(dev);
-        framebuffers.clear();
-        swap_views.clear();
-        submitSem.clear();
-        swap_images.clear();
-        swapchain.reset();
-        wsi.surface.reset();
-        rawSurf = VK_NULL_HANDLE;
+        drop_surface();
+        surface_losses = 0;
     });
     struct LostGuard { ~LostGuard() { platform::host_on_surface_lost(nullptr); } } lost_guard;
     (void)lost_guard;
@@ -808,8 +837,22 @@ WindowResult run_game_window(const GameFrameFn& frame, const casc::Storage* stor
     GetWindowRect(rawWin, &windowed_rect);
 #endif
 
+#if defined(__ANDROID__)
+    const bool touch_early = std::getenv("OMC_TOUCH_FRAME_OLD") != nullptr;
+    const auto read_touch = [&accum] {
+        const platform::TouchFrame tf = platform::host_touch_frame(mono_ms());
+        accum.mouse_x = tf.x;
+        accum.mouse_y = tf.y;
+        accum.left = tf.left;
+        accum.right = tf.right;
+        accum.middle = tf.middle;
+        accum.wheel += tf.wheel;
+    };
+#endif
+
     while (running) {
         OMC_PROF_SCOPE("loop_iter");
+        const auto input_taken = std::chrono::steady_clock::now();
 #if defined(__ANDROID__)
         platform::host_pump(platform::host_paused() ? 50 : 0);
         if (platform::host_quit_requested()) accum.quit = true;
@@ -818,24 +861,10 @@ WindowResult run_game_window(const GameFrameFn& frame, const casc::Storage* stor
         if (platform::host_paused() || !platform::host_window()) {
             if (!running) break;
             frame_clock.reset();
+            frame_live().restart();
             continue;
         }
-        if (rawSurf == VK_NULL_HANDLE) {
-            VkInstance raw_inst = wsi.instance.get();
-            rawSurf = create_native_surface(raw_inst, NativeSurface{static_cast<ANativeWindow*>(platform::host_window())});
-            if (rawSurf == VK_NULL_HANDLE) unavailable("surface re-creation failed");
-            wsi.surface = Unique<VkSurfaceKHR>(rawSurf, [raw_inst](VkSurfaceKHR s) { vkDestroySurfaceKHR(raw_inst, s, nullptr); });
-            if (!recreate_swapchain()) { sleep_ms(10); continue; }
-        }
-        {
-            const platform::TouchFrame tf = platform::host_touch_frame(mono_ms());
-            accum.mouse_x = tf.x;
-            accum.mouse_y = tf.y;
-            accum.left = tf.left;
-            accum.right = tf.right;
-            accum.middle = tf.middle;
-            accum.wheel += tf.wheel;
-        }
+        if (touch_early) read_touch();
 #else
         MSG m;
         while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) {
@@ -845,6 +874,22 @@ WindowResult run_game_window(const GameFrameFn& frame, const casc::Storage* stor
         }
         if (accum.quit) running = false;
 #endif
+
+        if (rawSurf == VK_NULL_HANDLE) {
+            if (surface_losses > 1) sleep_ms(50);
+            VkInstance raw_inst = wsi.instance.get();
+#if defined(__ANDROID__)
+            rawSurf = create_native_surface(raw_inst, NativeSurface{static_cast<ANativeWindow*>(platform::host_window())});
+#else
+            rawSurf = create_native_surface(raw_inst, NativeSurface{hinst, rawWin});
+#endif
+            if (rawSurf == VK_NULL_HANDLE) {
+                if (surface_was_lost(VK_ERROR_SURFACE_LOST_KHR)) continue;
+                unavailable("surface re-creation failed");
+            }
+            wsi.surface = Unique<VkSurfaceKHR>(rawSurf, [raw_inst](VkSurfaceKHR s) { vkDestroySurfaceKHR(raw_inst, s, nullptr); });
+            if (!recreate_swapchain()) { sleep_ms(10); continue; }
+        }
 
 #if !defined(__ANDROID__)
         {
@@ -873,7 +918,9 @@ WindowResult run_game_window(const GameFrameFn& frame, const casc::Storage* stor
 #endif
 
         VkSurfaceCapabilitiesKHR cur_caps{};
-        vkGetPhysicalDeviceSurfaceCapabilitiesKHR(pd, rawSurf, &cur_caps);
+        const VkResult cur_got = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(pd, rawSurf, &cur_caps);
+        if (surface_was_lost(cur_got)) continue;
+        check_device(cur_got, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR");
         VkExtent2D cur_ext = cur_caps.currentExtent;
         const bool zero_surface =
             (cur_ext.width == 0 || cur_ext.height == 0) && cur_ext.width != 0xFFFFFFFFu;
@@ -881,15 +928,19 @@ WindowResult run_game_window(const GameFrameFn& frame, const casc::Storage* stor
             if (!running) break;
             sleep_ms(10);
             frame_clock.reset();
+            frame_live().restart();
             continue;
         }
 
-        if (accum.resized ||
+        if (swapchain.get() == VK_NULL_HANDLE || accum.resized ||
             (cur_ext.width != 0xFFFFFFFFu && (cur_ext.width != sc_w || cur_ext.height != sc_h))) {
             accum.resized = false;
             if (!recreate_swapchain()) { sleep_ms(10); continue; }
         }
 
+#if defined(__ANDROID__)
+        if (!touch_early) read_touch();
+#endif
         float dt_ms = frame_clock.tick();
         if (dt_ms > 250.0f) dt_ms = 250.0f;
 
@@ -959,13 +1010,14 @@ WindowResult run_game_window(const GameFrameFn& frame, const casc::Storage* stor
         if (result.frames_presented == 0) mem_mark("first frame: step + overlay (callback)");
         (void)cb_ms;
         if (!cont || accum.quit) running = false;
+        if (rawSurf == VK_NULL_HANDLE) continue;
         const bool has_overlay = overlay.size() == size_t(ui_w) * size_t(ui_h) * 4;
 
         if (env_provider) scene_renderer.set_environment(env_provider());
 
         VkFence raw_fence = fence.get();
-        { OMC_PROF_SCOPE("fence_wait");
-          vkWaitForFences(dev, 1, &raw_fence, VK_TRUE, UINT64_MAX); }
+        { OMC_PROF_SCOPE_LIVE("fence_wait", Wait);
+          check_device(vkWaitForFences(dev, 1, &raw_fence, VK_TRUE, UINT64_MAX), "vkWaitForFences"); }
         OMC_PROF_SCOPE("submit_half");
         scene_renderer.resize(scaled_extent(sc_w, render_quality().scale_pct), scaled_extent(sc_h, render_quality().scale_pct));
         if (fog_provider) {
@@ -1013,7 +1065,9 @@ WindowResult run_game_window(const GameFrameFn& frame, const casc::Storage* stor
 
         VkSwapchainKHR cur_swap = swapchain.get();
         uint32_t idx = 0;
-        VkResult ar = vkAcquireNextImageKHR(dev, cur_swap, UINT64_MAX, acquireSem.get(), VK_NULL_HANDLE, &idx);
+        VkResult ar = VK_SUCCESS;
+        { OMC_PROF_SCOPE_LIVE("acquire", Wait); ar = vkAcquireNextImageKHR(dev, cur_swap, UINT64_MAX, acquireSem.get(), VK_NULL_HANDLE, &idx); }
+        if (surface_was_lost(ar)) continue;
         if (ar == VK_ERROR_OUT_OF_DATE_KHR) {
             recreate_swapchain();
             continue;
@@ -1022,7 +1076,7 @@ WindowResult run_game_window(const GameFrameFn& frame, const casc::Storage* stor
             recreate_swapchain();
             continue;
         }
-        vkResetFences(dev, 1, &raw_fence);
+        check_device(vkResetFences(dev, 1, &raw_fence), "vkResetFences");
 
         check(vkResetCommandBuffer(cmd, 0), "vkResetCommandBuffer");
         VkCommandBufferBeginInfo bbi{};
@@ -1030,6 +1084,10 @@ WindowResult run_game_window(const GameFrameFn& frame, const casc::Storage* stor
         check(vkBeginCommandBuffer(cmd, &bbi), "vkBeginCommandBuffer");
 
         scene_renderer.record(cmd, live, cam, pverts, pgroups);
+        scene_renderer.gpu_timer().scene_done(cmd);
+        frame_live().drawn = int(scene_renderer.lit_drawn());
+        frame_live().width = sc_w;
+        frame_live().height = sc_h;
 
         VkImageMemoryBarrier lb{};
         lb.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
@@ -1128,8 +1186,12 @@ WindowResult run_game_window(const GameFrameFn& frame, const casc::Storage* stor
         ppi.pSwapchains = &cur_swap;
         ppi.pImageIndices = &idx;
         VkResult pr = VK_SUCCESS;
-        { OMC_PROF_SCOPE("present"); pr = vkQueuePresentKHR(queue, &ppi); }
-        if (pr == VK_SUCCESS || pr == VK_SUBOPTIMAL_KHR) ++result.frames_presented;
+        { OMC_PROF_SCOPE_LIVE("present", Wait); pr = vkQueuePresentKHR(queue, &ppi); }
+        frame_live().add(LiveSlot::Input, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - input_taken).count());
+        if (pr == VK_SUCCESS || pr == VK_SUBOPTIMAL_KHR) {
+            ++result.frames_presented;
+            surface_losses = 0;
+        }
         if (result.frames_presented == 1 && !first_present_marked) {
             first_present_marked = true;
             mem_mark("first frame: record + submit + present");
@@ -1138,6 +1200,7 @@ WindowResult run_game_window(const GameFrameFn& frame, const casc::Storage* stor
 #if defined(__ANDROID__)
         if (pr == VK_SUBOPTIMAL_KHR) pr = VK_SUCCESS;
 #endif
+        if (surface_was_lost(pr)) continue;
         if (pr == VK_ERROR_OUT_OF_DATE_KHR || pr == VK_SUBOPTIMAL_KHR || accum.resized) {
             accum.resized = false;
             recreate_swapchain();

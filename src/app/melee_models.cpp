@@ -1,9 +1,11 @@
 #include "omc/core/env_once.hpp"
+#include "omc/app/glaze_version.hpp"
 #include "omc/app/melee_models.hpp"
 
 #include <cstring>
 #include "omc/formats/m3.hpp"
 #include "omc/render/anim.hpp"
+#include "omc/render/quality.hpp"
 #include "omc/render/vertex_ao.hpp"
 #include "omc/render/texture_decode.hpp"
 #include <memory>
@@ -228,10 +230,14 @@ UnitModelSource unit_model_source(const casc::Storage& store, const data::Catalo
         }
     }
     if (OMC_ENV_ONCE("OMC_NO_OPTION_MODELSWAP") || !cat.find("CActorUnit", token)) return out;
+    static const char* const kShaderNames[] = {"Low", "Medium", "High", "Ultra", "Extreme"};
+    const std::string shader_term = render::quality_terms_old()
+                                        ? std::string("Option Shader Ultra")
+                                        : std::string("Option Shader ") + kShaderNames[std::min<int>(4, render::render_quality().shader_level)];
     for (const core::XmlNode& n : cat.resolved("CActorUnit", token)) {
         if (n.name != "On") continue;
         const std::string terms = n.attr_or("Terms", ""), send = n.attr_or("Send", "");
-        if (terms.compare(0, 13, "ActorCreation") != 0 || terms.find("Option Shader Ultra") == std::string::npos) continue;
+        if (terms.compare(0, 13, "ActorCreation") != 0 || terms.find(shader_term) == std::string::npos) continue;
         if (send.compare(0, 10, "ModelSwap ") != 0) continue;
         const std::string swap_id = send.substr(10);
         std::optional<std::string> sp = cat.scalar("CModel", swap_id, "Model");
@@ -1232,10 +1238,25 @@ const formats::Model* MeleeModels::cmodel(casc::Storage& store, const std::strin
     return (fm.vertex_count > 0 || !fm.particles.empty() || !fm.ribbons.empty()) ? &fm : nullptr;
 }
 
+const formats::Model* MeleeModels::effect_cmodel(casc::Storage& store, const std::string& cmodel_id) {
+    if (const formats::Model* m = cmodel(store, cmodel_id)) return m;
+    static const bool kOld = std::getenv("OMC_FX_PROJECTOR_MODEL_OLD") != nullptr;
+    if (kOld || cmodel_id.empty()) return nullptr;
+    auto mit = burn_models_.find(cmodel_id);
+    return mit != burn_models_.end() && !mit->second.projectors.empty() ? &mit->second : nullptr;
+}
+
 MeleeModels::Glazed MeleeModels::glazed_model(const formats::Model& body, const formats::Model& glaze) {
     const auto key = std::make_pair(&body, &glaze);
     auto it = glazed_.find(key);
-    if (it == glazed_.end()) {
+    bool build = it == glazed_.end();
+    std::uint64_t version = 0;
+    if (!glaze_key_old() && (build || it->second.body_id != body.identity.value() || it->second.glaze_id != glaze.identity.value())) {
+        version = glaze_version(glaze);
+        build = build || it->second.body_id != body.identity.value() || it->second.glaze_version != version;
+        if (!build) it->second.glaze_id = glaze.identity.value();
+    }
+    if (build) {
         formats::Model m = body;
         m.materials = glaze.materials;
         m.material_refs = glaze.material_refs;
@@ -1258,9 +1279,9 @@ MeleeModels::Glazed MeleeModels::glazed_model(const formats::Model& body, const 
             while (m.stg.size() + 1 < m.sequences.size()) m.stg.push_back({});
             m.stg.push_back(std::move(g));
         }
-        it = glazed_.emplace(key, std::make_pair(std::move(m), first)).first;
+        it = glazed_.insert_or_assign(key, GlazedSlot{std::move(m), first, body.identity.value(), glaze.identity.value(), version}).first;
     }
-    return {&it->second.first, it->second.second};
+    return {&it->second.model, it->second.first_seq};
 }
 
 const std::vector<MeleeModels::BurnState>& MeleeModels::burn_states(casc::Storage& store, const std::string& unit_id) {

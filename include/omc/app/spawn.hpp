@@ -16,10 +16,14 @@ inline std::vector<std::pair<sim::Fixed, sim::Fixed>> spawn_slots_of(const data:
     return slots;
 }
 
+void fold_live_attribute_bonus(const data::Catalog& cat, const data::UpgradeCatalog& up, const std::string& weapon_id,
+                               const std::vector<std::string>& researched, uint32_t& bits, sim::Fixed& amount);
 void weapon_attribute_bonus(const data::Catalog& cat, const std::string& weapon_id,
                             std::uint32_t& bits, sim::Fixed& amount,
                             const data::UpgradeCatalog* up = nullptr,
                             const std::vector<std::string>* researched = nullptr);
+
+void order_splash_rings(std::vector<std::pair<double, double>>& rings);
 
 sim::BuildVerb worker_build_verb(const data::Catalog& cat, const std::string& worker_unit_id);
 
@@ -27,7 +31,8 @@ sim::Unit make_unit(const data::Catalog& cat, const std::string& unit_id,
                     int player, sim::Fixed x = sim::Fixed(),
                     sim::Fixed y = sim::Fixed());
 
-bool arm_enabled_weapon(const data::Catalog& cat, sim::Unit& u, const std::string& weapon);
+bool arm_enabled_weapon(const data::Catalog& cat, sim::Unit& u, const std::string& weapon,
+                        const sim::World::UnitRefold& refold = {});
 bool apply_wander_behavior(const data::Catalog& cat, sim::Unit& u, const std::string& beh);
 
 inline constexpr float kPlacedStructureFacing = 3.9253f;

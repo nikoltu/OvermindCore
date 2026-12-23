@@ -1,30 +1,96 @@
 #include "omc/audio/mixer.hpp"
 #include "omc/platform/file.hpp"
 
+#include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <fstream>
 #include <stdexcept>
 
 namespace omc::audio {
 
+namespace {
+
+bool edges_old() {
+    const char* v = std::getenv("OMC_AUDIO_EDGE_OLD");
+    return v && *v && *v != '0';
+}
+
+double clean_gain(float g) { return std::isfinite(g) && g > 0.0f ? static_cast<double>(g) : 0.0; }
+
+}
+
 Mixer::Mixer(std::uint32_t out_rate, int out_channels)
-    : out_rate_(out_rate), out_channels_(out_channels) {
+    : out_rate_(out_rate), out_channels_(out_channels), edge_ms_(edges_old() ? 0 : kEdgeMs) {
     if (out_rate_ == 0) throw std::runtime_error("audio::Mixer: out_rate must be non-zero");
     if (out_channels_ != 1 && out_channels_ != 2)
         throw std::runtime_error("audio::Mixer: out_channels must be 1 or 2");
 }
 
+void Mixer::set_out_rate(std::uint32_t rate) {
+    if (rate == 0) throw std::runtime_error("audio::Mixer: out_rate must be non-zero");
+    out_rate_ = rate;
+}
+
 int Mixer::add_voice(const Voice& v) {
     voices_.push_back(v);
+    Edge e;
+    e.gain = Ramp{static_cast<double>(v.gain), static_cast<double>(v.gain), 0, 0};
+    edges_.push_back(e);
     return static_cast<int>(voices_.size()) - 1;
 }
 
 void Mixer::stop(int id) {
-    if (id >= 0 && id < static_cast<int>(voices_.size())) voices_[id].active = false;
+    if (!is_active(id)) return;
+    const std::size_t i = static_cast<std::size_t>(id);
+    voices_[i].active = false;
+    Edge& e = edges_[i];
+    e.releasing = e.heard && edge_ms_ > 0;
+    e.level.go(0.0, e.releasing ? frames_of(edge_ms_) : 0);
 }
 
 void Mixer::start(int id) {
-    if (id >= 0 && id < static_cast<int>(voices_.size())) voices_[id].active = true;
+    if (id < 0 || id >= static_cast<int>(voices_.size()) || is_active(id)) return;
+    const std::size_t i = static_cast<std::size_t>(id);
+    voices_[i].active = true;
+    Edge& e = edges_[i];
+    e.releasing = false;
+    e.level.go(1.0, voices_[i].cursor > 0.0 ? frames_of(edge_ms_) : 0);
+}
+
+void Mixer::set_voice_gain(int id, float gain, std::uint32_t fade_ms) {
+    if (id < 0 || id >= static_cast<int>(voices_.size())) return;
+    const std::size_t i = static_cast<std::size_t>(id);
+    Edge& e = edges_[i];
+    const double next = clean_gain(gain);
+    const std::uint64_t frames = frames_of(e.heard ? std::max(fade_ms, edge_ms_) : fade_ms);
+    if (e.gain.to == next && e.gain.left() <= frames) return;
+    voices_[i].gain = static_cast<float>(next);
+    e.gain.go(next, frames);
+}
+
+int Mixer::bus(const std::string& name) {
+    for (std::size_t i = 0; i < buses_.size(); ++i)
+        if (buses_[i].name == name) return static_cast<int>(i);
+    buses_.push_back(Bus{name, Ramp{}});
+    return static_cast<int>(buses_.size()) - 1;
+}
+
+void Mixer::set_bus_gain(int bus, float gain, std::uint32_t fade_ms) {
+    if (bus < 0 || bus >= static_cast<int>(buses_.size())) return;
+    Ramp& r = buses_[static_cast<std::size_t>(bus)].gain;
+    const double next = clean_gain(gain);
+    bool sounding = false;
+    for (std::size_t i = 0; i < voices_.size() && !sounding; ++i)
+        sounding = voices_[i].bus == bus && edges_[i].heard && (voices_[i].active || edges_[i].releasing);
+    const std::uint64_t frames = frames_of(sounding ? std::max(fade_ms, edge_ms_) : fade_ms);
+    if (r.to == next && r.left() <= frames) return;
+    r.go(next, frames);
+}
+
+float Mixer::bus_gain(int bus) const {
+    if (bus < 0 || bus >= static_cast<int>(buses_.size())) return 1.0f;
+    return static_cast<float>(buses_[static_cast<std::size_t>(bus)].gain.to);
 }
 
 bool Mixer::is_active(int id) const {
@@ -51,12 +117,17 @@ void Mixer::mix(std::int16_t* out, std::size_t out_frames) {
     const int oc = out_channels_;
     std::vector<double> acc(out_frames * static_cast<std::size_t>(oc), 0.0);
 
-    for (Voice& v : voices_) {
-        if (!v.active || v.samples == nullptr || v.frame_count == 0 || v.channels < 1)
+    for (std::size_t vi = 0; vi < voices_.size(); ++vi) {
+        Voice& v = voices_[vi];
+        Edge& e = edges_[vi];
+        if ((!v.active && !e.releasing) || v.samples == nullptr || v.frame_count == 0 || v.channels < 1)
             continue;
+        const Ramp* bus = v.bus >= 0 && v.bus < static_cast<int>(buses_.size()) ? &buses_[static_cast<std::size_t>(v.bus)].gain : nullptr;
+        const bool steady = e.level.settled() && e.gain.settled() && (!bus || bus->settled());
 
         const double step = static_cast<double>(v.src_rate) / static_cast<double>(out_rate_);
-        const double g = static_cast<double>(v.gain);
+        double g = e.level.at(0) * e.gain.at(0) * (bus ? bus->at(0) : 1.0);
+        if (out_frames > 0) e.heard = true;
         const double pan = v.pan < -1.0f ? -1.0 : (v.pan > 1.0f ? 1.0 : static_cast<double>(v.pan));
         const double theta = (pan + 1.0) * 0.78539816339744831;
         const double gl = std::cos(theta) * 1.4142135623730951, gr = std::sin(theta) * 1.4142135623730951;
@@ -69,8 +140,13 @@ void Mixer::mix(std::int16_t* out, std::size_t out_frames) {
                     v.cursor = std::fmod(v.cursor, static_cast<double>(fc));
                 } else {
                     v.active = false;
+                    e.releasing = false;
                     break;
                 }
+            }
+            if (!steady) {
+                if (e.releasing && f >= e.level.left()) break;
+                g = e.level.at(f) * e.gain.at(f) * (bus ? bus->at(f) : 1.0);
             }
 
             const std::size_t i0 = static_cast<std::size_t>(v.cursor);
@@ -105,7 +181,11 @@ void Mixer::mix(std::int16_t* out, std::size_t out_frames) {
 
             v.cursor += step;
         }
+        e.level.advance(out_frames);
+        e.gain.advance(out_frames);
+        if (e.level.settled()) e.releasing = false;
     }
+    for (Bus& b : buses_) b.gain.advance(out_frames);
 
     for (std::size_t i = 0; i < acc.size(); ++i) out[i] = clamp_i16(acc[i]);
 }

@@ -23,6 +23,17 @@ layout(push_constant) uniform PC {
     mat4  fogFromNdc;
 } pc;
 
+layout(constant_id = 0) const bool kRawReads = false;
+const float kHalfMax = 65504.0;
+vec4 hdr_at(vec2 uv) {
+    const vec4 c = texture(hdrTex, uv);
+    return kRawReads ? c : vec4(mix(min(c.rgb, vec3(kHalfMax)), vec3(0.0), isnan(c.rgb)), c.a);
+}
+vec4 bloom_at(vec2 uv) {
+    const vec4 c = texture(bloomTex, uv);
+    return kRawReads ? c : vec4(mix(min(c.rgb, vec3(kHalfMax)), vec3(0.0), isnan(c.rgb)), c.a);
+}
+
 float retail_tonemap(float L) {
     if (pc.hdrOperator == 1) return 1.0 - exp(-pc.exposure * L);
     if (pc.hdrOperator == 2) return log(L + 1.0) / log(pc.exposure + 1.0);
@@ -78,10 +89,10 @@ vec3 bloom() {
     const vec2 px = (1.0 / vec2(textureSize(hdrTex, 0))) * max(pc.bloomScale, 0.25);
     const vec2 kRing[8] = vec2[8](vec2(1.0, 0.0), vec2(0.7071, 0.7071), vec2(0.0, 1.0), vec2(-0.7071, 0.7071),
                                   vec2(-1.0, 0.0), vec2(-0.7071, -0.7071), vec2(0.0, -1.0), vec2(0.7071, -0.7071));
-    vec3 acc = max(texture(hdrTex, vUV).rgb * pc.exposure - pc.bloomThreshold, vec3(0.0)) * 0.2;
+    vec3 acc = max(hdr_at( vUV).rgb * pc.exposure - pc.bloomThreshold, vec3(0.0)) * 0.2;
     for (int i = 0; i < 8; ++i) {
-        acc += max(texture(hdrTex, vUV + kRing[i] * px * 3.0).rgb * pc.exposure - pc.bloomThreshold, vec3(0.0)) * 0.06;
-        acc += max(texture(hdrTex, vUV + kRing[i] * px * 8.0).rgb * pc.exposure - pc.bloomThreshold, vec3(0.0)) * 0.04;
+        acc += max(hdr_at( vUV + kRing[i] * px * 3.0).rgb * pc.exposure - pc.bloomThreshold, vec3(0.0)) * 0.06;
+        acc += max(hdr_at( vUV + kRing[i] * px * 8.0).rgb * pc.exposure - pc.bloomThreshold, vec3(0.0)) * 0.04;
     }
     return acc * pc.bloomGain;
 }
@@ -147,7 +158,7 @@ float dof_coc(float z) {
     return clamp((abs(z - f.x) - f.y) / max(f.z - f.y, 1e-4), 0.0, 1.0) * f.w;
 }
 vec3 lit_color() {
-    const vec3 c0 = texture(hdrTex, vUV).rgb;
+    const vec3 c0 = hdr_at( vUV).rgb;
     if (pc.dofOn != 1 || pc.fogOn != 0) return c0;
     const float coc = min(dof_coc(dof_view_z(vUV)), 1.0);
     if (coc <= 0.01) return c0;
@@ -163,7 +174,7 @@ vec3 lit_color() {
     for (int i = 0; i < 16; ++i) {
         const vec2 uv = vUV + kDisc[i] * r * px;
         const float w = max(min(dof_coc(dof_view_z(uv)), 1.0), 0.05);
-        acc += texture(hdrTex, uv).rgb * w;
+        acc += hdr_at( uv).rgb * w;
         wsum += w;
     }
     return acc / wsum;
@@ -173,15 +184,15 @@ void main() {
     if (pc.hdrOperator >= 0 && pc.curve == 0) {
         vec3 c = lit_color();
         if (pc.bloomGain > 0.0 && pc.bloomMap != 0) {
-            c += texture(bloomTex, vUV).rgb * pc.bloomGain;
+            c += bloom_at( vUV).rgb * pc.bloomGain;
         } else if (pc.bloomGain > 0.0) {
             const vec2 px = (1.0 / vec2(textureSize(hdrTex, 0))) * max(pc.bloomScale, 0.25);
             const vec2 kRing[8] = vec2[8](vec2(1.0, 0.0), vec2(0.7071, 0.7071), vec2(0.0, 1.0), vec2(-0.7071, 0.7071),
                                           vec2(-1.0, 0.0), vec2(-0.7071, -0.7071), vec2(0.0, -1.0), vec2(0.7071, -0.7071));
             vec3 acc = max(c - pc.bloomThreshold, vec3(0.0)) * 0.2;
             for (int i = 0; i < 8; ++i) {
-                acc += max(texture(hdrTex, vUV + kRing[i] * px * 3.0).rgb - pc.bloomThreshold, vec3(0.0)) * 0.06;
-                acc += max(texture(hdrTex, vUV + kRing[i] * px * 8.0).rgb - pc.bloomThreshold, vec3(0.0)) * 0.04;
+                acc += max(hdr_at( vUV + kRing[i] * px * 3.0).rgb - pc.bloomThreshold, vec3(0.0)) * 0.06;
+                acc += max(hdr_at( vUV + kRing[i] * px * 8.0).rgb - pc.bloomThreshold, vec3(0.0)) * 0.04;
             }
             c += acc * pc.bloomGain;
         }
@@ -191,14 +202,14 @@ void main() {
             c = mix(c, vec3(L), ratio);
         }
         c = L > 1e-6 ? c * (retail_tonemap(L) / L) : vec3(0.0);
-        const float litShare = pc.keepAlpha != 0 ? 1.0 : clamp(texture(hdrTex, vUV).a, 0.0, 1.0);
+        const float litShare = pc.keepAlpha != 0 ? 1.0 : clamp(hdr_at( vUV).a, 0.0, 1.0);
         const vec3 tmc = clamp(c, 0.0, 1.0);
         const vec3 glow = (int(floor((pc.colHue + 32.0) / 64.0)) & 2) == 0 ? min(tmc, vec3(15.0 / 16.0)) : tmc;
         const vec3 disp = fog_of_war(mix(glow, colorize_hsl(tmc), litShare));
-        outColor = vec4(disp, pc.keepAlpha != 0 ? texture(hdrTex, vUV).a : 1.0);
+        outColor = vec4(disp, pc.keepAlpha != 0 ? hdr_at( vUV).a : 1.0);
         return;
     }
-    vec3 hdr = texture(hdrTex, vUV).rgb * pc.exposure;
+    vec3 hdr = hdr_at( vUV).rgb * pc.exposure;
     if (pc.bloomGain > 0.0) hdr += bloom();
     vec3 mapped;
     if (pc.curve == 1) mapped = reinhard(hdr);
@@ -206,8 +217,8 @@ void main() {
     else if (pc.curve == 3) mapped = aces(hdr);
     else mapped = clamp(reinhard_white(hdr, pc.whitePoint), 0.0, 1.0);
     vec3 disp = to_srgb(clamp(mapped, 0.0, 1.0));
-    if (pc.curve == 0) disp = mix(disp, colorize_hsl(disp), pc.keepAlpha != 0 ? 1.0 : clamp(texture(hdrTex, vUV).a, 0.0, 1.0));
+    if (pc.curve == 0) disp = mix(disp, colorize_hsl(disp), pc.keepAlpha != 0 ? 1.0 : clamp(hdr_at( vUV).a, 0.0, 1.0));
     if (pc.curve == 4) disp = colorize(to_srgb(clamp(reinhard_white(hdr, pc.whitePoint), 0.0, 1.0)));
     if (pc.curve == 5) disp = colorize_display(to_srgb(clamp(reinhard_white(hdr, pc.whitePoint), 0.0, 1.0)));
-    outColor = vec4(fog_of_war(disp), pc.keepAlpha != 0 ? texture(hdrTex, vUV).a : 1.0);
+    outColor = vec4(fog_of_war(disp), pc.keepAlpha != 0 ? hdr_at( vUV).a : 1.0);
 }

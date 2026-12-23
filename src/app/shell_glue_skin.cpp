@@ -36,15 +36,25 @@ bool GlueSkin::background(Ui& ui) {
     std::vector<std::uint8_t>* out = ui.canvas();
     if (!out || !backdrop_ || GlueBackdrop::switched_off()) return false;
     const std::uint32_t w = ui.view_w(), h = ui.view_h();
+    const Rect win = ui.window();
+    const std::uint32_t fw = std::uint32_t(win.w()), fh = std::uint32_t(win.h());
     const GlueBackdrop::Frame* f = nullptr;
     {
         OMC_PROF_SCOPE("ui.backdrop");
-        f = backdrop_(w, h);
+        f = backdrop_(fw, fh);
     }
     ui_repaint().note_backdrop(f, f ? f->t_ms : -1.0, f ? f->w : 0, f ? f->h : 0);
-    if (!f || f->w != w || f->h != h || out->size() < f->rgba.size()) return false;
+    if (!f || f->w != fw || f->h != fh || out->size() < f->rgba.size()) return false;
     OMC_PROF_SCOPE("ui.backdrop_copy");
     const ui::PaintRegion& pr = ui::paint_region();
+    if (fw != w || fh != h) {
+        const int x0 = std::max(pr.x0, win.x0), y0 = std::max(pr.y0, win.y0), x1 = std::min(pr.x1, win.x1), y1 = std::min(pr.y1, win.y1);
+        for (int y = y0; y < y1 && x1 > x0; ++y) {
+            const std::size_t from = (std::size_t(y - win.y0) * fw + std::size_t(x0 - win.x0)) * 4;
+            std::copy_n(f->rgba.begin() + std::ptrdiff_t(from), std::size_t(x1 - x0) * 4, out->begin() + std::ptrdiff_t((std::size_t(y) * w + std::size_t(x0)) * 4));
+        }
+        return true;
+    }
     const int x0 = std::max(pr.x0, 0), y0 = std::max(pr.y0, 0), x1 = std::min(pr.x1, int(w)), y1 = std::min(pr.y1, int(h));
     if (x0 == 0 && y0 == 0 && x1 == int(w) && y1 == int(h)) {
         std::copy(f->rgba.begin(), f->rgba.end(), out->begin());
@@ -81,16 +91,17 @@ int GlueSkin::button(Ui& ui, Rect r, const std::string& label, ButtonKind kind, 
         return kind == ButtonKind::Menu || label.empty() ? 1 : 2;
     }
     const char* style = kind == ButtonKind::Primary ? "BattlenetAlternateButton" : kind == ButtonKind::Ghost ? "BattlenetSmallButton" : "BattlenetStandardButton";
-    const float k = float(ui.view_h()) / RetailGlue::kRefH;
+    const float k = float(ui.view_h()) / RetailGlue::kRefH * ui.zoom();
     float fit = 1.0f;
     if (kind != ButtonKind::Menu && !label.empty()) {
         const float avail = float(r.w() - ui.px(12.0f));
         const float tw = rg_.text_width(kind == ButtonKind::Ghost ? label : upper(label), style, k) * k;
         if (tw > avail && avail > 0.0f) fit = avail / tw;
     }
-    const std::string text = kind == ButtonKind::Menu || fit < 1.0f ? std::string() : label;
+    const bool own = kind != ButtonKind::Menu && !label.empty() && (fit < 1.0f || ui.zoom() != 1.0f);
+    const std::string text = kind == ButtonKind::Menu || own ? std::string() : label;
     if (rg_.paint_template_at(tpl, to_ui(r), *out, ui.view_w(), ui.view_h(), text, look) <= 0) return 0;
-    if (fit < 1.0f) {
+    if (own) {
         const int pad = ui.px(6.0f);
         rg_.draw_label(*out, ui.view_w(), ui.view_h(), r.x0 + pad, r.y0, r.x1 - pad, r.y1, label, style, k * fit, look, 1.0f);
         return 2;

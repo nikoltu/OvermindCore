@@ -5,9 +5,11 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <typeindex>
 #include <vector>
 
 #include "omc/script/program.hpp"
+#include "omc/script/state.hpp"
 
 namespace omc::script {
 
@@ -41,6 +43,36 @@ constexpr int kFixedOne = 4096;
 
 struct Object {
     virtual ~Object() = default;
+};
+
+class ObjectTypes {
+  public:
+    struct Entry {
+        std::string name;
+        std::function<std::unique_ptr<Object>()> make;
+        std::function<void(const Object&, StateWriter&)> save;
+        std::function<bool(Object&, StateReader&)> load;
+    };
+
+    template <typename T>
+    bool add(const std::string& name, void (*save)(const T&, StateWriter&), bool (*load)(T&, StateReader&)) {
+        const std::type_index type(typeid(T));
+        if (name.empty() || by_name_.count(name) || by_type_.count(type)) return false;
+        Entry e;
+        e.name = name;
+        e.make = [] { return std::unique_ptr<Object>(std::make_unique<T>()); };
+        e.save = [save](const Object& o, StateWriter& w) { save(static_cast<const T&>(o), w); };
+        e.load = [load](Object& o, StateReader& r) { return load(static_cast<T&>(o), r); };
+        by_name_.emplace(name, std::move(e));
+        by_type_.emplace(type, name);
+        return true;
+    }
+    const Entry* find(const Object& o) const;
+    const Entry* find(const std::string& name) const;
+
+  private:
+    std::map<std::string, Entry> by_name_;
+    std::map<std::type_index, std::string> by_type_;
 };
 
 struct EventContext {
@@ -160,8 +192,19 @@ class Vm {
     void note_error(const std::string& e);
     void set_done_hook(std::function<void(Thread&)> h) { done_hook_ = std::move(h); }
 
+    ObjectTypes& object_types() { return object_types_; }
+    bool save_state(std::vector<std::uint8_t>& out, std::string& error) const;
+    bool restore_state(const std::vector<std::uint8_t>& in, std::string& error);
+
   private:
     friend struct NativeCall;
+    friend class ScriptRuntime;
+    struct State;
+    bool write_state(StateWriter& w, std::string& error) const;
+    bool read_state(StateReader& r, State& s, std::string& error) const;
+    void adopt(State&& s);
+    bool write_objects(StateWriter& w, std::string& error) const;
+    bool read_objects(StateReader& r, std::vector<std::unique_ptr<Object>>& out, std::string& error) const;
     void execute(Thread& t);
     void fail(Thread& t, const std::string& why);
     Value& slot(Thread& t, std::int64_t addr);
@@ -187,6 +230,19 @@ class Vm {
         std::int64_t trigger = 0;
         bool discard = true;
     } pending_;
+    ObjectTypes object_types_;
+
+    struct State {
+        std::vector<Value> globals;
+        std::vector<std::unique_ptr<Object>> objects;
+        std::vector<std::unique_ptr<Thread>> threads;
+        std::uint32_t next_thread = 1;
+        std::uint64_t next_seq = 1;
+        std::int64_t now = 0;
+        std::uint64_t op_budget = 0;
+        VmStats stats;
+        PendingCall pending;
+    };
 };
 
 }

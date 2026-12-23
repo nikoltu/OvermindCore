@@ -1,11 +1,14 @@
 #include "omc/casc/idx.hpp"
 
 #include <algorithm>
+#include <cstdlib>
+#include <exception>
 #include <stdexcept>
 
 #include "omc/casc/encoding.hpp"
 
 #include "omc/core/byte_reader.hpp"
+#include "omc/core/par_rows.hpp"
 #include "omc/platform/file.hpp"
 
 namespace omc::casc {
@@ -50,6 +53,8 @@ std::vector<std::pair<EKey9, Location>> IdxIndex::parse_idx(
     const uint64_t offset_mask =
         (segment_bits >= 64) ? ~0ull : ((1ull << segment_bits) - 1);
 
+    if (count > (blob.size() - 0x28) / entry_len) throw std::runtime_error("idx: entries do not fit");
+
     std::vector<std::pair<EKey9, Location>> out;
     out.reserve(count);
     r.seek(0x28);
@@ -70,12 +75,69 @@ std::vector<std::pair<EKey9, Location>> IdxIndex::parse_idx(
     return out;
 }
 
+namespace {
+
+using IdxRows = std::vector<std::pair<EKey9, Location>>;
+
+bool row_less(const IdxRows::value_type& a, const IdxRows::value_type& b) { return a.first < b.first; }
+bool row_same(const IdxRows::value_type& a, const IdxRows::value_type& b) { return a.first == b.first; }
+
+void keep_last(IdxRows& rows) {
+    std::reverse(rows.begin(), rows.end());
+    std::stable_sort(rows.begin(), rows.end(), row_less);
+    rows.erase(std::unique(rows.begin(), rows.end(), row_same), rows.end());
+}
+
+IdxRows merge_files(std::vector<IdxRows> parts) {
+    while (parts.size() > 1) {
+        std::vector<IdxRows> next((parts.size() + 1) / 2);
+        core::RowPool::instance().run(0, int(next.size()), 1, [&](int a, int b) {
+            for (std::size_t i = std::size_t(a); i < std::size_t(b); ++i) {
+                IdxRows& early = parts[i * 2];
+                if (i * 2 + 1 == parts.size()) {
+                    next[i] = std::move(early);
+                    continue;
+                }
+                IdxRows& late = parts[i * 2 + 1];
+                IdxRows& out = next[i];
+                out.resize(early.size() + late.size());
+                std::merge(late.begin(), late.end(), early.begin(), early.end(), out.begin(), row_less);
+                out.erase(std::unique(out.begin(), out.end(), row_same), out.end());
+                IdxRows().swap(early);
+                IdxRows().swap(late);
+            }
+        });
+        parts = std::move(next);
+    }
+    return parts.empty() ? IdxRows() : std::move(parts.front());
+}
+
+}
+
 void IdxIndex::build(const std::string& data_dir) {
     data_dir_ = data_dir;
     map_.clear();
     sorted_.clear();
     const bool old = casc_index_maps_old();
-    for (const auto& path : platform::list_dir(data_dir, ".idx")) {
+    const std::vector<std::string> files = platform::list_dir(data_dir, ".idx");
+    if (!old && !std::getenv("OMC_CASC_SERIAL_OLD")) {
+        std::vector<IdxRows> parts(files.size());
+        std::vector<std::exception_ptr> errors(files.size());
+        core::RowPool::instance().run(0, int(files.size()), 1, [&](int a, int b) {
+            for (std::size_t i = std::size_t(a); i < std::size_t(b); ++i) try {
+                    parts[i] = parse_idx(platform::read_file(files[i]));
+                    keep_last(parts[i]);
+                } catch (...) {
+                    errors[i] = std::current_exception();
+                }
+        });
+        for (const std::exception_ptr& e : errors)
+            if (e) std::rethrow_exception(e);
+        sorted_ = merge_files(std::move(parts));
+        sorted_.shrink_to_fit();
+        return;
+    }
+    for (const auto& path : files) {
         auto blob = platform::read_file(path);
         for (auto& [key, loc] : parse_idx(blob)) {
             if (old) map_[key] = loc;

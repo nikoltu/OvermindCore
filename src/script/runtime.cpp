@@ -93,6 +93,7 @@ void ScriptRuntime::rescale_real_time(int old_index, int new_index) {
 ScriptRuntime::ScriptRuntime(std::shared_ptr<const Program> program, std::uint64_t seed)
     : vm_(std::move(program)), rng_(seed ? seed : 1) {
     vm_.set_done_hook([this](Thread& t) { on_thread_done(t); });
+    register_script_objects(vm_.object_types());
     bind_core();
 }
 
@@ -133,6 +134,24 @@ void ScriptRuntime::on_thread_done(Thread& t) {
     if (t.result.i != 0)
         if (TriggerObj* tr = trigger(it->second)) ++tr->exec_count;
     thread_trigger_.erase(it);
+}
+
+std::vector<std::uint32_t> ScriptRuntime::trigger_threads(std::int64_t trig) const {
+    static const bool old = [] {
+        const char* e = std::getenv("OMC_TRIGGER_THREADS_OLD");
+        return e && *e && *e != '0';
+    }();
+    std::vector<std::uint32_t> ids;
+    if (old) {
+        for (const auto& [tid, of] : thread_trigger_)
+            if (of == trig) ids.push_back(tid);
+        return ids;
+    }
+    if (trig == 0) return ids;
+    for (const std::unique_ptr<Thread>& t : vm_.threads_)
+        if (t->state != ThreadState::Done && t->state != ThreadState::Failed && !t->frames.empty() && t->frames.front().trigger == trig)
+            ids.push_back(t->id);
+    return ids;
 }
 
 void ScriptRuntime::run_trigger_thread(std::int64_t trig, const EventContext& ev, bool test_conds) {
@@ -231,8 +250,24 @@ void ScriptRuntime::step_to(std::int64_t tick) {
             log("timer", std::to_string(tid));
             fire("Timer", [tid](const EventReg& r) { return r.args.size() > 1 && r.args[1].i == tid; }, ev);
         }
+        if (!queue_paused_ && !queue_.empty() && !queue_owner_live()) {
+            queue_owner_ = 0;
+            advance_queue();
+        }
         vm_.run_ready();
     }
+}
+
+bool ScriptRuntime::queue_owner_live() {
+    const Thread* t = queue_owner_ ? vm_.thread(queue_owner_) : nullptr;
+    return t && t->state != ThreadState::Done && t->state != ThreadState::Failed;
+}
+
+bool ScriptRuntime::unwind(std::uint32_t thread, std::size_t depth) {
+    if (!vm_.unwind(thread, depth)) return false;
+    queue_.erase(std::remove(queue_.begin(), queue_.end(), thread), queue_.end());
+    if (queue_owner_ == thread && queue_owner_frames_ > depth) queue_owner_ = 0;
+    return true;
 }
 
 void ScriptRuntime::advance_queue() {
@@ -242,6 +277,7 @@ void ScriptRuntime::advance_queue() {
         Thread* t = vm_.thread(next);
         if (!t || t->state != ThreadState::Blocked) continue;
         queue_owner_ = next;
+        queue_owner_frames_ = t->frames.size();
         vm_.wake(next);
         break;
     }
@@ -370,16 +406,10 @@ void ScriptRuntime::bind_core() {
     });
     vm.bind("TriggerGetCurrent", [](NativeCall& c) { return Value::of_handle(c.trigger()); });
     vm.bind("TriggerActiveCount", [this](NativeCall& c) {
-        int n = 0;
-        for (const auto& [tid, trig] : thread_trigger_)
-            if (trig == c.i(0)) ++n;
-        return Value::of_int(n);
+        return Value::of_int(std::int64_t(trigger_threads(c.i(0)).size()));
     });
     vm.bind("TriggerStop", [this](NativeCall& c) {
-        std::vector<std::uint32_t> ids;
-        for (const auto& [tid, trig] : thread_trigger_)
-            if (trig == c.i(0)) ids.push_back(tid);
-        for (std::uint32_t id : ids) vm_.kill(id);
+        for (std::uint32_t id : trigger_threads(c.i(0))) vm_.kill(id);
         return Value{};
     });
     vm.bind("TriggerExecute", [this](NativeCall& c) {
@@ -410,10 +440,11 @@ void ScriptRuntime::bind_core() {
     });
     vm.bind("TriggerQueueEnter", [this](NativeCall& c) {
         const std::uint32_t self = c.th.id;
-        Thread* owner = queue_owner_ ? vm_.thread(queue_owner_) : nullptr;
-        const bool owner_live = owner && owner->state != ThreadState::Done && owner->state != ThreadState::Failed;
-        if (queue_owner_ == self || (!owner_live && queue_.empty() && !queue_paused_)) {
+        const bool owner_live = queue_owner_live();
+        if (queue_owner_ == self) return Value{};
+        if (!owner_live && queue_.empty() && !queue_paused_) {
             queue_owner_ = self;
+            queue_owner_frames_ = c.th.frames.size();
             return Value{};
         }
         if (!owner_live) queue_owner_ = 0;
@@ -467,9 +498,7 @@ void ScriptRuntime::bind_core() {
             });
     }
     vm.bind("TriggerQueueIsEmpty", [this](NativeCall&) {
-        Thread* owner = queue_owner_ ? vm_.thread(queue_owner_) : nullptr;
-        const bool owner_live = owner && owner->state != ThreadState::Done && owner->state != ThreadState::Failed;
-        return Value::of_bool(!owner_live && queue_.empty());
+        return Value::of_bool(!queue_owner_live() && queue_.empty());
     });
     vm.bind("Wait", [this](NativeCall& c) {
         const std::int64_t tt = c.argc > 1 ? c.i(1) : 0;
@@ -534,6 +563,7 @@ void ScriptRuntime::bind_core() {
         TimerObj* t = vm_.as<TimerObj>(c.i(0));
         if (!t) return Value{};
         t->running = true;
+        t->paused_at = -1;
         t->start_tick = vm_.now();
         t->tick_scale = t->real ? speed_multiplier() : 1.0;
         t->due_tick = vm_.now() + std::max<std::int64_t>(1, wait_time_type_old() ? std::llround(t->duration * Vm::kTicksPerSecond) : time_to_ticks(t->raw, t->real ? kTimeReal : 0));

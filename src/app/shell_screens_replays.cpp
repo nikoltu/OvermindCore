@@ -61,7 +61,7 @@ static bool replays_old_look(Ui& ui, ShellCtx& ctx) {
                 saves ? "Save from the game menu (Esc) during a match." : "Every finished match is recorded here.", v2::kBody, v2::kTextBody, Align::Centre);
         if (!dir.empty()) ui.text(Rect{vp.x0, vp.y0 + ui.px(336.0f), vp.x1, vp.y0 + ui.px(364.0f)}, dir, v2::kSmall, v2::kTextMuted, Align::Centre);
     } else {
-        const int pitch = ui.px(76.0f), row_h = ui.px(72.0f);
+        const int row_h = ui.touch_row(ui.px(72.0f)), pitch = ui.px(76.0f) + row_h - ui.px(72.0f);
         int moved = sel;
         const Ui::Range rg = ui.list("replays/list", vp, int(rows.size()), pitch, row_h, 1, moved);
         if (moved != sel && moved >= 0 && moved < int(rows.size())) sel = moved;
@@ -331,7 +331,7 @@ bool screen_replays(Ui& ui, ShellCtx& ctx) {
         }
     } else {
         const Rect vp = ui.at(rp(94, 202, 722, 466));
-        const int pitch = ui.px(rp(0, 0, 0, 36).h), row_h = ui.px(rp(0, 0, 0, 35).h);
+        const int flat_h = ui.px(rp(0, 0, 0, 35).h), row_h = ui.touch_row(flat_h), pitch = ui.px(rp(0, 0, 0, 36).h) + row_h - flat_h;
         int moved = sel;
         const Ui::Range rg = ui.list("replays/list", vp, int(rows.size()), pitch, row_h, 1, moved);
         if (moved != sel && moved >= 0 && moved < int(rows.size())) sel = moved;

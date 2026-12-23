@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <ctime>
+#include <filesystem>
 #include <functional>
 #include <map>
 #include <memory>
@@ -9,6 +10,8 @@
 #include <string>
 #include <vector>
 
+#include "omc/app/mission_overlay.hpp"
+#include "omc/app/mission_rerun.hpp"
 #include "omc/app/cliff_place.hpp"
 #include "omc/app/install.hpp"
 #include "omc/app/glue_backdrop.hpp"
@@ -18,8 +21,10 @@
 #include "omc/app/platform.hpp"
 #include "omc/app/portrait_catalog.hpp"
 #include "omc/app/arena_map.hpp"
+#include "omc/app/score_pages.hpp"
 #include "omc/app/screen_router.hpp"
 #include "omc/app/shell_ui.hpp"
+#include "omc/app/shell_scale.hpp"
 #include "omc/app/shell_screens.hpp"
 #include "omc/app/shell_retail.hpp"
 #include "omc/app/race.hpp"
@@ -33,6 +38,7 @@
 #include "omc/render/camera_control.hpp"
 #include "omc/render/font_ttf.hpp"
 #include "omc/campaign/flow.hpp"
+#include "omc/core/sha256.hpp"
 #include "omc/app/collection_data.hpp"
 #include "omc/app/profile_data.hpp"
 #include "omc/campaign/mission_script.hpp"
@@ -46,7 +52,10 @@ class Catalog;
 
 namespace omc::app {
 
+struct StartProgress;
+
 class MissionMatch;
+class NetPlay;
 
 struct ScoreRow {
     std::string id;
@@ -67,6 +76,7 @@ public:
     }
 
     void resolve_shell_faces() { ensure_overlay_font(); }
+    const casc::Storage& storage() const { return store_; }
 
     static const std::vector<const char*>& options_panels();
     int options_panel() const { return options_panel_; }
@@ -152,6 +162,8 @@ public:
     bool step(const render::InputState& in, float dt_ms,
               std::vector<render::SceneInstance>& scene, render::Camera& cam);
     void build_overlay(std::uint32_t view_w, std::uint32_t view_h, std::vector<std::uint8_t>& out);
+    void prepare_menu(std::uint32_t view_w, std::uint32_t view_h, StartProgress& progress);
+    void set_top_layer(std::function<void(std::uint32_t, std::uint32_t, std::vector<std::uint8_t>&)> fn) { top_layer_ = std::move(fn); }
     void set_software_cursor(bool on) { software_cursor_ = on; }
     bool cursor_drawn() const { return cursor_drawn_; }
     void set_portrait_full_rate(bool on) { portrait_full_rate_ = on; }
@@ -168,6 +180,8 @@ public:
     struct ReplayEntry {
         std::string path;
         std::string name;
+        std::string date;
+        bool autosave = false;
     };
     void set_replays_dir(std::string dir) {
         replays_dir_ = std::move(dir);
@@ -177,7 +191,12 @@ public:
     void set_saves_dir(std::string dir) { saves_dir_ = std::move(dir); }
     const std::string& saves_dir() const { return saves_dir_; }
     std::string save_game();
-    bool load_save(const std::string& path);
+    std::string save_game_as(const std::string& name, std::string* why = nullptr);
+    static bool save_name_allowed(const std::string& name);
+    std::string autosave_dir() const { return saves_dir_.empty() ? std::string() : saves_dir_ + "/Autosaves"; }
+    static constexpr std::size_t kAutosavesKept = 10;
+    const MissionRerun& mission_rerun() const { return rerun_; }
+    bool load_save(const std::string& path, std::string* why = nullptr);
     const std::vector<ReplayEntry>& replays() const { return replays_; }
     int selected_replay_index() const { return sel_replay_; }
     bool replay_pending() const { return replay_pending_; }
@@ -211,6 +230,7 @@ public:
     bool begin_match();
     void end_match() {
         release_match();
+        leave_mission();
         router_.unwind_to(ScreenId::GlueRoot);
         prev_left_ = false;
     }
@@ -253,12 +273,46 @@ public:
     const std::string& last_match_error() const { return match_error_; }
     int map_scroll() const { return map_scroll_; }
 
+    void set_net(NetPlay* net);
+    NetPlay* net() const { return net_; }
+    std::string net_blocked() const;
+    bool net_map_usable(int index) const;
+    void net_browse(bool on);
+    void net_refresh();
+    bool net_host(int map_index);
+    bool net_join(const std::string& address, std::uint16_t port);
+
 private:
     friend struct shell::ShellCtx;
+    float shell_scale_now() const;
+    float shell_text_zoom() const;
+    int shell_touch_row(std::uint32_t view_h) const;
+    shell::ShellPage shell_page_now(std::uint32_t view_w, std::uint32_t view_h) const;
+    bool run_shell_page(shell::Pass pass, std::uint32_t view_w, std::uint32_t view_h, const shell::Rect* window, const render::InputState* in,
+                        std::vector<std::uint8_t>* out, float dt_ms, std::vector<shell::Control>* controls, bool* escape);
     bool run_shell_screen(shell::Pass pass, std::uint32_t view_w, std::uint32_t view_h, const render::InputState* in,
                           std::vector<std::uint8_t>* out, float dt_ms, std::vector<shell::Control>* controls, bool* escape);
     void remember_last_match();
+    bool net_map_digest(int index, core::Sha256Digest& out) const;
+    int net_find_map(const std::string& name, const core::Sha256Digest& sha) const;
+    void net_frame();
+    void net_begin_loading();
+    void net_config(MeleeGameConfig& cfg) const;
+    void net_attach();
+    void net_finish();
+    bool net_window(shell::Pass pass, std::uint32_t view_w, std::uint32_t view_h, const render::InputState* in,
+                    std::vector<std::uint8_t>* out, float dt_ms, shell::Rect* covered);
+    bool net_window_input(render::InputState& in, float dt_ms);
+    void net_window_paint(std::uint32_t view_w, std::uint32_t view_h, std::vector<std::uint8_t>& out);
+    NetPlay* net_ = nullptr;
+    bool net_match_ = false;
+    bool net_browsing_ = false;
+    ScreenId net_setup_was_ = ScreenId::Lobby;
+    shell::UiState net_ui_;
     shell::UiState ui_;
+    shell::ShellPager ui_pager_;
+    shell::TouchRest ui_rest_;
+    std::vector<std::uint8_t> ui_canvas_;
     std::function<std::string()> clipboard_cb_;
     std::function<std::time_t()> wall_clock_cb_;
     std::function<bool(const std::string&)> open_folder_cb_;
@@ -302,6 +356,11 @@ private:
         std::string map_id;
         std::vector<std::int32_t> races, controllers, teams;
         long long ticks = 0;
+        std::string reason;
+        bool mission = false;
+        bool map_missing = false;
+        std::int32_t difficulty = 0;
+        std::string version;
     };
     const RecordingMeta& recording_meta(const std::string& path);
     std::map<std::string, RecordingMeta> recording_meta_;
@@ -351,11 +410,55 @@ private:
     const ArenaMap* arena_ = nullptr;
 
     ScreenRouter router_;
+    void leave_mission() {
+        camp_active_ = false;
+        mission_map_path_.clear();
+    }
+    bool mission_running() const;
+    static bool flow_old();
+    static std::uint64_t new_match_seed();
+    static constexpr const char* kFileNotWritten = "The file could not be written.";
+    std::string mission_save_problem() const;
+    bool write_match_log(const std::string& path, std::string* why = nullptr);
+    void autosave(const char* moment);
+    bool mission_map_present(const std::string& map_path) const;
+    void read_campaign_flows();
+    void restore_mission_choice(const OrderLog& log);
+    MissionStart mission_start() const;
+    bool prepare_watch(OrderLog log, const std::string& name, std::string& why);
+    bool restart_last_mission(const char* via);
+    void open_saves_over_match();
+    void step_rerun(const render::InputState& in);
+    void leave_rerun(std::string message);
+    static std::string recording_date(const std::filesystem::path& file, const std::string& name);
+    MissionRerun rerun_;
+    bool resumed_decided_ = false;
+    bool bank_failure_shown_ = false;
+    void report_bank_failure();
+    enum class SaveWindow : std::uint8_t { None, Save, Load };
+    SaveWindow save_window_ = SaveWindow::None;
+    bool saves_opened_to_save_ = false;
+    struct LastMission {
+        std::string map, pick;
+        bool campaign = false;
+        int flow = 0;
+    };
+    LastMission last_mission_;
+    void drop_pending_replay() {
+        replay_pending_ = false;
+        resume_pending_ = false;
+    }
     void release_match() {
+        rerun_.clear();
+        result_kept_ = result_returned_ = false;
+        net_finish();
         mission_match_.reset();
         capture_score();
         capture_players();
+        if (skirmish_) last_units_ = tally_units(skirmish_->world());
+        score_page_ = ScorePage::Performance;
         skirmish_.reset();
+        cat_.unload_dependencies();
         real_map_.reset();
         real_ground_ = formats::Model{};
         real_doodads_.clear();
@@ -375,6 +478,9 @@ private:
     std::unique_ptr<data::UpgradeCatalog> research_up_;
     render::CameraControl menu_ctl_;
     bool prev_left_ = false;
+    static constexpr int kTouchTapFrames = 3;
+    int touch_drain_ = 0;
+    bool step_screen(const render::InputState& in, float dt_ms, std::vector<render::SceneInstance>& scene, render::Camera& cam);
 
     std::string menu_data_dir_;
     std::optional<MainMenu> real_menu_;
@@ -406,6 +512,20 @@ private:
     std::string newest_save() const;
     std::string saves_dir_;
     std::string replay_name_;
+    std::string replay_path_;
+    std::optional<ShellSettings::LastMatch> watched_match_;
+    void remember_watched_match();
+    void finish_watched_match();
+    bool leave_result_dialog();
+    void finish_returned_match();
+    bool rename_last_replay(const std::string& name);
+    ScorePage score_page_ = ScorePage::Performance;
+    std::map<std::string, UnitTally> last_units_;
+    bool replay_complete() const;
+    std::string replay_complete_text() const;
+    float result_ms_ = 0.0f;
+    bool result_returned_ = false;
+    bool quit_held_ = false;
     std::string last_recorded_replay_;
 
     int loading_frames_ = 0;
@@ -472,6 +592,8 @@ private:
     const std::vector<LobbySlot>& edit_slots() const { return router_.top() == ScreenId::Custom ? custom_slots_ : lobby_slots_; }
     std::vector<std::string> campaign_titles_;
     bool campaigns_read_ = false;
+    std::vector<ChallengeInfo> challenges_;
+    bool challenges_read_ = false;
     std::vector<campaign::CampaignFlow> camp_flows_;
     bool camp_flows_read_ = false;
     CollectionCatalog coll_catalog_;
@@ -516,6 +638,7 @@ private:
     render::OverlayFont overlay_font_;
     render::OverlayFont overlay_font_ext_;
     std::map<std::string, theme::Rgb> style_rgb_;
+    std::function<void(std::uint32_t, std::uint32_t, std::vector<std::uint8_t>&)> top_layer_;
     ConfigGet config_get_;
     ConfigSet config_set_;
     std::map<std::string, std::string> config_mem_;

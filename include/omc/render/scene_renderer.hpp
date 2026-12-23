@@ -3,15 +3,23 @@
 #include <vulkan/vulkan.h>
 
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
 #include <set>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
+#include "omc/render/depth_format.hpp"
 #include "omc/render/fog_field.hpp"
+#include "omc/render/image_limit.hpp"
+#include "omc/render/shared_pipelines.hpp"
+#include "omc/render/texture_decode.hpp"
+#include "omc/render/upload_queue.hpp"
 #include "omc/render/gpu_prof.hpp"
 #include "omc/render/light_rig.hpp"
 #include "omc/render/scene.hpp"
@@ -29,6 +37,14 @@ struct EnvLight;
 namespace omc::render {
 
 struct DecodedTexture;
+
+struct SceneTargets {
+    Image color, copy, ldr, depth, depth_copy, bloom_a, bloom_b, bloom_c;
+    std::uint64_t generation = 0;
+    std::chrono::steady_clock::time_point used{};
+    bool filled() const { return color.img.get() != VK_NULL_HANDLE; }
+    void clear();
+};
 
 class SceneRenderer {
 public:
@@ -98,16 +114,24 @@ public:
         float fog_color[3] = {0, 0, 0};
         float fog_density = 0.0f, fog_falloff = 0.0f, fog_start = 0.0f;
         std::shared_ptr<Image> shared_shadow;
+        std::shared_ptr<SceneTargets> shared_targets;
         uint32_t max_texture_dim = 0;
         bool halve_textures = false;
-        std::size_t upload_batch_mb = 0;
+        std::size_t upload_batch_mb = upload_limit_old() ? 0 : upload_batch_budget_mb();
         std::uint8_t gpu_timing = 0;
         bool live_quality = false;
     };
     static bool request_model_textures(const formats::Model& m, const casc::Storage* storage, const std::string& texture_root,
                                        uint32_t max_dim);
     std::size_t gpu_bytes_estimate() const;
-    bool has_mesh(const formats::Model* m) const { return mesh_cache_.count(m) != 0; }
+    bool has_mesh(const formats::Model* m) const { return mesh_cache_.count(model_key(*m)) != 0 || mesh_at_.count(m) != 0; }
+    static bool model_key_old();
+    static std::uint64_t model_key(const formats::Model& m) {
+        return model_key_old() ? std::uint64_t(reinterpret_cast<std::uintptr_t>(&m)) : m.identity.value();
+    }
+    std::size_t cached_meshes() const { return mesh_cache_.size(); }
+    std::size_t cached_splats() const { return splat_cache_.size(); }
+    std::size_t cached_textures() const { return textures_.size() - free_textures_.size(); }
     bool preload_model_textures(const formats::Model& m, std::size_t byte_budget);
 
     SceneRenderer(VkPhysicalDevice pd, VkDevice dev, VkQueue queue, uint32_t gfx_family,
@@ -128,6 +152,8 @@ public:
     }
     void flush_pending_fog(VkCommandBuffer cmd);
     void resize(uint32_t w, uint32_t h);
+    void ensure_targets();
+    void retire_uploads() { if (!upload_limit_old()) uploads_.retire(false); }
     uint32_t lit_drawn() const { return lit_drawn_; }
     uint32_t lit_culled() const { return lit_culled_; }
     uint32_t shadow_culled() const { return shadow_culled_; }
@@ -195,9 +221,11 @@ private:
         bool any_uvsrc = false;
         std::vector<std::uint8_t> draw_axis_clamp;
         bool any_axis_clamp = false;
+        const formats::Model* at = nullptr;
+        std::weak_ptr<const std::uint64_t> alive;
     };
 
-    void one_time(const std::function<void(VkCommandBuffer)>& rec);
+    void one_time(const std::function<void(VkCommandBuffer)>& rec, Buffer* keep = nullptr, std::size_t keep_bytes = 0);
     int upload_texture(uint32_t w, uint32_t h, const std::vector<uint8_t>& rgba, bool srgb = false);
     Mesh& ensure_mesh(const formats::Model& m, std::uint64_t version = 0);
     std::vector<VkDescriptorSet> free_mat_sets_;
@@ -207,6 +235,7 @@ private:
         Image normal_arr;
         VkDescriptorSet set = VK_NULL_HANDLE;
         float extent[2] = {0, 0};
+        std::weak_ptr<const std::uint64_t> alive;
     };
     TerrainSplat* ensure_splat(const formats::Model& m);
 
@@ -219,24 +248,32 @@ private:
     uint32_t lit_drawn_ = 0, lit_culled_ = 0;
     uint32_t shadow_culled_ = 0;
     void create_targets();
+    std::uint64_t targets_generation_ = 0;
     VkFormat ldr_format_;
     const casc::Storage* storage_;
     std::string texture_root_;
     Tunables tun_;
 
     static constexpr VkFormat kHdr = VK_FORMAT_R16G16B16A16_SFLOAT;
-    static constexpr VkFormat kDepthF = VK_FORMAT_D32_SFLOAT;
+    VkFormat depthF_ = VK_FORMAT_D32_SFLOAT;
+    uint32_t image_limit_ = 16384;
+    bool top_off_ = false;
     static constexpr VkFormat kTexColor = VK_FORMAT_R8G8B8A8_UNORM;
     static constexpr VkFormat kTexColorSrgb = VK_FORMAT_R8G8B8A8_SRGB;
     int kDefaultWhite = 0, kDefaultNormal = 1, kDefaultEmissive = 2, kDefaultSpecular = 3, kDefaultClear = 4;
 
     std::vector<Image> textures_;
+    std::vector<std::size_t> texture_size_;
+    std::vector<int> free_textures_;
+    void drop_textures(const std::set<int>& dead);
+    void drop_unused(const std::vector<const SceneInstance*>& live);
     std::size_t texture_bytes_ = 0;
     int upload_batch_ = 0;
     VkCommandBuffer batch_cb_ = VK_NULL_HANDLE;
     std::vector<Buffer> batch_keep_;
     std::size_t batch_keep_bytes_ = 0;
     void flush_upload_batch();
+    void limit_uploads();
     std::unordered_map<std::string, std::shared_ptr<DecodedTexture>> batch_taken_;
     std::set<std::string> batch_shared_keys_;
     std::shared_ptr<DecodedTexture> take_decoded(const std::string& key);
@@ -245,11 +282,20 @@ private:
     void end_upload_batch();
     const Image* shadow_ = nullptr;
     std::unordered_map<std::string, int> tex_index_;
-    std::unordered_map<const void*, int> inline_index_;
-    std::unordered_map<const formats::Model*, Mesh> mesh_cache_;
+    std::map<std::pair<std::uint64_t, const void*>, int> inline_index_;
+    std::unordered_map<std::uint64_t, Mesh> mesh_cache_;
+    std::unordered_map<const formats::Model*, std::uint64_t> mesh_at_;
+    std::unordered_map<std::uint64_t, Mesh>::iterator drop_mesh(std::unordered_map<std::uint64_t, Mesh>::iterator it);
+    bool drop_dead_models();
+    std::vector<VkDescriptorSet> free_splat_sets_;
+    std::vector<Unique<VkDescriptorPool>> splatPoolsExtra_;
 
+    std::shared_ptr<SharedPipelines> pipelines_;
     Unique<VkCommandPool> cmdPool_;
     Unique<VkSampler> sampler_;
+    Unique<VkSampler> depthSampler_;
+    bool depth_linear_ = true;
+    bool ao_layer_ = false;
     Unique<VkSampler> shadowSampler_;
     Unique<VkSampler> fogSampler_;
     Image fogImg_;
@@ -352,7 +398,7 @@ private:
     VkDescriptorSet tm_set_ = VK_NULL_HANDLE;
 
     Unique<VkDescriptorPool> matPool_;
-    std::unordered_map<const formats::Model*, TerrainSplat> splat_cache_;
+    std::unordered_map<std::uint64_t, TerrainSplat> splat_cache_;
     Unique<VkDescriptorPool> splatPool_;
     Unique<VkDescriptorPool> bonePool_;
     Unique<VkDescriptorPool> partPool_;
@@ -364,11 +410,14 @@ private:
     std::vector<Buffer> bonebufs_;
     std::vector<VkDeviceSize> bone_cap_;
     Buffer partbuf_;
+    VkDeviceSize partbuf_size_ = 0;
+    void* partbuf_at_ = nullptr;
 
     Vec3 aabb_min_{0, 0, 0}, aabb_max_{0, 0, 0};
     struct TrailSample { float t; Vec3 p; };
     std::unordered_map<std::uint64_t, std::vector<TrailSample>> trails_;
     GpuPassTimer gpu_;
+    UploadQueue uploads_;
 };
 
 void build_particles(SceneRenderer& sr, const std::vector<const SceneInstance*>& live,

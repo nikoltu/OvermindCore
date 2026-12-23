@@ -9,6 +9,7 @@
 #include "omc/app/melee_game.hpp"
 #include "omc/app/profile_data.hpp"
 #include "omc/app/race.hpp"
+#include "omc/app/settings_snapshot.hpp"
 #include "omc/render/input.hpp"
 #include "omc/render/scene.hpp"
 #include "omc/sim/world.hpp"
@@ -25,6 +26,8 @@ public:
     void set_io(Get get, Set set) { get_ = std::move(get); set_ = std::move(set); }
 
     std::string get(const std::string& key) const;
+    std::string stored(const std::string& key) const;
+    SettingsSnapshot& snapshot() { return snapshot_; }
     bool set(const std::string& key, const std::string& value);
     void set_default(const std::string& key, const std::string& value) { defaults_[key] = value; }
     bool get_bool(const std::string& key, bool dflt) const;
@@ -71,11 +74,12 @@ public:
     static constexpr char kProfileRaceKey[] = "profile.race";
     static constexpr char kProfileMatchesKey[] = "profile.matches";
     static constexpr char kProfileWinsKey[] = "profile.wins";
+    static constexpr char kProfileDrawsKey[] = "profile.draws";
     std::string profile_name() const;
     bool set_profile_name(const std::string& n);
     LobbyRace profile_race() const;
     void cycle_profile_race(int dir);
-    void record_match(bool won);
+    void record_match(bool won, bool drawn = false);
     bool achievement_earned(const std::string& id, long long* when = nullptr) const;
     bool earn_achievement(const std::string& id, long long when);
     int achievements_earned() const;
@@ -153,6 +157,17 @@ public:
     int shadow_map_level() const { return level(kShadowMapKey, shadow_map_levels(), kShadowMapDefault); }
     int terrain_quality_level() const { return level(kTerrainQualityKey, terrain_quality_levels(), kTerrainQualityDefault); }
     int doodad_density_level() const { return level(kDoodadDensityKey, doodad_density_levels(), kDoodadDensityDefault); }
+    static constexpr char kControlModeKey[] = "input.control_mode";
+    static constexpr char kTouchLayoutKey[] = "input.touch_layout";
+    static constexpr char kTouchPickKey[] = "input.touch_pick_dp";
+    static const std::vector<Level>& control_mode_levels();
+    static const std::vector<Level>& touch_layout_levels();
+    omc::platform::ControlMode control_mode() const { return omc::platform::ControlMode(level(kControlModeKey, control_mode_levels(), int(omc::platform::kDefaultControlMode))); }
+    omc::platform::TouchLayout touch_layout() const { return omc::platform::TouchLayout(level(kTouchLayoutKey, touch_layout_levels(), 0)); }
+    int touch_pick_dp() const;
+    bool set_control_mode(omc::platform::ControlMode mode) { return set_level(kControlModeKey, control_mode_levels(), int(mode)); }
+    bool set_touch_layout(omc::platform::TouchLayout layout) { return set_level(kTouchLayoutKey, touch_layout_levels(), int(layout)); }
+    bool set_touch_pick_dp(int dp);
     int quality_preset() const;
     bool set_quality_preset(int preset);
     render::RenderQuality scene_quality() const;
@@ -163,7 +178,7 @@ public:
         int race[2] = {0, 0};
         long long ticks = 0;
         int tier = 0;
-        bool valid() const { return outcome == "victory" || outcome == "defeat"; }
+        bool valid() const { return outcome == "victory" || outcome == "defeat" || outcome == "draw"; }
     };
     LastMatch last_match() const;
     void set_last_match(const LastMatch& m);
@@ -173,6 +188,7 @@ private:
     Set set_;
     std::map<std::string, std::string> mem_;
     std::map<std::string, std::string> defaults_;
+    SettingsSnapshot snapshot_;
 };
 
 struct ShellFx {

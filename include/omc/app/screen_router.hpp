@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -90,6 +91,7 @@ public:
     ScreenId at(std::size_t i) const { return stack_[i]; }
     bool contains(ScreenId id) const;
     ScreenId beneath() const;
+    std::uint64_t changes() const { return changes_; }
 
     const FlowEdge* edge_for(const std::string& trigger) const;
     const FlowEdge* cancel_edge() const;
@@ -105,6 +107,7 @@ public:
 private:
     void apply(const FlowEdge& e);
     std::vector<ScreenId> stack_;
+    std::uint64_t changes_ = 0;
 };
 
 }

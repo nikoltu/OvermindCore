@@ -75,7 +75,13 @@ struct UpgradeRevert {
         shields_max, shields, acquire_range, speed_mult_creep, burrow_speed;
     std::uint32_t wpn_bonus_attr;
     sim::Fixed accel{};
+    sim::Unit::BurrowWeapon burrowed_wpn{}, toggle_wpn{};
 };
+
+void fold_burrowed_weapon(const data::Catalog& cat, const data::UpgradeCatalog& up,
+                          const std::vector<std::string>& researched, sim::Unit& u);
+void fold_toggled_weapon(const data::Catalog& cat, const data::UpgradeCatalog& up,
+                         const std::vector<std::string>& researched, sim::Unit& u);
 
 std::size_t apply_upgrade_to_live(sim::World& w, const data::Catalog& cat,
                                   const data::UpgradeCatalog& up, const std::string& upgrade_id,

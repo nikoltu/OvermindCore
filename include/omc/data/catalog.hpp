@@ -79,6 +79,7 @@ public:
     static std::vector<std::string> dependency_data_roots(const casc::Storage& store,
                                                           const std::vector<std::string>& dependencies);
     std::size_t load_dependencies(const casc::Storage& store, const std::vector<std::string>& dependencies);
+    std::size_t unload_dependencies();
     const std::vector<std::string>& dependency_roots_loaded() const { return dependency_roots_loaded_; }
 
     void load_strings_text(const std::string& text) { strings_.load_text(text); }
@@ -151,6 +152,8 @@ public:
     std::optional<std::string> ability_display_name(const std::string& ability_id) const;
 
     void ingest(const std::vector<uint8_t>& xml);
+    void merge(core::XmlNode root);
+    void ingest_named(const casc::Storage& store, const std::vector<std::string>& names);
 
     const Entry* find(const std::string& family, const std::string& id) const;
 
@@ -4280,6 +4283,7 @@ private:
     const core::XmlNodeList& resolve_chain(const std::string& family, const std::string& id) const;
     std::string sibling_actor_family(const std::string& family, const std::string& id) const;
     std::vector<std::string> load_skips_;
+    void forget_derived();
     bool add_only_ = false;
     std::set<std::string> add_only_new_;
     std::vector<std::string> dependency_roots_loaded_;

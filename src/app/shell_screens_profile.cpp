@@ -1,6 +1,8 @@
 #include "omc/app/shell_screens.hpp"
 
 #include <algorithm>
+#include <utility>
+#include <vector>
 
 #include "omc/app/portrait_catalog.hpp"
 
@@ -78,15 +80,18 @@ bool screen_profile(Ui& ui, ShellCtx& ctx) {
         ui.panel(card, "Record");
         const int matches = ctx.settings.get_int(ShellSettings::kProfileMatchesKey, 0);
         const int wins = std::min(matches, ctx.settings.get_int(ShellSettings::kProfileWinsKey, 0));
-        const std::string cells[4][2] = {{std::to_string(matches), "MATCHES"},
+        const int draws = std::max(0, std::min(matches - wins, ctx.settings.get_int(ShellSettings::kProfileDrawsKey, 0)));
+        const std::string rate = matches > 0 ? std::to_string((wins * 100 + matches / 2) / matches) + " %" : std::string("-");
+        std::vector<std::pair<std::string, const char*>> cells = {{std::to_string(matches), "MATCHES"},
                                          {std::to_string(wins), "WINS"},
-                                         {std::to_string(matches - wins), "LOSSES"},
-                                         {matches > 0 ? std::to_string((wins * 100 + matches / 2) / matches) + " %" : std::string("-"), "WIN RATE"}};
-        const int pad = ui.px(24.0f), cw = (card.w() - pad * 2) / 4;
-        for (int i = 0; i < 4; ++i) {
+                                         {std::to_string(matches - wins - draws), "LOSSES"}};
+        if (draws > 0) cells.push_back({std::to_string(draws), "DRAWS"});
+        cells.push_back({rate, "WIN RATE"});
+        const int pad = ui.px(24.0f), cw = (card.w() - pad * 2) / int(cells.size());
+        for (int i = 0; i < int(cells.size()); ++i) {
             const int x = card.x0 + pad + cw * i;
-            ui.text(Rect{x, card.y0 + ui.px(88.0f), x + cw, card.y0 + ui.px(144.0f)}, cells[i][0], v2::kStat, v2::kTextHi);
-            ui.text(Rect{x, card.y0 + ui.px(160.0f), x + cw, card.y0 + ui.px(188.0f)}, cells[i][1], v2::kLabel, v2::kTextMuted);
+            ui.text(Rect{x, card.y0 + ui.px(88.0f), x + cw, card.y0 + ui.px(144.0f)}, cells[std::size_t(i)].first, v2::kStat, v2::kTextHi);
+            ui.text(Rect{x, card.y0 + ui.px(160.0f), x + cw, card.y0 + ui.px(188.0f)}, cells[std::size_t(i)].second, v2::kLabel, v2::kTextMuted);
         }
         if (matches == 0)
             ui.text(Rect{card.x0 + pad, card.y1 - ui.px(48.0f), card.x1 - pad, card.y1 - ui.px(16.0f)}, "No matches yet. PLAY from the main menu.", v2::kSmall,

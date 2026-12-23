@@ -46,8 +46,8 @@ public:
     GpuPassTimer(GpuPassTimer&&) = default;
     GpuPassTimer& operator=(GpuPassTimer&&) = default;
 
-    void init(VkPhysicalDevice pd, VkDevice dev, std::uint32_t family, const char* total_label, bool detail) {
-        if (!gpu_prof_switch() || pool_) return;
+    void init(VkPhysicalDevice pd, VkDevice dev, std::uint32_t family, const char* total_label, bool detail, bool live_only) {
+        if (pool_) return;
         std::uint32_t n = 0;
         vkGetPhysicalDeviceQueueFamilyProperties(pd, &n, nullptr);
         std::vector<VkQueueFamilyProperties> q(n);
@@ -69,6 +69,7 @@ public:
         pool_ = Unique<VkQueryPool>(p, [dev](VkQueryPool x) { vkDestroyQueryPool(dev, x, nullptr); });
         total_ = total_label;
         detail_ = detail;
+        live_only_ = live_only;
         if (detail)
             std::printf("gpu timing: %s, timestamp period %.3f ns, %u valid bits\n", props.deviceName, double(props.limits.timestampPeriod),
                         unsigned(bits));
@@ -76,9 +77,15 @@ public:
     }
 
     bool on() const { return pool_.get() != VK_NULL_HANDLE; }
+    bool grouped() const { return on() && !live_only_; }
 
     void begin(VkCommandBuffer cmd) {
         if (!on()) return;
+        if (live_only_ && !frame_live().gpu) {
+            pending_ = false;
+            labels_.clear();
+            return;
+        }
         collect();
         vkCmdResetQueryPool(cmd, pool_.get(), 0, kCap);
         labels_.clear();
@@ -88,6 +95,14 @@ public:
     }
 
     void mark(VkCommandBuffer cmd, const char* label) {
+        if (!live_only_) stamp(cmd, label);
+    }
+
+    void scene_done(VkCommandBuffer cmd) {
+        if (live_only_) stamp(cmd, total_);
+    }
+
+    void stamp(VkCommandBuffer cmd, const char* label) {
         if (!on() || labels_.empty() || labels_.size() >= kCap) return;
         vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, pool_.get(), std::uint32_t(labels_.size()));
         labels_.push_back(label);
@@ -102,6 +117,9 @@ public:
         if (vkGetQueryPoolResults(dev_, pool_.get(), 0, n, std::size_t(n) * sizeof(std::uint64_t), ts_.data(), sizeof(std::uint64_t),
                                   VK_QUERY_RESULT_64_BIT) != VK_SUCCESS)
             return;
+        const double total_ms = double((ts_[n - 1] - ts_[0]) & mask_) * period_ms_;
+        if (live_only_ || detail_) frame_live().add(LiveSlot::Gpu, total_ms);
+        if (live_only_) return;
         if (detail_) {
             names_.clear();
             sums_.clear();
@@ -132,7 +150,7 @@ public:
             }
             for (std::size_t j = 0; j < parents_.size(); ++j) frame_prof_add(parents_[j].c_str(), parent_sums_[j]);
         }
-        frame_prof_add(total_, double((ts_[n - 1] - ts_[0]) & mask_) * period_ms_);
+        frame_prof_add(total_, total_ms);
     }
 
 private:
@@ -142,6 +160,7 @@ private:
     std::uint64_t mask_ = 0;
     const char* total_ = "gpu.frame";
     bool detail_ = true;
+    bool live_only_ = false;
     bool pending_ = false;
     std::vector<const char*> labels_;
     std::vector<std::uint64_t> ts_;

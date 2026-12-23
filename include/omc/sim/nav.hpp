@@ -691,4 +691,45 @@ inline void find_path(const NavGrid& g, int sx, int sy, int gx, int gy,
     for (size_t i = rev.size(); i-- > 0;) out.push_back(rev[i]);
 }
 
+inline std::vector<int32_t> ground_regions(const NavGrid& g, const std::vector<std::uint16_t>& claims) {
+    const int W = g.width(), H = g.height();
+    std::vector<int32_t> region(size_t(W) * size_t(H), -1);
+    if (W <= 0 || H <= 0) return region;
+    const bool use_claims = claims.size() == region.size();
+    auto terrain_blocked = [&](int x, int y) {
+        if (!g.is_blocked_cell(x, y)) return false;
+        return !use_claims || claims[size_t(y) * size_t(W) + size_t(x)] == 0;
+    };
+    static const int DX[8] = {-1, 0, 1, -1, 1, -1, 0, 1};
+    static const int DY[8] = {-1, -1, -1, 0, 0, 1, 1, 1};
+    std::vector<int> stack;
+    int32_t next = 0;
+    for (int y0 = 0; y0 < H; ++y0)
+        for (int x0 = 0; x0 < W; ++x0) {
+            const size_t i0 = size_t(y0) * size_t(W) + size_t(x0);
+            if (region[i0] >= 0 || terrain_blocked(x0, y0)) continue;
+            region[i0] = next;
+            stack.assign(1, int(i0));
+            while (!stack.empty()) {
+                const int cur = stack.back();
+                stack.pop_back();
+                const int cx = cur % W, cy = cur / W;
+                for (int k = 0; k < 8; ++k) {
+                    const int nx = cx + DX[k], ny = cy + DY[k];
+                    if (!g.in_bounds(nx, ny)) continue;
+                    const size_t ni = size_t(ny) * size_t(W) + size_t(nx);
+                    if (region[ni] >= 0 || terrain_blocked(nx, ny)) continue;
+                    if (DX[k] != 0 && DY[k] != 0 && terrain_blocked(cx + DX[k], cy) && terrain_blocked(cx, cy + DY[k]) &&
+                        !g.corner_open(cx, cy, DX[k], DY[k], Fixed::from_ratio(3, 8)))
+                        continue;
+                    if (!g.can_traverse(cx, cy, nx, ny)) continue;
+                    region[ni] = next;
+                    stack.push_back(int(ni));
+                }
+            }
+            ++next;
+        }
+    return region;
+}
+
 }

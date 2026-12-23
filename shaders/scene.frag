@@ -7,7 +7,9 @@ layout(set = 0, binding = 3) uniform sampler2D specular;
 layout(set = 0, binding = 4) uniform sampler2D alphaMask;
 layout(set = 0, binding = 5) uniform sampler2D envMap;
 layout(set = 0, binding = 6) uniform sampler2D envMask;
+#ifndef NO_AO_LAYER
 layout(set = 0, binding = 8) uniform sampler2D aoMap;
+#endif
 layout(set = 0, binding = 9) uniform sampler2D alphaMask2;
 layout(set = 0, binding = 10) uniform sampler2D emissive2;
 layout(set = 0, binding = 7) uniform sampler2D decalTex;
@@ -389,7 +391,12 @@ void main() {
     const float aoSel = fract(pc.mat.z);
     const vec2 aoUV = aoSel > 0.7 ? vec2(vUV.x, 1.0 - vUV.y) : aoSel > 0.4 ? vec2(vUV1.x, 1.0 - vUV1.y) : aoSel > 0.2 ? vUV1 : vUV;
     const bool shadeAO = g.shadowExtra.w < 0.5 && g.keySpec.w > 0.5 && g.rigAmbient.w > 0.5;
-    const float aoLayer = texture(aoMap, aoUV).g * clamp(vVAO, 0.0, 1.0) * (shadeAO ? vVShade : 1.0);
+#ifdef NO_AO_LAYER
+    const float aoRead = 1.0;
+#else
+    const float aoRead = texture(aoMap, aoUV).g;
+#endif
+    const float aoLayer = aoRead * clamp(vVAO, 0.0, 1.0) * (shadeAO ? vVShade : 1.0);
     vec3 shadeRGB = g.rigAmbient.w > 0.5 ? rig_shade(n, shF, aoLayer) : vec3(shade);
     vec2 duv = vUV;
     if (F.head.z != 0.0 || (F.uv.xy != vec2(0.0) && F.uv.xy != vec2(1.0))) {

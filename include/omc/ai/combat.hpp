@@ -39,9 +39,7 @@ public:
         if (focus == sim::kNoTarget) return Stance::Idle;
         const int32_t enemy_player = world.units()[focus].player;
 
-        const Fixed mine = army_power(world, player, cx, cy, engage_radius);
-        const Fixed theirs = army_power(world, enemy_player, cx, cy, engage_radius);
-        if (!should_engage(mine, theirs, caution)) {
+        if (!should_engage_local(world, player, enemy_player, cx, cy, engage_radius, caution)) {
             for (std::uint32_t id : group)
                 command_micro(world, id, focus, MicroAction::Retreat, rally_x, rally_y);
             return Stance::Retreat;

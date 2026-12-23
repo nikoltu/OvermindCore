@@ -4,6 +4,7 @@
 #include <cstdlib>
 #include <map>
 
+#include "omc/app/match_leave.hpp"
 #include "omc/app/shell_retail.hpp"
 
 namespace omc::app::shell {
@@ -24,6 +25,7 @@ const char* skin_of(Race r) { return r == Race::Protoss ? "Prot" : (r == Race::Z
 }
 
 bool screen_result_dialog(Ui& ui, ShellCtx& ctx) {
+    if (!leave_dialog_old()) return screen_result_windows(ui, ctx);
     const ShellCtx::ResultView v = ctx.result();
     RetailGlue* rg = ctx.retail();
     if (!v.decided || !rg) return false;
@@ -36,7 +38,7 @@ bool screen_result_dialog(Ui& ui, ShellCtx& ctx) {
     }
     RetailGlue::Scene s = *base;
     const int quit = rg->find(s, "QuitButton");
-    const std::string quit_text = rg->text(v.victory ? "@UI/GameResultDialog/ScoreScreen" : "@UI/GameResultDialog/Quit");
+    const std::string quit_text = rg->text(v.victory || v.draw ? "@UI/GameResultDialog/ScoreScreen" : "@UI/GameResultDialog/Quit");
     if (quit >= 0) {
         for (std::size_t j = std::size_t(quit) + 1; j < s.frames.size() && s.frames[j].depth > s.frames[std::size_t(quit)].depth; ++j) {
             if (s.frames[j].name == "Label") {
@@ -60,13 +62,13 @@ bool screen_result_dialog(Ui& ui, ShellCtx& ctx) {
         looks["QuitButton"] = lk;
         ui.focus_outline(r, bl.focused);
     }
-    ui.publish_region("result/dialog", Rect{0, 0, int(ui.view_w()), int(ui.view_h())}, v.victory ? "VICTORY" : "DEFEAT");
+    ui.publish_region("result/dialog", Rect{0, 0, int(ui.view_w()), int(ui.view_h())}, v.victory ? "VICTORY" : v.draw ? "DRAW" : "DEFEAT");
     if (std::vector<std::uint8_t>* out = ui.canvas()) {
-        const std::string word = rg->text(v.victory ? "@UI/Text/Victory" : "@UI/Text/Defeat");
+        const std::string word = rg->text(v.victory ? "@UI/Text/Victory" : v.draw ? "@UI/Text/Tie" : "@UI/Text/Defeat");
         const float k = float(ui.view_h()) / RetailGlue::kRefH;
         const int y0 = int(std::lround((RetailGlue::kRefH / 2.0f - 160.0f) * k)), y1 = int(std::lround((RetailGlue::kRefH / 2.0f + 40.0f) * k));
         const ui::FrameLook none;
-        rg->draw_label(*out, ui.view_w(), ui.view_h(), 0, y0, int(ui.view_w()), y1, word.empty() ? (v.victory ? "VICTORY!" : "DEFEAT!") : word,
+        rg->draw_label(*out, ui.view_w(), ui.view_h(), 0, y0, int(ui.view_w()), y1, word.empty() ? (v.victory ? "VICTORY!" : v.draw ? "DRAW!" : "DEFEAT!") : word,
                        "VictoryPanelVictory", k, none, 1.0f);
         rg->paint(s, *out, ui.view_w(), ui.view_h(),
                   [&looks](const std::string& owner) {

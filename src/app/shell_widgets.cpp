@@ -1,5 +1,7 @@
 #include "omc/app/shell_widgets.hpp"
 #include "omc/app/ui_repaint.hpp"
+#include "omc/platform/text_input.hpp"
+#include "omc/platform/touch_input.hpp"
 #include "omc/render/frame_prof.hpp"
 
 #include <algorithm>
@@ -153,6 +155,10 @@ void Ui::finish() {
     for (const std::function<void()>& f : deferred_) f();
     deferred_.clear();
     if (pass_ != Pass::Input || !in_) return;
+    if (st_.text_input && st_.edit_field.empty()) {
+        omc::platform::text_input_hide();
+        st_.text_input = false;
+    }
     st_.hot = hot_now_;
     st_.hint = !hint_now_.empty() ? hint_now_ : (st_.keyboard_mode ? focus_hint_ : std::string());
     st_.order = order_now_;
@@ -235,6 +241,7 @@ void Ui::publish_region(const std::string& id, Rect r, const std::string& label)
 
 void Ui::picture(Rect r, const IconAtlas::Icon* img, draw::Fit fit, float max_scale) {
     if (!painting() || r.empty() || !img || !img->ok()) return;
+    ui::paint_span().note(r.x0, r.x1);
     draw::blit_fit(*out_, w_, h_, r.x0, r.y0, r.x1, r.y1, img->rgba.data(), img->w, img->h, fit, max_scale);
 }
 
@@ -309,11 +316,13 @@ Ui::Look Ui::look(const std::string& id, Rect r, const Opts& o) const {
 
 void Ui::fill(Rect r, Rgb c, std::uint8_t a) {
     if (!painting() || r.empty()) return;
+    ui::paint_span().note(r.x0, r.x1);
     draw::fill_a_c(*out_, w_, h_, r.x0, r.y0, r.x1, r.y1, c.r, c.g, c.b, a);
 }
 
 void Ui::edge(Rect r, Rgb c, float thick_pt, std::uint8_t a) {
     if (!painting() || r.empty()) return;
+    ui::paint_span().note(r.x0, r.x1);
     draw::box_a_c(*out_, w_, h_, r.x0, r.y0, r.x1, r.y1, c.r, c.g, c.b, a, std::max(1, px(thick_pt)));
 }
 
@@ -339,6 +348,7 @@ void Ui::label_in(Rect r, const std::string& s, theme::Type role, Rgb c, Align a
     int tx = r.x0;
     if (a == Align::Centre) tx = r.x0 + (r.w() - tw) / 2;
     else if (a == Align::Right) tx = r.x1 - tw;
+    ui::paint_span().note(tx, tx + tw, true);
     const int ty = r.y0 + (r.h() - draw::text_h_em(em)) / 2 + dy;
     const draw::ClipRect cl = draw::clip_rect();
     const bool shadow = draw::text_shadow_off();
@@ -659,6 +669,25 @@ bool Ui::text_field(const std::string& id, Rect r, std::string& value, int max_l
             letter_used_ = true;
             space_used_ = true;
         }
+        if (h.pressed_now && omc::platform::touch_mode_on()) {
+            omc::platform::text_input_show();
+            st_.text_input = true;
+            st_.text_dropped = 0;
+        } else if (st_.text_input && st_.edit_field == id) {
+            for (const char ch : omc::platform::text_input_take()) {
+                if (ch == '\n') {
+                    st_.edit_field.clear();
+                    break;
+                }
+                const bool letter = ch >= 0x20 && ch < 0x7F;
+                if (ch == '\b' && st_.text_dropped > 0) --st_.text_dropped;
+                else if (letter && int(value.size()) >= max_len) ++st_.text_dropped;
+                else if (ch == '\b' && !value.empty()) value.pop_back();
+                else if (letter) value.push_back(ch);
+                else continue;
+                changed = true;
+            }
+        }
     }
     if (painting()) {
         const Look k = look(id, r, o);
@@ -726,6 +755,7 @@ bool Ui::dropdown(const std::string& id, Rect r, const std::vector<std::string>&
     int first = std::max(0, std::min(int(st_.scroll_px[id]), n - shown));
     Rect lr{r.x0, r.y1, r.x1, r.y1 + list_h};
     if (lr.y1 > int(h_) && r.y0 - list_h >= 0) lr = Rect{r.x0, r.y0 - list_h, r.x1, r.y0};
+    if (pass_ == Pass::Input && open) st_.drop = {lr, pg.pitch(), shown, n - shown};
     if (pass_ == Pass::Input && in_ && o.enabled && live()) {
         if (!open) {
             if (h.activated && st_.open_dropdown.empty()) {
@@ -941,6 +971,7 @@ bool Ui::item(const std::string& id, Rect r, bool selected, const std::string& l
 
 void Ui::panel(Rect r, const std::string& title) {
     if (!painting()) return;
+    ui::paint_span().note(r.x0, r.x1);
     if (!(skin_ && skin_->panel(*this, r))) {
         fill(r, v2::kSurface1);
         edge(r, v2::kLine2);
@@ -965,6 +996,7 @@ void Ui::banner(Rect r, State s, const std::string& word, const std::string& sen
 
 void Ui::image(Rect r, const IconAtlas::Icon* img, draw::Fit fit, const char* missing_text, float max_scale) {
     if (!painting() || r.empty()) return;
+    ui::paint_span().note(r.x0, r.x1);
     fill(r, v2::kBgBase);
     const int t = std::max(1, px(v2::kLineW));
     if (img && img->ok()) {
@@ -1056,11 +1088,13 @@ namespace omc::app::shell {
 
 void Ui::stretch(Rect r, const IconAtlas::Icon* img, std::uint8_t alpha) {
     if (!painting() || r.empty() || !img || !img->ok()) return;
+    ui::paint_span().note(r.x0, r.x1);
     draw::blit_fit(*out_, w_, h_, r.x0, r.y0, r.x1, r.y1, img->rgba.data(), img->w, img->h, draw::Fit::Fill, 0.0f, alpha);
 }
 
 void Ui::nineslice(Rect r, const IconAtlas::Icon* img, std::uint8_t alpha) {
     if (!painting() || r.empty() || !img || !img->ok()) return;
+    ui::paint_span().note(r.x0, r.x1);
     const int tw = int(img->w), th = int(img->h);
     const int cw = tw / 3, ch = th / 3;
     if (cw < 1 || ch < 1) {
@@ -1086,6 +1120,7 @@ void Ui::nineslice(Rect r, const IconAtlas::Icon* img, std::uint8_t alpha) {
 
 void Ui::border(Rect r, const IconAtlas::Icon* img, int corner_px, bool rotated_edges, std::uint8_t alpha) {
     if (!painting() || r.empty() || !img || !img->ok()) return;
+    ui::paint_span().note(r.x0, r.x1);
     const int s = int(img->h), tiles = int(img->w) / std::max(1, s);
     if (s < 1 || tiles < 8) {
         stretch(r, img, alpha);
@@ -1145,6 +1180,7 @@ void Ui::face_text(Rect r, const std::string& s, const render::OverlayFont* face
     int tx = r.x0;
     if (a == Align::Centre) tx = r.x0 + (r.w() - tw) / 2;
     else if (a == Align::Right) tx = r.x1 - tw;
+    ui::paint_span().note(tx, tx + tw, true);
     const int ty = r.y0;
     const draw::ClipRect cl = draw::clip_rect();
     const bool was = draw::text_shadow_off();

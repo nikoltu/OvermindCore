@@ -108,7 +108,7 @@ int surface_check() {
 
 void android_main(android_app* app) {
     platform::host_attach(app);
-    platform::host_wait_for_surface();
+    const bool ready = platform::host_wait_for_surface();
     const std::string extra = platform::host_launch_args();
     std::vector<std::string> args{"overmindcore"};
     std::istringstream is(extra);
@@ -119,9 +119,9 @@ void android_main(android_app* app) {
     }
     int rc = 0;
     try {
-        if (check) {
+        if (ready && check) {
             rc = surface_check();
-        } else {
+        } else if (ready) {
             std::vector<char*> argv;
             for (std::string& a : args) argv.push_back(a.data());
             rc = omc_client_main(int(argv.size()), argv.data());

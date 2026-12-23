@@ -34,11 +34,11 @@ constexpr float kAspectSteps = 4096.0f;
 
 }
 
-const HudPauseRects* hud_pause_rects(casc::Storage& store, float aspect) {
+const HudPauseRects* hud_pause_rects(casc::Storage& store, float aspect, bool replay) {
     if (!(aspect > 0.1f) || aspect > 10.0f) return nullptr;
     const int akey = int(std::lround(aspect * kAspectSteps));
     static std::map<std::pair<const casc::Storage*, int>, std::unique_ptr<HudPauseRects>> cache;
-    auto key = std::make_pair(static_cast<const casc::Storage*>(&store), akey + ui_scale_key() * 1000000);
+    auto key = std::make_pair(static_cast<const casc::Storage*>(&store), (akey + ui_scale_key() * 1000000) * 2 + (replay ? 1 : 0));
     auto it = cache.find(key);
     if (it != cache.end()) return it->second && it->second->ok ? it->second.get() : nullptr;
     if (cache.size() >= 32) cache.clear();
@@ -51,6 +51,8 @@ const HudPauseRects* hud_pause_rects(casc::Storage& store, float aspect) {
         const float ch = ref_height();
         const float cw = ch * (float(akey) / kAspectSteps);
         ui::Frame inst = set->instantiate(*dlg);
+        const bool old = pause_menu_old();
+        if (!old) pause_menu_edit(inst, PauseMenuState{false, replay ? PauseQuitText::QuitReplay : PauseQuitText::Surrender});
         const std::vector<ui::SolvedFrame> solved = ui::solve_layout(inst, ui::Rect{0, 0, cw, ch});
         auto r = std::make_unique<HudPauseRects>();
         r->canvas_w = cw;
@@ -63,6 +65,18 @@ const HudPauseRects* hud_pause_rects(casc::Storage& store, float aspect) {
             r->panel = {mp.rect.x, mp.rect.y, mp.rect.x + mp.rect.w, mp.rect.y + mp.rect.h};
             for (std::size_t i = i0 + 1; i < solved.size() && solved[i].depth > d0; ++i) {
                 const ui::SolvedFrame& f = solved[i];
+                if (!old) {
+                    const HudPauseRects::R b{f.rect.x, f.rect.y, f.rect.x + f.rect.w, f.rect.y + f.rect.h};
+                    if (f.name == "ReturnControl") r->resume = b;
+                    else if (f.name == "QuitControl") r->quit = b;
+                    else if (f.name == "SaveControl") r->save = b;
+                    else if (f.name == "LoadControl") r->load = b;
+                    else if (f.name == "OptionsControl") r->settings = b;
+                    else if (f.name == "PauseControl") r->pause = b;
+                    else if (f.name == "AchievementsControl") r->achievements = b;
+                    else if (f.name == "MessageLogControl") r->messages = b;
+                    continue;
+                }
                 if (f.name != "Button" || f.rect.w <= 0 || f.rect.h <= 0) continue;
                 if (f.parent == "ReturnButton" && !r->resume.ok()) r->resume = {f.rect.x, f.rect.y, f.rect.x + f.rect.w, f.rect.y + f.rect.h};
                 else if (f.parent == "QuitButton" && !r->quit.ok()) r->quit = {f.rect.x, f.rect.y, f.rect.x + f.rect.w, f.rect.y + f.rect.h};
@@ -70,7 +84,7 @@ const HudPauseRects* hud_pause_rects(casc::Storage& store, float aspect) {
                 else if (f.parent == "LoadButton" && !r->load.ok()) r->load = {f.rect.x, f.rect.y, f.rect.x + f.rect.w, f.rect.y + f.rect.h};
             }
         }
-        if (r->panel.ok() && r->resume.ok() && r->quit.ok() && std::fabs(r->resume.y0 - r->quit.y0) < 1.0f) {
+        if (old && r->panel.ok() && r->resume.ok() && r->quit.ok() && std::fabs(r->resume.y0 - r->quit.y0) < 1.0f) {
             const float row = 70.0f, top = r->panel.y0 + 86.0f;
             auto place = [&](HudPauseRects::R& b, int index) {
                 const float h = b.y1 - b.y0;

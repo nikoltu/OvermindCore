@@ -7,6 +7,7 @@
 #include <string>
 
 #include "omc/campaign/mission_script.hpp"
+#include "omc/data/catalog.hpp"
 
 namespace omc::campaign {
 
@@ -167,7 +168,12 @@ void MissionScript::bind_data() {
     vm.bind("TechTreeAbilityIsAllowed", [this, ability_key](NativeCall& c) {
         return Value::of_bool(tech_disallowed_.count(ability_key(c)) == 0);
     });
-    vm.bind("TechTreeAbilityCount", [](NativeCall&) { return Value::of_int(0); });
+    vm.bind("TechTreeAbilityCount", [this](NativeCall& c) {
+        const script::AbilCmdObj* a = rt_.vm().as<script::AbilCmdObj>(c.i(1));
+        note_unsupported("TechTreeAbilityCount " + (a ? a->ability + "," + std::to_string(a->index) : std::string("-")) +
+                         " count type " + std::to_string(c.argc > 2 ? c.i(2) : 0));
+        return Value::of_int(0);
+    });
     static const bool tech_unit_old = [] {
         const char* e = std::getenv("OMC_TECH_UNIT_OLD");
         return e && *e && *e != '0';
@@ -484,6 +490,9 @@ void MissionScript::bind_data() {
         const std::string* t = rt_.external("Unit/Name/" + c.s(0));
         return Value::of_string(t ? *t : c.s(0));
     });
+    vm.bind("UnitTypeFromString", [this](NativeCall& c) {
+        return Value::of_string(cat_ && cat_->find("CUnit", c.s(0)) ? c.s(0) : std::string());
+    });
 
     vm.bind("AIAttackWaveSend", [this](NativeCall& c) {
         ++waves_sent_;
@@ -534,8 +543,12 @@ void MissionScript::bind_data() {
             case 19:
             case 20:
             case 21:
-            case 29: return Value::of_bool(true);
-            default: return Value::of_bool(false);
+            case 29:
+                note_unsupported("UnitGetState " + std::to_string(c.i(1)) + " answered true");
+                return Value::of_bool(true);
+            default:
+                note_unsupported("UnitGetState " + std::to_string(c.i(1)) + " answered false");
+                return Value::of_bool(false);
         }
     });
 }

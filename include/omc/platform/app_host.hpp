@@ -32,5 +32,40 @@ std::string host_launch_args();
 
 int host_dialog(const std::string& title, const std::string& message, const std::string& yes, const std::string& no);
 std::string host_clipboard();
+std::string host_data_folder();
+void host_open_importer(const std::string& reason);
+void host_loading(int percent);
+
+struct HostInsets {
+    int left = 0, top = 0, right = 0, bottom = 0;
+};
+HostInsets host_safe_insets();
+float host_px_per_dp();
+bool host_battery_celsius(double& celsius);
+int host_thermal_status();
+double host_native_heap_mb();
+bool host_debuggable();
+
+#if defined(__ANDROID__)
+void host_multicast(bool on);
+#else
+inline void host_multicast(bool) {}
+#endif
+
+class MulticastHold {
+public:
+    MulticastHold() = default;
+    ~MulticastHold() { set(false); }
+    MulticastHold(const MulticastHold&) = delete;
+    MulticastHold& operator=(const MulticastHold&) = delete;
+    void set(bool on) {
+        if (on == on_) return;
+        on_ = on;
+        host_multicast(on);
+    }
+
+private:
+    bool on_ = false;
+};
 
 }

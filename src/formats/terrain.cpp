@@ -30,6 +30,7 @@ HeightMap HeightMap::parse(const std::vector<uint8_t>& data) {
     if (verts == 0 || data.size() < hm.data_offset)
         throw std::runtime_error("terrain: bad dimensions");
     size_t region = data.size() - hm.data_offset;
+    if (region < verts) throw std::runtime_error("terrain: record region too short");
     if (region % verts != 0)
         throw std::runtime_error("terrain: record region not a multiple of vertices");
     hm.stride = uint32_t(region / verts);
@@ -134,6 +135,7 @@ std::vector<std::string> parse_terrain_cliffsets(const std::vector<uint8_t>& t3t
             const std::string* nm = n->attr("name");
             int idx = 0;
             if (const std::string* i = n->attr("i")) idx = std::atoi(i->c_str());
+            if (idx < 0 || idx > 255) throw std::runtime_error("terrain: cliff set index out of range");
             if (nm && !nm->empty()) found.emplace_back(idx, *nm);
         }
         for (const core::XmlNode& c : n->children) stack.push_back(&c);
@@ -719,6 +721,8 @@ WaterMap WaterMap::parse(const std::vector<uint8_t>& d) {
         p.min_y = f32(base + 16 + 7 * 4);
         p.max_x = f32(base + 16 + 8 * 4);
         p.max_y = f32(base + 16 + 9 * 4);
+        for (const float v : {p.min_x, p.min_y, p.max_x, p.max_y})
+            if (!(std::fabs(v) <= 65536.0f)) throw std::runtime_error("terrain: WATR plane bounds out of range");
         wm.planes.push_back(std::move(p));
     }
     return wm;

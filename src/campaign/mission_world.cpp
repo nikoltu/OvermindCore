@@ -87,6 +87,17 @@ int& MissionScript::behavior_count(std::int64_t handle, const std::string& name)
     return behaviors_.emplace(key, seed).first->second;
 }
 
+bool MissionScript::carries_ability(const sim::Unit& u, const std::string& lower_name) const {
+    const std::string var = u.burrowed ? cat_->burrowed_variant(u.catalog_id) : std::string();
+    const std::string lifted = u.flying ? cat_->liftoff_target(u.catalog_id) : std::string();
+    for (const std::string& id : {u.catalog_id, u.burrow_catalog_id, var, lifted}) {
+        if (id.empty()) continue;
+        for (const std::string& ab : cat_->array_links("CUnit", id, "AbilArray"))
+            if (lower(ab) == lower_name) return true;
+    }
+    return false;
+}
+
 void MissionScript::bind_cargo() {
     if (env_on("OMC_SCRIPT_CARGO_OLD")) return;
     script::Vm& vm = rt_.vm();
@@ -165,8 +176,7 @@ void MissionScript::bind_world() {
     bind_cargo();
 
     if (!env_on("OMC_SCRIPT_PLAYER_PROP_OLD")) {
-        auto limits = std::make_shared<std::map<int, std::int64_t>>();
-        auto modify = [this, limits](std::int64_t player, std::int64_t prop, std::int64_t oper, std::int64_t val) {
+        auto modify = [this](std::int64_t player, std::int64_t prop, std::int64_t oper, std::int64_t val) {
             if (player < 0 || player >= 16) return;
             const int wp = world_player(int(player));
             if (wp < 0) return;
@@ -180,9 +190,9 @@ void MissionScript::bind_world() {
             } else if (prop == 1) {
                 pl.gas = std::int32_t(apply(pl.gas));
             } else if (prop == 6) {
-                const auto it = limits->find(wp);
-                const std::int64_t lim = apply(it == limits->end() ? 200 : it->second);
-                (*limits)[wp] = lim;
+                const auto it = supply_limits_.find(wp);
+                const std::int64_t lim = apply(it == supply_limits_.end() ? 200 : it->second);
+                supply_limits_[wp] = lim;
                 world_.set_supply_ceiling(wp, sim::Fixed::from_int(std::int32_t(lim)));
             } else if (prop == 11 && !env_on("OMC_PLAYER_HANDICAP_OLD")) {
                 const auto it = handicap_.find(wp);
@@ -203,7 +213,7 @@ void MissionScript::bind_world() {
             modify(c.i(0), c.i(1), c.i(2), std::int64_t(std::floor(c.f(3))));
             return Value{};
         });
-        vm.bind("PlayerGetPropertyInt", [this, limits](NativeCall& c) {
+        vm.bind("PlayerGetPropertyInt", [this](NativeCall& c) {
             const std::int64_t player = c.i(0), prop = c.i(1);
             if (player < 0 || player >= 16) return Value::of_int(0);
             const int wp = world_player(int(player));
@@ -215,8 +225,8 @@ void MissionScript::bind_world() {
                 case 4: return Value::of_int(std::int64_t(world_.supply_used(wp).to_double()));
                 case 5: return Value::of_int(std::int64_t(world_.supply_max(wp).to_double()));
                 case 6: {
-                    const auto it = limits->find(wp);
-                    return Value::of_int(it == limits->end() ? 200 : it->second);
+                    const auto it = supply_limits_.find(wp);
+                    return Value::of_int(it == supply_limits_.end() ? 200 : it->second);
                 }
                 case 11: {
                     const auto it = handicap_.find(wp);
@@ -370,7 +380,7 @@ void MissionScript::bind_world() {
         if (world_.add_script_behavior(id, beh_ref(name))) ++wstats_.behaviors_applied;
         if (app::apply_wander_behavior(*cat_, world_.unit(id), name)) ++wstats_.wanders_started;
         const std::string w = cat_->behavior_weapon_enable(name);
-        if (!w.empty() && app::arm_enabled_weapon(*cat_, world_.unit(id), w) && world_.set_weapon_toggle(id, true, false))
+        if (!w.empty() && app::arm_enabled_weapon(*cat_, world_.unit(id), w, world_.unit_refold()) && world_.set_weapon_toggle(id, true, false))
             ++wstats_.weapons_enabled;
         return Value{};
     };
@@ -563,15 +573,7 @@ void MissionScript::bind_world() {
             mapped = false;
         }
         if (!mapped && !a.empty() && cat_ && !env_on("OMC_SCRIPT_NOT_CARRIED_OLD")) {
-            bool carried = false;
-            const std::string var = su->burrowed ? cat_->burrowed_variant(su->catalog_id) : std::string();
-            const std::string lifted = su->flying ? cat_->liftoff_target(su->catalog_id) : std::string();
-            for (const std::string& id_of : {su->catalog_id, su->burrow_catalog_id, var, lifted}) {
-                if (id_of.empty()) continue;
-                for (const std::string& ab : cat_->array_links("CUnit", id_of, "AbilArray"))
-                    if (lower(ab) == a) carried = true;
-            }
-            if (!carried && cat_->find("CUnit", su->catalog_id)) {
+            if (!carries_ability(*su, a) && cat_->find("CUnit", su->catalog_id)) {
                 ++wstats_.orders_not_carried;
                 rt_.log("order_not_carried", o->ability + "," + std::to_string(o->cmd) + " " + su->catalog_id + " p" + std::to_string(su->player) +
                                                  (su->burrowed ? " burrowed" : ""));
@@ -591,7 +593,11 @@ void MissionScript::bind_world() {
             }
             ++wstats_.ability_orders_refused;
             rt_.log("order_ability_refused", o->ability + "," + std::to_string(o->cmd) + " " + su->catalog_id + " p" + std::to_string(su->player) +
-                                                 (su->burrowed ? " burrowed" : "") + (world_.is_burrowing(id) ? " burrowing" : ""));
+                                                 (su->burrowed ? " burrowed" : "") + (world_.is_burrowing(id) ? " burrowing" : "") +
+                                                 (o->ability.find("CrawlerRoot") != std::string::npos
+                                                      ? " at " + std::to_string(tx) + "," + std::to_string(ty) + " creep " +
+                                                            std::to_string(int(world_.creep().is_creep(sim::Fixed::from_double(tx), sim::Fixed::from_double(ty))))
+                                                      : std::string()));
         }
         if (!mapped || (o->kind == 0 && so.type != sim::OrderType::HoldPosition && so.type != sim::OrderType::Unload)) {
             ++wstats_.orders_unmapped;
@@ -637,19 +643,42 @@ void MissionScript::bind_world() {
         sim::Unit* u = unit(c.i(0));
         if (!u) return Value::of_bool(false);
         const std::string a = lower(c.s(1));
+        const bool basic = a == "move" || a == "attack" || a == "stop";
+        const data::Catalog::Entry* ae = cat_ && !basic ? cat_->find("CAbil", c.s(1)) : nullptr;
+        const std::string tag = ae ? ae->tag : std::string();
+        bool unknown = false;
         for (const sim::Order& o : u->orders) {
             const bool mv = o.type == sim::OrderType::Move || o.type == sim::OrderType::Patrol ||
                             o.type == sim::OrderType::HoldPosition;
             const bool at = o.type == sim::OrderType::Attack || o.type == sim::OrderType::AttackMove;
             if ((a == "move" && mv) || (a == "attack" && at)) return Value::of_bool(true);
+            const bool by_type = (o.type == sim::OrderType::Gather && tag == "CAbilHarvest") ||
+                                 (o.type == sim::OrderType::Repair && tag == "CAbilRepair") ||
+                                 ((o.type == sim::OrderType::Load || o.type == sim::OrderType::Unload) && tag == "CAbilTransport");
+            if (by_type && carries_ability(*u, a)) return Value::of_bool(true);
+            if (!basic && o.type != sim::OrderType::Idle && !mv && !at) unknown = true;
         }
+        if (!basic && (unknown || world_.queue_count(std::uint32_t(c.i(0) - 1)) > 0))
+            note_unsupported("UnitOrderHasAbil " + c.s(1) + " answered false");
         return Value::of_bool(false);
     });
     vm.bind("UnitOrderIsValid", [this](NativeCall& c) {
         const OrderObj* o = rt_.vm().as<OrderObj>(c.i(1));
-        if (!o || !unit(c.i(0))) return Value::of_bool(false);
+        const sim::Unit* u = unit(c.i(0));
+        if (!o || !u || !u->alive) return Value::of_bool(false);
+        if (o->kind == 2) {
+            const sim::Unit* t = unit(o->target);
+            if (!t || !t->alive) return Value::of_bool(false);
+        }
         const std::string a = lower(o->ability);
-        return Value::of_bool(a == "move" || a == "attack" || a == "stop");
+        const bool basic = a == "move" || a == "attack" || a == "stop";
+        if (cat_ && !a.empty() && cat_->find("CUnit", u->catalog_id)) {
+            if (!carries_ability(*u, a)) return Value::of_bool(false);
+            if (!basic) note_unsupported("UnitOrderIsValid " + o->ability + " cost, cooldown and target rules");
+            return Value::of_bool(true);
+        }
+        if (!basic) note_unsupported("UnitOrderIsValid " + (a.empty() ? std::string("-") : o->ability) + " answered false");
+        return Value::of_bool(basic);
     });
 
     const bool actor_old = env_on("OMC_SCRIPT_ACTOR_OLD");
@@ -1301,7 +1330,7 @@ void MissionScript::bind_revealers() {
     });
     if (env_on("OMC_SCRIPT_QUERIES_OLD")) return;
     if (!env_on("OMC_SCRIPT_NATIVES4_OLD")) {
-        if (env_on("OMC_SCRIPT_CREEP_MODIFY"))
+        if (!env_on("OMC_SCRIPT_CREEP_MODIFY_OLD"))
             vm.bind("CreepModify", [this](NativeCall& c) {
                 const script::PointObj* p = rt_.vm().as<script::PointObj>(c.i(0));
                 if (!p) return Value{};

@@ -16,6 +16,7 @@
 
 #include "omc/app/map_world.hpp"
 #include "omc/casc/storage.hpp"
+#include "omc/data/catalog.hpp"
 #include "omc/core/xml.hpp"
 #include "omc/formats/map_info.hpp"
 #include "omc/formats/document_header.hpp"
@@ -32,6 +33,7 @@ bool env_flag(const char* name) {
     return e && *e && *e != '0';
 }
 
+constexpr const char* kSpeakerSourceType = "transmissionsource";
 constexpr double kPi = 3.14159265358979323846;
 constexpr int kPlayerAny = 16;
 constexpr int kCountAlive = 1;
@@ -210,6 +212,7 @@ MissionScript::MissionScript(std::shared_ptr<const script::Program> program, sim
     if (!env_flag("OMC_SCRIPT_UNIT_EVENTS_OLD")) world_.set_event_tap(true);
     alive_.resize(world_.units().size());
     for (std::size_t i = 0; i < world_.units().size(); ++i) alive_[i] = world_.units()[i].alive ? 1 : 0;
+    register_mission_objects(rt_.vm().object_types());
     rt_.set_external_strings(std::move(strings));
     rt_.set_point_lookup([this](int id, script::PointObj& out) {
         auto it = points_.find(id);
@@ -242,7 +245,22 @@ std::int64_t MissionScript::new_group(std::vector<std::int64_t> units) {
     return rt_.vm().add_object(std::move(g));
 }
 
+std::vector<MissionScript::GroupLoop>& MissionScript::thread_loops(const script::Thread& t) {
+    std::vector<GroupLoop>& v = loops_[t.id];
+    while (!v.empty()) {
+        const GroupLoop& l = v.back();
+        if (l.depth <= t.frames.size() && (l.depth == 0 || t.frames[l.depth - 1].fn == l.fn)) break;
+        v.pop_back();
+    }
+    return v;
+}
+
+void MissionScript::note_unsupported(const std::string& what) {
+    if (unsupported_.insert(what).second) rt_.log("unsupported", what);
+}
+
 bool MissionScript::start() {
+    const StepGuard guard(in_step_);
     convert_placed_burrowed();
     enable_placed_larvae();
     const bool ok = rt_.start("InitMap");
@@ -506,6 +524,7 @@ void MissionScript::scan_handicap() {
 }
 
 void MissionScript::step_to(std::int64_t tick) {
+    const StepGuard guard(in_step_);
     for (std::int64_t k = rt_.vm().now() + 1; k <= tick; ++k) {
         rt_.vm().set_now(k - 1);
         scan_deaths();
@@ -521,6 +540,7 @@ void MissionScript::step_to(std::int64_t tick) {
     }
     scan_deaths();
     rt_.vm().run_ready();
+    pings_.step(world_, rt_.vm().now());
 }
 
 void MissionScript::bind() {
@@ -819,26 +839,29 @@ void MissionScript::bind() {
         const auto* g = rt_.vm().as<script::UnitGroupObj>(c.i(0));
         GroupLoop l;
         if (g) l.units = g->units;
-        loops_[c.th.id].push_back(std::move(l));
+        l.depth = c.th.frames.size();
+        if (l.depth) l.fn = c.th.frames.back().fn;
+        thread_loops(c.th).push_back(std::move(l));
         return Value{};
     });
     vm.bind("UnitGroupLoopStep", [this](NativeCall& c) {
-        auto& v = loops_[c.th.id];
+        auto& v = thread_loops(c.th);
         if (!v.empty()) ++v.back().at;
         return Value{};
     });
     vm.bind("UnitGroupLoopDone", [this](NativeCall& c) {
-        auto& v = loops_[c.th.id];
+        auto& v = thread_loops(c.th);
         return Value::of_bool(v.empty() || v.back().at >= v.back().units.size());
     });
     vm.bind("UnitGroupLoopCurrent", [this](NativeCall& c) {
-        auto& v = loops_[c.th.id];
+        auto& v = thread_loops(c.th);
         if (v.empty() || v.back().at >= v.back().units.size()) return Value{};
         return Value::of_handle(v.back().units[v.back().at]);
     });
     vm.bind("UnitGroupLoopEnd", [this](NativeCall& c) {
-        auto& v = loops_[c.th.id];
+        auto& v = thread_loops(c.th);
         if (!v.empty()) v.pop_back();
+        if (v.empty()) loops_.erase(c.th.id);
         return Value{};
     });
     vm.bind("GameOver", [this](NativeCall& c) {
@@ -925,6 +948,55 @@ bool MissionScript::caption(Caption& out) const {
     return false;
 }
 
+std::vector<MissionScript::Caption> MissionScript::captions() const {
+    std::vector<Caption> out;
+    const std::int64_t now = rt_.vm().now();
+    for (const Transmission& t : transmissions_)
+        if (t.start_tick <= now && now < t.end_tick && (!t.text.empty() || t.portrait.found()))
+            out.push_back({t.speaker, t.text, t.portrait, t.start_tick});
+    return out;
+}
+
+SpeakerRef MissionScript::speaker_from_args(const NativeCall& c, int first, int last) const {
+    SpeakerRef out;
+    const script::Program& prog = rt_.vm().program();
+    const std::vector<int>& params = prog.natives[std::size_t(c.native)].params;
+    auto keep = [](std::string& to, const std::string& v) {
+        if (to.empty()) to = v;
+    };
+    for (int k = first; k < last && k < c.argc && std::size_t(k) < params.size(); ++k) {
+        const script::TypeInfo& t = prog.type(params[std::size_t(k)]);
+        if (t.kind == script::TypeKind::String) {
+            const std::string& s = c.s(k);
+            if (s.empty()) continue;
+            if (cat_ && cat_->find("CUnit", s)) keep(out.unit, s);
+            else if (cat_ && cat_->find("CModel", s)) keep(out.model, s);
+            else keep(out.animation, s);
+        } else if (t.kind == script::TypeKind::Handle && t.name == "unit") {
+            const std::int64_t h = c.i(k);
+            if (h <= 0 || std::size_t(h - 1) >= world_.units().size()) continue;
+            const std::string& now = world_.units()[std::size_t(h - 1)].catalog_id;
+            keep(out.unit, now.empty() ? unit_type(h) : now);
+        } else if (t.kind == script::TypeKind::Handle) {
+            if (const SpeakerSourceObj* o = rt_.vm().as<SpeakerSourceObj>(c.i(k)); o && t.name == kSpeakerSourceType) {
+                keep(out.unit, o->speaker.unit);
+                keep(out.model, o->speaker.model);
+                keep(out.animation, o->speaker.animation);
+            }
+        }
+    }
+    return out;
+}
+
+SpeakerRef MissionScript::conversation_speaker(const std::string& character) const {
+    SpeakerRef out;
+    const ConversationIndex* x = conv_ ? conv_->index("Characters|" + character) : nullptr;
+    if (!x) return out;
+    for (const auto& [id, model] : x->model)
+        if (!model.empty() && (out.model.empty() || id == "Portrait")) out.model = model;
+    return out;
+}
+
 std::size_t MissionScript::transmissions_with_text() const {
     std::size_t n = 0;
     for (const Transmission& t : transmissions_) n += t.text.empty() ? 0 : 1;
@@ -972,11 +1044,26 @@ void MissionScript::bind_presentation() {
         tr.end_tick = tr.start_tick + n;
         tr.speaker = c.s(6);
         tr.text = transmission_line(l ? l->sound : std::string(), c.s(7), tr.speaker);
+        tr.portrait = speaker_from_args(c, 0, 5);
+        if (!tr.portrait.found() && l && sounds_) {
+            const SpeakerRef who = conversation_speaker(sounds_->attr(l->sound, "Speaker"));
+            tr.portrait.unit = who.unit;
+            tr.portrait.model = who.model;
+        }
         transmissions_.push_back(std::move(tr));
         rt_.log("transmission", (l ? l->sound : std::string("-")) + " " + std::to_string(n) + " ticks: " + c.s(7));
         if (c.b(10) && n > 0) c.wait_ticks(n);
         return Value::of_int(std::int64_t(transmissions_.size()));
     });
+    for (const script::NativeInfo& n : vm.program().natives) {
+        const script::TypeInfo& ret = vm.program().type(n.ret);
+        if (ret.kind != script::TypeKind::Handle || ret.name != kSpeakerSourceType || vm.bound(n.name)) continue;
+        vm.bind(n.name, [this](NativeCall& c) {
+            auto o = std::make_unique<SpeakerSourceObj>();
+            o->speaker = speaker_from_args(c, 0, c.argc);
+            return Value::of_handle(rt_.vm().add_object(std::move(o)));
+        });
+    }
     vm.bind("TransmissionLastSent", [this](NativeCall&) { return Value::of_int(std::int64_t(transmissions_.size())); });
     vm.bind("TransmissionWait", [this, ticks](NativeCall& c) {
         const std::int64_t id = c.i(0);
@@ -1137,6 +1224,26 @@ std::string xml_escape(const std::string& s) {
     return o;
 }
 
+bool write_replacing(const std::string& path, const std::string& text) {
+    const std::filesystem::path tmp = omc::platform::u8path(path + ".tmp");
+    std::error_code ec;
+    {
+        std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+        if (!f) return false;
+        f.write(text.data(), std::streamsize(text.size()));
+        f.close();
+        if (!f) {
+            std::filesystem::remove(tmp, ec);
+            return false;
+        }
+    }
+    std::filesystem::rename(tmp, omc::platform::u8path(path), ec);
+    if (!ec) return true;
+    std::error_code ignored;
+    std::filesystem::remove(tmp, ignored);
+    return false;
+}
+
 }
 
 std::string BankStore::to_xml() const {
@@ -1149,14 +1256,14 @@ std::string BankStore::to_xml() const {
             switch (v.type) {
                 case BankStoreValue::Type::Int: o += "int=\"" + std::to_string(v.i) + "\""; break;
                 case BankStoreValue::Type::Fixed:
-                    std::snprintf(buf, sizeof buf, "fixed=\"%.6g\"", double(v.i) / script::kFixedOne);
+                    std::snprintf(buf, sizeof buf, "fixed=\"%.12g\"", double(v.i) / script::kFixedOne);
                     o += buf;
                     break;
                 case BankStoreValue::Type::Flag: o += std::string("flag=\"") + (v.i ? "1" : "0") + "\""; break;
                 case BankStoreValue::Type::String: o += "string=\"" + xml_escape(v.s) + "\""; break;
                 case BankStoreValue::Type::Text: o += "text=\"" + xml_escape(v.s) + "\""; break;
                 case BankStoreValue::Type::Point:
-                    std::snprintf(buf, sizeof buf, "point=\"%.6g,%.6g\"", v.x, v.y);
+                    std::snprintf(buf, sizeof buf, "point=\"%.17g,%.17g\"", v.x, v.y);
                     o += buf;
                     break;
             }
@@ -1169,7 +1276,12 @@ std::string BankStore::to_xml() const {
 }
 
 bool BankStore::from_xml(const std::string& xml) {
-    core::XmlNode root = core::xml_parse(xml);
+    core::XmlNode root;
+    try {
+        root = core::xml_parse(xml);
+    } catch (const std::exception&) {
+        return false;
+    }
     const core::XmlNode* b = root.name == "Bank" ? &root : nullptr;
     if (!b)
         for (const auto& ch : root.children)
@@ -1212,6 +1324,53 @@ BankStore* MissionScript::bank(const std::string& name, int player) {
     return it == banks_.end() ? nullptr : &it->second;
 }
 
+bool MissionScript::read_bank(const std::string& name, int player, std::string& xml) {
+    if (!bank_files_ && bank_dir_.empty()) return false;
+    if (!bank_files_old() && !bank_name_allowed(name)) {
+        rt_.log("bank_error", "name refused " + name);
+        return false;
+    }
+    const std::string file = bank_file_name(name, player);
+    if (bank_files_) {
+        const BankFile* b = find_bank_file(*bank_files_, file);
+        if (b) xml = b->text;
+        return b != nullptr;
+    }
+    std::ifstream f(omc::platform::u8path(bank_dir_ + "/" + file), std::ios::binary);
+    if (!f) return false;
+    xml.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+    return !f.bad();
+}
+
+void MissionScript::write_bank(const BankStore& b) {
+    if (bank_files_old()) {
+        if (bank_writes_ && !bank_dir_.empty() && !write_replacing(bank_dir_ + "/" + bank_file_name(b.name, b.player), b.to_xml()))
+            rt_.log("bank_error", "not written " + b.name);
+        return;
+    }
+    if (!bank_name_allowed(b.name)) {
+        rt_.log("bank_error", "name refused " + b.name);
+        return;
+    }
+    if (bank_dir_.empty()) return;
+    const std::string file = bank_file_name(b.name, b.player), text = b.to_xml();
+    if (!bank_writes_) {
+        rerun_banks_[file] = text;
+        return;
+    }
+    if (bank_rerun_ && !banks_compared_.count(file)) {
+        std::vector<std::string> known;
+        if (const BankFile* start = bank_files_ ? find_bank_file(*bank_files_, file) : nullptr) known.push_back(start->text);
+        if (const auto it = rerun_banks_.find(file); it != rerun_banks_.end()) known.push_back(it->second);
+        if (!keep_newer_bank(bank_dir_, file, known)) {
+            ++bank_write_failures_;
+            return;
+        }
+        banks_compared_.insert(file);
+    }
+    if (!write_bank_file(bank_dir_, file, text)) ++bank_write_failures_;
+}
+
 void MissionScript::bind_banks() {
     script::Vm& vm = rt_.vm();
     auto store = [this](std::int64_t h) -> BankStore* {
@@ -1220,21 +1379,19 @@ void MissionScript::bind_banks() {
         auto it = banks_.find(b->key);
         return it == banks_.end() ? nullptr : &it->second;
     };
-    auto path_of = [this](const std::string& name, int player) {
-        return bank_dir_ + "/" + std::to_string(player) + "_" + name + ".bank";
-    };
-    vm.bind("BankLoad", [this, path_of](NativeCall& c) {
+    vm.bind("BankLoad", [this](NativeCall& c) {
         const std::string key = c.s(0) + "#" + std::to_string(c.i(1));
         auto it = banks_.find(key);
         if (it == banks_.end()) {
             BankStore b;
             b.name = c.s(0);
             b.player = int(c.i(1));
-            if (!bank_dir_.empty()) {
-                std::ifstream f(omc::platform::u8path(path_of(b.name, b.player)), std::ios::binary);
-                if (f) {
-                    const std::string xml((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-                    b.exists = b.from_xml(xml);
+            std::string xml;
+            if (read_bank(b.name, b.player, xml)) {
+                b.exists = b.from_xml(xml);
+                if (!b.exists) {
+                    b.sections.clear();
+                    rt_.log("bank_error", "unreadable " + key);
                 }
             }
             it = banks_.emplace(key, std::move(b)).first;
@@ -1246,11 +1403,10 @@ void MissionScript::bind_banks() {
         return Value::of_handle(last_bank_);
     });
     vm.bind("BankLastCreated", [this](NativeCall&) { return Value::of_handle(last_bank_); });
-    vm.bind("BankExists", [this, path_of](NativeCall& c) {
+    vm.bind("BankExists", [this](NativeCall& c) {
         if (BankStore* b = bank(c.s(0), int(c.i(1)))) return Value::of_bool(b->exists);
-        if (bank_dir_.empty()) return Value::of_bool(false);
-        std::error_code ec;
-        return Value::of_bool(std::filesystem::is_regular_file(omc::platform::u8path(path_of(c.s(0), int(c.i(1)))), ec));
+        std::string xml;
+        return Value::of_bool(read_bank(c.s(0), int(c.i(1)), xml));
     });
     vm.bind("BankName", [store](NativeCall& c) {
         BankStore* b = store(c.i(0));
@@ -1260,16 +1416,12 @@ void MissionScript::bind_banks() {
         BankStore* b = store(c.i(0));
         return Value::of_int(b ? b->player : 0);
     });
-    vm.bind("BankSave", [this, store, path_of](NativeCall& c) {
+    vm.bind("BankSave", [this, store](NativeCall& c) {
         BankStore* b = store(c.i(0));
         if (!b) return Value{};
         b->exists = true;
         rt_.log("bank", "save " + b->name);
-        if (!bank_dir_.empty())
-            if (std::ofstream f(omc::platform::u8path(path_of(b->name, b->player)), std::ios::binary); f) {
-                const std::string xml = b->to_xml();
-                f.write(xml.data(), std::streamsize(xml.size()));
-            }
+        write_bank(*b);
         return Value{};
     });
     vm.bind("BankRemove", [store](NativeCall& c) {

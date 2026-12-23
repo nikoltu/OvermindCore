@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "omc/render/device.hpp"
+#include "omc/render/shared_pipelines.hpp"
 #include "omc/render/vk_helpers.hpp"
 #include "omc/render/vk_raii.hpp"
 
@@ -122,7 +123,8 @@ Unique<VkPipeline> make_overlay_pipeline(VkDevice dev, VkRenderPass pass,
     gpi.pMultisampleState = &ms; gpi.pColorBlendState = &cb;
     gpi.layout = layout; gpi.renderPass = pass;
     VkPipeline raw = VK_NULL_HANDLE;
-    check(vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &gpi, nullptr, &raw),
+    const std::shared_ptr<SharedPipelines> shared = SharedPipelines::of(dev);
+    check(vkCreateGraphicsPipelines(dev, shared->cache(), 1, &gpi, nullptr, &raw),
           "vkCreateGraphicsPipelines(overlay)");
     return Unique<VkPipeline>(raw, [dev](VkPipeline p) { vkDestroyPipeline(dev, p, nullptr); });
 }
@@ -326,6 +328,7 @@ std::vector<uint8_t> composite_overlay(const std::vector<uint8_t>& base_rgba,
 
     Unique<VkShaderModule> vs = make_shader(dev, kOverlayVertSpv, sizeof(kOverlayVertSpv));
     Unique<VkShaderModule> fs = make_shader(dev, kOverlayFragSpv, sizeof(kOverlayFragSpv));
+    const std::shared_ptr<SharedPipelines> shared = SharedPipelines::of(dev);
     Unique<VkPipeline> basePipe = make_overlay_pipeline(dev, rawPass, rawLayout, vs.get(),
                                                         fs.get(), width, height, false);
     Unique<VkPipeline> overlayPipe = make_overlay_pipeline(dev, rawPass, rawLayout, vs.get(),

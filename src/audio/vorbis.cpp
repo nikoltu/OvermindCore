@@ -13,6 +13,8 @@ namespace omc::audio {
 namespace {
 
 constexpr double kPi = 3.14159265358979323846;
+constexpr std::uint64_t kMaxBookValues = std::uint64_t(1) << 22;
+constexpr std::int64_t kMaxBlockSamples = std::int64_t(1) << 29;
 
 struct BitReader {
     const std::uint8_t* p;
@@ -41,6 +43,7 @@ struct BitReader {
         return v;
     }
     bool eof() const { return byte >= n; }
+    std::size_t left() const { return (n - byte) * 8 - static_cast<std::size_t>(bit); }
 };
 
 int ilog(std::uint32_t x) {
@@ -154,12 +157,15 @@ void build_huffman(Codebook& cb, const std::vector<int>& lengths) {
     }
 }
 
-void decode_codebook(BitReader& br, Codebook& cb) {
+void decode_codebook(BitReader& br, Codebook& cb, std::uint64_t& values_left) {
     std::uint32_t sync = br.read(24);
     if (sync != 0x564342u) throw VorbisError("vorbis: bad codebook sync");
     cb.dimensions = static_cast<int>(br.read(16));
     cb.entries = br.read(24);
     if (cb.dimensions <= 0 || cb.entries == 0) throw VorbisError("vorbis: bad codebook shape");
+    const std::uint64_t value_count = std::uint64_t(cb.entries) * static_cast<std::uint32_t>(cb.dimensions);
+    if (value_count > values_left) throw VorbisError("vorbis: codebooks too large");
+    values_left -= value_count;
 
     std::vector<int> lengths(cb.entries, 0);
     int ordered = br.read1();
@@ -179,6 +185,7 @@ void decode_codebook(BitReader& br, Codebook& cb) {
         int current_length = static_cast<int>(br.read(5)) + 1;
         std::uint32_t current_entry = 0;
         while (current_entry < cb.entries) {
+            if (current_length > 32) throw VorbisError("vorbis: bad codebook lengths");
             int num = static_cast<int>(br.read(ilog(cb.entries - current_entry)));
             for (int j = 0; j < num && current_entry < cb.entries; ++j)
                 lengths[current_entry++] = current_length;
@@ -198,6 +205,7 @@ void decode_codebook(BitReader& br, Codebook& cb) {
         std::uint32_t lookup_values = (cb.lookup_type == 1)
                                           ? lookup1_values(cb.entries, cb.dimensions)
                                           : cb.entries * static_cast<std::uint32_t>(cb.dimensions);
+        if (std::uint64_t(lookup_values) * value_bits > br.left()) throw VorbisError("vorbis: codebook VQ overrun");
         std::vector<std::uint32_t> mult(lookup_values);
         for (std::uint32_t i = 0; i < lookup_values; ++i)
             mult[i] = br.read(value_bits);
@@ -325,7 +333,8 @@ void decode_setup(const ogg::Packet& pk, VorbisSetup& s) {
 
     int codebook_count = static_cast<int>(br.read(8)) + 1;
     s.codebooks.resize(codebook_count);
-    for (int i = 0; i < codebook_count; ++i) decode_codebook(br, s.codebooks[i]);
+    std::uint64_t values_left = kMaxBookValues;
+    for (int i = 0; i < codebook_count; ++i) decode_codebook(br, s.codebooks[i], values_left);
 
     int time_count = static_cast<int>(br.read(6)) + 1;
     for (int i = 0; i < time_count; ++i)
@@ -355,10 +364,13 @@ void decode_setup(const ogg::Packet& pk, VorbisSetup& s) {
                 f.class_subclasses[c] = static_cast<int>(br.read(2));
                 if (f.class_subclasses[c] > 0)
                     f.class_masterbooks[c] = static_cast<int>(br.read(8));
+                if (f.class_masterbooks[c] >= codebook_count) throw VorbisError("vorbis: bad floor book");
                 int nb = 1 << f.class_subclasses[c];
                 f.subclass_books[c].resize(nb);
-                for (int j = 0; j < nb; ++j)
+                for (int j = 0; j < nb; ++j) {
                     f.subclass_books[c][j] = static_cast<int>(br.read(8)) - 1;
+                    if (f.subclass_books[c][j] >= codebook_count) throw VorbisError("vorbis: bad floor book");
+                }
             }
             f.multiplier = static_cast<int>(br.read(2)) + 1;
             int rangebits = static_cast<int>(br.read(4));
@@ -380,6 +392,8 @@ void decode_setup(const ogg::Packet& pk, VorbisSetup& s) {
                 }
                 f.x_sort[j + 1] = k;
             }
+            for (int i = 1; i < f.values; ++i)
+                if (f.x_list[f.x_sort[i]] == f.x_list[f.x_sort[i - 1]]) throw VorbisError("vorbis: repeated floor position");
         } else if (type == 0) {
             br.read(8);
             br.read(16);
@@ -404,6 +418,7 @@ void decode_setup(const ogg::Packet& pk, VorbisSetup& s) {
         r.partition_size = br.read(24) + 1;
         r.classifications = static_cast<int>(br.read(6)) + 1;
         r.classbook = static_cast<int>(br.read(8));
+        if (r.classbook >= codebook_count) throw VorbisError("vorbis: bad residue book");
         r.cascade.assign(r.classifications, 0);
         for (int i = 0; i < r.classifications; ++i) {
             int high = 0;
@@ -414,8 +429,11 @@ void decode_setup(const ogg::Packet& pk, VorbisSetup& s) {
         }
         r.books.assign(r.classifications, {});
         for (int i = 0; i < r.classifications; ++i)
-            for (int j = 0; j < 8; ++j)
+            for (int j = 0; j < 8; ++j) {
                 r.books[i][j] = (r.cascade[i] & (1 << j)) ? static_cast<int>(br.read(8)) : -1;
+                if (r.books[i][j] >= codebook_count || (r.books[i][j] >= 0 && s.codebooks[r.books[i][j]].value_vectors.empty()))
+                    throw VorbisError("vorbis: bad residue book");
+            }
     }
 
     int mapping_count = static_cast<int>(br.read(6)) + 1;
@@ -449,6 +467,7 @@ void decode_setup(const ogg::Packet& pk, VorbisSetup& s) {
             br.read(8);
             m.submap_floor[i] = static_cast<int>(br.read(8));
             m.submap_residue[i] = static_cast<int>(br.read(8));
+            if (m.submap_floor[i] >= floor_count || m.submap_residue[i] >= residue_count) throw VorbisError("vorbis: bad submap");
         }
     }
 
@@ -459,6 +478,7 @@ void decode_setup(const ogg::Packet& pk, VorbisSetup& s) {
         if (br.read(16) != 0) throw VorbisError("vorbis: nonzero mode window type");
         if (br.read(16) != 0) throw VorbisError("vorbis: nonzero mode transform type");
         s.modes[i].mapping = static_cast<int>(br.read(8));
+        if (s.modes[i].mapping >= mapping_count) throw VorbisError("vorbis: bad mode mapping");
     }
     if (br.read1() != 1) throw VorbisError("vorbis: setup framing bit not set");
     if (br.overrun) throw VorbisError("vorbis: setup header overrun");
@@ -468,8 +488,8 @@ int render_point(int x0, int y0, int x1, int y1, int X) {
     int dy = y1 - y0;
     int adx = x1 - x0;
     int ady = std::abs(dy);
-    int err = ady * (X - x0);
-    int off = err / adx;
+    std::int64_t err = static_cast<std::int64_t>(ady) * (X - x0);
+    int off = static_cast<int>(err / adx);
     return (dy < 0) ? (y0 - off) : (y0 + off);
 }
 
@@ -813,6 +833,15 @@ VorbisPcm decode_ogg_vorbis(const std::vector<std::uint8_t>& ogg_bytes) {
             if (static_cast<int>(acc[c].size()) < upto) acc[c].resize(upto, 0.0);
     };
 
+    std::int64_t block_samples = 0;
+    for (std::size_t pi = 3; pi < dm.packets.size(); ++pi) {
+        BitReader br(dm.packets[pi].data.data(), dm.packets[pi].data.size());
+        if (br.eof() || br.read1() != 0) continue;
+        const std::size_t mode = br.read(mode_bits);
+        if (mode < s.modes.size()) block_samples += s.modes[mode].blockflag ? s.ident.blocksize1 : bs0;
+    }
+    if (block_samples * ch > kMaxBlockSamples) throw VorbisError("vorbis: stream too long");
+
     for (std::size_t pi = 3; pi < dm.packets.size(); ++pi) {
         const ogg::Packet& pk = dm.packets[pi];
         if (pk.data.empty()) continue;
@@ -907,7 +936,7 @@ VorbisPcm decode_ogg_vorbis(const std::vector<std::uint8_t>& ogg_bytes) {
             }
             for (int k = 0; k < half; ++k) spec[k] = curves[c][k] * residue[c][k];
             imdct(spec, time, n);
-            for (int i = 0; i < n; ++i)
+            for (int i = wpos < 0 ? -wpos : 0; i < n; ++i)
                 acc[c][wpos + i] += static_cast<double>(time[i]) * window_at(wsh, i);
         }
 
@@ -937,6 +966,7 @@ VorbisPcm decode_ogg_vorbis(const std::vector<std::uint8_t>& ogg_bytes) {
         for (int c = 0; c < ch; ++c) {
             double v = acc[c][start + i] * 32768.0;
             double r = (v >= 0.0) ? std::floor(v + 0.5) : std::ceil(v - 0.5);
+            if (r != r) r = 0.0;
             if (r > 32767.0) r = 32767.0;
             if (r < -32768.0) r = -32768.0;
             pcm.interleaved[static_cast<std::size_t>(i) * ch + c] = static_cast<std::int16_t>(r);

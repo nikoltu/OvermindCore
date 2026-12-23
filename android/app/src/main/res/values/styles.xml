@@ -4,4 +4,10 @@
         <item name="android:windowLayoutInDisplayCutoutMode">shortEdges</item>
         <item name="android:windowBackground">@android:color/black</item>
     </style>
+    <style name="Import" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowLayoutInDisplayCutoutMode">shortEdges</item>
+        <item name="android:windowBackground">@color/import_back</item>
+    </style>
+    <color name="import_back">#0A0E16</color>
+    <color name="icon_back">#0A0E16</color>
 </resources>

@@ -52,7 +52,8 @@ void Encoding::parse(const std::vector<uint8_t>& blob) {
         }
     }
     if (!old) {
-        std::stable_sort(sorted_.begin(), sorted_.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+        const auto less = [](const auto& a, const auto& b) { return a.first < b.first; };
+        if (!std::is_sorted(sorted_.begin(), sorted_.end(), less)) std::stable_sort(sorted_.begin(), sorted_.end(), less);
         sorted_.erase(std::unique(sorted_.begin(), sorted_.end(), [](const auto& a, const auto& b) { return a.first == b.first; }), sorted_.end());
         sorted_.shrink_to_fit();
     }

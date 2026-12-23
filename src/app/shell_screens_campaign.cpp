@@ -5,6 +5,8 @@
 #include <cmath>
 #include <cstdlib>
 
+#include "omc/app/shell_mission_panel.hpp"
+#include "omc/app/shell_page.hpp"
 #include "omc/app/shell_retail.hpp"
 
 namespace omc::app::shell {
@@ -205,7 +207,8 @@ bool screen_campaign_list(Ui& ui, ShellCtx& ctx, bool framed) {
         for (std::size_t i = 0; i < missions.size(); ++i)
             if (ctx.picked_mission() && missions[i].id == ctx.picked_mission()->id) cur = int(i);
         int moved = cur;
-        const Ui::Range rg = ui.list("campaign/missions", vp, int(missions.size()), ui.px(52.0f), ui.px(48.0f), 1, moved);
+        const int row_h = ui.touch_row(ui.px(48.0f)), pitch = ui.px(52.0f) + row_h - ui.px(48.0f);
+        const Ui::Range rg = ui.list("campaign/missions", vp, int(missions.size()), pitch, row_h, 1, moved);
         if (moved != cur && moved >= 0 && moved < int(missions.size())) ctx.pick_mission(missions[std::size_t(moved)].id);
         for (int i = rg.first; i < rg.first + rg.count; ++i) {
             const campaign::MissionInfo& m = missions[std::size_t(i)];
@@ -449,7 +452,17 @@ bool screen_campaign_page(Ui& ui, ShellCtx& ctx) {
     }
 
     const auto at = [&](float px864) { return int(std::lround(px864 * hk)); };
-    const int left = at(327.0f);
+    int side = 0;
+    if (const PageBox box = page_box(ui.view_w(), ui.view_h()); box.x || box.y) {
+        const std::uint32_t w = std::uint32_t(std::lround(float(ui.view_h()) * 16.0f / 9.0f));
+        const int from = rg->find(*page, "ContentBG");
+        const float x = from >= 0 ? rg->px_rect(*page, from).x : 0.0f;
+        const RetailGlue::Scene* even = from >= 0 ? rg->scene("ScreenSingle/ScreenSingle", w, ui.view_h(), {"CampaignPanel"}) : nullptr;
+        if (const int to = even ? rg->find(*even, "ContentBG") : -1; to >= 0) side = int(std::lround(x - rg->px_rect(*even, to).x));
+        page = rg->scene("ScreenSingle/ScreenSingle", ui.view_w(), ui.view_h(), {"CampaignPanel"});
+        if (!page) return false;
+    }
+    const int left = side + at(327.0f);
     const std::string heading = upper_text(title) + (total > 0 && done == total ? " COMPLETED!" : std::string());
     std::string body = rg->text("@UI/" + text_key_of(title) + "Description");
     if (body.empty() || body[0] == '@') body = shown ? shown->summary : std::string();
@@ -493,24 +506,25 @@ bool screen_campaign_page(Ui& ui, ShellCtx& ctx) {
     c.enabled = next != nullptr;
     c.why_disabled = "Every mission of this campaign is done. Pick one from the list.";
     c.hint = "Choose the difficulty and start the next mission.";
-    const Rect cont{at(85.0f), at(559.0f), at(286.0f), at(601.0f)};
+    const Rect cont{side + at(85.0f), at(559.0f), side + at(286.0f), at(601.0f)};
     const std::string cont_label = rg->text("@UI/CampaignPanelContinue_Control");
     if (ui.button("campaign/continue", cont, cont_label.empty() || cont_label[0] == '@' ? "CONTINUE" : cont_label, ButtonKind::Primary, c) && c.enabled)
         ctx.router.follow("select mission");
     Opts ch;
     ch.enabled = false;
     ch.why_disabled = "The challenges are not part of this client yet.";
-    ui.button("campaign/challenges", Rect{at(298.0f), at(559.0f), at(495.0f), at(601.0f)}, "CHALLENGES", ButtonKind::Normal, ch);
+    ui.button("campaign/challenges", Rect{side + at(298.0f), at(559.0f), side + at(495.0f), at(601.0f)}, "CHALLENGES", ButtonKind::Normal, ch);
     Opts more;
     more.hint = "Pick any open mission from the list.";
     int more_value = 0;
-    ui.dropdown("campaign/missions", Rect{at(508.0f), at(559.0f), at(708.0f), at(598.0f)}, {"MORE", "MISSION LIST"}, more_value, more);
+    ui.dropdown("campaign/missions", Rect{side + at(508.0f), at(559.0f), side + at(708.0f), at(598.0f)}, {"MORE", "MISSION LIST"}, more_value, more);
     if (more_value == 1) ctx.set_campaign_view(2);
     toasts(ui, ctx);
     return true;
 }
 
 bool screen_campaign_difficulty(Ui& ui, ShellCtx& ctx) {
+    if (!mission_panel_old()) return screen_mission_panel(ui, ctx);
     const campaign::MissionInfo* m = ctx.picked_mission();
     if (!m) return false;
     chrome(ui, ctx, "MISSION", kChromeBack | kChromePlate, "ESC Back");

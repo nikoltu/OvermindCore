@@ -2,7 +2,9 @@
 #include "omc/platform/file.hpp"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
@@ -37,19 +39,153 @@ std::string stamp(const fs::file_time_type& t) {
 #else
     localtime_r(&tt, &tm);
 #endif
-    char buf[32];
+    char buf[80];
     std::snprintf(buf, sizeof buf, "%04d-%02d-%02d %02d:%02d", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min);
     return buf;
 }
 
+std::uint32_t le32(const std::vector<uint8_t>& b, std::size_t at) {
+    return std::uint32_t(b.at(at)) | std::uint32_t(b.at(at + 1)) << 8 | std::uint32_t(b.at(at + 2)) << 16 | std::uint32_t(b.at(at + 3)) << 24;
+}
+
+const std::array<std::uint32_t, 0x500>& crypt_words() {
+    static const std::array<std::uint32_t, 0x500> words = [] {
+        std::array<std::uint32_t, 0x500> t{};
+        std::uint32_t seed = 0x00100001u;
+        const auto next = [&seed] { return (seed = (seed * 125 + 3) % 0x2AAAABu) & 0xFFFFu; };
+        for (std::uint32_t i = 0; i < 0x100; ++i)
+            for (std::uint32_t k = 0; k < 5; ++k) {
+                const std::uint32_t high = next();
+                t[i + k * 0x100] = high << 16 | next();
+            }
+        return t;
+    }();
+    return words;
+}
+
+std::uint32_t name_hash(const std::string& name, std::uint32_t kind) {
+    std::uint32_t a = 0x7FED7FEDu, b = 0xEEEEEEEEu;
+    for (const char raw : name) {
+        std::uint32_t c = std::uint8_t(raw);
+        if (c >= 'a' && c <= 'z') c -= 32;
+        a = crypt_words()[kind + c] ^ (a + b);
+        b = c + a + b + (b << 5) + 3;
+    }
+    return a;
+}
+
+std::vector<std::uint32_t> table_words(const std::vector<uint8_t>& raw, const char* key_name) {
+    std::vector<std::uint32_t> out(raw.size() / 4);
+    std::uint32_t key = name_hash(key_name, 0x300), seed = 0xEEEEEEEEu;
+    for (std::size_t i = 0; i < out.size(); ++i) {
+        seed += crypt_words()[0x400 + (key & 0xFF)];
+        out[i] = le32(raw, i * 4) ^ (key + seed);
+        key = ((~key << 21) + 0x11111111u) | (key >> 11);
+        seed = out[i] + seed + (seed << 5) + 3;
+    }
+    return out;
+}
+
+class ArchiveHead {
+public:
+    explicit ArchiveHead(const std::string& path) : f_(omc::platform::u8path(path), std::ios::binary) {
+        static const bool whole = std::getenv("OMC_PLAYER_FILES_HEAD_OLD") != nullptr;
+        whole_ = whole;
+        if (whole_) {
+            head_.assign(std::istreambuf_iterator<char>(f_), std::istreambuf_iterator<char>());
+            return;
+        }
+        f_.seekg(0, std::ios::end);
+        const std::streamoff end = f_ ? std::streamoff(f_.tellg()) : 0;
+        size_ = end > 0 ? std::uint64_t(end) : 0;
+        grow(4096);
+        if (head_.size() >= 16 && head_[0] == 'M' && head_[1] == 'P' && head_[2] == 'Q' && head_[3] == 0x1B) grow(16 + std::uint64_t(le32(head_, 12)));
+    }
+
+    const std::vector<uint8_t>& bytes() const { return head_; }
+
+    formats::Mpq open_for(const std::string& name) {
+        if (whole_) return formats::Mpq::open(head_);
+        const std::uint64_t base = archive_start();
+        const std::uint32_t hash_count = le32(head_, std::size_t(base) + 24), block_count = le32(head_, std::size_t(base) + 28);
+        const std::vector<uint8_t> hash_raw = range(base + le32(head_, std::size_t(base) + 16), std::uint64_t(hash_count) * 16);
+        const std::vector<uint8_t> block_raw = range(base + le32(head_, std::size_t(base) + 20), std::uint64_t(block_count) * 16);
+        const std::vector<std::uint32_t> hash = table_words(hash_raw, "(hash table)"), block = table_words(block_raw, "(block table)");
+        const std::uint32_t index = block_of(hash, hash_count, name);
+        if (index >= block_count) throw std::runtime_error("no entry");
+        const std::size_t e = std::size_t(index) * 4;
+        const bool packed = (block[e + 3] & 0x00000300u) != 0 || (block[e + 3] & 0x01000000u) != 0;
+        const std::uint64_t at = base + block[e];
+        const std::vector<uint8_t> data = range(at, packed ? block[e + 1] : block[e + 2]);
+        const std::uint64_t end = std::max<std::uint64_t>(at + data.size(), base + 32);
+        if (end - base + hash_raw.size() > 0xFFFFFFFFu) throw std::runtime_error("far entry");
+        std::vector<uint8_t> image;
+        image.reserve(std::size_t(end) + hash_raw.size() + block_raw.size());
+        image.assign(head_.begin(), head_.begin() + std::ptrdiff_t(base + 32));
+        image.resize(std::size_t(end));
+        std::copy(data.begin(), data.end(), image.begin() + std::ptrdiff_t(at));
+        put32(image, std::size_t(base) + 16, std::uint32_t(end - base));
+        put32(image, std::size_t(base) + 20, std::uint32_t(end - base + hash_raw.size()));
+        image.insert(image.end(), hash_raw.begin(), hash_raw.end());
+        image.insert(image.end(), block_raw.begin(), block_raw.end());
+        return formats::Mpq::open(std::move(image));
+    }
+
+private:
+    static void put32(std::vector<uint8_t>& b, std::size_t at, std::uint32_t v) {
+        for (int i = 0; i < 4; ++i) b[at + std::size_t(i)] = uint8_t(v >> (8 * i));
+    }
+
+    static std::uint32_t block_of(const std::vector<std::uint32_t>& hash, std::uint32_t count, const std::string& name) {
+        const std::uint32_t a = name_hash(name, 0x100), b = name_hash(name, 0x200);
+        const std::uint32_t start = count ? name_hash(name, 0) % count : 0;
+        for (std::uint32_t i = 0; i < count; ++i) {
+            const std::size_t e = std::size_t((std::uint64_t(start) + i) % count) * 4;
+            if (hash[e + 3] == 0xFFFFFFFFu) break;
+            if (hash[e + 3] != 0xFFFFFFFEu && hash[e] == a && hash[e + 1] == b) return hash[e + 3];
+        }
+        return 0xFFFFFFFFu;
+    }
+
+    std::vector<uint8_t> range(std::uint64_t at, std::uint64_t count) {
+        if (at > size_ || count > size_ - at) throw std::runtime_error("short file");
+        std::vector<uint8_t> out(static_cast<std::size_t>(count));
+        f_.clear();
+        f_.seekg(std::streamoff(at));
+        if (count > 0 && !f_.read(reinterpret_cast<char*>(out.data()), std::streamsize(count))) throw std::runtime_error("short read");
+        return out;
+    }
+
+    void grow(std::uint64_t want) {
+        want = std::min(want, size_);
+        if (want <= head_.size()) return;
+        const std::vector<uint8_t> more = range(head_.size(), want - head_.size());
+        head_.insert(head_.end(), more.begin(), more.end());
+    }
+
+    std::uint64_t archive_start() {
+        for (std::uint64_t o = 0; o + 32 <= size_; o += 512) {
+            if (o + 32 > head_.size()) grow(std::max<std::uint64_t>(o + 32, std::uint64_t(head_.size()) * 2));
+            const std::size_t i = std::size_t(o);
+            if (head_[i] == 'M' && head_[i + 1] == 'P' && head_[i + 2] == 'Q' && head_[i + 3] == 0x1A) return o;
+        }
+        throw std::runtime_error("no archive");
+    }
+
+    std::ifstream f_;
+    std::uint64_t size_ = 0;
+    std::vector<uint8_t> head_;
+    bool whole_ = false;
+};
+
 // Map title and play time of a replay. Anything unreadable leaves the fields empty.
 void read_replay(const std::string& path, PlayerFile& out) {
     try {
-        std::ifstream f(omc::platform::u8path(path), std::ios::binary);
-        std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        ArchiveHead file(path);
+        const std::vector<uint8_t>& bytes = file.bytes();
         if (bytes.empty()) return;
         out.seconds = formats::decode_replay_version(bytes).elapsed_game_loops / 16;
-        const formats::Mpq mpq = formats::Mpq::open(bytes);
+        const formats::Mpq mpq = file.open_for("replay.details");
         const formats::ReplayValue d = formats::decode_replay_details(mpq.read_file("replay.details"));
         out.map = d.field("m_title").bytes();
         for (const formats::ReplayValue& p : d.field("m_playerList").items()) {
@@ -154,8 +290,8 @@ SaveField read_value(VersionedReader& r, int depth, std::string* blob, int64_t* 
 
 void read_save(const std::string& path, PlayerFile& out) {
     try {
-        std::ifstream f(omc::platform::u8path(path), std::ios::binary);
-        std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        ArchiveHead file(path);
+        const std::vector<uint8_t>& bytes = file.bytes();
         if (bytes.empty()) return;
         const formats::ReplayVersion v = formats::decode_replay_version(bytes);
         if (bytes.size() > 16) {
@@ -170,7 +306,7 @@ void read_save(const std::string& path, PlayerFile& out) {
         }
         out.version = std::to_string(v.major) + "." + std::to_string(v.minor) + "." + std::to_string(v.revision) + "." + std::to_string(v.build);
         out.old_build = std::to_string(v.build) != supported_build();
-        const formats::Mpq mpq = formats::Mpq::open(bytes);
+        const formats::Mpq mpq = file.open_for("save.details");
         const std::vector<uint8_t> details = mpq.read_file("save.details");
         VersionedReader r{details};
         const SaveField d = read_value(r, 0, nullptr, nullptr);
@@ -202,8 +338,8 @@ std::vector<PlayerFile> scan(bool saves) {
             const fs::path base = reg.path() / (saves ? "Saves" : "Replays");
             if (!reg.is_directory(ec) || !fs::is_directory(base, ec)) continue;
             for (fs::recursive_directory_iterator it(base, ec), end; !ec && it != end; it.increment(ec)) {
-                if (!it->is_regular_file(ec) || lower(it->path().extension().string()) != ext) continue;
-                const fs::path rel = fs::relative(it->path(), base, ec);
+                if (!it->is_regular_file(ec) || lower(omc::platform::u8string(it->path().extension())) != ext) continue;
+                const fs::path rel = it->path().lexically_relative(base);
                 // Files at the top of Saves are the game's campaign archives, not saved games.
                 if (saves && std::distance(rel.begin(), rel.end()) < 2) continue;
                 PlayerFile pf;
@@ -236,32 +372,43 @@ std::vector<PlayerFile> scan(bool saves) {
 }  // namespace
 
 namespace {
-std::vector<PlayerFile>& cached(bool saves) {
-    static const bool lazy_old = std::getenv("OMC_PLAYER_FILES_LAZY_OLD") != nullptr;
-    static std::vector<PlayerFile> replays, saved;
-    static bool have_replays = false, have_saved = false;
-    if (lazy_old && !have_replays && !have_saved) {
-        replays = scan(false);
-        saved = scan(true);
-        have_replays = have_saved = true;
-    }
-    bool& have = saves ? have_saved : have_replays;
-    std::vector<PlayerFile>& v = saves ? saved : replays;
-    if (!have) {
-        v = scan(saves);
-        have = true;
-    }
-    return v;
+bool lazy_old() {
+    static const bool old = std::getenv("OMC_PLAYER_FILES_LAZY_OLD") != nullptr;
+    return old;
+}
+
+struct Listing {
+    std::vector<PlayerFile> files;
+    bool have = false;
+};
+
+Listing& listing(bool saves) {
+    static Listing replays, saved;
+    return saves ? saved : replays;
+}
+
+void fill(bool saves) {
+    Listing& l = listing(saves);
+    if (l.have) return;
+    l.files = scan(saves);
+    l.have = true;
 }
 }
 
-const std::vector<PlayerFile>& player_files(bool saves) { return cached(saves); }
+const std::vector<PlayerFile>& player_files(bool saves) {
+    if (lazy_old()) fill(!saves);
+    fill(saves);
+    return listing(saves).files;
+}
+
+void rescan_player_files(bool saves) {
+    listing(saves).have = false;
+    if (lazy_old()) fill(saves);
+}
 
 void rescan_player_files() {
-    cached(false) = scan(false);
-    cached(true) = scan(true);
+    rescan_player_files(false);
+    rescan_player_files(true);
 }
-
-void rescan_player_files(bool saves) { cached(saves) = scan(saves); }
 
 }  // namespace omc::app

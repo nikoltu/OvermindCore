@@ -9,6 +9,7 @@
 
 #include "omc/ai/melee_ai.hpp"
 #include "omc/app/cast_policy.hpp"
+#include "omc/app/match_rules.hpp"
 #include "omc/app/melee.hpp"
 #include "omc/app/melee_research.hpp"
 #include "omc/app/replay.hpp"
@@ -66,6 +67,7 @@ public:
     void run_ai_inject(int player);
 
     std::vector<std::unique_ptr<ai::MeleeAI>>& ais() { return ais_; }
+    const std::vector<std::unique_ptr<ai::MeleeAI>>& ais() const { return ais_; }
     std::unique_ptr<MeleeResearchDriver>& research() { return research_; }
     std::unique_ptr<CastPolicy>& cast_policy() { return cast_policy_; }
     std::vector<AiResearchPlan>& ai_research() { return ai_research_; }
@@ -85,10 +87,27 @@ public:
     static bool executor_check_old();
     void set_command_sender(CommandSender s) { sender_ = std::move(s); }
     void set_action_runner(ActionRunner r) { runner_ = std::move(r); }
+    enum class Localized : std::uint8_t { Refuse, Run, Done };
+    using Localizer = std::function<Localized(std::int32_t, TimedOrder&)>;
+    static bool net_price_old();
+    void set_localizer(Localizer l) { localizer_ = std::move(l); }
+    using ReplayFeed = std::function<void(ReplayPhase)>;
+    void set_recorder(LogRecorder* r) { recorder_ = r; }
+    LogRecorder* recorder() const { return replay_drive_ ? nullptr : recorder_; }
+    void set_replay_feed(ReplayFeed f) { feed_ = std::move(f); }
     bool command(std::int32_t player, TimedOrder t);
     bool execute(std::int32_t player, TimedOrder t);
     bool owned(std::int32_t player, const TimedOrder& t) const;
     bool admitted(const TimedOrder& t) const;
+    const PlayerRules& player_rules() const { return player_rules_; }
+    bool controls(std::int32_t player, std::uint32_t unit) const;
+    bool leave(std::int32_t player);
+    bool share_control(std::int32_t player, std::int32_t with, bool on);
+    std::int32_t issuer(std::int32_t acting) const { return issuer_ >= 0 ? issuer_ : acting; }
+    std::uint64_t state_hash() const { return player_rules_.mix_into(world_, world_.state_hash()); }
+    bool state_matches(std::uint64_t recorded) const {
+        return recorded == state_hash() || recorded == world_.state_hash();
+    }
     bool is_human(std::int32_t player) const;
     std::vector<int> humans() const;
     bool executing() const { return nested_ > 0; }
@@ -120,10 +139,20 @@ private:
     int ai_injects_ = 0;
     std::map<std::string, std::string> inject_abil_;
     bool run(std::int32_t player, const TimedOrder& t);
+    std::int32_t command_owner(std::int32_t player, const TimedOrder& t) const;
+    bool run_rule(std::int32_t player, const ClientAction& a);
+    bool run_as_owners(std::int32_t player, const ClientAction& a);
+    void feed(ReplayPhase phase);
+    void record_ai_writes(int player, const std::function<void()>& body);
 
     CommandSender sender_;
     ActionRunner runner_;
+    Localizer localizer_;
+    LogRecorder* recorder_ = nullptr;
+    ReplayFeed feed_;
     int nested_ = 0;
+    PlayerRules player_rules_;
+    std::int32_t issuer_ = -1;
     std::uint64_t not_admitted_ = 0;
     std::uint64_t executed_ = 0;
     std::uint64_t refused_ = 0;

@@ -94,6 +94,8 @@ const FlowEdge kEdges[] = {
     {S::InGame,            "win/lose condition met",                          S::GameResult,     K::Replace, false, false},
     {S::GameResult,        "Continue",                                        S::Score,          K::Replace, false, false},
     {S::GameResult,        "Leave",                                           S::GlueRoot,       K::Pop,     false, true},
+    {S::GameResult,        "Options",                                         S::Options,        K::Push,    true,  false},
+    {S::GameResult,        "Return to Game",                                  S::InGame,         K::Replace, true,  false},
     {S::GameResult,        "Return to campaign",                              S::Campaign,       K::Replace, true,  false},
     {S::Score,             "Save Replay",                                     S::SaveReplay,     K::Push,    false, false},
     {S::Score,             "Continue / Done",                                 S::GlueRoot,       K::Pop,     false, true},
@@ -148,6 +150,8 @@ const FlowEdge kEdges[] = {
     {S::ReplayBrowse,      "ResumeButton",                                    S::Loading,        K::Replace, true,  false},
     {S::ReplayBrowse,      "ReplaysPlayButton",                               S::VersusAI,       K::Replace, true,  false},
     {S::ReplayBrowse,      "ReplaysChangeFolderButton",                       S::Options,        K::Push,    true,  false},
+    {S::PauseMenu,         "SavesButton",                                     S::LoadGame,       K::Push,    true,  false},
+    {S::LoadGame,          "SavesCloseButton",                                S::PauseMenu,      K::Close,   true,  false},
 };
 
 const char* const kLayoutBoot[] = {nullptr};
@@ -355,8 +359,15 @@ const std::vector<FlowEdge>& edges() {
         for (ScreenId from : {S::VersusAI, S::VersusTraining}) out.push_back({from, "PlayNowButton", S::Loading, K::Replace, true, false});
         for (ScreenId from : back_screens) out.push_back({from, "BackButton", S::GlueRoot, K::Pop, true, true});
         if (!std::getenv("OMC_TUTORIAL_UI_OLD")) out.push_back({S::Tutorial, "PlayTutorialButton", S::Loading, K::Replace, true, false});
+        if (!std::getenv("OMC_SCORE_ROUTES_OLD")) {
+            out.push_back({S::Score, "Leave", S::GlueRoot, K::Pop, true, false});
+            out.push_back({S::Score, "PlayAgainButton", S::Loading, K::Replace, true, false});
+            out.push_back({S::Score, "ChangeSetupButton", S::Lobby, K::Replace, true, false});
+            out.push_back({S::Score, "ChangeCustomButton", S::Custom, K::Replace, true, false});
+            out.push_back({S::Score, "WatchReplayButton", S::Loading, K::Replace, true, false});
+        }
         for (ScreenId from : {S::Help, S::MapInfo}) out.push_back({from, "CloseButton", S::GlueRoot, K::Close, true, true});
-        for (ScreenId from : {S::Custom, S::CustomLobbies, S::CustomArcade, S::Lobby, S::VersusAI})
+        for (ScreenId from : {S::Custom, S::CustomLobbies, S::CustomArcade, S::Lobby, S::VersusAI, S::GameResult, S::Score})
             out.push_back({from, "MapInfoButton", S::MapInfo, K::Push, true, false});
         return out;
     }();
@@ -468,11 +479,18 @@ bool ScreenRouter::cancel() {
     return true;
 }
 
-void ScreenRouter::replace(ScreenId id) { stack_.back() = id; }
+void ScreenRouter::replace(ScreenId id) {
+    ++changes_;
+    stack_.back() = id;
+}
 
-void ScreenRouter::push(ScreenId id) { stack_.push_back(id); }
+void ScreenRouter::push(ScreenId id) {
+    ++changes_;
+    stack_.push_back(id);
+}
 
 void ScreenRouter::close_top(ScreenId fallback) {
+    ++changes_;
     if (stack_.size() > 1)
         stack_.pop_back();
     else
@@ -480,6 +498,7 @@ void ScreenRouter::close_top(ScreenId fallback) {
 }
 
 void ScreenRouter::unwind_to(ScreenId id) {
+    ++changes_;
     while (stack_.size() > 1 && stack_.back() != id) stack_.pop_back();
     if (stack_.back() != id) stack_.assign(1, id);
 }

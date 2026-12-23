@@ -15,8 +15,14 @@ RenderResult render_scene_kept(const std::string& key, const std::vector<SceneIn
                                const Camera& cam, const casc::Storage* storage, const data::EnvLight* env);
 
 void release_kept_scenes();
+void release_portrait_scenes();
 
 std::size_t kept_scene_count();
+
+inline bool menu_targets_old() {
+    static const bool old = std::getenv("OMC_MENU_TARGETS_OLD") != nullptr;
+    return old;
+}
 
 inline std::string& kept_scene_tag() {
     static std::string tag;

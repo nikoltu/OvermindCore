@@ -190,7 +190,7 @@ int bz_decode_symbol(BzBitReader& br, const BzGroup& g) {
     return g.perm[size_t(rank)];
 }
 
-std::vector<uint8_t> bzip2_decompress(const uint8_t* data, size_t size) {
+std::vector<uint8_t> bzip2_decompress(const uint8_t* data, size_t size, size_t limit) {
     if (size < 4 || data[0] != 'B' || data[1] != 'Z' || data[2] != 'h')
         throw std::runtime_error("mpq: bzip2 bad stream header");
     const int level = data[3] - '0';
@@ -364,6 +364,7 @@ std::vector<uint8_t> bzip2_decompress(const uint8_t* data, size_t size) {
             throw std::runtime_error("mpq: bzip2 block CRC mismatch");
         combined_crc = ((combined_crc << 1) | (combined_crc >> 31)) ^ block_crc;
         out.insert(out.end(), block.begin(), block.end());
+        if (out.size() > limit) break;
     }
     return out;
 }
@@ -463,7 +464,18 @@ size_t Mpq::file_count() const {
     return n;
 }
 
-std::vector<uint8_t> Mpq::read_file(const std::string& name) const {
+size_t Mpq::file_size(const std::string& name) const {
+    const long bi = find(name);
+    return bi < 0 || size_t(bi) >= block_.size() ? 0 : block_[size_t(bi)].file_size;
+}
+
+std::vector<uint8_t> Mpq::read_head(const std::string& name, size_t bytes) const {
+    std::vector<uint8_t> out = read_upto(name, bytes);
+    if (out.size() > bytes) out.resize(bytes);
+    return out;
+}
+
+std::vector<uint8_t> Mpq::read_upto(const std::string& name, size_t bytes) const {
     long bi = find(name);
     if (bi < 0 || size_t(bi) >= block_.size())
         throw std::runtime_error("mpq: file not found: " + name);
@@ -515,12 +527,14 @@ std::vector<uint8_t> Mpq::read_file(const std::string& name) const {
         const uint8_t* body = buf.data() + 1;
         size_t body_len = buf.size() - 1;
         if (method & 0x02) {
+            if (body_len >= 2 && body_len < 6 && (body[1] & 0x20))
+                throw std::runtime_error("mpq: truncated zlib header: " + name);
             auto d = core::zlib_inflate(body, body_len);
             if (d.size() > out_size) d.resize(out_size);
             return d;
         }
         if (method == 0x10) {
-            auto d = bzip2_decompress(body, body_len);
+            auto d = bzip2_decompress(body, body_len, out_size);
             if (d.size() > out_size) d.resize(out_size);
             return d;
         }
@@ -563,8 +577,8 @@ std::vector<uint8_t> Mpq::read_file(const std::string& name) const {
     if (encrypted) decrypt_block(sot.data(), sot.size(), uint32_t(key - 1));
 
     std::vector<uint8_t> out;
-    out.reserve(fsize);
-    for (size_t i = 0; i < nsec; ++i) {
+    out.reserve(std::min({size_t(fsize), image_.size(), bytes}));
+    for (size_t i = 0; i < nsec && out.size() < bytes; ++i) {
         if (sot[i + 1] < sot[i]) throw std::runtime_error("mpq: bad sector table: " + name);
         size_t sec_off = pos + sot[i];
         size_t sec_len = sot[i + 1] - sot[i];

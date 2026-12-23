@@ -23,7 +23,7 @@ namespace omc::app {
 
 bool is_mission_map_path(const std::string& path);
 std::string strip_text_markup(const std::string& s);
-MissionText mission_text_of(const campaign::MissionScript& ms);
+MissionText mission_text_of(const campaign::MissionScript& ms, int script_player = 1);
 bool mission_match_old();
 std::string campaign_bank_dir();
 void set_campaign_bank_root(const std::string& profile_dir);
@@ -31,20 +31,35 @@ campaign::CompletedSet load_campaign_progress();
 void save_campaign_progress(const campaign::CompletedSet& done);
 
 class MeleeGame;
+struct MissionRecord;
+struct OrderLog;
+
+bool mission_save_old();
+
+struct MissionStart {
+    std::string campaign;
+    std::string mission;
+    bool campaign_active = false;
+    const MissionRecord* saved = nullptr;
+};
 
 class MissionMatch {
   public:
     static std::shared_ptr<MissionMatch> open(const casc::Storage& store, const data::Catalog& cat,
                                               const std::string& map_path, const formats::PlacedObjects& objects,
-                                              MeleeGame& game, int difficulty = 0);
+                                              MeleeGame& game, int difficulty = 0,
+                                              const MissionStart& start = MissionStart{});
 
     void on_tick(int tick);
-    MissionText text() const { return mission_text_of(*ms_); }
+    MissionText text() const;
+    void go_live() { ms_->set_bank_writes(true); }
+    bool seal(OrderLog& log, std::string& why) const;
     const campaign::MissionScript& script() const { return *ms_; }
     campaign::MissionScript& script() { return *ms_; }
 
   private:
     MissionMatch() = default;
+    void start_record(const MissionStart& start, int difficulty);
     MeleeGame* game_ = nullptr;
     formats::PlacedObjects objects_;
     campaign::MissionScriptLoad load_;

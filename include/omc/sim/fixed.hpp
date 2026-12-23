@@ -25,7 +25,11 @@ public:
         return from_raw(int32_t((int64_t(num) * kOne + den / 2) / den));
     }
     static Fixed from_double(double v) {
-        return from_raw(int32_t(v * kOne + (v >= 0 ? 0.5 : -0.5)));
+        const double raw = v * kOne + (v >= 0 ? 0.5 : -0.5);
+        if (raw >= 2147483648.0) return from_raw(2147483647);
+        if (raw <= -2147483649.0) return from_raw(-2147483647 - 1);
+        if (raw != raw) return Fixed();
+        return from_raw(int32_t(raw));
     }
 
     constexpr int32_t raw() const { return raw_; }

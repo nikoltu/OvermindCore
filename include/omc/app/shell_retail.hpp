@@ -39,6 +39,8 @@ public:
     };
     ListGeom pulldown_list(const std::string& template_path);
     bool ready();
+    using Tick = std::function<bool(float part)>;
+    void prepare(std::uint32_t view_w, std::uint32_t view_h, const Tick& tick);
 
     static constexpr float kRefH = 1200.0f;
 
@@ -67,12 +69,13 @@ public:
               const Skip& skip, int only_subtree = -1);
 
     std::string text(const std::string& ref) const;
+    int hot_letter(const std::string& ref) const;
     ui::FontStyle style(const std::string& name);
     const render::OverlayFont* font(const ui::FontStyle& st);
     float text_width(const std::string& text, const std::string& style_name, float px_per_unit = 0.0f);
     void draw_label(std::vector<std::uint8_t>& rgba, std::uint32_t w, std::uint32_t h, int x0, int y0, int x1, int y1,
                     const std::string& text, const std::string& style_name, float px_per_unit, const ui::FrameLook& look,
-                    float alpha);
+                    float alpha, int hot = -1);
 
     ui::PaintImage image(const std::string& ref);
     std::string asset_path(const std::string& ref) const;
@@ -83,6 +86,7 @@ public:
                           const Skip& extra_skip = Skip{}, const std::vector<std::string>& show = {});
     void set_skin(const std::string& race_suffix) { skin_ = race_suffix; }
     const std::string& skin() const { return skin_; }
+    std::string race_constant(const std::string& name) const;
     struct SkinScope {
         RetailGlue& glue;
         std::string prev;

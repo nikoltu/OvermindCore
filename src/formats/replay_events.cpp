@@ -334,9 +334,9 @@ private:
         int shift = 6;
         while ((b & 0x80u) != 0) {
             b = r_.read_bits(8);
+            if (shift > 56) throw std::runtime_error("replay: variable integer too long");
             result |= int64_t(b & 0x7fu) << shift;
             shift += 7;
-            if (shift > 63) throw std::runtime_error("replay: variable integer too long");
         }
         return negative ? -result : result;
     }

@@ -135,9 +135,11 @@ static bool summoned_unit(const Unit& u) {
 
 bool MeleeAI::is_army(const Unit& u) const {
     static const bool kSummonedOld = std::getenv("OMC_SUMMONED_AI_OLD") != nullptr;
+    static const bool kSupplyOld = std::getenv("OMC_AI_ARMY_SUPPLY_OLD") != nullptr;
     return u.alive && u.player == player_ && u.speed.raw() > 0 && !u.is_worker &&
            !is_worker(u.id) && !is_structure(u.id) && !is_inject_queen(u.id) &&
-           (kSummonedOld || !summoned_unit(u));
+           (kSummonedOld || !summoned_unit(u)) &&
+           (kSupplyOld || (u.supply_provides.raw() <= 0 && u.spawn_parent == sim::kNoTarget));
 }
 
 bool MeleeAI::is_inject_queen(uint32_t id) const {
@@ -169,7 +171,7 @@ std::vector<uint32_t> MeleeAI::own_halls(const sim::World& w, bool spawners_only
 
 bool MeleeAI::spot_seen(const sim::World& w, Fixed x, Fixed y) const {
     for (const Unit& u : w.units()) {
-        if (!u.alive || u.player != player_ || u.sight.raw() <= 0) continue;
+        if (!u.alive || aboard(u) || u.player != player_ || u.sight.raw() <= 0) continue;
         const Fixed r = u.sight > Fixed::from_int(2) ? u.sight - Fixed::from_int(1) : u.sight;
         const Fixed dx = u.x - x, dy = u.y - y;
         if (dx * dx + dy * dy <= r * r) return true;
@@ -213,7 +215,78 @@ uint32_t MeleeAI::mineral_for_worker(const sim::World& w, uint32_t& hall) const 
     return nearest_mineral(w, w.units()[best].x, w.units()[best].y);
 }
 
+static bool mined_out_old() {
+    static const bool kOld = std::getenv("OMC_AI_MINED_OUT_OLD") != nullptr;
+    return kOld;
+}
+
+int MeleeAI::mining_room(const sim::World& w) const {
+    const std::vector<uint32_t> halls = own_halls(w, false);
+    const Fixed r2 = Fixed::from_int(10) * Fixed::from_int(10);
+    int room = -w.pending_of_type(player_, cfg_.worker_unit.proto.catalog_id);
+    for (const Unit& m : w.units()) {
+        if (m.alive && m.player == player_ && m.is_worker && !m.gathers_gas) --room;
+        if (!m.alive || m.player >= 0 || m.resource_left <= 0 || m.is_gas) continue;
+        for (uint32_t h : halls) {
+            const Fixed dx = m.x - w.units()[h].x, dy = m.y - w.units()[h].y;
+            if (dx * dx + dy * dy > r2) continue;
+            room += (m.miners_max > 0 ? m.miners_max : 2) + 1;
+            break;
+        }
+    }
+    return room;
+}
+
+int MeleeAI::spent_bases(const sim::World& w) const {
+    if (mined_out_old()) return 0;
+    const Fixed r = cfg_.expansion_occupied_radius;
+    int n = 0;
+    bool main_on_site = false;
+    for (const auto& site : cfg_.expansion_sites) {
+        bool held = false;
+        for (const Unit& d : w.units()) {
+            if (!d.alive || d.player != player_ || !d.drop_off_ground || d.speed.raw() != 0 || d.is_gas) continue;
+            const Fixed dx = d.x - site.first, dy = d.y - site.second;
+            if (dx * dx + dy * dy > r * r) continue;
+            held = true;
+            if (d.id == base_.depot) main_on_site = true;
+        }
+        if (held && patches_near(w, site.first, site.second, Fixed::from_int(10)) == 0) ++n;
+    }
+    if (!main_on_site && base_.depot < w.units().size() &&
+        patches_near(w, w.units()[base_.depot].x, w.units()[base_.depot].y, Fixed::from_int(10)) == 0)
+        ++n;
+    return n;
+}
+
+int MeleeAI::next_site(const sim::World& w) const {
+    std::vector<std::pair<Fixed, Fixed>> taken;
+    for (const Unit& u : w.units())
+        if (u.alive && u.speed.raw() == 0 && u.supply_provides.raw() > 0) taken.push_back({u.x, u.y});
+    if (!mined_out_old())
+        for (const auto& site : cfg_.expansion_sites)
+            if (patches_near(w, site.first, site.second, Fixed::from_int(10)) == 0) taken.push_back(site);
+    const Unit& depot = w.units()[base_.depot];
+    return nearest_expansion(cfg_.expansion_sites, taken, depot.x, depot.y, cfg_.expansion_occupied_radius);
+}
+
+bool MeleeAI::supply_allows_hall(const sim::World& w) const {
+    const int live = bases(w) - spent_bases(w);
+    const int gate = live <= 1 ? 0 : live == 2 ? 40 : 80;
+    return w.supply_used(player_).floor() >= gate;
+}
+
+bool MeleeAI::hall_due(const sim::World& w) const {
+    if (mined_out_old() || !multi_expand_ || !cfg_.has_expansion || expansion_pending_ || stock_active()) return false;
+    if (base_.depot >= w.units().size() || !w.units()[base_.depot].alive) return false;
+    if (mining_room(w) >= 0 || !supply_allows_hall(w)) return false;
+    if (bases(w) - spent_bases(w) >= 4 || next_site(w) < 0) return false;
+    uint32_t enemy = sim::kNoTarget;
+    return threatened_base(w, player_, cfg_.defense_radius, enemy) == sim::kNoTarget;
+}
+
 bool MeleeAI::train_worker_spread(sim::World& w) {
+    if (!mined_out_old() && !stock_active() && mining_room(w) <= 0) return false;
     std::vector<std::pair<int, uint32_t>> order;
     for (uint32_t h : own_halls(w, false)) {
         if (pending_per_trainer_ && w.queue_count(h) >= 2) continue;
@@ -383,7 +456,13 @@ int MeleeAI::trainer_count(const sim::World& w) const {
 
 int MeleeAI::pending_cap(const sim::World& w) const {
     if (!pending_per_trainer_) return cfg_.max_pending;
-    return std::max(cfg_.max_pending, trainer_count(w));
+    const int cap = std::max(cfg_.max_pending, trainer_count(w));
+    static const bool kLarvaPendingOld = std::getenv("OMC_AI_LARVA_PENDING_OLD") != nullptr;
+    if (kLarvaPendingOld || base_.depot >= w.units().size() || w.units()[base_.depot].spawner_proto < 0) return cap;
+    int morphing = own_pending(w);
+    for (const Unit& u : w.units())
+        if (u.alive && u.player == player_ && u.speed.raw() == 0) morphing -= w.queue_count(u.id);
+    return cap + std::max(0, morphing);
 }
 
 int MeleeAI::own_pending(const sim::World& w) const {
@@ -480,6 +559,7 @@ void MeleeAI::run_production(sim::World& w) {
             return;
         }
     }
+    if (w.player(player_).minerals < cfg_.expansion_unit.minerals && hall_due(w)) return;
     if (extra_producers_ && cfg_.has_producer && cfg_.worker_builds && !stock_active() && base_.depot < w.units().size() &&
         w.unit(base_.depot).alive && w.unit(base_.depot).spawner_proto < 0) {
         const std::string& pid = w.unit(base_.producer).catalog_id;
@@ -524,7 +604,7 @@ void MeleeAI::run_production(sim::World& w) {
             if (tech_counts_sites_ && !have && owned_or_pending(w, tb.proto.catalog_id) > 0) have = true;
             if (have) continue;
             if (tb.morph_self) {
-                if (w.is_morphing(base_.depot)) return;
+                if (w.is_morphing(base_.depot) || w.units()[base_.depot].land_early) return;
                 if (!afford(w, tb)) break;
                 w.player(player_).minerals -= tb.minerals;
                 w.player(player_).gas -= tb.gas;
@@ -630,6 +710,47 @@ bool MeleeAI::enemy_target(const sim::World& w, Fixed& tx, Fixed& ty) const {
     return true;
 }
 
+bool MeleeAI::wave_target(const sim::World& w, const std::vector<uint32_t>& army, Fixed& tx, Fixed& ty) {
+    Fixed mx, my;
+    if (!enemy_target(w, mx, my)) return false;
+    bool several = false;
+    const int32_t foe = cfg_.match_players > 2 ? target_player(w, &several) : -1;
+    bool anywhere[2] = {false, false};
+    std::vector<int32_t> regions[2];
+    for (uint32_t id : army) {
+        const Unit& u = w.units()[id];
+        const int32_t r = u.flying || u.walks_cliffs || u.can_jump ? -1 : region_at(w, u.x, u.y);
+        for (int plane = 0; plane < 2; ++plane) {
+            if (!can_hit(u, plane != 0)) continue;
+            if (r < 0) anywhere[plane] = true;
+            else if (std::find(regions[plane].begin(), regions[plane].end(), r) == regions[plane].end()) regions[plane].push_back(r);
+        }
+    }
+    bool found = false, found_key = false;
+    std::int64_t best = 0;
+    for (const Unit& e : w.units()) {
+        if (!e.alive || aboard(e) || e.player < 0 || w.are_allied(e.player, player_) || w.player(e.player).defeated) continue;
+        if (several && e.player != foe) continue;
+        const bool key = w.defeat_rule_authored() ? e.prevent_defeat : e.speed.raw() == 0;
+        if (found_key && !key) continue;
+        const std::int64_t dx = std::int64_t(e.x.raw()) - mx.raw(), dy = std::int64_t(e.y.raw()) - my.raw();
+        const std::int64_t d2 = dx * dx + dy * dy;
+        if (found && found_key == key && d2 >= best) continue;
+        const int plane = e.flying ? 1 : 0;
+        if (!anywhere[plane]) {
+            if (regions[plane].empty()) continue;
+            const int32_t r = region_at(w, e.x, e.y);
+            if (r >= 0 && std::find(regions[plane].begin(), regions[plane].end(), r) == regions[plane].end()) continue;
+        }
+        found = true;
+        found_key = key;
+        best = d2;
+        tx = e.x;
+        ty = e.y;
+    }
+    return found;
+}
+
 void MeleeAI::run_army(sim::World& w) {
     const int count = army_size(w);
     int desired = cfg_.army_threshold;
@@ -653,9 +774,9 @@ void MeleeAI::run_army(sim::World& w) {
                     break;
                 }
         }
-        const Fixed mine = army_power(w, player_);
-        const Fixed theirs = enemy >= 0 ? army_power(w, enemy) : Fixed();
-        if (should_engage(mine, theirs, cfg_.attack_caution)) {
+        const std::int64_t mine = army_power_raw(w, player_);
+        const std::int64_t theirs = enemy >= 0 ? army_power_raw(w, enemy) : 0;
+        if (should_engage_raw(mine, theirs, cfg_.attack_caution)) {
             attacking_ = true;
             launched_desired_ = desired;
             if (!cfg_.wave_phases.empty()) {
@@ -680,10 +801,15 @@ void MeleeAI::run_army(sim::World& w) {
                     foe = u.player;
                     break;
                 }
-        const Fixed mine = army_power(w, player_);
-        const Fixed theirs = foe >= 0 ? army_power(w, foe) : Fixed();
+        static const bool kWorkersOld = std::getenv("OMC_AI_HUNT_WORKERS_OLD") != nullptr;
+        PowerScope soldiers;
+        soldiers.workers = kWorkersOld;
+        const std::int64_t mine = army_power_raw(w, player_, soldiers);
+        const std::int64_t theirs = foe >= 0 ? army_power_raw(w, foe, soldiers) : 0;
+        const std::int64_t triple = power_wrap_old() ? std::int64_t(std::int32_t(std::uint32_t(theirs * 3))) : theirs * 3;
         const bool committed = attacking_ || w.supply_used(player_) >= Fixed::from_int(150);
-        hunting_ = committed && count > 0 && foe >= 0 && mine.raw() > 0 && theirs * Fixed::from_int(3) <= mine;        if (hunting_) {
+        hunting_ = committed && count > 0 && foe >= 0 && mine > 0 && triple <= mine;
+        if (hunting_) {
             std::vector<uint32_t> army;
             for (const Unit& u : w.units())
                 if (is_army(u) && !evicting(u)) army.push_back(u.id);
@@ -697,6 +823,13 @@ void MeleeAI::run_army(sim::World& w) {
         tx = cfg_.enemy_x;
         ty = cfg_.enemy_y;
     }
+    static const bool kWaveMeanOld = std::getenv("OMC_AI_WAVE_MEAN_OLD") != nullptr;
+    if (attacking_ && !kWaveMeanOld) {
+        std::vector<uint32_t> wave;
+        for (const Unit& u : w.units())
+            if (is_army(u)) wave.push_back(u.id);
+        wave_target(w, wave, tx, ty);
+    }
 
     auto needs = [](const Unit& u, OrderType want) {
         return u.orders.empty() || u.orders.front().type != want;
@@ -709,8 +842,10 @@ void MeleeAI::run_army(sim::World& w) {
             if (is_army(u) && !evicting(u)) army.push_back(u.id);
 
         Fixed adv_x = tx, adv_y = ty;
+        static const bool kHiddenOld = std::getenv("OMC_AI_HIDDEN_FOE_OLD") != nullptr;
         uint32_t threat_enemy = sim::kNoTarget;
-        const uint32_t base = threatened_base(w, player_, cfg_.defense_radius, threat_enemy);
+        const uint32_t base = kHiddenOld ? threatened_base(w, player_, cfg_.defense_radius, threat_enemy)
+                                         : intruder_at_base(w, player_, cfg_.defense_radius, army);
         if (base != sim::kNoTarget) {
             adv_x = w.unit(base).x;
             adv_y = w.unit(base).y;
@@ -1315,19 +1450,14 @@ void MeleeAI::run_multi_expand(sim::World& w) {
             if (patches_near(w, w.unit(h).x, w.unit(h).y, Fixed::from_int(10)) > 0) ++mining_halls;
         if (!walking && gas_have < 2 * mining_halls) place_structure(w, *gas);
     }
-    if (nb >= 4 || bank < cost) return;
+    if (nb - spent_bases(w) >= 4 || bank < cost) return;
     int ideal = 0;
     for (uint32_t h : own_halls(w, false)) ideal += 2 * patches_near(w, w.unit(h).x, w.unit(h).y, Fixed::from_int(10));
     const bool saturated = ideal <= 0 || worker_count(w) * 10 >= ideal * 8;
     const bool floating = bank >= cost + 400;
-    const int gate = nb == 1 ? 0 : nb == 2 ? 40 : 80;
     if (!saturated && !floating) return;
-    if (used < gate && bank < cost + 800) return;
-    std::vector<std::pair<Fixed, Fixed>> taken;
-    for (const Unit& u : w.units())
-        if (u.alive && u.speed.raw() == 0 && u.supply_provides.raw() > 0) taken.push_back({u.x, u.y});
-    const Unit& depot = w.unit(base_.depot);
-    const int idx = nearest_expansion(cfg_.expansion_sites, taken, depot.x, depot.y, cfg_.expansion_occupied_radius);
+    if (!supply_allows_hall(w) && bank < cost + 800) return;
+    const int idx = next_site(w);
     if (idx < 0) return;
     const auto& site = cfg_.expansion_sites[std::size_t(idx)];
     if (hall_builder_) {
@@ -1428,8 +1558,8 @@ void MeleeAI::run_hunt_scan(sim::World& w) {
         if (!w.visible_to(player_, e)) continue;
         bool known = false;
         for (Seen& s : seen_)
-            if (s.id == e.id) { s.x = e.x; s.y = e.y; known = true; break; }
-        if (!known) seen_.push_back(Seen{e.id, e.x, e.y});
+            if (s.id == e.id) { s.x = e.x; s.y = e.y; s.flying = e.flying; known = true; break; }
+        if (!known) seen_.push_back(Seen{e.id, e.x, e.y, e.flying});
     }
     for (std::size_t i = 0; i < seen_.size();) {
         const Seen& s = seen_[i];
@@ -1439,6 +1569,9 @@ void MeleeAI::run_hunt_scan(sim::World& w) {
         if (!there && spot_seen(w, s.x, s.y)) seen_.erase(seen_.begin() + long(i));
         else ++i;
     }
+    if (hunting_)
+        for (HuntSweep& s : sweeps_)
+            if (s.configured()) s.observe(w, player_);
     if (hunting_)
         for (HuntPoint& p : hunt_points_) {
             if (!p.done && spot_seen(w, p.x, p.y)) {
@@ -1451,16 +1584,50 @@ void MeleeAI::run_hunt_scan(sim::World& w) {
         }
 }
 
+bool sort_tiebreak_old() {
+    static const bool kOld = std::getenv("OMC_SORT_TIEBREAK_OLD") != nullptr;
+    return kOld;
+}
+
+void order_hunt_sites(std::vector<std::pair<Fixed, Fixed>>& sites, Fixed ex, Fixed ey) {
+    const bool tiebreak = !sort_tiebreak_old();
+    std::sort(sites.begin(), sites.end(), [&](const auto& a, const auto& b) {
+        const std::int64_t ax = (a.first - ex).raw(), ay = (a.second - ey).raw();
+        const std::int64_t bx = (b.first - ex).raw(), by = (b.second - ey).raw();
+        const std::int64_t da = ax * ax + ay * ay, db = bx * bx + by * by;
+        if (da != db || !tiebreak) return da < db;
+        if (a.first != b.first) return a.first < b.first;
+        return a.second < b.second;
+    });
+}
+
+static bool hunt_sweep_old() {
+    static const bool kOld = std::getenv("OMC_AI_HUNT_SWEEP_OLD") != nullptr;
+    return kOld;
+}
+
+int32_t MeleeAI::region_at(const sim::World& w, Fixed x, Fixed y) {
+    const sim::NavGrid& g = w.nav();
+    if (!g.configured()) return -1;
+    if (regions_w_ != g.width() || regions_h_ != g.height() || regions_.empty() ||
+        (!hunt_sweep_old() && regions_revision_ != g.revision())) {
+        regions_revision_ = g.revision();
+        regions_ = sim::ground_regions(g, w.nav_claims());
+        regions_w_ = g.width();
+        regions_h_ = g.height();
+    }
+    int cx = 0, cy = 0;
+    g.to_cell(x, y, cx, cy);
+    if (!g.in_bounds(cx, cy)) return -1;
+    return regions_[std::size_t(cy) * std::size_t(regions_w_) + std::size_t(cx)];
+}
+
 void MeleeAI::run_hunt(sim::World& w, const std::vector<uint32_t>& army) {
     if (army.empty()) return;
     if (hunt_points_.empty()) {
         hunt_points_.push_back(HuntPoint{cfg_.enemy_x, cfg_.enemy_y, false, -1, true, 0});
         std::vector<std::pair<Fixed, Fixed>> sites = cfg_.expansion_sites;
-        std::sort(sites.begin(), sites.end(), [&](const auto& a, const auto& b) {
-            const std::int64_t ax = (a.first - cfg_.enemy_x).raw(), ay = (a.second - cfg_.enemy_y).raw();
-            const std::int64_t bx = (b.first - cfg_.enemy_x).raw(), by = (b.second - cfg_.enemy_y).raw();
-            return ax * ax + ay * ay < bx * bx + by * by;
-        });
+        order_hunt_sites(sites, cfg_.enemy_x, cfg_.enemy_y);
         for (const auto& s : sites) hunt_points_.push_back(HuntPoint{s.first, s.second, false, -1, true, 0});
         if (hunt_gas_)
             for (const Unit& g : w.units()) {
@@ -1483,32 +1650,41 @@ void MeleeAI::run_hunt(sim::World& w, const std::vector<uint32_t>& army) {
                 }
         }
     }
-    auto reissue = [&](uint32_t id, const Order& o) {
-        const Unit& u = w.unit(id);
-        if (!u.orders.empty() && u.orders.front().type == o.type) {
-            const Order& f = u.orders.front();
-            if (o.type == OrderType::Attack && f.target == o.target) return;
-            if (o.type == OrderType::AttackMove) {
-                const Fixed dx = f.tx - o.tx, dy = f.ty - o.ty;
-                if (dx * dx + dy * dy <= Fixed::from_int(1)) return;
-            }
-        }
-        w.issue(id, o);
-    };
+    auto reissue = [&](uint32_t id, const Order& o) { issue_unless_same(w, id, o); };
     static const bool kHuntLocalOld = std::getenv("OMC_AI_HUNT_LOCAL_OLD") != nullptr;
+    static const bool kHuntReachOld = std::getenv("OMC_AI_HUNT_REACH_OLD") != nullptr;
     if (!seen_.empty() && !kHuntLocalOld) {
+        std::vector<uint32_t> stranded;
+        std::vector<int32_t> seen_region;
+        if (!kHuntReachOld) {
+            seen_region.reserve(seen_.size());
+            for (const Seen& s : seen_) seen_region.push_back(region_at(w, s.x, s.y));
+        }
         for (uint32_t id : army) {
             const Unit& u = w.unit(id);
-            std::size_t best = 0;
+            const int32_t ur = (kHuntReachOld || u.flying || u.walks_cliffs || u.can_jump) ? -1 : region_at(w, u.x, u.y);
+            static const bool kHuntPlaneOld = std::getenv("OMC_AI_HUNT_PLANE_OLD") != nullptr;
+            const bool any_plane = kHuntPlaneOld || !armed(u);
+            auto reachable = [&](std::size_t i) {
+                if (!any_plane && !can_hit(u, seen_[i].flying)) return false;
+                return ur < 0 || seen_region[i] < 0 || seen_region[i] == ur;
+            };
+            std::size_t best = seen_.size();
             std::int64_t bd = -1;
             for (std::size_t i = 0; i < seen_.size(); ++i) {
+                if (!reachable(i)) continue;
                 const std::int64_t dx = (seen_[i].x - u.x).raw(), dy = (seen_[i].y - u.y).raw();
                 const std::int64_t d2 = dx * dx + dy * dy;
                 if (bd < 0 || d2 < bd) { bd = d2; best = i; }
             }
+            if (best == seen_.size()) {
+                stranded.push_back(id);
+                continue;
+            }
             if (!u.orders.empty()) {
                 const Order& f = u.orders.front();
                 for (std::size_t i = 0; i < seen_.size(); ++i) {
+                    if (!reachable(i)) continue;
                     bool cur = false;
                     if (f.type == OrderType::Attack) cur = f.target == seen_[i].id;
                     else if (f.type == OrderType::AttackMove) {
@@ -1543,6 +1719,7 @@ void MeleeAI::run_hunt(sim::World& w, const std::vector<uint32_t>& army) {
             else
                 reissue(id, Order{OrderType::AttackMove, t.x, t.y, sim::kNoTarget});
         }
+        if (!stranded.empty()) run_hunt_points(w, stranded);
         return;
     }
     if (!seen_.empty()) {
@@ -1569,6 +1746,12 @@ void MeleeAI::run_hunt(sim::World& w, const std::vector<uint32_t>& army) {
         }
         return;
     }
+    run_hunt_points(w, army);
+}
+
+void MeleeAI::run_hunt_points(sim::World& w, const std::vector<uint32_t>& army) {
+    if (!hunt_sweep_old()) return run_hunt_sweep(w, army);
+    auto reissue = [&](uint32_t id, const Order& o) { issue_unless_same(w, id, o); };
     bool any_open = false;
     for (const HuntPoint& p : hunt_points_)
         if (!p.done) any_open = true;
@@ -1613,6 +1796,23 @@ void MeleeAI::run_hunt(sim::World& w, const std::vector<uint32_t>& army) {
     }
 }
 
+void MeleeAI::run_hunt_sweep(sim::World& w, const std::vector<uint32_t>& army) {
+    if (!sweeps_[0].configured()) {
+        std::vector<std::pair<Fixed, Fixed>> sites;
+        for (const HuntPoint& p : hunt_points_)
+            if (p.site) sites.push_back({p.x, p.y});
+        for (HuntSweep& s : sweeps_) {
+            s.configure(sites, has_bounds_ ? &bounds_ : nullptr);
+            s.observe(w, player_);
+        }
+    }
+    region_at(w, Fixed(), Fixed());
+    std::vector<uint32_t> ground, air;
+    for (uint32_t id : army) (w.unit(id).flying ? air : ground).push_back(id);
+    sweeps_[0].command(w, ground, regions_);
+    sweeps_[1].command(w, air, regions_);
+}
+
 void MeleeAI::update(sim::World& w) {
     if (multi_expand_ && (base_.depot >= w.units().size() || !w.unit(base_.depot).alive)) {
         const std::vector<uint32_t> halls = own_halls(w, false);
@@ -1627,6 +1827,7 @@ void MeleeAI::update(sim::World& w) {
     run_worker_transfer(w);
     run_gas(w);
     run_stock(w);
+    if (w.player(player_).minerals >= cfg_.expansion_unit.minerals && hall_due(w)) run_multi_expand(w);
     run_production(w);
     if (multi_expand_) run_multi_expand(w);
     else run_expansion(w);

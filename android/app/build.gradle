@@ -38,6 +38,11 @@ android {
     buildTypes {
         debug {
             jniDebuggable false
+            externalNativeBuild {
+                cmake {
+                    arguments "-DCMAKE_BUILD_TYPE=Release"
+                }
+            }
         }
     }
 
@@ -45,6 +50,12 @@ android {
         cmake {
             path "../../CMakeLists.txt"
             version "3.22.1"
+        }
+    }
+
+    packaging {
+        jniLibs {
+            useLegacyPackaging false
         }
     }
 
@@ -56,6 +67,44 @@ android {
 
 def apkAllowed = [~/AndroidManifest\.xml/, ~/classes\d*\.dex/, ~/resources\.arsc/, ~/res\/.+/, ~/META-INF\/.+/,
                   ~/lib\/arm64-v8a\/libovermindcore\.so/]
+
+def pageSize = 16384L
+
+def checkPageSize = { File apk ->
+    def zip = java.nio.ByteBuffer.wrap(apk.bytes).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+    int end = zip.capacity() - 22
+    while (end >= 0 && zip.getInt(end) != 0x06054b50) --end
+    if (end < 0) throw new GradleException("no zip directory in " + apk)
+    int at = zip.getInt(end + 16)
+    int libraries = 0
+    (zip.getShort(end + 10) & 0xffff).times {
+        int nameSize = zip.getShort(at + 28) & 0xffff
+        def raw = new byte[nameSize]
+        nameSize.times { i -> raw[i] = zip.get(at + 46 + i) }
+        def name = new String(raw, "UTF-8")
+        if (name.endsWith(".so")) {
+            ++libraries
+            if (zip.getShort(at + 10) != 0) throw new GradleException(name + " is compressed in the APK")
+            int local = zip.getInt(at + 42)
+            int data = local + 30 + (zip.getShort(local + 26) & 0xffff) + (zip.getShort(local + 28) & 0xffff)
+            if (data % pageSize != 0) throw new GradleException(name + " starts at " + data + " in the APK, not on a 16 KB boundary")
+            if (zip.getInt(data) != 0x464c457f || zip.get(data + 4) != 2) throw new GradleException(name + " is not a 64-bit ELF file")
+            int headers = data + (int) zip.getLong(data + 32)
+            int headerSize = zip.getShort(data + 54) & 0xffff
+            int loads = 0
+            (zip.getShort(data + 56) & 0xffff).times { i ->
+                int h = headers + i * headerSize
+                if (zip.getInt(h) != 1) return
+                ++loads
+                long align = zip.getLong(h + 48)
+                if (align < pageSize) throw new GradleException(name + " has a LOAD segment aligned to " + align + ", below " + pageSize)
+            }
+            if (!loads) throw new GradleException(name + " has no LOAD segment")
+        }
+        at += 46 + nameSize + (zip.getShort(at + 30) & 0xffff) + (zip.getShort(at + 32) & 0xffff)
+    }
+    if (!libraries) throw new GradleException("the APK carries no native library")
+}
 
 tasks.register("checkEngineOnlySources") {
     doLast {
@@ -78,6 +127,7 @@ android.applicationVariants.configureEach { variant ->
                     }
                     if (bad) throw new GradleException("the APK carries files outside the engine: " + bad.take(20).join(", "))
                 }
+                checkPageSize(f)
             }
         }
     }

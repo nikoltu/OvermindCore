@@ -1,9 +1,15 @@
 #pragma once
 
+#include <cstdlib>
 #include <string>
 #include <vector>
 
 namespace omc::app {
+
+inline bool hud_switch_set(const char* name) {
+    const char* e = std::getenv(name);
+    return e && *e && *e != '0';
+}
 
 struct HudMinimapUi {
     bool show_terrain = true;

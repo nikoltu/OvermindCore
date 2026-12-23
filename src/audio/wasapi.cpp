@@ -1,12 +1,28 @@
 #include "omc/audio/wasapi.hpp"
 
-#include <algorithm>
+#include "omc/audio/device_loop.hpp"
+
 #include <atomic>
-#include <chrono>
-#include <condition_variable>
-#include <mutex>
-#include <thread>
+#include <cstdlib>
+#include <string>
 #include <vector>
+
+#if defined(_WIN32) || defined(__ANDROID__)
+
+namespace omc::audio {
+
+namespace {
+
+bool device_old() {
+    const char* v = std::getenv("OMC_AUDIO_DEVICE_OLD");
+    return v && *v && *v != '0';
+}
+
+}
+
+}
+
+#endif
 
 #if defined(_WIN32)
 
@@ -47,181 +63,187 @@ bool is_pcm_format(const WAVEFORMATEX* wfx) {
     return false;
 }
 
+class DefaultWatch final : public IMMNotificationClient {
+public:
+    std::atomic<bool> changed{false};
+
+    ULONG STDMETHODCALLTYPE AddRef() override { return 1; }
+    ULONG STDMETHODCALLTYPE Release() override { return 1; }
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) override {
+        if (!out) return E_POINTER;
+        if (IsEqualIID(iid, __uuidof(IUnknown)) || IsEqualIID(iid, __uuidof(IMMNotificationClient))) {
+            *out = static_cast<IMMNotificationClient*>(this);
+            return S_OK;
+        }
+        *out = nullptr;
+        return E_NOINTERFACE;
+    }
+    HRESULT STDMETHODCALLTYPE OnDefaultDeviceChanged(EDataFlow flow, ERole role, LPCWSTR) override {
+        if (flow == eRender && role == eConsole) changed.store(true);
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE OnDeviceStateChanged(LPCWSTR, DWORD) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE OnDeviceAdded(LPCWSTR) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE OnDeviceRemoved(LPCWSTR) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE OnPropertyValueChanged(LPCWSTR, const PROPERTYKEY) override { return S_OK; }
+};
+
+std::wstring device_id(IMMDevice* d) {
+    LPWSTR id = nullptr;
+    if (!d || FAILED(d->GetId(&id)) || !id) return {};
+    std::wstring out(id);
+    CoTaskMemFree(id);
+    return out;
 }
 
-struct WasapiSink::Impl {
-    WasapiSink::FillFn fill;
-
-    std::thread thread;
-    std::atomic<bool> running{false};
-
-    std::mutex init_mtx;
-    std::condition_variable init_cv;
-    bool init_done = false;
-    bool init_ok = false;
+struct OutputDevice {
+    IMMDeviceEnumerator* enumerator = nullptr;
+    IMMDevice* device = nullptr;
+    IAudioClient* client = nullptr;
+    IAudioRenderClient* render = nullptr;
+    WAVEFORMATEX* mix = nullptr;
+    bool fmt_float = false;
+    int channels = 0;
+    int bits = 0;
     std::uint32_t rate = 0;
+    UINT32 buf_frames = 0;
+    DefaultWatch watch;
+    bool watching = false;
 
-    ~Impl() { stop(); }
+    bool open(std::uint32_t wanted_rate) {
+        HRESULT hr = CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+                                      __uuidof(IMMDeviceEnumerator), reinterpret_cast<void**>(&enumerator));
+        if (FAILED(hr) || !enumerator) return false;
 
-    void stop() {
-        running.store(false);
-        if (thread.joinable()) thread.join();
-    }
-
-    void run() {
-        bool com_inited = false;
-        IMMDeviceEnumerator* enumerator = nullptr;
-        IMMDevice* device = nullptr;
-        IAudioClient* client = nullptr;
-        IAudioRenderClient* render = nullptr;
-        WAVEFORMATEX* mix = nullptr;
-
-        auto signal_init = [&](bool ok, std::uint32_t r) {
-            std::lock_guard<std::mutex> lk(init_mtx);
-            init_done = true;
-            init_ok = ok;
-            rate = r;
-            init_cv.notify_all();
-        };
-        auto cleanup = [&]() {
-            if (mix) { CoTaskMemFree(mix); mix = nullptr; }
-            if (render) { render->Release(); render = nullptr; }
-            if (client) { client->Release(); client = nullptr; }
-            if (device) { device->Release(); device = nullptr; }
-            if (enumerator) { enumerator->Release(); enumerator = nullptr; }
-            if (com_inited) { CoUninitialize(); com_inited = false; }
-        };
-
-        HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-        com_inited = SUCCEEDED(hr);
-
-        hr = CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
-                              __uuidof(IMMDeviceEnumerator), reinterpret_cast<void**>(&enumerator));
-        if (FAILED(hr) || !enumerator) { signal_init(false, 0); cleanup(); return; }
+        watch.changed.store(false);
+        watching = !device_old() && SUCCEEDED(enumerator->RegisterEndpointNotificationCallback(&watch));
 
         hr = enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &device);
-        if (FAILED(hr) || !device) { signal_init(false, 0); cleanup(); return; }
+        if (FAILED(hr) || !device) return false;
 
         hr = device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr,
                               reinterpret_cast<void**>(&client));
-        if (FAILED(hr) || !client) { signal_init(false, 0); cleanup(); return; }
+        if (FAILED(hr) || !client) return false;
 
         hr = client->GetMixFormat(&mix);
-        if (FAILED(hr) || !mix) { signal_init(false, 0); cleanup(); return; }
+        if (FAILED(hr) || !mix) return false;
 
-        const bool fmt_float = is_float_format(mix);
+        fmt_float = is_float_format(mix);
         const bool fmt_pcm = is_pcm_format(mix);
-        const int dev_channels = mix->nChannels;
-        const int dev_bits = mix->wBitsPerSample;
-        const std::uint32_t dev_rate = mix->nSamplesPerSec;
-        if (dev_channels < 1 || (!fmt_float && !fmt_pcm) ||
-            (fmt_pcm && dev_bits != 16 && dev_bits != 32)) {
-            signal_init(false, 0);
-            cleanup();
-            return;
+        channels = mix->nChannels;
+        bits = mix->wBitsPerSample;
+        if (channels < 1 || (!fmt_float && !fmt_pcm) || (fmt_pcm && bits != 16 && bits != 32)) return false;
+
+        DWORD flags = 0;
+        if (wanted_rate && mix->nSamplesPerSec != wanted_rate) {
+            mix->nSamplesPerSec = wanted_rate;
+            mix->nAvgBytesPerSec = wanted_rate * mix->nBlockAlign;
+            flags = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
         }
+        rate = mix->nSamplesPerSec;
 
         const REFERENCE_TIME buf_dur = 2000000;
-        hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, 0, buf_dur, 0, mix, nullptr);
-        if (FAILED(hr)) { signal_init(false, 0); cleanup(); return; }
+        hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, buf_dur, 0, mix, nullptr);
+        if (FAILED(hr)) return false;
 
-        UINT32 buf_frames = 0;
         hr = client->GetBufferSize(&buf_frames);
-        if (FAILED(hr) || buf_frames == 0) { signal_init(false, 0); cleanup(); return; }
+        if (FAILED(hr) || buf_frames == 0) return false;
 
         hr = client->GetService(__uuidof(IAudioRenderClient), reinterpret_cast<void**>(&render));
-        if (FAILED(hr) || !render) { signal_init(false, 0); cleanup(); return; }
+        if (FAILED(hr) || !render) return false;
 
-        hr = client->Start();
-        if (FAILED(hr)) { signal_init(false, 0); cleanup(); return; }
+        return SUCCEEDED(client->Start());
+    }
 
-        signal_init(true, dev_rate);
+    bool default_moved() {
+        if (!watch.changed.exchange(false)) return false;
+        IMMDevice* now = nullptr;
+        if (FAILED(enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &now)) || !now) return false;
+        const std::wstring now_id = device_id(now);
+        now->Release();
+        return !now_id.empty() && now_id != device_id(device);
+    }
 
-        std::vector<std::int16_t> scratch;
-        const DWORD sleep_ms = 10;
-
-        while (running.load()) {
-            UINT32 padding = 0;
-            if (FAILED(client->GetCurrentPadding(&padding))) break;
-            UINT32 avail = (buf_frames > padding) ? (buf_frames - padding) : 0;
-            if (avail == 0) { Sleep(sleep_ms); continue; }
-
-            BYTE* out = nullptr;
-            if (FAILED(render->GetBuffer(avail, &out)) || !out) { Sleep(sleep_ms); continue; }
-
-            scratch.resize(static_cast<std::size_t>(avail) * 2);
-            if (fill)
-                fill(scratch.data(), avail);
-            else
-                std::fill(scratch.begin(), scratch.end(), std::int16_t(0));
-
-            for (UINT32 f = 0; f < avail; ++f) {
-                const std::int16_t l = scratch[std::size_t(f) * 2 + 0];
-                const std::int16_t r = scratch[std::size_t(f) * 2 + 1];
-                for (int c = 0; c < dev_channels; ++c) {
-                    double s;
-                    if (dev_channels == 1)
-                        s = (double(l) + double(r)) * 0.5;
-                    else
-                        s = (c == 0) ? double(l) : (c == 1 ? double(r) : 0.0);
-
-                    const std::size_t idx = std::size_t(f) * dev_channels + c;
-                    if (fmt_float) {
-                        reinterpret_cast<float*>(out)[idx] = float(s / 32768.0);
-                    } else if (dev_bits == 16) {
-                        reinterpret_cast<std::int16_t*>(out)[idx] =
-                            std::int16_t(s < -32768.0 ? -32768.0 : (s > 32767.0 ? 32767.0 : s));
-                    } else {
-                        double v = s * 65536.0;
-                        if (v > 2147483647.0) v = 2147483647.0;
-                        if (v < -2147483648.0) v = -2147483648.0;
-                        reinterpret_cast<std::int32_t*>(out)[idx] = std::int32_t(v);
-                    }
-                }
-            }
-            render->ReleaseBuffer(avail, 0);
-            Sleep(sleep_ms);
-        }
-
-        client->Stop();
-        cleanup();
+    void close() {
+        if (client) client->Stop();
+        if (watching) enumerator->UnregisterEndpointNotificationCallback(&watch);
+        watching = false;
+        if (mix) { CoTaskMemFree(mix); mix = nullptr; }
+        if (render) { render->Release(); render = nullptr; }
+        if (client) { client->Release(); client = nullptr; }
+        if (device) { device->Release(); device = nullptr; }
+        if (enumerator) { enumerator->Release(); enumerator = nullptr; }
     }
 };
 
-WasapiSink::WasapiSink() : impl_(new Impl()) {}
-WasapiSink::~WasapiSink() { stop(); }
-
-bool WasapiSink::start(FillFn fill) {
-    if (!impl_ || impl_->running.load()) return active();
-    impl_->fill = std::move(fill);
-    impl_->init_done = false;
-    impl_->init_ok = false;
-    impl_->rate = 0;
-    impl_->running.store(true);
-    impl_->thread = std::thread([this]() { impl_->run(); });
-
-    std::unique_lock<std::mutex> lk(impl_->init_mtx);
-    impl_->init_cv.wait_for(lk, std::chrono::seconds(2), [&] { return impl_->init_done; });
-    const bool ok = impl_->init_ok;
-    lk.unlock();
-    if (!ok) {
-        impl_->running.store(false);
-        if (impl_->thread.joinable()) impl_->thread.join();
-        return false;
+class WasapiBackend final : public OutputBackend {
+public:
+    WasapiBackend() : com_(SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED))) {}
+    ~WasapiBackend() override {
+        dev_.close();
+        if (com_) CoUninitialize();
     }
-    return true;
-}
 
-void WasapiSink::stop() {
-    if (impl_) impl_->stop();
-}
+    bool open(std::uint32_t wanted_rate, const PullFn& pull) override {
+        pull_ = pull;
+        return dev_.open(wanted_rate);
+    }
+    std::uint32_t rate() const override { return dev_.rate; }
+    void close() override { dev_.close(); }
+    std::uint32_t pump_interval_ms() const override { return 10; }
 
-bool WasapiSink::active() const {
-    return impl_ && impl_->running.load() && impl_->init_ok;
-}
+    PumpResult pump() override {
+        if (dev_.default_moved()) return PumpResult::Moved;
+        UINT32 padding = 0;
+        if (FAILED(dev_.client->GetCurrentPadding(&padding))) return PumpResult::Lost;
+        const UINT32 avail = (dev_.buf_frames > padding) ? (dev_.buf_frames - padding) : 0;
+        if (avail == 0) return PumpResult::Ok;
 
-std::uint32_t WasapiSink::rate() const {
-    return impl_ ? impl_->rate : 0;
+        BYTE* out = nullptr;
+        if (FAILED(dev_.render->GetBuffer(avail, &out)) || !out) return PumpResult::Lost;
+
+        scratch_.assign(std::size_t(avail) * 2, std::int16_t(0));
+        pull_(scratch_.data(), avail);
+
+        for (UINT32 f = 0; f < avail; ++f) {
+            const std::int16_t l = scratch_[std::size_t(f) * 2 + 0];
+            const std::int16_t r = scratch_[std::size_t(f) * 2 + 1];
+            for (int c = 0; c < dev_.channels; ++c) {
+                double s;
+                if (dev_.channels == 1)
+                    s = (double(l) + double(r)) * 0.5;
+                else
+                    s = (c == 0) ? double(l) : (c == 1 ? double(r) : 0.0);
+
+                const std::size_t idx = std::size_t(f) * std::size_t(dev_.channels) + std::size_t(c);
+                if (dev_.fmt_float) {
+                    reinterpret_cast<float*>(out)[idx] = float(s / 32768.0);
+                } else if (dev_.bits == 16) {
+                    reinterpret_cast<std::int16_t*>(out)[idx] =
+                        std::int16_t(s < -32768.0 ? -32768.0 : (s > 32767.0 ? 32767.0 : s));
+                } else {
+                    double v = s * 65536.0;
+                    if (v > 2147483647.0) v = 2147483647.0;
+                    if (v < -2147483648.0) v = -2147483648.0;
+                    reinterpret_cast<std::int32_t*>(out)[idx] = std::int32_t(v);
+                }
+            }
+        }
+        if (FAILED(dev_.render->ReleaseBuffer(avail, 0))) return PumpResult::Lost;
+        return PumpResult::Played;
+    }
+
+private:
+    bool com_;
+    OutputDevice dev_;
+    PullFn pull_;
+    std::vector<std::int16_t> scratch_;
+};
+
+std::unique_ptr<OutputBackend> make_backend() { return std::make_unique<WasapiBackend>(); }
+
+bool output_paused() { return false; }
+
 }
 
 }
@@ -230,74 +252,110 @@ std::uint32_t WasapiSink::rate() const {
 
 #include <aaudio/AAudio.h>
 
-#include <cstring>
+#include <chrono>
+#include <thread>
 
 #include "omc/platform/app_host.hpp"
 
 namespace omc::audio {
 
-struct WasapiSink::Impl {
-    WasapiSink::FillFn fill;
-    AAudioStream* stream = nullptr;
-    std::uint32_t rate = 0;
+namespace {
 
+class AAudioBackend final : public OutputBackend {
+public:
+    ~AAudioBackend() override { close(); }
+
+    bool open(std::uint32_t wanted_rate, const PullFn& pull) override {
+        pull_ = pull;
+        lost_.store(false);
+        played_.store(false);
+        AAudioStreamBuilder* b = nullptr;
+        if (AAudio_createStreamBuilder(&b) != AAUDIO_OK) return false;
+        AAudioStreamBuilder_setFormat(b, AAUDIO_FORMAT_PCM_I16);
+        AAudioStreamBuilder_setChannelCount(b, 2);
+        if (wanted_rate) AAudioStreamBuilder_setSampleRate(b, int32_t(wanted_rate));
+        AAudioStreamBuilder_setPerformanceMode(b, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY);
+        AAudioStreamBuilder_setDataCallback(b, &AAudioBackend::on_data, this);
+        if (!device_old()) AAudioStreamBuilder_setErrorCallback(b, &AAudioBackend::on_error, this);
+        const aaudio_result_t r = AAudioStreamBuilder_openStream(b, &stream_);
+        AAudioStreamBuilder_delete(b);
+        if (r != AAUDIO_OK || !stream_) {
+            stream_ = nullptr;
+            return false;
+        }
+        rate_ = std::uint32_t(AAudioStream_getSampleRate(stream_));
+        if (AAudioStream_requestStart(stream_) != AAUDIO_OK) {
+            close();
+            return false;
+        }
+        return true;
+    }
+    std::uint32_t rate() const override { return rate_; }
+    PumpResult pump() override {
+        if (lost_.load()) return PumpResult::Lost;
+        return played_.exchange(false) ? PumpResult::Played : PumpResult::Ok;
+    }
+    void close() override {
+        if (!stream_) return;
+        AAudioStream_requestStop(stream_);
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        AAudioStream_close(stream_);
+        stream_ = nullptr;
+    }
+    std::uint32_t pump_interval_ms() const override { return 100; }
+
+private:
     static aaudio_data_callback_result_t on_data(AAudioStream*, void* user, void* audio, int32_t frames) {
-        auto* self = static_cast<Impl*>(user);
-        auto* out = static_cast<std::int16_t*>(audio);
-        if (platform::host_paused() || !self->fill)
-            std::memset(out, 0, std::size_t(frames) * 4);
-        else
-            self->fill(out, std::size_t(frames));
+        auto* self = static_cast<AAudioBackend*>(user);
+        self->pull_(static_cast<std::int16_t*>(audio), std::size_t(frames));
+        self->played_.store(true);
         return AAUDIO_CALLBACK_RESULT_CONTINUE;
     }
+    static void on_error(AAudioStream*, void* user, aaudio_result_t) { static_cast<AAudioBackend*>(user)->lost_.store(true); }
 
-    void close() {
-        if (stream) {
-            AAudioStream_requestStop(stream);
-            AAudioStream_close(stream);
-            stream = nullptr;
-        }
-    }
+    AAudioStream* stream_ = nullptr;
+    std::uint32_t rate_ = 0;
+    PullFn pull_;
+    std::atomic<bool> lost_{false};
+    std::atomic<bool> played_{false};
+};
+
+std::unique_ptr<OutputBackend> make_backend() { return std::make_unique<AAudioBackend>(); }
+
+bool output_paused() { return platform::host_paused(); }
+
+}
+
+}
+
+#endif
+
+#if defined(_WIN32) || defined(__ANDROID__)
+
+namespace omc::audio {
+
+namespace {
+
+DeviceLoop::Options output_options() {
+    DeviceLoop::Options o;
+    o.wait_for_first_device = !device_old();
+    if (device_old()) o.edge_ms = 0;
+    o.paused = &output_paused;
+    return o;
+}
+
+}
+
+struct WasapiSink::Impl {
+    DeviceLoop loop{&make_backend, output_options()};
 };
 
 WasapiSink::WasapiSink() : impl_(new Impl()) {}
 WasapiSink::~WasapiSink() { stop(); }
-
-bool WasapiSink::start(FillFn fill) {
-    if (!impl_) return false;
-    if (impl_->stream) return true;
-    impl_->fill = std::move(fill);
-    AAudioStreamBuilder* b = nullptr;
-    if (AAudio_createStreamBuilder(&b) != AAUDIO_OK) return false;
-    AAudioStreamBuilder_setFormat(b, AAUDIO_FORMAT_PCM_I16);
-    AAudioStreamBuilder_setChannelCount(b, 2);
-    AAudioStreamBuilder_setPerformanceMode(b, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY);
-    AAudioStreamBuilder_setDataCallback(b, &Impl::on_data, impl_.get());
-    const aaudio_result_t r = AAudioStreamBuilder_openStream(b, &impl_->stream);
-    AAudioStreamBuilder_delete(b);
-    if (r != AAUDIO_OK || !impl_->stream) {
-        impl_->stream = nullptr;
-        return false;
-    }
-    impl_->rate = std::uint32_t(AAudioStream_getSampleRate(impl_->stream));
-    if (AAudioStream_requestStart(impl_->stream) != AAUDIO_OK) {
-        impl_->close();
-        return false;
-    }
-    return true;
-}
-
-void WasapiSink::stop() {
-    if (impl_) impl_->close();
-}
-
-bool WasapiSink::active() const {
-    return impl_ && impl_->stream;
-}
-
-std::uint32_t WasapiSink::rate() const {
-    return impl_ ? impl_->rate : 0;
-}
+bool WasapiSink::start(FillFn fill) { return impl_->loop.start(std::move(fill)); }
+void WasapiSink::stop() { impl_->loop.stop(); }
+bool WasapiSink::active() const { return impl_->loop.active(); }
+std::uint32_t WasapiSink::rate() const { return impl_->loop.rate(); }
 
 }
 

@@ -91,7 +91,7 @@ std::vector<uint8_t> write_png(const uint8_t* rgba, uint32_t width,
 
 std::vector<uint8_t> write_png(const std::vector<uint8_t>& rgba, uint32_t width,
                                uint32_t height) {
-    if (rgba.size() != size_t(width) * height * 4)
+    if (size_t(width) * height > rgba.size() / 4 || rgba.size() != size_t(width) * height * 4)
         throw std::runtime_error("png: pixel buffer size != width*height*4");
     return write_png(rgba.data(), width, height);
 }

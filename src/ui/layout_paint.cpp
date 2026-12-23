@@ -14,6 +14,7 @@ namespace {
 
 struct Region {
     float u0, v0, u1, v1;
+    bool flip_x = false, flip_y = false;
 };
 
 bool paint_threads_old() {
@@ -126,6 +127,7 @@ void draw_region_fast(const PaintTarget& t, float dx0, float dy0, float dx1, flo
     for (int x = x0; x < x1; ++x) {
         float fx = (float(x) + 0.5f - dx0) / span_x;
         if (tile_w > 0.0f) fx -= std::floor(fx);
+        if (src.flip_x) fx = 1.0f - fx;
         const float u = std::clamp(src.u0 + std::clamp(fx, 0.0f, 1.0f) * sw, src.u0 + 0.5f, src.u1 - 0.5f);
         const float f = std::clamp(u - 0.5f, 0.0f, float(img.w - 1));
         const int c0 = int(f);
@@ -141,6 +143,7 @@ void draw_region_fast(const PaintTarget& t, float dx0, float dy0, float dx1, flo
         for (int y = ya; y < yb; ++y) {
             float fy = (float(y) + 0.5f - dy0) / span_y;
             if (tile_h > 0.0f) fy -= std::floor(fy);
+            if (src.flip_y) fy = 1.0f - fy;
             const float v = std::clamp(src.v0 + std::clamp(fy, 0.0f, 1.0f) * sh, src.v0 + 0.5f, src.v1 - 0.5f);
             const float g = std::clamp(v - 0.5f, 0.0f, float(img.h - 1));
             const int r0 = int(g), r1 = std::min(r0 + 1, int(img.h) - 1);
@@ -206,10 +209,12 @@ void draw_region(const PaintTarget& t, float dx0, float dy0, float dx1, float dy
         for (int y = ya; y < yb; ++y) {
             float fy = (float(y) + 0.5f - dy0) / span_y;
             if (tile_h > 0.0f) fy -= std::floor(fy);
+            if (src.flip_y) fy = 1.0f - fy;
             const float v = src.v0 + std::clamp(fy, 0.0f, 1.0f) * sh;
             for (int x = x0; x < x1; ++x) {
                 float fx = (float(x) + 0.5f - dx0) / span_x;
                 if (tile_w > 0.0f) fx -= std::floor(fx);
+                if (src.flip_x) fx = 1.0f - fx;
                 const float u = src.u0 + std::clamp(fx, 0.0f, 1.0f) * sw;
                 sample(img, std::clamp(u, src.u0 + 0.5f, src.u1 - 0.5f), std::clamp(v, src.v0 + 0.5f, src.v1 - 0.5f), px);
                 put(t, x, y, px[0] * tint[0], px[1] * tint[1], px[2] * tint[2], px[3] * alpha, additive);
@@ -223,11 +228,54 @@ void draw_region(const PaintTarget& t, float dx0, float dy0, float dx1, float dy
 
 }
 
+static bool border_sheet_old() {
+    static const bool old = std::getenv("OMC_LAYOUT_BORDER_SHEET_OLD") != nullptr;
+    return old;
+}
+
+static bool blit_border_sheet(const PaintTarget& t, int x0, int y0, int x1, int y1, const PaintImage& img, float tex_scale, const float tint[3],
+                              float alpha, bool additive, int state, int state_count) {
+    const int bands = std::max(1, state_count);
+    const int s = int(img.w) / 4;
+    if (border_sheet_old() || s < 1 || int(img.w) != s * 4 || int(img.h) != s * 8 * bands) return false;
+    const int top = s * 8 * std::clamp(state, 0, bands - 1);
+    const float ts = tex_scale > 0.0f ? tex_scale : 1.0f;
+    const int d = std::max(1, std::min(int(std::lround(float(s) * ts)), std::min(x1 - x0, y1 - y0) / 2));
+    const float run = float(4 * s) * ts;
+    const auto cell = [&](int col, int row, int cols) {
+        return Region{float(col * s), float(top + row * s), float((col + cols) * s), float(top + (row + 1) * s)};
+    };
+    const auto draw = [&](const PaintImage& from, int dx0, int dy0, int dx1, int dy1, const Region& r, float tile_w, float tile_h) {
+        draw_region(t, float(dx0), float(dy0), float(dx1), float(dy1), from, r, tile_w, tile_h, tint, alpha, additive);
+    };
+    draw(img, x0 + d, y0 + d, x1 - d, y1 - d, cell(0, 5, 1), 0.0f, 0.0f);
+    draw(img, x0 + d, y0, x1 - d, y0 + d, cell(0, 1, 4), run, 0.0f);
+    draw(img, x0 + d, y1 - d, x1 - d, y1, cell(0, 2, 4), run, 0.0f);
+    std::vector<std::uint8_t> turned(std::size_t(s) * std::size_t(s) * 16);
+    for (int right = 0; right < 2; ++right) {
+        for (int y = 0; y < 4 * s; ++y)
+            for (int x = 0; x < s; ++x)
+                std::copy_n(&(*img.rgba)[(std::size_t(top + (3 + right) * s + x) * img.w + std::size_t(y)) * 4], 4,
+                            &turned[(std::size_t(y) * std::size_t(s) + std::size_t(x)) * 4]);
+        PaintImage side;
+        side.w = std::uint32_t(s);
+        side.h = std::uint32_t(4 * s);
+        side.rgba = &turned;
+        draw(side, right ? x1 - d : x0, y0 + d, right ? x1 : x0 + d, y1 - d, Region{0.0f, 0.0f, float(s), float(4 * s)}, 0.0f, run);
+    }
+    draw(img, x0, y0, x0 + d, y0 + d, cell(0, 0, 1), 0.0f, 0.0f);
+    draw(img, x1 - d, y0, x1, y0 + d, cell(1, 0, 1), 0.0f, 0.0f);
+    draw(img, x0, y1 - d, x0 + d, y1, cell(2, 0, 1), 0.0f, 0.0f);
+    draw(img, x1 - d, y1 - d, x1, y1, cell(3, 0, 1), 0.0f, 0.0f);
+    return true;
+}
+
 static void blit_border(const PaintTarget& t, int x0, int y0, int x1, int y1, const PaintImage& img, bool rotated_edges, float tex_scale,
-                 std::uint8_t tr, std::uint8_t tg, std::uint8_t tb, float alpha, bool additive) {
+                 std::uint8_t tr, std::uint8_t tg, std::uint8_t tb, float alpha, bool additive, int state, int state_count) {
     if (!img.ok() || !t.rgba || x1 <= x0 || y1 <= y0 || alpha <= 0.0f) return;
     const int s = int(img.h), tiles = int(img.w) / std::max(1, s);
     const float tint[3] = {tr / 255.0f, tg / 255.0f, tb / 255.0f};
+    if (tiles < 8 && blit_border_sheet(t, x0, y0, x1, y1, img, tex_scale, tint, alpha, additive, state, state_count)) return;
     if (s < 1 || tiles < 8) {
         draw_region(t, float(x0), float(y0), float(x1), float(y1), img, Region{0.0f, 0.0f, float(img.w), float(img.h)}, 0.0f, 0.0f,
                     tint, alpha, additive);
@@ -240,7 +288,7 @@ static void blit_border(const PaintTarget& t, int x0, int y0, int x1, int y1, co
                     0.0f, tint, alpha, additive);
     };
     std::vector<std::uint8_t> turned;
-    auto part_turned = [&](int i, int dx0, int dy0, int dx1, int dy1) {
+    auto part_turned = [&](int i, int dx0, int dy0, int dx1, int dy1, float tile_w = 0.0f) {
         turned.assign(std::size_t(s) * std::size_t(s) * 4, 0);
         for (int y = 0; y < s; ++y)
             for (int x = 0; x < s; ++x)
@@ -248,7 +296,7 @@ static void blit_border(const PaintTarget& t, int x0, int y0, int x1, int y1, co
         PaintImage ti;
         ti.w = ti.h = std::uint32_t(s);
         ti.rgba = &turned;
-        draw_region(t, float(dx0), float(dy0), float(dx1), float(dy1), ti, Region{0.0f, 0.0f, float(s), float(s)}, 0.0f, 0.0f, tint, alpha,
+        draw_region(t, float(dx0), float(dy0), float(dx1), float(dy1), ti, Region{0.0f, 0.0f, float(s), float(s)}, tile_w, 0.0f, tint, alpha,
                     additive);
     };
     static const bool sides_old = [] {
@@ -262,6 +310,54 @@ static void blit_border(const PaintTarget& t, int x0, int y0, int x1, int y1, co
         draw_region(t, float(dx0), float(dy0), float(dx1), float(dy1), img, Region{float(from * s), top, float((from + 1) * s), float(s)}, 0.0f, 0.0f, tint,
                     alpha, additive);
     };
+    static const bool turned_rows_old = std::getenv("OMC_LAYOUT_HBORDER_OLD") != nullptr;
+    if (rotated_edges && !turned_rows_old && int(img.w) % 10 == 0 && int(img.w) > s * 10) {
+        const int sw = int(img.w) / 10;
+        const int ex = std::max(1, std::min(int(std::lround(float(sw) * ts)), (x1 - x0) / 2)), ey = std::max(1, std::min(d, (y1 - y0) / 2));
+        const auto wide = [&](int k, int dx0, int dy0, int dx1, int dy1) {
+            draw_region(t, float(dx0), float(dy0), float(dx1), float(dy1), img, Region{float(k * sw), 0.0f, float((k + 1) * sw), float(s)}, 0.0f, 0.0f,
+                        tint, alpha, additive);
+        };
+        const auto wide_turned = [&](int k, int dx0, int dy0, int dx1, int dy1) {
+            turned.assign(std::size_t(sw) * std::size_t(s) * 4, 0);
+            for (int y = 0; y < sw; ++y)
+                for (int x = 0; x < s; ++x)
+                    std::copy_n(&(*img.rgba)[(std::size_t(x) * img.w + std::size_t(k * sw + y)) * 4], 4,
+                                &turned[(std::size_t(y) * std::size_t(s) + std::size_t(x)) * 4]);
+            PaintImage ti;
+            ti.w = std::uint32_t(s);
+            ti.h = std::uint32_t(sw);
+            ti.rgba = &turned;
+            draw_region(t, float(dx0), float(dy0), float(dx1), float(dy1), ti, Region{0.0f, 0.0f, float(s), float(sw)}, 0.0f, 0.0f, tint, alpha, additive);
+        };
+        wide(8, x0 + ex, y0 + ey, x1 - ex, y1 - ey);
+        wide_turned(4, x0 + ex, y0, x1 - ex, y0 + ey);
+        wide_turned(5, x0 + ex, y1 - ey, x1 - ex, y1);
+        wide(6, x0, y0 + ey, x0 + ex, y1 - ey);
+        wide(7, x1 - ex, y0 + ey, x1, y1 - ey);
+        wide(0, x0, y0, x0 + ex, y0 + ey);
+        wide(1, x1 - ex, y0, x1, y0 + ey);
+        wide(2, x0, y1 - ey, x0 + ex, y1);
+        wide(3, x1 - ex, y1 - ey, x1, y1);
+        return;
+    }
+    if (rotated_edges && !turned_rows_old && int(img.w) == s * 10) {
+        const float run = float(s) * ts;
+        const auto tiled_part = [&](int k, int dx0, int dy0, int dx1, int dy1, float tile_w, float tile_h) {
+            draw_region(t, float(dx0), float(dy0), float(dx1), float(dy1), img, Region{float(k * s), 0.0f, float((k + 1) * s), float(s)}, tile_w,
+                        tile_h, tint, alpha, additive);
+        };
+        tiled_part(8, x0 + d, y0 + d, x1 - d, y1 - d, run, run);
+        part_turned(4, x0 + d, y0, x1 - d, y0 + d, run);
+        part_turned(5, x0 + d, y1 - d, x1 - d, y1, run);
+        tiled_part(6, x0, y0 + d, x0 + d, y1 - d, 0.0f, run);
+        tiled_part(7, x1 - d, y0 + d, x1, y1 - d, 0.0f, run);
+        part(0, x0, y0, x0 + d, y0 + d);
+        part(1, x1 - d, y0, x1, y0 + d);
+        part(2, x0, y1 - d, x0 + d, y1);
+        part(3, x1 - d, y1 - d, x1, y1);
+        return;
+    }
     if (tiles > 8) part(8, x0 + d, y0 + d, x1 - d, y1 - d);
     side(4, x0, y0 + d, x0 + d, y1 - d);
     side(5, x1 - d, y0 + d, x1, y1 - d);
@@ -355,6 +451,18 @@ void blit_frame(const PaintTarget& t, int x0, int y0, int x1, int y1, const Pain
                 tiled ? bh * ts : 0.0f, tint, alpha, additive);
 }
 
+static void blit_part(const PaintTarget& t, int x0, int y0, int x1, int y1, const PaintImage& img, const PaintLayer& l, std::uint8_t tr,
+                      std::uint8_t tg, std::uint8_t tb, float alpha, bool additive) {
+    if (!img.ok() || x1 <= x0 || y1 <= y0 || alpha <= 0.0f) return;
+    const float tint[3] = {tr / 255.0f, tg / 255.0f, tb / 255.0f};
+    const float w = float(img.w), h = float(img.h);
+    Region r{std::clamp(std::min(l.left, l.right), 0.0f, 1.0f) * w, std::clamp(std::min(l.top, l.bottom), 0.0f, 1.0f) * h,
+             std::clamp(std::max(l.left, l.right), 0.0f, 1.0f) * w, std::clamp(std::max(l.top, l.bottom), 0.0f, 1.0f) * h};
+    r.flip_x = l.right < l.left;
+    r.flip_y = l.bottom < l.top;
+    draw_region(t, float(x0), float(y0), float(x1), float(y1), img, r, 0.0f, 0.0f, tint, alpha, additive);
+}
+
 static int blit_masked(const PaintTarget& t, int x0, int y0, int x1, int y1, const PaintProps& p, const PaintEnv& env, float alpha) {
     if (!env.image || !t.rgba || x1 <= x0 || y1 <= y0 || alpha <= 0.0f) return 0;
     const PaintImage mask = env.image(p.layer[0].texture);
@@ -380,13 +488,13 @@ static int blit_masked(const PaintTarget& t, int x0, int y0, int x1, int y1, con
             float m[4], c[4];
             for (int y = ya; y < yb; ++y) {
                 const float ry = float(y) + 0.5f - float(y0);
-                const float mv = p.layer[0].tiled ? tile(ry / ts, mh) : ry / dh * mh;
-                const float iv = L.tiled ? tile(ry / ts, ih) : ry / dh * ih;
+                const float mv = p.layer[0].tiled ? tile(ry / ts, mh) : (p.layer[0].top + ry / dh * (p.layer[0].bottom - p.layer[0].top)) * mh;
+                const float iv = L.tiled ? tile(ry / ts, ih) : (L.top + ry / dh * (L.bottom - L.top)) * ih;
                 for (int x = cx0; x < cx1; ++x) {
                     const float rx = float(x) + 0.5f - float(x0);
-                    sample(mask, p.layer[0].tiled ? tile(rx / ts, mw) : rx / dw * mw, mv, m);
+                    sample(mask, p.layer[0].tiled ? tile(rx / ts, mw) : (p.layer[0].left + rx / dw * (p.layer[0].right - p.layer[0].left)) * mw, mv, m);
                     if (m[3] <= 0.0f) continue;
-                    float fx = L.tiled ? rx / ts / iw : rx / dw;
+                    float fx = L.tiled ? rx / ts / iw : L.left + rx / dw * (L.right - L.left);
                     fx += L.u_off;
                     fx -= std::floor(fx);
                     sample(img, fx * iw, iv, c);
@@ -469,10 +577,11 @@ int paint_layout(const PaintTarget& t, const std::vector<SolvedFrame>& frames, c
         const bool layered = f.type == "Image" && p.layer_count > 1 && p.layer[0].alpha_mask && !p.layer[0].texture.empty() && !layers_old();
         if (look.hide || (p.masked && !layered)) continue;
         float alpha = p.alpha;
-        if (p.hover_alpha >= 0.0f) alpha += (p.hover_alpha - alpha) * look.hover;
+        if (p.hover_alpha >= 0.0f && !p.hover_driven) alpha += (p.hover_alpha - alpha) * look.hover;
         if (p.toggle_alpha >= 0.0f) alpha += (p.toggle_alpha - alpha) * look.toggled;
-        if (p.hover_alpha < 0.0f && f.name == "HoverImage") alpha *= look.hover;
+        if (p.hover_alpha < 0.0f && !p.hover_driven && (f.name == "HoverImage" || p.hover_image)) alpha *= look.hover;
         if (look.disabled && p.disabled_alpha >= 0.0f) alpha = p.disabled_alpha;
+        alpha *= p.group_alpha;
         if (alpha <= 0.0f) continue;
         const int x0 = int(std::lround(env.ox + f.rect.x * env.sx));
         const int y0 = int(std::lround(env.oy + f.rect.y * env.sy));
@@ -485,11 +594,12 @@ int paint_layout(const PaintTarget& t, const std::vector<SolvedFrame>& frames, c
             }
             continue;
         }
+        if (p.has_color || !p.layer[0].texture.empty()) paint_span().note(x0, x1);
         if (layered) {
             drawn += blit_masked(t, x0, y0, x1, y1, p, env, alpha);
             continue;
         }
-        int layer = look.disabled ? 3 : (look.pressed ? 1 : 0);
+        int layer = look.disabled ? 3 : look.toggled > 0.5f && !p.layer[2].texture.empty() ? 2 : look.pressed ? 1 : 0;
         if (p.layer[layer].texture.empty()) layer = 0;
         const PaintLayer& L = p.layer[layer];
         if (!L.texture.empty() && env.image) {
@@ -501,7 +611,10 @@ int paint_layout(const PaintTarget& t, const std::vector<SolvedFrame>& frames, c
                     return e && *e && *e != '0';
                 }();
                 if (slice_kind(L.type) == SliceKind::Border && !border_old)
-                    blit_border(t, x0, y0, x1, y1, img, L.type == "HorizontalBorder", env.tex_scale, r, g, b, alpha, p.additive);
+                    blit_border(t, x0, y0, x1, y1, img, L.type == "HorizontalBorder", env.tex_scale, r, g, b, alpha, p.additive,
+                                look.pressed && p.state_count > 1 ? 1 : 0, p.state_count);
+                else if (!L.whole() && slice_kind(L.type) == SliceKind::Stretch && !p.tiled && p.state_count <= 1)
+                    blit_part(t, x0, y0, x1, y1, img, L, r, g, b, alpha, p.additive);
                 else
                     blit_frame(t, x0, y0, x1, y1, img, slice_kind(L.type), p.tiled, env.tex_scale, r, g, b, alpha, p.additive,
                                look.pressed && p.state_count > 1 ? 1 : 0, p.state_count);

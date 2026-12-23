@@ -15,6 +15,10 @@ namespace omc::casc {
 std::string install_text_locale(const std::string& install_root);
 std::string localized_path(const std::string& path, const std::string& locale);
 
+void set_default_cache_dir(const std::string& dir);
+std::string cache_dir();
+std::uint64_t storage_bytes_read();
+
 class Storage {
 public:
     void open(const std::string& data_dir, const std::string& install_root = "");
@@ -35,7 +39,9 @@ public:
     std::vector<uint8_t> read_by_ckey(const CKey& ckey) const;
     std::vector<uint8_t> read_by_ckey_hex(const std::string& hex) const;
 
-    std::vector<uint8_t> read_by_name(const std::string& path) const;
+    std::vector<uint8_t> read_by_name(const std::string& path) const { return read_by_name(path, nullptr); }
+    std::vector<uint8_t> read_by_name(const std::string& path, bool* lost) const;
+    bool holds(const std::string& path) const;
 
     void set_text_locale(std::string locale);
     const std::string& text_locale() const { return text_locale_; }

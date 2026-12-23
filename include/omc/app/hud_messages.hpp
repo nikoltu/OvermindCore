@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -28,6 +29,7 @@ class MessageLog {
 public:
     void emit(MsgZone zone, const std::string& text, float ttl = 5.0f,
               bool has_target = false, float tx = 0, float ty = 0) {
+        if (listener_) listener_(zone, text);
         for (HudMessage& m : msgs_) {
             if (m.zone == zone && m.text == text) {
                 m.ttl = std::max(m.ttl, ttl);
@@ -67,9 +69,11 @@ public:
     std::vector<HudMessage>& mutable_all() { return msgs_; }
     std::size_t size() const { return msgs_.size(); }
     void clear() { msgs_.clear(); }
+    void listen(std::function<void(MsgZone, const std::string&)> f) { listener_ = std::move(f); }
 
 private:
     std::vector<HudMessage> msgs_;
+    std::function<void(MsgZone, const std::string&)> listener_;
 };
 
 }

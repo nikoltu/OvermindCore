@@ -12,6 +12,7 @@
 #include "omc/data/abil_charge.hpp"
 #include "omc/data/requirements.hpp"
 #include "omc/data/economy.hpp"
+#include "omc/sim/fixed_math.hpp"
 #include "omc/sim/weapon.hpp"
 
 namespace omc::app {
@@ -94,6 +95,26 @@ void weapon_attribute_bonus(const data::Catalog& cat, const std::string& weapon_
         bits = b;
         amount = Fixed::from_double(v);
     }
+}
+
+void fold_live_attribute_bonus(const data::Catalog& cat, const data::UpgradeCatalog& up, const std::string& weapon_id,
+                               const std::vector<std::string>& researched, uint32_t& bits, Fixed& amount) {
+    static const bool kOld = std::getenv("OMC_LIVE_BONUS_UPGRADE_OLD") != nullptr;
+    if (kOld) return weapon_attribute_bonus(cat, weapon_id, bits, amount, &up, &researched);
+    const auto eff = cat.weapon_damage_effect_id(weapon_id);
+    uint32_t best_bits = 0;
+    double best = 0.0;
+    for (const auto& [name, val] : cat.weapon_attribute_bonus(weapon_id)) {
+        const uint32_t b = attribute_bit(name);
+        if (b == 0) continue;
+        double v = b == bits ? amount.to_double() : double(val);
+        if (eff) v = fold_attribute_bonus(up, researched, *eff, name, v);
+        if (v <= best) continue;
+        best = v;
+        best_bits = b;
+    }
+    bits = best_bits;
+    amount = Fixed::from_double(best);
 }
 
 static bool has_token(const std::string& list, const char* tok) {
@@ -190,6 +211,18 @@ static uint32_t read_collide(const data::Catalog& cat, const std::string& unit_i
     return flags;
 }
 
+void order_splash_rings(std::vector<std::pair<double, double>>& rings) {
+    static const bool kOld = std::getenv("OMC_SORT_TIEBREAK_OLD") != nullptr;
+    if (kOld) {
+        std::sort(rings.begin(), rings.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+        return;
+    }
+    std::sort(rings.begin(), rings.end(), [](const auto& a, const auto& b) {
+        if (a.first != b.first) return a.first < b.first;
+        return a.second < b.second;
+    });
+}
+
 static sim::Unit::WeaponArea read_weapon_area(const data::Catalog& cat, const std::string& w) {
     sim::Unit::WeaponArea out;
     auto lsplash = cat.effect_persistent(cat.weapon_effect_id(w));
@@ -220,7 +253,9 @@ static sim::Unit::WeaponArea read_weapon_area(const data::Catalog& cat, const st
             if (dup) continue;
             src[band] = a;
             out.arc_radius[band] = Fixed::from_double(a.radius);
-            out.arc_cos[band] = Fixed::from_double(std::cos(a.arc_deg * 0.5 * kPi / 180.0));
+            out.arc_cos[band] = sim::fixed_math_old()
+                                    ? Fixed::from_double(std::cos(a.arc_deg * 0.5 * kPi / 180.0))
+                                    : sim::cos_degrees(Fixed::from_double(a.arc_deg * 0.5));
             out.arc_frac[band] = Fixed::from_double(a.frac);
             ++band;
         }
@@ -238,7 +273,7 @@ static sim::Unit::WeaponArea read_weapon_area(const data::Catalog& cat, const st
         out.splash_excludes_structure = sf.excludes_structure;
         out.splash_offset_by_radius = sf.offset_by_radius;
         out.splash_same_cliff = sf.same_cliff && !std::getenv("OMC_CLIFF_COMPARE_OLD");
-        std::sort(rings.begin(), rings.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+        order_splash_rings(rings);
         const auto& lo = rings.front();
         const auto& hi = rings.back();
         const auto& mid = rings[rings.size() / 2];
@@ -405,6 +440,11 @@ static sim::Unit make_unit_with(const data::Catalog& cat, const std::string& uni
     u.unload_initial_delay = Fixed::from_double(cat.transport_field(unit_id, "InitialUnloadDelay"));
     u.max_cargo_size = int32_t(cat.transport_field(unit_id, "MaxCargoSize"));
     u.player_hold = cat.transport_player_hold(unit_id);
+    if (u.cargo_space > 0 && !OMC_ENV_ONCE("OMC_ATTACK_RELAY_OLD"))
+        for (const std::string& ab : cat.array_links("CUnit", unit_id, "AbilArray")) {
+            const auto to = ab.empty() ? std::nullopt : cat.ability_redirect_target(ab);
+            if (to && (*to == "attack" || *to == "Attack")) u.attack_relay = true;
+        }
 
     u.sight = field(cat, "CUnit", unit_id, "Sight");
     u.vision_height = field(cat, "CUnit", unit_id, "VisionHeight");
@@ -506,6 +546,9 @@ static sim::Unit make_unit_with(const data::Catalog& cat, const std::string& uni
             u.acquire_range = scan.raw() > 0 ? scan : (sight_scan.raw() > 0 ? sight_scan : range);
             static const bool kAcqRangeOld = std::getenv("OMC_ACQUIRE_WEAPON_RANGE_OLD") != nullptr;
             if (!kAcqRangeOld && range > u.acquire_range) u.acquire_range = range;
+            static const bool kScanPadOld = std::getenv("OMC_SCAN_RANGE_PAD_OLD") != nullptr;
+            if (!kScanPadOld && scan.raw() > 0 && range + Fixed::from_ratio(1, 2) > u.acquire_range)
+                u.acquire_range = range + Fixed::from_ratio(1, 2);
             if (auto af = cat.scalar("CWeapon", w, "AcquireFilters"); af && !af->empty())
                 u.wpn_acquire_no_structure = parse_acquire_no_structure(*af);
             u.set_first_area(read_weapon_area(cat, w));
@@ -557,6 +600,8 @@ static sim::Unit make_unit_with(const data::Catalog& cat, const std::string& uni
             const Fixed sight_scan2 = u.sight - Fixed::from_double(3.5);
             Fixed acq2 = scan2.raw() > 0 ? scan2 : (sight_scan2.raw() > 0 ? sight_scan2 : range);
             if (std::getenv("OMC_ACQUIRE_WEAPON_RANGE_OLD") == nullptr && range > acq2) acq2 = range;
+            if (std::getenv("OMC_SCAN_RANGE_PAD_OLD") == nullptr && scan2.raw() > 0 && range + Fixed::from_ratio(1, 2) > acq2)
+                acq2 = range + Fixed::from_ratio(1, 2);
             if (acq2 > u.acquire_range) u.acquire_range = acq2;
             if (auto af2 = cat.scalar("CWeapon", w, "AcquireFilters"); af2 && !af2->empty())
                 u.wpn2_acquire_no_structure = parse_acquire_no_structure(*af2);
@@ -880,7 +925,8 @@ bool apply_wander_behavior(const data::Catalog& cat, sim::Unit& u, const std::st
     return true;
 }
 
-bool arm_enabled_weapon(const data::Catalog& cat, sim::Unit& u, const std::string& weapon) {
+bool arm_enabled_weapon(const data::Catalog& cat, sim::Unit& u, const std::string& weapon,
+                        const sim::World::UnitRefold& refold) {
     if (weapon.empty() || !cat.weapon_disabled(weapon)) return false;
     bool listed = false;
     for (const std::string& w : cat.array_links("CUnit", u.catalog_id, "WeaponArray"))
@@ -889,6 +935,11 @@ bool arm_enabled_weapon(const data::Catalog& cat, sim::Unit& u, const std::strin
     if (u.has_toggle_wpn) return true;
     sim::Unit probe = make_unit_with(cat, u.catalog_id, u.player, u.x, u.y, weapon);
     if (!probe.has_toggle_wpn || probe.toggle_wpn.damage.raw() <= 0) return false;
+    static const bool kUpgradeOld = std::getenv("OMC_SCRIPT_WEAPON_UPGRADE_OLD") != nullptr;
+    if (refold && !kUpgradeOld) {
+        refold(u);
+        refold(probe);
+    }
     u.has_toggle_wpn = true;
     u.toggle_wpn_on = false;
     u.toggle_wpn = probe.toggle_wpn;

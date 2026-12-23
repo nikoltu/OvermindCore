@@ -18,6 +18,13 @@ static void check_surface_dims(uint32_t w, uint32_t h, size_t off, size_t size) 
     if (off > size) throw std::runtime_error("dds: data offset past end of file");
 }
 
+static void check_block_surface(uint32_t w, uint32_t h, size_t blk, size_t off, size_t size) {
+    constexpr size_t kMaxMissing = 64;
+    check_surface_dims(w, h, off, size);
+    const size_t blocks = size_t((w + 3) / 4) * ((h + 3) / 4);
+    if (blocks / kMaxMissing > (size - off) / blk) throw std::runtime_error("dds: truncated surface");
+}
+
 DdsInfo dds_parse(const std::vector<uint8_t>& data) {
     if (data.size() < 128 || data[0] != 'D' || data[1] != 'D' || data[2] != 'S' ||
         data[3] != ' ')
@@ -111,7 +118,7 @@ std::vector<uint8_t> decode_dxt(const std::vector<uint8_t>& data, size_t off,
         throw std::runtime_error("dds: unsupported fourCC '" + fourcc +
                                  "' (decode_dxt handles only DXT1/2/3/4/5 block formats)");
     size_t blk = (dxt == 1) ? 8 : 16;
-    check_surface_dims(w, h, off, data.size());
+    check_block_surface(w, h, blk, off, data.size());
     std::vector<uint8_t> out(size_t(w) * h * 4, 0);
     uint32_t bxn = (w + 3) / 4, byn = (h + 3) / 4;
     size_t p = off;
@@ -168,7 +175,7 @@ std::vector<uint8_t> decode_dxt(const std::vector<uint8_t>& data, size_t off,
 std::vector<uint8_t> decode_bc45(const std::vector<uint8_t>& data, size_t off, uint32_t w,
                                  uint32_t h, bool two_channel) {
     const size_t blk = two_channel ? 16 : 8;
-    check_surface_dims(w, h, off, data.size());
+    check_block_surface(w, h, blk, off, data.size());
     std::vector<uint8_t> out(size_t(w) * h * 4, 0);
     uint32_t bxn = (w + 3) / 4, byn = (h + 3) / 4;
     size_t p = off;

@@ -85,9 +85,12 @@ std::string Catalog::expand_id(std::string v, const std::string& id) {
 
 void Catalog::ingest(const std::vector<uint8_t>& xml) {
     if (xml.empty()) return;
-    XmlNode root = core::xml_parse(xml);
+    merge(core::xml_parse(xml));
+}
+
+void Catalog::merge(XmlNode root) {
     if (root.name != "Catalog") return;
-    for (const XmlNode& e : root.children) {
+    for (XmlNode& e : root.children) {
         if (add_only_) {
             const std::string* aid = e.attr("id");
             if (e.name == "const" || e.name.empty() || !aid) continue;
@@ -135,7 +138,7 @@ void Catalog::ingest(const std::vector<uint8_t>& xml) {
             if (!found) entry.attrs.emplace_back(k, v);
         }
         const std::uint16_t decl = entry.decl_seen++;
-        for (const XmlNode& field : e.children) {
+        for (XmlNode& field : e.children) {
             if (field.name == "?token") {
                 const std::string* tid = field.attr("id");
                 const std::string* tval = field.attr("value");
@@ -147,7 +150,7 @@ void Catalog::ingest(const std::vector<uint8_t>& xml) {
                 }
                 continue;
             }
-            entry.own.push_back(field);
+            entry.own.push_back(std::move(field));
             entry.own_decl.push_back(decl);
         }
     }
@@ -2299,17 +2302,11 @@ Catalog::UnitStats Catalog::unit_stats(const std::string& unit_id) const {
 void Catalog::load_files(const casc::Storage& store,
                          const std::vector<std::string>& basenames) {
     load_skips_.clear();
-    for (const char* mod : kMeleeMods) {
-        for (const std::string& file : basenames) {
-            std::string name =
-                std::string("mods/") + mod + ".sc2mod/base.sc2data/GameData/" + file;
-            try {
-                ingest(store.read_by_name(name));
-            } catch (const std::exception&) {
-                load_skips_.push_back(name);
-            }
-        }
-    }
+    std::vector<std::string> names;
+    for (const char* mod : kMeleeMods)
+        for (const std::string& file : basenames)
+            names.push_back(std::string("mods/") + mod + ".sc2mod/base.sc2data/GameData/" + file);
+    ingest_named(store, names);
 }
 
 void Catalog::load_melee(const casc::Storage& store) {
@@ -2357,16 +2354,10 @@ static const char* const kCampaignFiles[] = {
 void Catalog::load_root_files(const casc::Storage& store,
                               const std::vector<std::string>& roots,
                               const std::vector<std::string>& basenames) {
-    for (const std::string& root : roots) {
-        for (const std::string& file : basenames) {
-            std::string name = root + "/GameData/" + file;
-            try {
-                ingest(store.read_by_name(name));
-            } catch (const std::exception&) {
-                load_skips_.push_back(name);
-            }
-        }
-    }
+    std::vector<std::string> names;
+    for (const std::string& root : roots)
+        for (const std::string& file : basenames) names.push_back(root + "/GameData/" + file);
+    ingest_named(store, names);
 }
 
 void Catalog::load_missing_only(const casc::Storage& store, const std::vector<std::string>& roots) {
@@ -2408,6 +2399,12 @@ std::vector<std::string> Catalog::dependency_data_roots(const casc::Storage& sto
     return roots;
 }
 
+static bool keep_dependencies() {
+    static const bool kOld = std::getenv("OMC_DEPENDENCY_KEEP_OLD") != nullptr ||
+                             std::getenv("OMC_MAP_DEPENDENCY_OLD") != nullptr;
+    return kOld;
+}
+
 std::size_t Catalog::load_dependencies(const casc::Storage& store, const std::vector<std::string>& dependencies) {
     std::vector<std::string> fresh;
     for (const std::string& root : dependency_data_roots(store, dependencies))
@@ -2417,7 +2414,47 @@ std::size_t Catalog::load_dependencies(const casc::Storage& store, const std::ve
     if (fresh.empty()) return 0;
     load_missing_only(store, fresh);
     dependency_roots_loaded_.insert(dependency_roots_loaded_.end(), fresh.begin(), fresh.end());
+    if (!keep_dependencies()) forget_derived();
     return fresh.size();
+}
+
+std::size_t Catalog::unload_dependencies() {
+    if (keep_dependencies() || dependency_roots_loaded_.empty()) return 0;
+    std::map<std::string, std::set<std::string>> added;
+    for (const std::string& key : add_only_new_) {
+        const std::size_t cut = key.find('\x1f');
+        added[key.substr(0, cut)].insert(key.substr(cut + 1));
+    }
+    for (const auto& [family, ids] : added) {
+        IdMap& entries = families_[family];
+        std::vector<std::string>& order = family_order_[family];
+        for (const std::string& id : ids) entries.erase(id);
+        order.erase(std::remove_if(order.begin(), order.end(), [&ids = ids](const std::string& id) { return ids.count(id) != 0; }),
+                    order.end());
+        if (entries.empty()) families_.erase(family);
+        if (order.empty()) family_order_.erase(family);
+    }
+    const std::size_t removed = add_only_new_.size();
+    add_only_new_.clear();
+    dependency_roots_loaded_.clear();
+    forget_derived();
+    return removed;
+}
+
+void Catalog::forget_derived() {
+    resolved_cache_.clear();
+    resolved_copies_.clear();
+    spawner_trained_.clear();
+    calldown_ammo_.clear();
+    power_field_links_.clear();
+    range_rings_.clear();
+    abil_rings_.clear();
+    minimap_rings_.clear();
+    actors_on_.clear();
+    actor_by_unit_.clear();
+    carded_cmds_.clear();
+    spawner_trained_built_ = calldown_ammo_built_ = power_field_links_built_ = range_rings_built_ = false;
+    actors_on_built_ = actor_by_unit_built_ = carded_cmds_built_ = false;
 }
 
 void Catalog::load_campaign(const casc::Storage& store,

@@ -133,6 +133,11 @@ struct SceneInstance {
     int blend_seq = -1;
     float blend_time_ms = 0.0f;
     float blend_weight = 0.0f;
+    ClipLayers blend_layers;
+    int blend2_seq = -1;
+    float blend2_time_ms = 0.0f;
+    float blend2_weight = 0.0f;
+    ClipLayers blend2_layers;
     ClipLayers global_layers;
     int turret_bone = -1;
     float turret_yaw = 0.0f;

@@ -20,8 +20,11 @@ enum class HudButtonId : std::uint8_t {
     Group0, Group1, Group2, Group3, Group4, Group5, Group6, Group7, Group8, Group9,
     Clock, Resource0, Resource1, Supply,
     Wireframe, Portrait, Progress,
+    Hero0, Hero1, Hero2, Hero3, Hero4, Hero5, Hero6, Hero7,
     Count
 };
+
+inline constexpr int kHudHeroButtons = 8;
 
 const char* hud_button_name(HudButtonId id);
 

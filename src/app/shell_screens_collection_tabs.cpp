@@ -29,6 +29,11 @@ const theme::Rgb kMuted{92, 118, 150};
 const theme::Rgb kNavy{7, 16, 36};
 const theme::Type kBig{26, 0.04f, theme::Face::HeaderExtended};
 
+bool tile_band_old() {
+    static const bool old = std::getenv("OMC_COLLECTION_TILE_OLD") != nullptr;
+    return old;
+}
+
 std::string upper(std::string s) {
     for (char& c : s) c = char(std::toupper(static_cast<unsigned char>(c)));
     return s;
@@ -734,8 +739,19 @@ bool screen_collection_pages(Ui& ui, ShellCtx& ctx) {
             const int name_h = ui.px(rp(0, 0, 0, wide ? 34.0f : 52.0f).h);
             const Rect art{r.x0 + 2, r.y0 + 2, r.x1 - 2, r.y1 - name_h};
             if (t.art) ui.picture(art, t.art, draw::Fit::Cover);
-            ui.fill(Rect{r.x0 + 1, r.y1 - name_h, r.x1 - 1, r.y1 - 1}, theme::Rgb{8, 22, 48}, 235);
-            ui.fill(Rect{r.x0 + 1, r.y1 - name_h, r.x1 - 1, r.y1 - name_h + 1}, theme::Rgb{40, 110, 190}, 255);
+            if (tile_band_old()) {
+                ui.fill(Rect{r.x0 + 1, r.y1 - name_h, r.x1 - 1, r.y1 - 1}, theme::Rgb{8, 22, 48}, 235);
+                ui.fill(Rect{r.x0 + 1, r.y1 - name_h, r.x1 - 1, r.y1 - name_h + 1}, theme::Rgb{40, 110, 190}, 255);
+            } else {
+                const int bh = std::max(1, name_h - 2);
+                constexpr int kSteps = 8;
+                for (int k = 0; k < kSteps; ++k) {
+                    const int y0 = r.y1 - 1 - bh + bh * k / kSteps, y1 = r.y1 - 1 - bh + bh * (k + 1) / kSteps;
+                    ui.fill(Rect{r.x0 + 1, y0, r.x1 - 1, y1}, theme::Rgb{std::uint8_t(14 + 4 * k / (kSteps - 1)), std::uint8_t(33 + 15 * k / (kSteps - 1)), std::uint8_t(55 + 27 * k / (kSteps - 1))}, 255);
+                }
+                ui.fill(Rect{r.x0 + 1, r.y1 - name_h, r.x1 - 1, r.y1 - name_h + 1}, theme::Rgb{40, 110, 190}, 255);
+                if (i != sel_index && bl.hover <= 0.5f) ui.edge(r, theme::Rgb{30, 87, 137}, 1.0f);
+            }
             wrapped(ui, t.name, Rect{r.x0 + ui.px(3.0f), r.y1 - name_h + ui.px(wide ? 8.0f : 5.0f), r.x1 - ui.px(3.0f), r.y1}, v2::kSmall, t.owned ? v2::kTextHi : kMuted, wide ? 1 : 3,
                     Align::Centre, ui.px(rp(0, 0, 0, 14).h));
             if (!t.owned) padlock(ui, ctx, r);

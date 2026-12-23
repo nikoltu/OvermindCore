@@ -1,9 +1,12 @@
 #include "omc/ui/layout.hpp"
+#include "omc/ui/layout_anim.hpp"
 
 #include <algorithm>
 #include <cctype>
 #include <cmath>
 #include <cstdlib>
+#include <functional>
+#include <queue>
 #include <stdexcept>
 #include <unordered_map>
 #include <unordered_set>
@@ -777,6 +780,7 @@ bool rects_equal(const std::vector<SolvedFrame>& a, const std::vector<SolvedFram
     }
     return true;
 }
+#include "layout_solve.inc"
 }
 
 namespace {
@@ -1041,7 +1045,7 @@ WhenAnswer evaluate_when(const Frame& owner, const core::XmlNode& when, float as
 }
 
 namespace {
-void apply_state_groups_at(Frame& root, float aspect, std::vector<const Frame*>& chain) {
+void apply_state_groups_at(Frame& root, float aspect, std::vector<const Frame*>& chain, bool record = false) {
     const std::vector<FrameStateGroup> groups = frame_state_groups(root);
     for (const FrameStateGroup& g : groups) {
         const std::string active = selected_state_at(root, g, aspect, chain, 0);
@@ -1049,11 +1053,12 @@ void apply_state_groups_at(Frame& root, float aspect, std::vector<const Frame*>&
         for (const FrameState& s : g.states) {
             if (s.name != active) continue;
             for (const XmlNode& a : s.actions) apply_action(root, a);
+            if (record) root.props.push_back(active_state_node(g, s));
             break;
         }
     }
     chain.push_back(&root);
-    for (Frame& c : root.children) apply_state_groups_at(c, aspect, chain);
+    for (Frame& c : root.children) apply_state_groups_at(c, aspect, chain, record);
     chain.pop_back();
 }
 }
@@ -1121,6 +1126,7 @@ std::vector<SolvedFrame> solve_layout(const Frame& root, const Rect& canvas,
     constexpr int kMaxPasses = 64;
     std::unordered_map<const Frame*, Rect> prev;
     std::vector<SolvedFrame> out;
+    if (solve_flat(tree, canvas, SolveOptions{resolve_text, collapsed, data, style_height, TextWidth{}, {}, {}}, out)) return out;
     for (int pass = 0; pass < kMaxPasses; ++pass) {
         std::unordered_map<const Frame*, Rect> cur;
         GlobalResolve g{pass == 0 ? nullptr : &prev, &cur, &resolve_text, &collapsed, &style_height};
@@ -1212,6 +1218,11 @@ void collect_loops(const XmlNode& anim, std::vector<LoopTrack>& out) {
     }
 }
 
+bool texture_coords_old() {
+    static const bool old = std::getenv("OMC_LAYOUT_COORDS_OLD") != nullptr;
+    return old;
+}
+
 bool label_style_old() {
     static const bool old = std::getenv("OMC_LAYOUT_LABEL_STYLE_OLD") != nullptr;
     return old;
@@ -1219,18 +1230,35 @@ bool label_style_old() {
 }
 
 namespace {
-void collect_paint_props(const Frame& f, std::vector<PaintProps>& out, const std::string& inherit = std::string()) {
+bool hover_name_old() {
+    static const bool old = std::getenv("OMC_LAYOUT_HOVER_NAME_OLD") != nullptr;
+    return old;
+}
+
+std::string hover_child_of(const Frame& f) {
+    std::string name;
+    if (f.type != "Button" || hover_name_old()) return name;
+    for (const XmlNode& n : f.props)
+        if (n.name == "HoverImage") name = n.attr_or("val", "");
+    return name;
+}
+
+void collect_paint_props(const Frame& f, std::vector<PaintProps>& out, const std::string& inherit = std::string(), const std::string& hover = std::string()) {
     PaintProps p = paint_props_of(f);
+    p.hover_image = !hover.empty() && f.type == "Image" && f.name == hover;
     if (!label_style_old() && p.style.empty() && f.type == "Label" && !inherit.empty()) p.style = inherit;
     const std::string own = f.type == "Button" ? p.style : std::string();
     out.push_back(std::move(p));
-    for (const Frame& c : f.children) collect_paint_props(c, out, own);
+    const std::string lit = hover_child_of(f);
+    for (const Frame& c : f.children) collect_paint_props(c, out, own, lit);
 }
 }
 
 PaintProps paint_props_of(const Frame& f) {
     PaintProps p;
+    std::vector<AnimClip> clips;
     std::string type_all;
+    bool layer_tint = false;
     bool have_layer[PaintProps::kLayers] = {false, false, false, false};
     for (const XmlNode& n : f.props) {
         const std::string val = n.attr_or("val", "");
@@ -1252,12 +1280,23 @@ PaintProps paint_props_of(const Frame& f) {
             p.tiled = val == "true" || val == "True" || val == "1";
             if (const std::string* ls = n.attr("layer"))
                 if (const int l = std::atoi(ls->c_str()); l >= 0 && l < PaintProps::kLayers) p.layer[l].tiled = p.tiled;
+        } else if (n.name == "TextureCoords" && !texture_coords_old()) {
+            const int l = std::atoi(n.attr_or("layer", "0").c_str());
+            if (l >= 0 && l < PaintProps::kLayers) {
+                p.layer[l].left = attr_f(n, "left", 0.0f);
+                p.layer[l].top = attr_f(n, "top", 0.0f);
+                p.layer[l].right = attr_f(n, "right", 1.0f);
+                p.layer[l].bottom = attr_f(n, "bottom", 1.0f);
+            }
         } else if (n.name == "LayerCount" && !layers_old()) {
             p.layer_count = std::clamp(std::atoi(val.c_str()), 1, PaintProps::kLayers);
         } else if (n.name == "StateCount") {
             p.state_count = std::max(1, std::atoi(val.c_str()));
         } else if (n.name == "Color") {
             p.has_color = parse_rgb(val, p.r, p.g, p.b);
+        } else if (n.name == "LayerColor" && !texture_coords_old()) {
+            const std::string layer = n.attr_or("layer", "0");
+            if (layer == "0" && !p.has_color) layer_tint = parse_rgb(val, p.r, p.g, p.b);
         } else if (n.name == "Alpha") {
             const std::string* ls = n.attr("layer");
             const int l = ls ? std::atoi(ls->c_str()) : -1;
@@ -1284,7 +1323,12 @@ PaintProps paint_props_of(const Frame& f) {
             p.has_text = !val.empty();
         } else if (n.name == "DisplayType") {
             p.image_layer = val == "ImageLayer";
+        } else if (n.name == "Anchor") {
+            p.anchored |= anchor_sides(n);
+        } else if (n.name == kActiveStateProp) {
+            p.states.push_back(active_state_of(n));
         } else if (n.name == "Animation") {
+            clips.push_back(read_clip(n));
             bool on_hover = false, on_toggle = false;
             for (const XmlNode& e : n.children) {
                 if (e.name != "Event") continue;
@@ -1315,19 +1359,25 @@ PaintProps paint_props_of(const Frame& f) {
     }
     for (int l = 0; l < PaintProps::kLayers; ++l)
         if (p.layer[l].type.empty()) p.layer[l].type = type_all;
+    if (layer_tint && !p.has_color && p.layer_count <= 1 && !p.layer[0].texture.empty()) p.has_color = true;
+    if (!p.has_color) p.r = p.g = p.b = 255;
+    if (!clips.empty()) p.clips = std::make_shared<const std::vector<AnimClip>>(std::move(clips));
     return p;
 }
 
 std::vector<SolvedFrame> solve_layout(const Frame& root, const Rect& canvas, const SolveOptions& opts,
                                       std::vector<PaintProps>* props) {
     Frame tree = root;
-    apply_state_groups(tree, canvas.h > 0.0f ? canvas.w / canvas.h : 0.0f);
+    for (const StateChoice& c : opts.states) choose_state(tree, c);
+    std::vector<const Frame*> outer = opts.outer;
+    apply_state_groups_at(tree, canvas.h > 0.0f ? canvas.w / canvas.h : 0.0f, outer, props != nullptr);
     if (opts.data) bind_data_properties(tree, opts.data);
     propagate_label_text(tree);
     constexpr int kMaxPasses = 64;
     std::unordered_map<const Frame*, Rect> prev;
     std::vector<SolvedFrame> out;
-    for (int pass = 0; pass < kMaxPasses; ++pass) {
+    const bool flat = solve_flat(tree, canvas, opts, out);
+    for (int pass = 0; !flat && pass < kMaxPasses; ++pass) {
         std::unordered_map<const Frame*, Rect> cur;
         GlobalResolve g{pass == 0 ? nullptr : &prev, &cur, &opts.text, &opts.collapsed, &opts.style_height, &opts.text_width};
         g.aspect = canvas.h > 0.0f ? canvas.w / canvas.h : 0.0f;
@@ -1646,10 +1696,12 @@ bool loop_anim_old() {
 
 bool animate_loops(std::vector<SolvedFrame>& frames, std::vector<PaintProps>& props, double t_ms) {
     if (loop_anim_old()) return false;
+    const bool still = reduced_motion();
     bool any = false;
     for (std::size_t i = 0; i < frames.size() && i < props.size(); ++i)
         for (const LoopTrack& tr : props[i].loops) {
-            const float v = loop_value(tr, t_ms);
+            if (still && tr.kind != LoopKind::Fade) continue;
+            const float v = still ? still_loop_value(tr.keys) : loop_value(tr, t_ms);
             if (tr.kind == LoopKind::Fade) props[i].alpha = v / 255.0f;
             else if (tr.kind == LoopKind::LayerU) props[i].layer[std::size_t(tr.layer)].u_off = v - tr.base;
             else if (tr.kind == LoopKind::X) frames[i].rect.x += v;

@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <vector>
 
+#include "omc/ai/assess.hpp"
 #include "omc/sim/world.hpp"
 
 namespace omc::ai {
@@ -38,6 +39,8 @@ inline std::uint32_t focus_target(const sim::World& world, const std::vector<std
             }
         }
         if (!reachable) continue;
+        static const bool kHiddenOld = std::getenv("OMC_AI_HIDDEN_FOE_OLD") != nullptr;
+        if (!kHiddenOld && hidden_from(world, player, e)) continue;
 
         const Fixed ehp = e.hp + e.shields;
         if (best == sim::kNoTarget || ehp < best_ehp || (ehp == best_ehp && e.id < best)) {

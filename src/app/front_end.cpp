@@ -2,7 +2,10 @@
 #include "omc/campaign/mission_load.hpp"
 #include "omc/app/mission_overlay.hpp"
 #include "omc/app/front_end.hpp"
+
+#include "omc/app/match_leave.hpp"
 #include "omc/app/player_files.hpp"
+#include "omc/app/player_profile.hpp"
 #include "omc/app/ui_layout_source.hpp"
 #include "omc/app/ui_repaint.hpp"
 #include "omc/render/frame_prof.hpp"
@@ -42,7 +45,11 @@
 #include "omc/app/adjust_terrain_place.hpp"
 #include "omc/app/water_material.hpp"
 #include "omc/casc/storage.hpp"
+#include "omc/platform/screen_size.hpp"
+#include "omc/platform/touch_input.hpp"
 #include "omc/core/version.hpp"
+#include "omc/app/install_ids.hpp"
+#include "omc/data/strings.hpp"
 #include "omc/data/actor_model.hpp"
 #include "omc/data/catalog.hpp"
 #include "omc/data/environment.hpp"
@@ -60,7 +67,7 @@
 
 namespace omc::app {
 
-static std::uint64_t new_match_seed() {
+std::uint64_t FrontEnd::new_match_seed() {
     if (std::getenv("OMC_FIXED_MATCH_SEED")) return 0;
     const std::uint64_t t = std::uint64_t(std::chrono::steady_clock::now().time_since_epoch().count()) ^
                             (std::uint64_t(std::chrono::system_clock::now().time_since_epoch().count()) << 17);
@@ -629,7 +636,7 @@ void draw_play_hub(const Board& b, const std::vector<Ctl>& ctls) {
 struct ProfileInfo {
     std::string name;
     bool editing = false;
-    int matches = 0, wins = 0;
+    int matches = 0, wins = 0, draws = 0;
     float caret = 0.0f;
 };
 void draw_profile(const Board& b, const std::vector<Ctl>& ctls, const ProfileInfo& info) {
@@ -647,7 +654,7 @@ void draw_profile(const Board& b, const std::vector<Ctl>& ctls, const ProfileInf
     panel(b, cx0, cy0, cx1, cy1, theme::kSurfaceSel, theme::kAlphaCard, theme::kBorderSlot);
     int ry = cy0 + b.s(theme::kHomeCardPadY);
     const int rh = b.s(theme::kRowH), px = b.s(theme::kHomeCardPadX);
-    const int lost = info.matches - info.wins;
+    const int lost = info.matches - info.wins - info.draws;
     const int pct = info.matches > 0 ? (info.wins * 100 + info.matches / 2) / info.matches : 0;
     struct Row { std::string k, v; };
     const Row rows[] = {{"MATCHES", std::to_string(info.matches)},
@@ -1375,17 +1382,10 @@ void FrontEnd::activate(const Button& b, float mx, std::uint32_t view_w, std::ui
         else if (b.action == kActWatch && sel_replay_ >= 0 && sel_replay_ < int(replays_.size())) {
             OrderLog log;
             if (read_order_log_file(replays_[std::size_t(sel_replay_)].path, log)) {
-                replay_log_pending_ = std::move(log);
-                replay_pending_ = true;
-                replay_name_ = replays_[std::size_t(sel_replay_)].name;
-                sel_map_ = 0;
-                for (std::size_t i = 0; i < maps_.size(); ++i)
-                    if (!replay_log_pending_.map_id.empty() && maps_[i].path == replay_log_pending_.map_id) sel_map_ = int(i);
-                slots_from_log(replay_log_pending_);
-                match_error_.clear();
-                loading_frames_ = 0;
-                load_plan_.reset();
-                router_.follow("Watch replay");
+                if (prepare_watch(std::move(log), replays_[std::size_t(sel_replay_)].name, match_error_)) {
+                    replay_path_ = replays_[std::size_t(sel_replay_)].path;
+                    router_.follow("Watch replay");
+                } else fx_.toast(match_error_, true);
             } else {
                 match_error_ = "cannot read replay " + replays_[std::size_t(sel_replay_)].name;
                 fx_.toast(match_error_, true);
@@ -1627,7 +1627,7 @@ const IconAtlas::Icon* FrontEnd::map_preview(int index) {
 
 void FrontEnd::apply_settings_to_match() {
     if (!skirmish_) return;
-    skirmish_->set_speed(settings_.game_speed());
+    if (!skirmish_->speed_locked()) skirmish_->set_speed(settings_.game_speed());
     if (MeleeAudio* a = skirmish_->audio())
         for (const ShellSettings::Bus& b : ShellSettings::buses())
             for (const char* cat : b.categories) a->set_category_gain(cat, settings_.bus_gain(b));
@@ -1641,6 +1641,9 @@ float FrontEnd::default_portrait_hz() const {
 }
 
 void FrontEnd::apply_performance_settings() {
+    omc::platform::set_control_mode(settings_.control_mode());
+    omc::platform::set_touch_layout(settings_.touch_layout());
+    omc::platform::set_touch_pick_dp(settings_.touch_pick_dp());
     static const std::uint32_t kCapDefault = render::portrait_texture_cap();
     const std::vector<ShellSettings::Level>& tex = ShellSettings::portrait_texture_levels();
     render::portrait_texture_cap() = settings_.has(ShellSettings::kPortraitTextureKey)
@@ -1946,7 +1949,8 @@ void FrontEnd::scan_replays() {
         if (ec) break;
         if (!entry.is_regular_file(ec)) continue;
         if (entry.path().extension().string() != ".omcorders") continue;
-        replays_.push_back({omc::platform::u8string(entry.path()), omc::platform::u8string(entry.path().stem())});
+        const std::string name = omc::platform::u8string(entry.path().stem());
+        replays_.push_back({omc::platform::u8string(entry.path()), name, recording_date(entry.path(), name)});
     }
     std::sort(replays_.begin(), replays_.end(), [](const ReplayEntry& a, const ReplayEntry& b) { return a.name > b.name; });
 }
@@ -1957,13 +1961,15 @@ void FrontEnd::scan_saves() {
     if (saves_dir_.empty()) return;
     std::error_code ec;
     if (!std::filesystem::is_directory(omc::platform::u8path(saves_dir_), ec)) return;
-    for (const auto& entry : std::filesystem::directory_iterator(omc::platform::u8path(saves_dir_), ec)) {
-        if (ec) break;
-        if (!entry.is_regular_file(ec)) continue;
-        if (entry.path().extension().string() != ".omcorders") continue;
-        saves_.push_back({omc::platform::u8string(entry.path()), omc::platform::u8string(entry.path().stem())});
-    }
-    std::sort(saves_.begin(), saves_.end(), [](const ReplayEntry& a, const ReplayEntry& b) { return a.name > b.name; });
+    for (const bool automatic : {false, true})
+        for (const auto& entry : std::filesystem::directory_iterator(omc::platform::u8path(automatic ? autosave_dir() : saves_dir_), ec)) {
+            if (ec) break;
+            if (!entry.is_regular_file(ec)) continue;
+            if (entry.path().extension().string() != ".omcorders") continue;
+            const std::string name = omc::platform::u8string(entry.path().stem());
+            saves_.push_back({omc::platform::u8string(entry.path()), name, recording_date(entry.path(), name), automatic});
+        }
+    std::sort(saves_.begin(), saves_.end(), [](const ReplayEntry& a, const ReplayEntry& b) { return a.date != b.date ? a.date > b.date : a.name > b.name; });
 }
 
 const FrontEnd::RecordingMeta& FrontEnd::recording_meta(const std::string& path) {
@@ -1971,8 +1977,14 @@ const FrontEnd::RecordingMeta& FrontEnd::recording_meta(const std::string& path)
     if (it != recording_meta_.end()) return it->second;
     RecordingMeta m;
     OrderLog log;
-    if (read_order_log_file(path, log)) {
+    const LogRead read = check_order_log_file(path, log);
+    m.reason = log_read_text(read);
+    if (read == LogRead::Ok) {
         m.ok = true;
+        m.mission = log.has_mission;
+        m.difficulty = log.has_mission ? log.mission.difficulty : log.has_difficulty ? log.ai_difficulty : 0;
+        if (log.has_session) m.version = log.session.engine_version;
+        m.map_missing = log.has_mission && !mission_map_present(log.map_id);
         m.map_id = log.map_id;
         m.races = log.player_races;
         m.teams = log.player_teams;
@@ -2134,8 +2146,16 @@ int FrontEnd::map_start_count(int index) {
     return n;
 }
 
+bool FrontEnd::mission_running() const {
+    return skirmish_ && (camp_active_ || mission_match_ || is_mission_map_path(match_map_path_));
+}
+
 std::string FrontEnd::save_game() {
     if (!skirmish_ || skirmish_->replay_active() || saves_dir_.empty()) return std::string();
+    if (const std::string problem = mission_save_problem(); !problem.empty()) {
+        fx_.toast(problem, true);
+        return std::string();
+    }
     std::error_code ec;
     std::filesystem::create_directories(omc::platform::u8path(saves_dir_), ec);
     const auto now = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
@@ -2149,8 +2169,7 @@ std::string FrontEnd::save_game() {
     std::strftime(stamp, sizeof stamp, "%Y%m%d-%H%M%S", &tmv);
     std::string path = saves_dir_ + "/" + stamp + ".omcorders";
     for (int n = 1; std::filesystem::exists(omc::platform::u8path(path), ec) && n < 100; ++n) path = saves_dir_ + "/" + stamp + "-" + std::to_string(n) + ".omcorders";
-    stamp_replay_meta(*skirmish_, match_map_path_, slots_, match_any_pair_);
-    return skirmish_->write_replay(path) ? path : std::string();
+    return write_match_log(path) ? path : std::string();
 }
 
 std::string FrontEnd::newest_save() const {
@@ -2166,27 +2185,56 @@ std::string FrontEnd::newest_save() const {
     return best;
 }
 
-bool FrontEnd::load_save(const std::string& path) {
+bool FrontEnd::load_save(const std::string& path, std::string* why) {
     OrderLog log;
-    if (!read_order_log_file(path, log)) return false;
+    if (const LogRead read = check_order_log_file(path, log); read != LogRead::Ok) {
+        if (why) *why = std::string("That saved game could not be read. ") + log_read_text(read);
+        return false;
+    }
+    int map_index = (log.map_id.empty() && arena_) || (log.has_mission && mission_map_present(log.map_id)) ? 0 : -1;
+    if (!log.map_id.empty())
+        for (std::size_t i = 0; i < maps_.size(); ++i)
+            if (!log.has_mission && maps_[i].path == log.map_id) map_index = int(i);
+    if (map_index < 0) {
+        if (why) *why = "Its map is not in the map library.";
+        return false;
+    }
     if (skirmish_) end_match();
+    leave_mission();
+    if (log.has_mission) restore_mission_choice(log);
     replay_log_pending_ = std::move(log);
     replay_pending_ = true;
     resume_pending_ = true;
-    sel_map_ = 0;
-    for (std::size_t i = 0; i < maps_.size(); ++i)
-        if (!replay_log_pending_.map_id.empty() && maps_[i].path == replay_log_pending_.map_id) sel_map_ = int(i);
+    sel_map_ = map_index;
     slots_from_log(replay_log_pending_);
     match_error_.clear();
     loading_frames_ = 0;
     load_plan_.reset();
-    if (replay_log_pending_.map_id.empty() && slots_.size() > 2) {
+    if (replay_log_pending_.map_id.empty() && (slots_.size() > 2 || (!flow_old() && replay_log_pending_.player_races.size() == 2))) {
+        if (slots_.size() == 2) p0_pick_ = LobbyRace(int(slots_[0].race)), p1_pick_ = LobbyRace(int(slots_[1].race));
         clear_score();
         sel_map_ = 0;
         begin_match();
     } else if (replay_log_pending_.map_id.empty()) start_skirmish();
     else router_.replace(ScreenId::Loading);
+    if (router_.top() != ScreenId::Loading && !skirmish_) drop_pending_replay();
     return true;
+}
+
+bool FrontEnd::write_match_log(const std::string& path, std::string* why) {
+    stamp_replay_meta(*skirmish_, match_map_path_, slots_, match_any_pair_);
+    OrderLog log = skirmish_->current_replay_log();
+    std::string problem;
+    if (log.has_mission && mission_match_ && !mission_match_->seal(log, problem)) {
+        if (why) *why = problem;
+        return false;
+    }
+    log.has_session = true;
+    log.session = local_session_identity();
+    log.session.map_id = log.map_id;
+    if (write_order_log_file(log, path)) return true;
+    if (why) *why = kFileNotWritten;
+    return false;
 }
 
 void FrontEnd::record_match_replay() {
@@ -2205,8 +2253,7 @@ void FrontEnd::record_match_replay() {
     std::strftime(stamp, sizeof stamp, "%Y%m%d-%H%M%S", &tmv);
     std::string path = replays_dir_ + "/" + stamp + ".omcorders";
     for (int n = 1; std::filesystem::exists(omc::platform::u8path(path), ec) && n < 100; ++n) path = replays_dir_ + "/" + stamp + "-" + std::to_string(n) + ".omcorders";
-    stamp_replay_meta(*skirmish_, match_map_path_, slots_, match_any_pair_);
-    if (skirmish_->write_replay(path)) last_recorded_replay_ = path;
+    if (write_match_log(path)) last_recorded_replay_ = path;
 }
 
 void FrontEnd::start_skirmish() {
@@ -2333,6 +2380,7 @@ bool FrontEnd::build_real_map_phase(int phase) {
                 if (std::getenv("OMC_MAP_ASSETS_TRACE")) std::fprintf(stderr, "[mapassets] %zu files from the map archive\n", ov.size());
                 store_.set_overlay(std::move(ov));
             }
+            cat_.unload_dependencies();
             if (!std::getenv("OMC_NO_MAP_CAMPAIGN_UNITS") && !std::getenv("OMC_MAP_DEPENDENCY_OLD")) {
                 try {
                     const std::vector<std::string> deps =
@@ -2486,7 +2534,10 @@ bool FrontEnd::begin_match() {
     invalidate_map_if_changed(match_map_path_);
     mission_match_.reset();
     std::string mission_path = mission_path_now();
-    const bool mission_world = !synthetic && !replay_pending_ && api_map_bytes_.empty() &&
+    const bool saved_mission = replay_pending_ && replay_log_pending_.has_mission;
+    resumed_decided_ = false;
+    bank_failure_shown_ = false;
+    const bool mission_world = !synthetic && (!replay_pending_ || saved_mission) && api_map_bytes_.empty() &&
                                is_mission_map_path(mission_path) && !mission_match_old();
     if (mission_path.empty() && sel_map_ > 0 && std::size_t(sel_map_) < maps_.size() && maps_[std::size_t(sel_map_)].casc)
         mission_path = maps_[std::size_t(sel_map_)].path;
@@ -2612,7 +2663,11 @@ bool FrontEnd::begin_match() {
         const std::vector<int> rungs = melee_slot_difficulties(slots_);
         for (int r : rungs)
             if (r > 0) cfg.slot_difficulty = rungs;
+    } else if (replay_log_pending_.has_difficulty) {
+        cfg.ai_difficulty = replay_log_pending_.ai_difficulty;
+        cfg.slot_difficulty.assign(replay_log_pending_.slot_difficulty.begin(), replay_log_pending_.slot_difficulty.end());
     }
+    net_config(cfg);
     render::mem_mark("match: setup chosen, race models");
     skirmish_ = std::make_unique<MeleeGame>(cfg);
     render::mem_mark("match: MeleeGame constructed");
@@ -2626,7 +2681,7 @@ bool FrontEnd::begin_match() {
             render::mem_mark("match: mission script started");
         }
     }
-    if (!replay_pending_) apply_settings_to_match();
+    if (!replay_pending_ || resume_pending_) apply_settings_to_match();
     skirmish_->set_ground_fog(ground_fog_);
     skirmish_->set_reveal_map(reveal_map_);
     if (real_map_ && !real_map_->info.fog_type.empty()) skirmish_->set_fog_type(real_map_->info.fog_type);
@@ -2711,11 +2766,14 @@ bool FrontEnd::begin_match() {
         cc.height_offset = 0.0f;
     }
     if (real_map_ && mission_world) {
-        mission_match_ = MissionMatch::open(store_, cat_, mission_path, real_map_->objects, *skirmish_, camp_active_ ? camp_difficulty_ : 0);
+        mission_match_ = MissionMatch::open(store_, cat_, mission_path, real_map_->objects, *skirmish_,
+                                            saved_mission ? replay_log_pending_.mission.difficulty : camp_active_ ? camp_difficulty_ : 0, mission_start());
+        if (!mission_match_) skirmish_->drop_mission_record();
         if (mission_match_) {
             std::shared_ptr<MissionMatch> mm = mission_match_;
             skirmish_->set_tick_hook([mm](int tick) { mm->on_tick(tick); });
             skirmish_->set_mission_text([mm](int) { return mm->text(); });
+            skirmish_->set_speed_lock([mm] { return mm->script().runtime().speed_locked(); });
             render::mem_mark("match: mission script bound to the match world");
         }
     }
@@ -2877,28 +2935,74 @@ bool FrontEnd::begin_match() {
         skirmish_->set_spawn_models(int(p), models_.model_for(u.worker), models_.model_for(u.army),
                                     models_.model_for(u.producer));
     }
-    skirmish_->set_pause_actions([this] { save_game(); }, [this] { load_pending_path_ = newest_save(); });
+    if (saved_mission && !mission_match_) {
+        leave_rerun("The script of this mission could not be started.");
+        return false;
+    }
+    if (!replay_pending_ || resume_pending_) last_mission_ = mission_world ? LastMission{mission_path, camp_pick_, camp_active_, camp_sel_} : LastMission{};
+    if (!shell_v1() && !shell::save_window_old()) {
+        skirmish_->set_pause_actions([this] { save_window_ = SaveWindow::Save; }, [this] { save_window_ = SaveWindow::Load; });
+    } else skirmish_->set_pause_actions([this] {
+        const bool mission = mission_running();
+        const bool ok = !save_game().empty();
+        if (ok || !mission) skirmish_->show_save_result(ok);
+    }, [this] { load_pending_path_ = newest_save(); });
+    skirmish_->set_mission_match(mission_match_ != nullptr);
     if (!shell_v1()) skirmish_->set_pause_settings_action([this] { settings_from_match_ = true; });
     if (replay_pending_) {
         skirmish_->begin_replay(replay_log_pending_);
         replay_pending_ = false;
         if (resume_pending_) {
             resume_pending_ = false;
+            if (mission_match_) {
+                rerun_.start(*skirmish_, mission_match_.get(), replay_log_pending_);
+                return true;
+            }
             skirmish_->run_replay_to_end();
+            if (skirmish_->replay_diverged()) fx_.toast("This saved game no longer plays the same way as when it was saved.", true);
             skirmish_->resume_live();
             if (router_.top() == ScreenId::Loading) router_.follow("load complete");
             else router_.replace(ScreenId::InGame);
         } else if (router_.top() == ScreenId::Loading) router_.follow("replay load complete");
         else router_.replace(ScreenId::ReplayControls);
-    } else if (router_.top() == ScreenId::Loading)
-        router_.follow("load complete");
-    else
-        router_.replace(ScreenId::InGame);
+    } else {
+        if (router_.top() == ScreenId::Loading) router_.follow("load complete");
+        else router_.replace(ScreenId::InGame);
+        if (mission_match_) autosave("start");
+    }
+    net_attach();
     return true;
 }
 
-bool FrontEnd::step(const render::InputState& in, float dt_ms,
+bool FrontEnd::step(const render::InputState& in_host, float dt_ms,
                     std::vector<render::SceneInstance>& scene, render::Camera& cam) {
+    render::InputState released;
+    if (quit_held_) {
+        quit_held_ = in_host.quit;
+        released = in_host;
+        released.quit = false;
+    }
+    const render::InputState& in = in_host.quit && quit_held_ ? released : in_host;
+    const auto in_match = [this] {
+        const ScreenId top = router_.top();
+        return skirmish_ && (top == ScreenId::InGame || top == ScreenId::PauseMenu || top == ScreenId::ReplayControls);
+    };
+    const bool from_match = in_match() && omc::platform::touch_mode_on() && omc::platform::touch_source_present();
+    bool more = false;
+    if (touch_drain_ > 0 && !from_match) {
+        --touch_drain_;
+        render::InputState quiet = in;
+        quiet.left_down = quiet.left_pressed = quiet.left_released = false;
+        more = step_screen(quiet, dt_ms, scene, cam);
+    } else {
+        more = step_screen(in, dt_ms, scene, cam);
+    }
+    if (from_match && !in_match()) touch_drain_ = kTouchTapFrames;
+    return more;
+}
+
+bool FrontEnd::step_screen(const render::InputState& in, float dt_ms,
+                           std::vector<render::SceneInstance>& scene, render::Camera& cam) {
     cursor_x_ = in.mouse_x;
     cursor_y_ = in.mouse_y;
     if (dt_ms > 0.0f) glue_clock_ms_ += double(dt_ms);
@@ -2918,6 +3022,7 @@ bool FrontEnd::step(const render::InputState& in, float dt_ms,
         ui_input_sig_ = std::move(sig);
     }
     release_menu_caches();
+    net_frame();
     if (!boot_screen_request().empty()) {
         std::string name;
         name.swap(boot_screen_request());
@@ -2926,7 +3031,8 @@ bool FrontEnd::step(const render::InputState& in, float dt_ms,
     if (!load_pending_path_.empty()) {
         const std::string path = load_pending_path_;
         load_pending_path_.clear();
-        if (!load_save(path)) match_error_ = "cannot read save " + path;
+        std::string why;
+        if (!load_save(path, &why)) fx_.toast(why, true);
     }
     if (skirmish_) {
         const bool open = skirmish_->pause_menu_open();
@@ -2935,26 +3041,35 @@ bool FrontEnd::step(const render::InputState& in, float dt_ms,
         else if (!open && router_.top() == ScreenId::PauseMenu)
             router_.follow("Resume");
     }
-    if (router_.top() == ScreenId::ReplayBrowse) {
+    if (router_.top() == ScreenId::ReplayBrowse || router_.top() == ScreenId::LoadGame) {
         if (!replays_scanned_) scan_replays();
         if (!saves_scanned_) scan_saves();
     } else {
+        static const bool old = std::getenv("OMC_SAVES_SCAN_OLD") != nullptr;
+        const bool saves = !old && router_.top() == ScreenId::LoadGame;
         replays_scanned_ = false;
-        saves_scanned_ = false;
+        if (!saves) saves_scanned_ = false;
+        else if (!saves_scanned_) scan_saves();
     }
     if (router_.top() == ScreenId::ReplayControls && skirmish_) {
-        if (in.quit) {
-            release_match();
-            router_.follow("Leave replay");
+        const bool leave_old = leave_result_old();
+        const bool panel = !leave_old && skirmish_->escape_closes_panel();
+        if (in.quit && !panel) {
+            if (leave_old) {
+                release_match();
+                if (!flow_old()) leave_mission();
+                router_.follow("Leave replay");
+            } else {
+                finish_watched_match();
+                quit_held_ = true;
+            }
             prev_left_ = in.left_pressed; scene.clear(); cam = menu_ctl_.camera();
             return true;
         }
-        skirmish_->step(in, dt_ms, scene, cam);
-        if (skirmish_ && (skirmish_->world().tick() >= skirmish_->replay_total_ticks() ||
-                          skirmish_->outcome() != MatchResult::Outcome::Ongoing)) {
-            last_outcome_ = skirmish_->outcome();
-            release_match();
-            router_.follow("end of replay");
+        const bool stays = skirmish_->step(in, dt_ms, scene, cam) || leave_old;
+        if (panel && in.quit) quit_held_ = true;
+        if (skirmish_ && (!stays || (leave_dialog_old() && (replay_complete() || skirmish_->outcome() != MatchResult::Outcome::Ongoing)))) {
+            finish_watched_match();
             scene.clear(); cam = menu_ctl_.camera();
         }
         prev_left_ = in.left_pressed;
@@ -2967,18 +3082,44 @@ bool FrontEnd::step(const render::InputState& in, float dt_ms,
             else overlay_quit_held_ = false;
         }
         settings_from_match_ = false;
-        if (!skirmish_->step(match_in, dt_ms, scene, cam)) {
+        fx_.tick(dt_ms, std::string());
+        if (match_in.quit && skirmish_->hud_ui().menu.message_log_open) overlay_quit_held_ = true;
+        const bool net_leave = net_window_input(match_in, dt_ms);
+        const bool stays = !net_leave && skirmish_->step(match_in, dt_ms, scene, cam);
+        report_bank_failure();
+        if (result_returned_ && !stays) {
+            finish_returned_match();
+            prev_left_ = in.left_pressed; scene.clear(); cam = menu_ctl_.camera();
+            return true;
+        }
+        const bool watching = !leave_watch_old() && !mission_match_ && skirmish_->human_player() < 0;
+        if (watching && (!stays || skirmish_->outcome() != MatchResult::Outcome::Ongoing)) {
+            if (router_.top() == ScreenId::PauseMenu) router_.follow("Resume");
+            record_match_replay();
+            finish_watched_match();
+            prev_left_ = in.left_pressed; scene.clear(); cam = menu_ctl_.camera();
+            return true;
+        }
+        const LeaveRoad road = leave_road(skirmish_->replay_active(), skirmish_->outcome());
+        if (!stays && !net_leave && road != LeaveRoad::Menu) {
+            if (router_.top() == ScreenId::PauseMenu) router_.follow("Resume");
+            scene.clear();
+            skirmish_->emit_scene(scene);
+            cam = skirmish_->camera_control().camera();
+        } else if (!stays) {
             record_match_replay();
             remember_last_match();
             release_match();
+            leave_mission();
             if (router_.top() == ScreenId::PauseMenu) router_.follow("Quit to Main Menu");
             else router_.unwind_to(ScreenId::GlueRoot);
             prev_left_ = false; scene.clear(); cam = menu_ctl_.camera();
             return true;
         }
-        if (router_.top() == ScreenId::InGame &&
+        if (router_.top() == ScreenId::InGame && !result_returned_ &&
             skirmish_->outcome() != MatchResult::Outcome::Ongoing) {
             last_outcome_ = skirmish_->outcome();
+            watched_match_.reset();
             last_mission_objectives_.clear();
             last_mission_panel_ = MissionPanelRows{};
             last_transition_ = mission_match_ ? mission_match_->script().transition() : campaign::MissionScript::Transition{};
@@ -2999,10 +3140,17 @@ bool FrontEnd::step(const render::InputState& in, float dt_ms,
                 camp_done_.insert(camp_pick_);
                 save_campaign_progress(camp_done_);
             }
-            record_match_replay();
-            if (!skirmish_->replay_active()) settings_.record_match(last_outcome_ == MatchResult::Outcome::Victory);
-            remember_last_match();
-            result_kept_ = !shell::result_dialog_old() && !shell_v1() && !RetailGlue::switched_off();
+            if (resumed_decided_) last_recorded_replay_.clear();
+            else {
+                if (mission_match_ && last_outcome_ == MatchResult::Outcome::Victory) autosave("victory");
+                record_match_replay();
+                net_finish();
+                if (!skirmish_->replay_active()) settings_.record_match(last_outcome_ == MatchResult::Outcome::Victory, last_outcome_ == MatchResult::Outcome::Draw && !draw_result_old());
+                remember_last_match();
+            }
+            if (!camp_active_ && !flow_old()) mission_map_path_.clear();
+            result_ms_ = 0.0f;
+            result_kept_ = (stays || camp_active_ || leave_dialog_old()) && !shell::result_dialog_old() && !shell_v1() && !RetailGlue::switched_off();
             if (result_kept_) {
                 if (!retail_) retail_ = std::make_unique<RetailGlue>(store_);
                 result_kept_ = retail_->ready();
@@ -3021,6 +3169,8 @@ bool FrontEnd::step(const render::InputState& in, float dt_ms,
             }
         }
         if (settings_from_match_ && skirmish_ && router_.top() == ScreenId::PauseMenu && router_.follow("Options")) prev_left_ = in.left_pressed;
+        if (save_window_ != SaveWindow::None && skirmish_) open_saves_over_match(), prev_left_ = in.left_pressed;
+        save_window_ = SaveWindow::None;
         settings_from_match_ = false;
         return true;
     }
@@ -3031,9 +3181,12 @@ bool FrontEnd::step(const render::InputState& in, float dt_ms,
             ui_.reset_screen();
             last_drawn_ = ScreenId::Loading;
         }
-        if (in.quit) {
+        if (rerun_.running()) {
+            step_rerun(in);
+        } else if (in.quit) {
             router_.cancel();
             if (router_.top() == ScreenId::Lobby) router_.replace(setup_screen_);
+            leave_mission();
             loading_frames_ = 0;
             load_plan_.reset();
         } else if (loading_frames_ < 1) {
@@ -3047,6 +3200,7 @@ bool FrontEnd::step(const render::InputState& in, float dt_ms,
                 }
             }
         }
+        if (router_.top() != ScreenId::Loading && !skirmish_) drop_pending_replay();
         prev_left_ = in.left_pressed;
         scene.clear();
         cam = menu_ctl_.camera();
@@ -3060,6 +3214,8 @@ bool FrontEnd::step(const render::InputState& in, float dt_ms,
     if (router_.top() != last_drawn_) {
         fx_.on_screen_change();
         ui_.reset_screen();
+        if (router_.top() == ScreenId::LoadGame) ui_.num["loadgame/save"] = saves_opened_to_save_ ? 1 : 0;
+        if (!router_.contains(ScreenId::Options)) settings_.snapshot().close();
         if (router_.top() == ScreenId::Lobby) {
             if (!shell_v1()) p1_pick_ = settings_.opponent_race();
             p0_pick_ = settings_.profile_race();
@@ -3072,8 +3228,9 @@ bool FrontEnd::step(const render::InputState& in, float dt_ms,
         bool esc = false;
         const bool over_match = settings_over_match();
         const bool result_over = result_over_match();
-        if (result_over) {
+        if (result_over || (over_match && net_match_)) {
             render::InputState idle{};
+            result_ms_ += dt_ms;
             idle.view_w = in.view_w;
             idle.view_h = in.view_h;
             std::vector<render::SceneInstance> dropped;
@@ -3081,20 +3238,25 @@ bool FrontEnd::step(const render::InputState& in, float dt_ms,
             skirmish_->step(idle, dt_ms, dropped, held);
         }
         if (run_shell_screen(shell::Pass::Input, in.view_w, in.view_h, &in, nullptr, dt_ms, nullptr, &esc)) {
-            if (result_kept_ && router_.top() != ScreenId::GameResult) {
+            if (result_kept_ && !router_.contains(ScreenId::GameResult)) {
                 result_kept_ = false;
                 if (skirmish_) release_match();
             }
             fx_.tick(dt_ms, ui_.hot);
             if (over_match) overlay_quit_held_ = in.quit;
+            if (esc && leave_result_dialog()) {
+                quit_held_ = true;
+                esc = false;
+            }
             if (esc && !router_.cancel() && router_.top() != ScreenId::GlueRoot && router_.top() != ScreenId::Lobby) {
                 prev_left_ = in.left_pressed;
                 return false;
             }
+            if (over_match && result_over_match()) quit_held_ = in.quit;
             prev_left_ = in.left_pressed;
             if (router_.top() == ScreenId::Boot) return false;
             scene.clear();
-            if ((over_match || (result_over && result_kept_)) && skirmish_) {
+            if ((over_match || (result_over && (result_kept_ || result_returned_))) && skirmish_) {
                 skirmish_->emit_scene(scene);
                 cam = skirmish_->camera_control().camera();
             } else {
@@ -3338,6 +3500,7 @@ void FrontEnd::release_menu_caches() {
     if (left_menu && !ui_tmpl_left_ && retail_) retail_->release_mapped();
     ui_tmpl_left_ = left_menu;
     ui_menu_left_ = left_menu;
+    if (left_menu && !ui_canvas_.empty()) std::vector<std::uint8_t>().swap(ui_canvas_);
     if (left_menu && !ui_prev_.empty()) {
         std::vector<std::uint8_t>().swap(ui_prev_);
         std::vector<std::uint8_t>().swap(ui_check_);
@@ -3356,6 +3519,10 @@ std::string FrontEnd::ui_signature(std::uint32_t view_w, std::uint32_t view_h) c
     for (const std::string* p : {&ui_.focus, &ui_.pressed, &ui_.open_dropdown, &ui_.edit_field, &ui_.modal, &ui_.hot, &ui_.hint, &fx_.hovered, &fx_.tip_key,
                                  &backdrop_cutscene_})
         s += *p + '|';
+    const shell::ShellPage page = shell_page_now(view_w, view_h);
+    if (const int row = shell_touch_row(view_h)) s += std::to_string(row) + '^';
+    s += std::to_string(shell_text_zoom()) + '*';
+    if (page.zoomed()) s += std::to_string(page.w) + 'x' + std::to_string(page.h) + '@' + ui_pager_.signature();
     for (const auto& kv : ui_.scroll_px) s += kv.first + '=' + std::to_string(kv.second) + ';';
     for (const auto& kv : ui_.num) s += kv.first + '=' + std::to_string(kv.second) + ';';
     for (const auto& kv : ui_.str) s += kv.first + '=' + kv.second + ';';
@@ -3442,9 +3609,10 @@ void FrontEnd::build_overlay(std::uint32_t view_w, std::uint32_t view_h,
     render::frame_prof_count("view.w", double(view_w));
     render::frame_prof_count("view.h", double(view_h));
     build_overlay_body(view_w, view_h, out);
+    if (top_layer_) top_layer_(view_w, view_h, out);
     OMC_PROF_SCOPE("ui.cursor");
     cursor_drawn_ = false;
-    if (!software_cursor_ || !view_w || !view_h || cursor_x_ < 0.0f || cursor_y_ < 0.0f) return;
+    if (!software_cursor_ || !view_w || !view_h || cursor_x_ < 0.0f || cursor_y_ < 0.0f || omc::platform::touch_hides_cursor()) return;
     const bool in_match = skirmish_ && (router_.top() == ScreenId::InGame || router_.top() == ScreenId::ReplayControls);
     std::string id = in_match ? skirmish_->cursor_id(skirmish_->cursor_state()) : std::string();
     if (id.empty()) id = "Arrow";
@@ -3484,12 +3652,21 @@ void FrontEnd::build_overlay_body(std::uint32_t view_w, std::uint32_t view_h,
         b.face[1] = &overlay_font_ext_;
         b.style_rgb = &style_rgb_;
         const std::string cap = "REPLAY  " + replay_name_ + "  " + std::to_string(skirmish_->world().tick()) + " / " +
-                                std::to_string(skirmish_->replay_total_ticks()) + "   Esc leaves";
+                                std::to_string(skirmish_->replay_total_ticks()) +
+                                (replay_complete() ? "   " + replay_complete_text() : std::string()) + "   Esc leaves";
         text_at(b, b.s(theme::kScreenPad), b.s(theme::kPagePad), cap, theme::kTypeScreenTitle, theme::kTextHi);
         return;
     }
     if ((screen == ScreenId::InGame || screen == ScreenId::PauseMenu) && skirmish_) {
         skirmish_->build_overlay(view_w, view_h, out);
+        if (!fx_.toasts().empty() && view_w && view_h && out.size() == std::size_t(view_w) * view_h * 4) {
+            Board b{out, view_w, view_h};
+            b.face[0] = &overlay_font_;
+            b.face[1] = &overlay_font_ext_;
+            b.style_rgb = &style_rgb_;
+            draw_toasts(b, fx_.toasts());
+        }
+        net_window_paint(view_w, view_h, out);
         return;
     }
 
@@ -3606,6 +3783,7 @@ void FrontEnd::build_overlay_body(std::uint32_t view_w, std::uint32_t view_h,
         info.editing = profile_editing_;
         info.matches = settings_.get_int(ShellSettings::kProfileMatchesKey, 0);
         info.wins = settings_.get_int(ShellSettings::kProfileWinsKey, 0);
+        info.draws = settings_.get_int(ShellSettings::kProfileDrawsKey, 0);
         info.caret = fx_.pulse();
         draw_profile(b, ctls, info);
     } else if (screen == ScreenId::Custom) {
@@ -3771,7 +3949,10 @@ bool FrontEnd::result_over_match() const {
 }
 
 bool FrontEnd::settings_over_match() const {
-    return skirmish_ != nullptr && router_.top() == ScreenId::Options && router_.contains(ScreenId::PauseMenu);
+    if (!skirmish_) return false;
+    const ScreenId top = router_.top();
+    if (top == ScreenId::LoadGame) return router_.contains(ScreenId::PauseMenu);
+    return top == ScreenId::Options && (router_.contains(ScreenId::PauseMenu) || (result_kept_ && router_.contains(ScreenId::GameResult)));
 }
 
 bool FrontEnd::enter_screen(const std::string& boot_name) {
@@ -3823,8 +4004,105 @@ RetailGlue::Backdrop FrontEnd::glue_screen_backdrop(ScreenId id) {
     return it->second;
 }
 
+int FrontEnd::shell_touch_row(std::uint32_t view_h) const {
+    const bool touch = omc::platform::touch_mode_on() && omc::platform::touch_source_present();
+    return view_h ? shell::touch_list_row(omc::platform::screen_height_mm() / float(view_h), touch) : 0;
+}
+
+float FrontEnd::shell_scale_now() const {
+    if (shell_v1() || router_.top() == ScreenId::Loading) return 1.0f;
+    return shell::shell_scale(omc::platform::screen_height_mm(), shell::shell_scale_option(settings_));
+}
+
+float FrontEnd::shell_text_zoom() const {
+    static const bool old = std::getenv("OMC_SHELL_SETTINGS_SCALE_OLD") != nullptr;
+    const auto authored = ui_.num.find("settings/authored");
+    const bool own_rows = router_.top() == ScreenId::Options && omc::platform::touch_mode_on() && (authored == ui_.num.end() || !authored->second);
+    return own_rows && !old ? shell_scale_now() : 1.0f;
+}
+
+shell::ShellPage FrontEnd::shell_page_now(std::uint32_t view_w, std::uint32_t view_h) const {
+    return shell::shell_page(view_w, view_h, shell_scale_now() / shell_text_zoom());
+}
+
 bool FrontEnd::run_shell_screen(shell::Pass pass, std::uint32_t view_w, std::uint32_t view_h, const render::InputState* in,
                                 std::vector<std::uint8_t>* out, float dt_ms, std::vector<shell::Control>* controls, bool* escape) {
+    ui_pager_.enter(int(router_.top()) * 2 + int(custom_lobby_open_));
+    const shell::ShellPage page = shell_page_now(view_w, view_h);
+    const float mm = view_h ? omc::platform::screen_height_mm() / float(view_h) : 0.0f;
+    if (pass == shell::Pass::Input && in) {
+        const bool touch = omc::platform::touch_mode_on() && omc::platform::touch_source_present();
+        const render::InputState mapped = ui_pager_.map(ui_rest_.map(*in, touch), page, ui_, mm, touch);
+        if (!page.zoomed()) {
+            std::vector<shell::Control> seen;
+            if (!run_shell_page(pass, view_w, view_h, nullptr, &mapped, out, dt_ms, touch ? &seen : controls, escape)) return false;
+            if (touch && controls) *controls = seen;
+            if (touch) ui_pager_.after_input(std::move(seen));
+            return true;
+        }
+        std::vector<shell::Control> seen;
+        const shell::Rect win = ui_pager_.window(page);
+        if (!run_shell_page(pass, page.w, page.h, &win, &mapped, out, dt_ms, &seen, escape)) return false;
+        if (controls) *controls = seen;
+        ui_pager_.after_input(std::move(seen));
+        if (ui_pager_.wants_rects(ui_)) {
+            std::vector<shell::Control> now;
+            run_shell_page(shell::Pass::Collect, page.w, page.h, &win, nullptr, nullptr, 0.0f, &now, nullptr);
+            ui_pager_.follow(page, ui_, now);
+        }
+        return true;
+    }
+    if (!page.zoomed()) return run_shell_page(pass, view_w, view_h, nullptr, in, out, dt_ms, controls, escape);
+    shell::Rect win = ui_pager_.window(page);
+    if (pass != shell::Pass::Paint || !out) {
+        std::vector<shell::Control> seen;
+        if (!run_shell_page(pass, page.w, page.h, &win, in, out, dt_ms, &seen, escape)) return false;
+        for (shell::Control& c : seen) c.rect = shell::Rect{c.rect.x0 - win.x0, c.rect.y0 - win.y0, c.rect.x1 - win.x0, c.rect.y1 - win.y0};
+        if (controls) *controls = std::move(seen);
+        return true;
+    }
+    const ui::PaintRegion part = ui::paint_region();
+    const UiRepaint before = ui_repaint();
+    std::vector<shell::Control> seen;
+    bool done = false;
+    for (int round = 0; round < 2; ++round) {
+        win = ui_pager_.window(page);
+        ui_pager_.load(page, *out, ui_canvas_);
+        const shell::Rect see{std::max(win.x0, win.x0 + std::max(part.x0, 0)), std::max(win.y0, win.y0 + std::max(part.y0, 0)),
+                              win.x0 + std::min(part.x1, int(view_w)), win.y0 + std::min(part.y1, int(view_h))};
+        std::vector<draw::ClipRect> clips;
+        clips.swap(draw::clip_stack());
+        ui::paint_region() = ui::PaintRegion{see.x0, see.y0, see.x1, see.y1};
+        draw::clip_push(see.x0, see.y0, see.x1, see.y1);
+        ui::PaintSpan& span = ui::paint_span();
+        span = ui::PaintSpan{true, int(page.w)};
+        const auto restore = [&]() {
+            span.on = false;
+            clips.swap(draw::clip_stack());
+            ui::paint_region() = part;
+        };
+        try {
+            done = run_shell_page(pass, page.w, page.h, &win, in, &ui_canvas_, dt_ms, &seen, escape);
+        } catch (...) {
+            restore();
+            throw;
+        }
+        restore();
+        if (!done || !ui_pager_.measured(page, ui_, seen, span.x0, span.x1) || round) break;
+        ui_repaint() = before;
+    }
+    if (controls) *controls = std::move(seen);
+    UiRepaint& rp = ui_repaint();
+    rp.anim_x0 -= win.x0;
+    rp.anim_x1 -= win.x0;
+    rp.anim_y0 -= win.y0;
+    rp.anim_y1 -= win.y0;
+    if (done) ui_pager_.store(page, ui_canvas_, *out);
+    return done;
+}
+
+bool FrontEnd::run_shell_page(shell::Pass pass, std::uint32_t view_w, std::uint32_t view_h, const shell::Rect* window, const render::InputState* in,
+                              std::vector<std::uint8_t>* out, float dt_ms, std::vector<shell::Control>* controls, bool* escape) {
     if (shell_v1() || !view_w || !view_h) return false;
     if (custom_lobby_open_) {
         switch (router_.top()) {
@@ -3848,6 +4126,9 @@ bool FrontEnd::run_shell_screen(shell::Pass pass, std::uint32_t view_w, std::uin
     faces.face[2] = &overlay_font_bold_;
     shell::ShellCtx ctx{*this, settings_, fx_, router_};
     shell::Ui ui(pass, view_w, view_h, in, out, fx_, ui_, faces, dt_ms, double_click_ms_ > 0.0 ? double_click_ms_ : 500.0);
+    if (window) ui.set_window(*window);
+    ui.set_zoom(shell_text_zoom());
+    ui.set_touch_row(shell_touch_row(window ? std::uint32_t(window->h()) : view_h));
     ui.paste = clipboard_cb_;
     if (!shell::GlueSkin::switched_off() && !RetailGlue::switched_off()) {
         if (!glue_skin_) {
@@ -3905,6 +4186,7 @@ bool FrontEnd::run_shell_screen(shell::Pass pass, std::uint32_t view_w, std::uin
     }
     {
         render::FrameProfScope sc(painting ? "ui.finish" : "ui.finish_other");
+        ui::paint_span().on = false;
         ui.finish();
     }
     if (controls) *controls = ui.controls();
@@ -3924,8 +4206,9 @@ void FrontEnd::remember_last_match() {
     if (shell_v1() || !skirmish_ || skirmish_->replay_active()) return;
     const MatchResult::Outcome o = skirmish_->outcome();
     if (o == MatchResult::Outcome::Ongoing) return;
+    const bool drawn = o == MatchResult::Outcome::Draw && !draw_result_old();
     ShellSettings::LastMatch m;
-    m.outcome = o == MatchResult::Outcome::Victory ? "victory" : "defeat";
+    m.outcome = o == MatchResult::Outcome::Victory ? "victory" : drawn ? "draw" : "defeat";
     for (const platform::MapEntry& e : maps_)
         if (e.path == match_map_path_) {
             m.map = e.name;
@@ -3951,11 +4234,26 @@ void FrontEnd::remember_last_match() {
         MatchRecord rec;
         rec.when = static_cast<long long>(now);
         rec.type = camp_active_ ? "Campaign" : (setup_screen_ == ScreenId::Custom ? "Custom" : "Versus A.I.");
-        rec.result = o == MatchResult::Outcome::Victory ? "Win" : "Loss";
+        rec.result = o == MatchResult::Outcome::Victory ? "Win" : drawn ? "Draw" : "Loss";
         rec.map = m.map;
         const char* const kRaceWord[4] = {"Terran", "Protoss", "Zerg", "Random"};
         rec.players = std::string(kRaceWord[std::max(0, std::min(3, m.race[0]))]) + " vs " + kRaceWord[std::max(0, std::min(3, m.race[1]))];
-        settings_.log_match(rec);
+        if (!match_history_file_active()) {
+            settings_.log_match(rec);
+            return;
+        }
+        MatchEntry entry;
+        entry.when = rec.when;
+        entry.type = rec.type;
+        entry.map = rec.map;
+        entry.ticks = m.ticks;
+        if (camp_active_ && camp_sel_ >= 0 && std::size_t(camp_sel_) < camp_flows_.size())
+            if (const campaign::MissionInfo* mission = camp_flows_[std::size_t(camp_sel_)].mission(camp_pick_); mission && !mission->title.empty()) entry.map = mission->title;
+        if (entry.map.empty()) entry.map = omc::platform::u8string(omc::platform::u8path(match_map_path_).stem());
+        const sim::World& world = skirmish_->world();
+        const auto alliance = [&world](int p) { return int(world.alliance_key(p)); };
+        if (match_entry_from_slots(slots_, skirmish_->human_player(), alliance, o, settings_.ai_difficulty(), entry) && !save_match(settings_, entry))
+            fx_.toast("The match history could not be saved", true);
     }
 }
 
@@ -4150,6 +4448,7 @@ bool ShellCtx::start_match(const char* via) {
 }
 
 bool ShellCtx::start_selected_match(const char* via) {
+    if (std::string(via) == "PlayAgainButton" && !fe.last_mission_.map.empty() && !FrontEnd::flow_old()) return fe.restart_last_mission(via);
     if (fe.sel_map_ < 0 || fe.sel_map_ >= int(fe.maps_.size()) || !router.edge_for(via)) return false;
     if (fe.camp_active_) {
         fe.camp_active_ = false;
@@ -4158,7 +4457,7 @@ bool ShellCtx::start_selected_match(const char* via) {
     fe.replay_pending_ = false;
     fe.p0_pick_ = settings.profile_race();
     fe.p1_pick_ = settings.opponent_race();
-    fe.match_seed_ = new_match_seed();
+    fe.match_seed_ = FrontEnd::new_match_seed();
     const std::uint64_t match_seed = fe.match_seed_ ? fe.match_seed_ : MeleeGameConfig{}.seed;
     fe.match_error_.clear();
     if (router.top() == ScreenId::Custom) fe.setup_screen_ = ScreenId::Custom;
@@ -4208,20 +4507,12 @@ bool ShellCtx::watch_replay(const std::string& path, const char* via) {
     if (!router.edge_for(via)) return false;
     OrderLog log;
     if (!read_order_log_file(path, log)) return false;
-    if (fe.camp_active_) {
-        fe.camp_active_ = false;
-        fe.mission_map_path_.clear();
+    std::string why;
+    if (!fe.prepare_watch(std::move(log), omc::platform::u8string(omc::platform::u8path(path).stem()), why)) {
+        fx.toast(why, true);
+        return true;
     }
-    fe.replay_log_pending_ = std::move(log);
-    fe.replay_pending_ = true;
-    fe.replay_name_ = omc::platform::u8string(omc::platform::u8path(path).stem());
-    fe.sel_map_ = 0;
-    for (std::size_t i = 0; i < fe.maps_.size(); ++i)
-        if (!fe.replay_log_pending_.map_id.empty() && fe.maps_[i].path == fe.replay_log_pending_.map_id) fe.sel_map_ = int(i);
-    fe.slots_from_log(fe.replay_log_pending_);
-    fe.match_error_.clear();
-    fe.loading_frames_ = 0;
-    fe.load_plan_.reset();
+    fe.replay_path_ = path;
     return router.follow(via);
 }
 
@@ -4241,6 +4532,11 @@ ShellCtx::LoadView ShellCtx::loading() const {
     v.stage = fe.load_plan_.label;
     v.elapsed_ms = fe.loading_ms_;
     if (fe.camp_active_) v.mission = picked_mission();
+    if (fe.rerun_.running()) {
+        v.done = std::size_t(std::max(0, fe.rerun_.tick()));
+        v.total = std::size_t(std::max(1, fe.rerun_.total()));
+        v.stage = "Restoring the mission";
+    }
     return v;
 }
 
@@ -4248,7 +4544,9 @@ ShellCtx::ResultView ShellCtx::result() const {
     ResultView v;
     v.decided = fe.last_outcome_ != MatchResult::Outcome::Ongoing;
     v.victory = fe.last_outcome_ == MatchResult::Outcome::Victory;
-    const ShellSettings::LastMatch last = settings.last_match();
+    v.draw = fe.last_outcome_ == MatchResult::Outcome::Draw && !draw_result_old();
+    v.undecided = !v.decided && fe.watched_match_ && !undecided_result_old();
+    const ShellSettings::LastMatch last = fe.watched_match_ ? *fe.watched_match_ : settings.last_match();
     v.map = last.map;
     v.replay = last.replay;
     v.ticks = last.ticks;
@@ -4317,29 +4615,36 @@ bool ShellCtx::custom_match() const { return fe.setup_screen_ == ScreenId::Custo
 bool ShellCtx::custom_lobby_open() const { return fe.custom_lobby_open_; }
 void ShellCtx::set_custom_lobby_open(bool open) { fe.custom_lobby_open_ = open; }
 std::vector<ShellCtx::RecordingRow> ShellCtx::recordings(bool saves) {
+    static const char* const kMissionLevels[] = {"Casual", "Normal", "Hard", "Brutal"};
     std::vector<RecordingRow> out;
     const std::vector<FrontEnd::ReplayEntry>& files = saves ? fe.saves_ : fe.replays_;
     for (const FrontEnd::ReplayEntry& e : files) {
         RecordingRow r;
         r.path = e.path;
         r.name = e.name;
-        const std::string& t = e.name;
-        r.date = t.size() >= 13 && t[8] == '-' ? t.substr(0, 4) + "-" + t.substr(4, 2) + "-" + t.substr(6, 2) + " " + t.substr(9, 2) + ":" + t.substr(11, 2) : t;
+        r.date = e.date;
+        r.autosave = e.autosave;
         const FrontEnd::RecordingMeta& m = fe.recording_meta(e.path);
         r.readable = m.ok;
+        r.reason = m.reason;
         if (m.ok) {
             r.ticks = m.ticks;
+            r.version = m.version;
+            if (m.mission) r.kind = "Campaign";
+            if (m.difficulty > 0) r.difficulty = m.mission ? kMissionLevels[std::min(4, m.difficulty) - 1] : ShellSettings::difficulty_name(m.difficulty);
             if (m.map_id.empty()) {
                 r.map = "TEST ARENA";
                 r.map_missing = fe.arena_ == nullptr;
             } else {
-                r.map_missing = true;
+                r.map_missing = !m.mission || m.map_missing;
+                bool named = false;
                 for (const platform::MapEntry& me : fe.maps_)
                     if (me.path == m.map_id) {
+                        named = true;
                         r.map = me.name;
                         r.map_missing = false;
                     }
-                if (r.map_missing) {
+                if (!named) {
                     std::string stem = m.map_id;
                     const std::size_t slash = stem.find_last_of("/\\");
                     if (slash != std::string::npos) stem = stem.substr(slash + 1);
@@ -4398,9 +4703,32 @@ void ShellCtx::rescan_recordings() {
     rescan_player_files();
 }
 
-bool ShellCtx::resume_save(const std::string& path, const char* via) {
-    if (!router.edge_for(via)) return false;
-    return fe.load_save(path);
+bool ShellCtx::resume_save(const std::string& path, const char* via, std::string* why) {
+    if (!router.edge_for(trigger_for_control(router.top(), via))) return false;
+    return fe.load_save(path, why);
+}
+
+std::string ShellCtx::save_as(const std::string& name, std::string* why) { return fe.save_game_as(name, why); }
+bool ShellCtx::saves_over_match() const { return fe.settings_over_match(); }
+
+std::string ShellCtx::match_title() const {
+    if (fe.camp_active_)
+        if (const campaign::MissionInfo* m = picked_mission(); m && !m->title.empty()) return m->title;
+    for (const platform::MapEntry& e : fe.maps_)
+        if (e.path == fe.match_map_path_ && !e.path.empty()) return e.name;
+    return fe.match_map_path_.empty() ? std::string("Arena") : omc::platform::u8string(omc::platform::u8path(fe.match_map_path_).stem());
+}
+
+bool ShellCtx::copy_save_to_replays(const std::string& path) {
+    if (fe.replays_dir_.empty()) return false;
+    const std::filesystem::path from = omc::platform::u8path(path), dir = omc::platform::u8path(fe.replays_dir_);
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    std::filesystem::path to = dir / from.filename();
+    for (int n = 1; std::filesystem::exists(to, ec) && n < 100; ++n)
+        to = dir / omc::platform::u8path(omc::platform::u8string(from.stem()) + "-" + std::to_string(n) + ".omcorders");
+    fe.replays_scanned_ = false;
+    return std::filesystem::copy_file(from, to, ec) && !ec;
 }
 
 const std::string& ShellCtx::about_notice() const { return fe.about_notice_; }
@@ -4423,9 +4751,10 @@ bool ShellCtx::start_install_map(const std::string& map_path, const char* via) {
     if (map_path.empty() || !router.edge_for(via)) return false;
     fe.mission_map_path_ = map_path;
     fe.camp_active_ = true;
+    fe.camp_pick_.clear();
     fe.api_map_bytes_.clear();
     fe.replay_pending_ = false;
-    fe.match_seed_ = new_match_seed();
+    fe.match_seed_ = FrontEnd::new_match_seed();
     fe.match_error_.clear();
     fe.last_outcome_ = MatchResult::Outcome::Ongoing;
     fe.setup_screen_ = ScreenId::Tutorial;
@@ -4458,15 +4787,7 @@ AchievementCatalog& ShellCtx::achievements() {
 }
 
 const std::vector<campaign::CampaignFlow>& ShellCtx::campaign_flows() {
-    if (!fe.camp_flows_read_) {
-        fe.camp_flows_read_ = true;
-        try {
-            fe.camp_flows_ = campaign::load_campaign_flow(fe.store_);
-            for (const std::string& id : load_campaign_progress()) fe.camp_done_.insert(id);
-        } catch (const std::exception&) {
-            fe.camp_flows_.clear();
-        }
-    }
+    fe.read_campaign_flows();
     return fe.camp_flows_;
 }
 
@@ -4525,7 +4846,7 @@ bool ShellCtx::start_mission(const char* via) {
     fe.camp_active_ = true;
     fe.api_map_bytes_.clear();
     fe.replay_pending_ = false;
-    fe.match_seed_ = new_match_seed();
+    fe.match_seed_ = FrontEnd::new_match_seed();
     fe.match_error_.clear();
     fe.last_outcome_ = MatchResult::Outcome::Ongoing;
     fe.setup_screen_ = ScreenId::Campaign;
@@ -4547,6 +4868,30 @@ const IconAtlas::Icon* ShellCtx::glue_image(const std::string& ref) {
     return rg ? data_image(rg->asset_path(ref)) : nullptr;
 }
 const IconAtlas::Icon* ShellCtx::data_image(const std::string& path) { return path.empty() ? nullptr : fe.portraits_.texture(fe.store_, path); }
+
+const std::vector<ShellCtx::ChallengeEntry>& ShellCtx::challenges() {
+    std::vector<ChallengeEntry>& list = fe.challenges_;
+    if (fe.challenges_read_) return list;
+    fe.challenges_read_ = true;
+    static const char* const kMaps[9] = {"terrancombat", "protosscombat", "zergcombat", "terrancovertops", "protosspsionics", "zerginfestation",
+                                         "advancedcommand", "economy", "rushdefense"};
+    for (int i = 0; i < 9; ++i) {
+        ChallengeEntry e;
+        e.category = i / 3;
+        try {
+            data::StringTable t;
+            t.load(fe.store_.read_by_name(std::string("campaigns/liberty.sc2campaign/base.sc2maps/maps/challenges/") + kMaps[i] + ".sc2map/" +
+                                          install_ids::kLocalePackage + "/LocalizedData/GameStrings.txt"));
+            if (const std::string* n = t.find("DocInfo/Name")) e.name = *n;
+            if (const std::string* n = t.find("LoadingScreen/Tip")) e.tip = *n;
+        } catch (const std::exception&) {
+        }
+        const std::size_t cut = e.name.find(" ///");
+        if (cut != std::string::npos) e.name.erase(cut);
+        if (!e.name.empty()) list.push_back(std::move(e));
+    }
+    return list;
+}
 
 const std::vector<std::string>& ShellCtx::campaign_titles() {
     if (!fe.campaigns_read_) {
@@ -4588,7 +4933,14 @@ void ShellCtx::close_result_dialog() {
     fe.result_kept_ = false;
     if (fe.skirmish_) fe.release_match();
 }
-bool ShellCtx::in_match() const { return fe.skirmish_ != nullptr && (router.contains(ScreenId::InGame) || router.contains(ScreenId::PauseMenu)); }
+float ShellCtx::result_dialog_ms() const { return fe.result_ms_; }
+void ShellCtx::return_to_game() {
+    if (!fe.result_over_match()) return;
+    fe.result_kept_ = false;
+    fe.result_returned_ = true;
+    router.follow("Return to Game");
+}
+bool ShellCtx::in_match() const { return fe.skirmish_ != nullptr && (router.contains(ScreenId::InGame) || router.contains(ScreenId::PauseMenu) || (fe.result_kept_ && router.top() == ScreenId::Options)); }
 const char* ShellCtx::version() const { return omc::kVersion; }
 RetailGlue* ShellCtx::retail() {
     if (RetailGlue::switched_off()) return nullptr;

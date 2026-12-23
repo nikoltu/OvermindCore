@@ -6,8 +6,10 @@
 #include <map>
 #include <set>
 
+#include "omc/app/perf_overlay.hpp"
 #include "omc/app/player_variables.hpp"
 #include "omc/app/shell_retail.hpp"
+#include "omc/app/shell_settings_touch.hpp"
 #include "omc/app/ui_settings.hpp"
 #include "omc/render/frame_prof.hpp"
 #include "omc/render/gpu_name.hpp"
@@ -103,6 +105,8 @@ struct Page {
 
 bool options_controls_old();
 bool options_labels_old();
+bool graphics_levels_old();
+std::vector<std::string> gfx_keys();
 
 void saved(ShellCtx& ctx, bool ok) {
     if (!ok) ctx.fx.toast("Setting could not be saved", true);
@@ -153,6 +157,18 @@ void gameplay(Page& p, bool client_only = false) {
         if (ui.toggle("set/badges", Rect{c.x0, c.y0, c.x0 + ui.px(240.0f), c.y1}, v, o)) {
             saved(ctx, ctx.settings.set(ShellSettings::kHotkeyBadgesKey, v ? "1" : "0"));
             p.changed("badges");
+        }
+    }
+    if (!client_only) {
+        const RowInfo info{"control_mode", "Control mode", "What gives the orders in a match: keyboard and mouse, or touch.",
+                           ShellSettings::control_mode_levels()[std::size_t(omc::platform::kDefaultControlMode)].name, "At once"};
+        const Rect c = p.row(info);
+        int v = int(ctx.settings.control_mode());
+        Opts o;
+        o.hint = info.help;
+        if (ui.segmented("set/control_mode", c, names_of(ShellSettings::control_mode_levels()), v, o)) {
+            saved(ctx, ctx.settings.set_control_mode(omc::platform::ControlMode(v)));
+            p.changed("control_mode");
         }
     }
 }
@@ -215,15 +231,22 @@ void performance(Page& p, bool client_only = false) {
     };
     if (!client_only) {
         const ShellSettings::Preset& dp = ShellSettings::kPresets[ShellSettings::kDefaultPreset];
+        const bool old = graphics_levels_old();
+        std::vector<std::string> presets = ShellSettings::preset_names();
+        if (!old) {
+            const std::vector<const char*> levels = graphics_names("");
+            presets.assign(levels.begin(), levels.end());
+        }
         const Rect c = p.row({"preset", "Graphics quality",
-                              "Sets the five scene rows below at once. Ultra is the full look; High, Medium and Low trade detail for GPU time. "
-                              "Change any row afterwards; no level is lit when the rows match no preset.",
+                              old ? "Sets the five scene rows below at once. Ultra is the full look; High, Medium and Low trade detail for GPU time. "
+                              "Change any row afterwards; no level is lit when the rows match no preset."
+                                  : "Sets the detail of the scene, models, effects and shaders at once. Change any row afterwards; no level is lit when the rows match no preset.",
                               dp.name, "At once"});
-        int v = ctx.settings.quality_preset();
+        int v = old ? ctx.settings.quality_preset() : graphics_preset(ctx.settings);
         Opts o;
         o.hint = "Graphics quality";
-        if (ui.segmented("set/preset", c, ShellSettings::preset_names(), v, o)) {
-            saved(ctx, ctx.settings.set_quality_preset(v));
+        if (ui.segmented("set/preset", c, presets, v, o)) {
+            saved(ctx, old ? ctx.settings.set_quality_preset(v) : set_graphics_preset(ctx.settings, v));
             p.changed("preset");
         }
     }
@@ -306,19 +329,63 @@ void game_data(Page& p) {
     }
 }
 
+void overlay_page(Page& p) {
+    ShellCtx& ctx = p.ctx;
+    Ui& ui = p.ui;
+    const auto get = [&ctx](const std::string& k) { return ctx.settings.get(k); };
+    const auto cell = [&ui](int col, int line) {
+        return ui.at(kRowX + kRowW * 0.5f * float(col) + 4.0f, kRowY + kRowPitch * float(line), kRowW * 0.5f - 8.0f, kRowH);
+    };
+    const auto check = [&](int col, int line, const std::string& id, const std::string& name, const std::string& hint, bool& v) {
+        const Rect r = cell(col, line);
+        ui.text(Rect{r.x0 + ui.px(kPad), r.y0, r.x1 - ui.px(210.0f), r.y1}, name, v2::kBody, v2::kTextHi);
+        ui.fill(Rect{r.x0, r.y1 + ui.px(4.0f), r.x1, r.y1 + ui.px(4.0f) + p.line}, v2::kLine1);
+        ui.publish_region("settings/row/" + id, r, name);
+        Opts o;
+        o.hint = hint;
+        return ui.toggle("set/" + id, Rect{r.x1 - ui.px(200.0f), r.y0, r.x1 - ui.px(kPad), r.y1}, v, o);
+    };
+    bool on = ctx.settings.get_bool(kPerfOverlayKey, false);
+    if (check(0, 0, "overlay", "Performance overlay", "Shows the values chosen below in the upper left corner.", on)) saved(ctx, ctx.settings.set(kPerfOverlayKey, on ? "1" : "0"));
+    int at = 0;
+    for (const PerfMetricInfo& m : perf_metrics()) {
+        if (!m.available) continue;
+        bool v = perf_metric_on(get, m);
+        if (check(at % 2, 1 + at / 2, std::string("overlay_") + m.id, m.name, m.hint, v)) saved(ctx, ctx.settings.set(m.key, v ? "1" : "0"));
+        ++at;
+    }
+    const Rect presets = cell(0, 1 + (at + 1) / 2);
+    for (const bool all : {true, false}) {
+        const int mid = (presets.x0 + presets.x1) / 2;
+        const Rect r{all ? presets.x0 + ui.px(kPad) : mid + ui.px(8.0f), presets.y0, all ? mid - ui.px(8.0f) : presets.x1 - ui.px(kPad), presets.y1};
+        Opts o;
+        o.hint = all ? "Chooses every value." : "Chooses no value.";
+        if (ui.button(all ? "set/overlay_all" : "set/overlay_none", r, all ? "All" : "None", ButtonKind::Normal, o)) {
+            bool ok = true;
+            for (const PerfMetricInfo& m : perf_metrics())
+                if (m.available) ok = ctx.settings.set(m.key, all ? "1" : "0") && ok;
+            saved(ctx, ok);
+        }
+    }
+}
+
 std::vector<std::string> tab_keys(int tab) {
     switch (tab) {
         case kGameplay:
-            return {ShellSettings::kGameSpeedKey, ShellSettings::kAiDifficultyKey, ShellSettings::kUnitStatusKey, ShellSettings::kHotkeyBadgesKey};
+            return {ShellSettings::kGameSpeedKey, ShellSettings::kAiDifficultyKey, ShellSettings::kUnitStatusKey, ShellSettings::kHotkeyBadgesKey, ShellSettings::kControlModeKey};
         case kVideo: return {ShellSettings::kBgMotionKey, kUiScaleKey};
         case kAudio: {
             std::vector<std::string> k;
             for (const ShellSettings::Bus& b : ShellSettings::buses()) k.push_back(b.key);
             return k;
         }
-        case kPerformance:
-            return {ShellSettings::kPortraitTextureKey, ShellSettings::kConsoleTextureKey, ShellSettings::kPortraitRateKey, ShellSettings::kShadowQualityKey,
-                    ShellSettings::kRenderScaleKey,     ShellSettings::kShadowMapKey,      ShellSettings::kTerrainQualityKey, ShellSettings::kDoodadDensityKey};
+        case kPerformance: {
+            std::vector<std::string> k = {ShellSettings::kPortraitTextureKey, ShellSettings::kConsoleTextureKey, ShellSettings::kPortraitRateKey, ShellSettings::kShadowQualityKey,
+                                          ShellSettings::kRenderScaleKey,     ShellSettings::kShadowMapKey,      ShellSettings::kTerrainQualityKey, ShellSettings::kDoodadDensityKey};
+            if (!graphics_levels_old())
+                for (const std::string& g : gfx_keys()) k.push_back(g);
+            return k;
+        }
         default: return {};
     }
 }
@@ -385,6 +452,7 @@ constexpr int kTabNone = -1;
 constexpr int kTabHotkeys = -2;
 constexpr int kTabClientPerf = 100;
 constexpr int kTabClientGameplay = 101;
+constexpr int kTabOverlay = 102;
 constexpr int kTabInput = 110, kTabColor = 111, kTabSocial = 112, kTabLanguage = 113, kTabObserver = 114;
 
 bool options_sidebar_old() {
@@ -790,6 +858,7 @@ std::vector<std::string> all_glue_keys() {
     for (const std::string& k : gfx_keys()) out.push_back(k);
     out.push_back(kDisplayModeKey);
     out.push_back(kDisplayVsyncKey);
+    for (const std::string& k : perf_overlay_keys()) out.push_back(k);
     return out;
 }
 
@@ -932,7 +1001,8 @@ bool settings_glue(Ui& ui, ShellCtx& ctx) {
     const bool in_match = ctx.in_match();
     if (!st.num["settings/glue_open"]) {
         st.num["settings/glue_open"] = 1;
-        for (const std::string& k : all_glue_keys()) st.str["settings/snap/" + k] = ctx.settings.get(k);
+        if (settings_cancel_old()) ctx.settings.snapshot().take(ctx.settings, all_glue_keys());
+        settings_opened(ctx);
         if (!st.num["settings/glue_tab_set"]) {
             st.num["settings/tab"] = kPerformance;
             st.num["settings/glue_tab_set"] = 1;
@@ -941,7 +1011,7 @@ bool settings_glue(Ui& ui, ShellCtx& ctx) {
     int& tab = st.num["settings/tab"];
     if (!options_sidebar_old() && (tab == kTabClientPerf || tab == kTabClientGameplay || tab == kGameData)) tab = kPerformance;
     const bool generic_tab = tab >= kTabInput && tab <= kTabObserver && !options_pages_old();
-    if (tab != kTabClientPerf && tab != kTabClientGameplay && !generic_tab && (tab == kVideo || tab < 0 || tab >= kTabCount || (in_match && tab == kGameData))) tab = kPerformance;
+    if (tab != kTabOverlay && tab != kTabClientPerf && tab != kTabClientGameplay && !generic_tab && (tab == kVideo || tab < 0 || tab >= kTabCount || (in_match && tab == kGameData))) tab = kPerformance;
     const bool game_panel = tab == kPerformance;
     const bool sound_panel = tab == kAudio && !sound_glue_old();
     const bool gameplay_panel = tab == kGameplay && !gameplay_glue_old();
@@ -1088,6 +1158,7 @@ bool settings_glue(Ui& ui, ShellCtx& ctx) {
     std::vector<std::pair<Rect, std::string>> flat_buttons;
     std::vector<int> sound_sliders, checks, idle_sliders;
     int speed_slider = -1;
+    std::vector<Rect> busy;
     for (std::size_t j = std::size_t(panel) + 1; j < s.frames.size() && glue_under(s, j, panel); ++j) {
         if (!game_panel && !sound_panel && !gameplay_panel && !generic_panel) {
             if (int(j) != outer) s.props[j].hidden = true;
@@ -1095,6 +1166,9 @@ bool settings_glue(Ui& ui, ShellCtx& ctx) {
         }
         if (speed_gp >= 0 && glue_under(s, j, speed_gp)) continue;
         const ui::SolvedFrame& f = s.frames[j];
+        if (tab == kTabInput && glue_visible(s, j))
+            for (const char* type : {"Label", "Button", "CheckBox", "Slider", "Pulldown", "ListBox", "EditBox"})
+                if (f.type == type) busy.push_back(glue_rect(rg->px_rect(s, int(j))));
         bool is_bound = false;
         for (const GameRow& g : kGraphicsRows)
             if (f.name == g.frame) {
@@ -1304,7 +1378,10 @@ bool settings_glue(Ui& ui, ShellCtx& ctx) {
                     o.hint = "Takes effect in a later version.";
                     Ui::BareLook bl;
                     const Rect r = glue_rect(rg->hit_rect(s, j));
-                    if (ui.bare_button(cn, r, "", o, &bl)) saved(ctx, ctx.settings.set(key, is_on() ? "0" : "1"));
+                    if (ui.bare_button(cn, r, "", o, &bl)) {
+                        ctx.settings.snapshot().note(ctx.settings, key);
+                        saved(ctx, ctx.settings.set(key, is_on() ? "0" : "1"));
+                    }
                     ui.focus_outline(r, bl.focused);
                     on = is_on();
                     gameplay_keys.push_back(key);
@@ -1330,6 +1407,24 @@ bool settings_glue(Ui& ui, ShellCtx& ctx) {
                 s.props[std::size_t(m)].hidden = true;
             }
         }
+    Rect mode_band;
+    if (tab == kTabInput) {
+        const Rect whole = glue_rect(rg->px_rect(s, outer >= 0 ? outer : panel));
+        const int edge = int(std::lround(30.0f * s.scale()));
+        const Rect room{whole.x0 + edge, whole.y0 + edge, whole.x1 - edge, whole.y1 - edge};
+        const int need = std::max(ui.px(48.0f), omc::platform::finger_px(float(ui.view_h())));
+        mode_band = free_band(room, busy, need);
+        if (mode_band.empty()) {
+            for (std::size_t j = std::size_t(panel) + 1; j < s.frames.size() && glue_under(s, j, panel); ++j)
+                if (int(j) != outer) s.props[j].hidden = true;
+            dormant_pulldowns.clear();
+            list_boxes.clear();
+            flat_buttons.clear();
+            checks.clear();
+            marks.clear();
+            mode_band = Rect{room.x0, room.y0, room.x1, room.y0 + need};
+        }
+    }
     for (const Rect& lb : list_boxes) {
         ui.fill(lb, theme::Rgb{0, 4, 12}, 255);
         ui.edge(lb, theme::Rgb{24, 66, 118}, 1.0f);
@@ -1547,6 +1642,10 @@ bool settings_glue(Ui& ui, ShellCtx& ctx) {
         if (speed_gp < 0) keys.push_back(ShellSettings::kGameSpeedKey);
         for (const std::string& k : gameplay_keys) keys.push_back(k);
     }
+    if (tab == kTabInput) {
+        control_mode_choice(ui, ctx, mode_band);
+        keys = touch_keys();
+    }
     ui.remap({Ui::Remap{layout::R{kRowX, kRowY, kRowW, kRowPitch * 11.0f}, inner, false}});
     Page page{ui, ctx, {}, std::max(1, ui.px(v2::kLineW))};
     page.control_w = kGlueControlW;
@@ -1567,6 +1666,10 @@ bool settings_glue(Ui& ui, ShellCtx& ctx) {
             keys = tab_keys(kAudio);
             break;
         case kGameData: game_data(page); break;
+        case kTabOverlay:
+            overlay_page(page);
+            keys = perf_overlay_keys();
+            break;
         default:
             video(page);
             performance(page, true);
@@ -1576,7 +1679,7 @@ bool settings_glue(Ui& ui, ShellCtx& ctx) {
             break;
     }
     ui.remap({});
-    if (generic_panel) {
+    if (generic_panel && keys.empty()) {
         const int ri = rg->find(s, "RestoreButton", panel_name);
         if (ri >= 0) {
             Opts o;
@@ -1622,17 +1725,15 @@ bool settings_glue(Ui& ui, ShellCtx& ctx) {
     }
 
     if (leave) {
-        if (cancel) {
-            bool ok = true;
-            for (const std::string& k : all_glue_keys()) {
-                auto it = st.str.find("settings/snap/" + k);
-                if (it != st.str.end() && ctx.settings.get(k) != it->second) ok = ctx.settings.set(k, it->second) && ok;
-            }
-            saved(ctx, ok);
-            ctx.apply_settings();
-        }
         st.num["settings/glue_open"] = 0;
-        ctx.router.cancel();
+        settings_leave(ctx, cancel);
+    }
+    if (have_dialog_buttons) {
+        const int bw = std::max(ui.px(150.0f), dialog_buttons.w() / 2);
+        const int x0 = dialog_buttons.x1 + ui.px(16.0f);
+        Opts o;
+        o.hint = "Choose which speed, heat and memory values are shown over the picture.";
+        if (ui.button("settings/overlay", Rect{x0, dialog_buttons.y0, x0 + bw, dialog_buttons.y1}, "Overlay...", ButtonKind::Normal, o)) tab = kTabOverlay;
     }
     if (!in_match && !folder_buttons_old() && have_dialog_buttons && (ctx.has_game_folder_picker() || ctx.has_replays_folder_picker())) {
         const int gap = ui.px(16.0f);
@@ -1657,6 +1758,70 @@ bool settings_glue(Ui& ui, ShellCtx& ctx) {
     return true;
 }
 
+}
+
+std::vector<std::string> settings_keys() {
+    std::vector<std::string> out = all_glue_keys();
+    for (const std::string& k : touch_keys()) out.push_back(k);
+    out.push_back(kMenuSizeKey);
+    for (const DormantCheck& d : kDormantChecks)
+        if (glue_option_wired(d.frame)) out.push_back(glue_option_key(d.frame));
+    out.push_back(ShellSettings::kHotkeyProfileKey);
+    return out;
+}
+
+namespace {
+
+int graphics_row(const std::string& id) {
+    for (int row = 0; row < kGfxRows; ++row)
+        if (id == gfx_rows()[std::size_t(row)].id) return row;
+    return -1;
+}
+
+}
+
+std::vector<std::string> graphics_keys() { return gfx_keys(); }
+
+std::vector<const char*> graphics_names(const std::string& id) {
+    const int row = graphics_row(id);
+    return gfx_rows()[std::size_t(row < 0 ? int(kGfxPhysics) : row)].plain;
+}
+
+int graphics_level(const ShellSettings& settings, const std::string& id) {
+    const int row = graphics_row(id);
+    return row < 0 ? -1 : gfx_level(settings, row);
+}
+
+bool set_graphics_level(ShellSettings& settings, const std::string& id, int level) {
+    const int row = graphics_row(id);
+    return row >= 0 && gfx_set(settings, row, level);
+}
+
+int graphics_preset(const ShellSettings& settings) {
+    const int p = gfx_preset_of(settings);
+    if (p >= kGfxPresetCount) return -1;
+    for (const GfxDrive& d : kGfxDrive)
+        if (settings.has(d.key) && settings.level(d.key, d.levels(), 0) != d.to[kGfxPreset[d.row][p]]) return -1;
+    return p;
+}
+
+bool set_graphics_preset(ShellSettings& settings, int preset) { return gfx_set_preset(settings, preset); }
+
+void settings_saved(ShellCtx& ctx, bool ok) {
+    if (!ok) ctx.fx.toast("Setting could not be saved", true);
+}
+
+void settings_opened(ShellCtx& ctx) {
+    if (!ctx.settings.snapshot().open()) ctx.settings.snapshot().take(ctx.settings, settings_keys());
+}
+
+void settings_leave(ShellCtx& ctx, bool cancel) {
+    if (cancel) {
+        settings_saved(ctx, ctx.settings.snapshot().restore(ctx.settings));
+        ctx.apply_settings();
+    }
+    ctx.settings.snapshot().close();
+    ctx.router.cancel();
 }
 
 bool options_chrome_old() {
@@ -1684,6 +1849,13 @@ void apply_variables_graphics(ShellSettings& st) {
 bool screen_settings(Ui& ui, ShellCtx& ctx) {
     UiState& st = ui.state();
     if (st.num["settings/authored"]) return false;
+    if (settings_touch(ui, ctx)) {
+        if (ctx.retail()) {
+            st.num["settings/tab"] = kTabInput;
+            st.num["settings/glue_tab_set"] = 1;
+        }
+        return true;
+    }
     if (!options_glue_old() && settings_glue(ui, ctx)) return true;
     const bool in_match = ctx.in_match();
     chrome(ui, ctx, "SETTINGS", kChromeBack | (in_match ? 0u : unsigned(kChromePlate)), "H Hotkeys   A Authored panels   ESC Back");

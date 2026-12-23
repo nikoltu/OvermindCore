@@ -109,6 +109,14 @@ std::string RetailGlue::text(const std::string& ref) const {
     return markup_old() ? r : plain_text(r);
 }
 
+int RetailGlue::hot_letter(const std::string& ref) const {
+    if (ref.empty() || ref[0] != '@') return -1;
+    const std::string r = strings_.resolve(ref);
+    const std::size_t at = r.find("<h/>");
+    if (r == ref || at == std::string::npos) return -1;
+    return int(plain_text(r.substr(0, at)).size());
+}
+
 ui::FontStyle RetailGlue::style(const std::string& name) {
     if (!styles_) return ui::FontStyle{};
     std::string n = name;
@@ -161,7 +169,7 @@ float RetailGlue::text_width(const std::string& text, const std::string& style_n
 
 void RetailGlue::draw_label(std::vector<std::uint8_t>& rgba, std::uint32_t w, std::uint32_t h, int x0, int y0, int x1, int y1,
                             const std::string& raw, const std::string& style_name, float px_per_unit, const ui::FrameLook& look,
-                            float alpha) {
+                            float alpha, int hot) {
     if (raw.empty() || alpha < 0.5f || rgba.size() < std::size_t(w) * h * 4) return;
     OMC_PROF_SCOPE("ui.label");
     const ui::FontStyle st = style(style_name);
@@ -177,6 +185,7 @@ void RetailGlue::draw_label(std::vector<std::uint8_t>& rgba, std::uint32_t w, st
     int x = x0;
     if (st.hjustify == "Center") x = (x0 + x1 - tw) / 2;
     else if (st.hjustify == "Right") x = x1 - tw;
+    ui::paint_span().note(x, x + tw, true);
     int y = y0;
     if (st.vjustify == "Middle") y = (y0 + y1 - th) / 2;
     else if (st.vjustify == "Bottom") y = y1 - th;
@@ -210,6 +219,8 @@ void RetailGlue::draw_label(std::vector<std::uint8_t>& rgba, std::uint32_t w, st
         draw::text_em(rgba, w, h, x + d, y + d, s, em, 0.0f, 0, 0, 0);
     }
     draw::text_em(rgba, w, h, x, y, s, em, 0.0f, r, g, b);
+    if (hot >= 0 && std::size_t(hot) < s.size() && !look.disabled)
+        draw::text_em(rgba, w, h, x + draw::text_w_em(s.substr(0, std::size_t(hot)), em, 0.0f), y, s.substr(std::size_t(hot), 1), em, 0.0f, 255, 255, 255);
     draw::text_shadow_off() = prev_shadow;
     draw::set_active_font(prev);
 }
@@ -448,6 +459,12 @@ const RetailGlue::Scene* RetailGlue::build_scene(const std::string& template_pat
                 break;
             }
     return s.frames.empty() ? nullptr : &s;
+}
+
+std::string RetailGlue::race_constant(const std::string& name) const {
+    const ui::LayoutSet* set = layout_namespace(store_, kCoreLayoutRoot);
+    const std::string* v = set ? set->constant(name + "_" + skin_) : nullptr;
+    return v ? *v : std::string();
 }
 
 int RetailGlue::find(const Scene& s, const std::string& name, const std::string& parent) const {

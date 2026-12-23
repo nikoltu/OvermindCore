@@ -112,6 +112,9 @@ std::vector<std::uint8_t> render_portrait(casc::Storage& store, const formats::M
     inst.seq = model.sequences.empty() ? -1 : 0;
     for (std::size_t q = 0; q < model.sequences.size(); ++q)
         if (model.sequences[q].name == "Stand") { inst.seq = int(q); break; }
+    if (!portrait_sequence().empty())
+        for (std::size_t q = 0; q < model.sequences.size(); ++q)
+            if (model.sequences[q].name == portrait_sequence()) { inst.seq = int(q); break; }
     if (const char* want = std::getenv("OMC_PORTRAIT_SEQ"))
         for (std::size_t q = 0; q < model.sequences.size(); ++q)
             if (model.sequences[q].name == want) { inst.seq = int(q); break; }

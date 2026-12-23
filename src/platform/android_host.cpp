@@ -1,15 +1,23 @@
 #include "omc/platform/app_host.hpp"
+#include "omc/platform/screen_size.hpp"
+#include "omc/platform/text_input.hpp"
+#include "omc/platform/touch_input.hpp"
 
+#include <android/configuration.h>
 #include <android/input.h>
 #include <android/log.h>
 #include <android/native_window.h>
 #include <android_native_app_glue.h>
 #include <jni.h>
+#include <malloc.h>
 #include <poll.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
+#include <climits>
 #include <cstdio>
+#include <cstdlib>
 #include <thread>
 
 namespace omc::platform {
@@ -22,7 +30,15 @@ std::atomic<bool> g_paused{true};
 bool g_quit = false;
 std::function<void()> g_surface_lost;
 TouchGestures g_gestures;
+bool g_touch_on = false;
+float g_px_per_mm = 0;
+TouchLayout g_layout = TouchLayout::DoubleTap;
+constexpr int32_t kToolPalm = 5;
+constexpr int32_t kFlagCanceled = 0x20;
+constexpr int32_t kPenButtonDown = 211, kPenButtonUp = 212, kPenButtonMove = 213, kPenButtonCancel = 214;
 std::vector<HostKey> g_keys;
+std::vector<int> g_held;
+int g_multicast = 0;
 double g_event_now_ms = 0;
 
 double mono_ms() {
@@ -31,18 +47,132 @@ double mono_ms() {
     return double(ts.tv_sec) * 1000.0 + double(ts.tv_nsec) / 1e6;
 }
 
+float px_per_mm() {
+    const int32_t dpi = g_app && g_app->config ? AConfiguration_getDensity(g_app->config) : 0;
+    const bool known = dpi > 0 && dpi < ACONFIGURATION_DENSITY_ANY;
+    return float(known ? dpi : ACONFIGURATION_DENSITY_MEDIUM) / 25.4f;
+}
+
+JNIEnv* jni() {
+    JNIEnv* env = nullptr;
+    g_app->activity->vm->AttachCurrentThread(&env, nullptr);
+    return env;
+}
+
+struct TouchDevice {
+    bool pen = false;
+    float contact_max = 0;
+};
+
+TouchDevice touch_device() {
+    TouchDevice out;
+    if (!g_app) return out;
+    JNIEnv* env = jni();
+    if (!env || env->PushLocalFrame(16) != 0) return out;
+    jclass cls = env->FindClass("android/view/InputDevice");
+    jclass range_cls = env->FindClass("android/view/InputDevice$MotionRange");
+    jmethodID ids_m = cls ? env->GetStaticMethodID(cls, "getDeviceIds", "()[I") : nullptr;
+    jmethodID get_m = ids_m ? env->GetStaticMethodID(cls, "getDevice", "(I)Landroid/view/InputDevice;") : nullptr;
+    jmethodID src_m = get_m ? env->GetMethodID(cls, "getSources", "()I") : nullptr;
+    jmethodID range_m = src_m ? env->GetMethodID(cls, "getMotionRange", "(II)Landroid/view/InputDevice$MotionRange;") : nullptr;
+    jmethodID max_m = range_m && range_cls ? env->GetMethodID(range_cls, "getMax", "()F") : nullptr;
+    jintArray ids = max_m ? static_cast<jintArray>(env->CallStaticObjectMethod(cls, ids_m)) : nullptr;
+    const jsize n = ids && !env->ExceptionCheck() ? env->GetArrayLength(ids) : 0;
+    for (jsize i = 0; i < n && !env->ExceptionCheck(); ++i) {
+        jint id = 0;
+        env->GetIntArrayRegion(ids, i, 1, &id);
+        jobject dev = env->CallStaticObjectMethod(cls, get_m, id);
+        if (env->ExceptionCheck() || !dev) continue;
+        const jint sources = env->CallIntMethod(dev, src_m);
+        if ((sources & AINPUT_SOURCE_STYLUS) == AINPUT_SOURCE_STYLUS) out.pen = true;
+        if ((sources & AINPUT_SOURCE_TOUCHSCREEN) == AINPUT_SOURCE_TOUCHSCREEN) {
+            jobject range = env->CallObjectMethod(dev, range_m, jint(AMOTION_EVENT_AXIS_TOUCH_MAJOR), jint(AINPUT_SOURCE_TOUCHSCREEN));
+            if (!env->ExceptionCheck() && range) out.contact_max = std::max(out.contact_max, float(env->CallFloatMethod(range, max_m)));
+            if (range) env->DeleteLocalRef(range);
+        }
+        env->DeleteLocalRef(dev);
+    }
+    if (env->ExceptionCheck()) env->ExceptionClear();
+    env->PopLocalFrame(nullptr);
+    return out;
+}
+
+void sync_touch_mode(double now) {
+    const bool on = touch_mode_on();
+    const float density = on ? px_per_mm() : 0.0f;
+    const TouchLayout layout = touch_layout();
+    if (on == g_touch_on && density == g_px_per_mm && layout == g_layout) return;
+    g_touch_on = on;
+    g_px_per_mm = density;
+    g_layout = layout;
+    TouchConfig cfg;
+    if (on) {
+        cfg = TouchConfig::for_density(density, touch_limits(layout));
+        const TouchDevice device = touch_device();
+        cfg.has_pen = device.pen;
+        int w = 0, h = 0;
+        host_window_size(w, h);
+        cfg.contact_scale = touch_contact_scale(device.contact_max, float(w), float(h));
+    }
+    g_gestures.set_config(cfg, now);
+}
+
+void release_input() {
+    static const bool old = std::getenv("OMC_FOCUS_RELEASE_OLD") != nullptr;
+    if (g_touch_on) g_gestures.cancel_all(mono_ms());
+    if (old) return;
+    if (!g_touch_on) g_gestures.set_config(TouchConfig{}, mono_ms());
+    for (const int code : g_held) {
+        HostKey k;
+        k.code = code;
+        g_keys.push_back(k);
+    }
+    g_held.clear();
+}
+
+void measure_screen() {
+    if (!g_window) return;
+    static const bool old = std::getenv("OMC_SCREEN_DPI_OLD") != nullptr;
+    const float nominal = px_per_mm() * 25.4f, height = float(ANativeWindow_getHeight(g_window));
+    float dpi = nominal;
+    set_screen_height_mm(height / nominal * 25.4f);
+    JNIEnv* env = old ? nullptr : jni();
+    if (!env || env->PushLocalFrame(8) != 0) return;
+    jobject act = g_app->activity->clazz;
+    jmethodID res_m = env->GetMethodID(env->GetObjectClass(act), "getResources", "()Landroid/content/res/Resources;");
+    jobject res = res_m ? env->CallObjectMethod(act, res_m) : nullptr;
+    jmethodID dm_m = res ? env->GetMethodID(env->GetObjectClass(res), "getDisplayMetrics", "()Landroid/util/DisplayMetrics;") : nullptr;
+    jobject dm = dm_m ? env->CallObjectMethod(res, dm_m) : nullptr;
+    if (dm) {
+        jclass cls = env->GetObjectClass(dm);
+        const float x = env->GetFloatField(dm, env->GetFieldID(cls, "xdpi", "F"));
+        const float y = env->GetFloatField(dm, env->GetFieldID(cls, "ydpi", "F"));
+        dpi = std::max(screen_dpi(x, nominal), screen_dpi(y, nominal));
+    }
+    if (env->ExceptionCheck()) env->ExceptionClear();
+    env->PopLocalFrame(nullptr);
+    set_screen_height_mm(height / dpi * 25.4f);
+}
+
 void on_cmd(android_app* app, int32_t cmd) {
     switch (cmd) {
+        case APP_CMD_WINDOW_RESIZED:
+        case APP_CMD_CONFIG_CHANGED: measure_screen(); break;
         case APP_CMD_INIT_WINDOW:
             g_window = app->window;
             if (g_window) g_gestures.set_view(float(ANativeWindow_getWidth(g_window)), float(ANativeWindow_getHeight(g_window)));
+            measure_screen();
             break;
         case APP_CMD_TERM_WINDOW:
             if (g_surface_lost) g_surface_lost();
             g_window = nullptr;
             break;
         case APP_CMD_RESUME: g_paused = false; break;
-        case APP_CMD_PAUSE: g_paused = true; break;
+        case APP_CMD_PAUSE:
+            g_paused = true;
+            release_input();
+            break;
+        case APP_CMD_LOST_FOCUS: release_input(); break;
         case APP_CMD_DESTROY: g_quit = true; break;
         default: break;
     }
@@ -71,8 +201,36 @@ PointerEvent pointer_at(AInputEvent* e, size_t i, PointerAction a) {
     p.contact_major = AMotionEvent_getTouchMajor(e, i);
     const int32_t tool = AMotionEvent_getToolType(e, i);
     p.tool = (tool == AMOTION_EVENT_TOOL_TYPE_STYLUS || tool == AMOTION_EVENT_TOOL_TYPE_ERASER) ? PointerTool::Pen : PointerTool::Finger;
+    p.pressure = AMotionEvent_getPressure(e, i);
+    if (g_touch_on && tool == kToolPalm) p.tool = PointerTool::Palm;
     p.pen_button = (AMotionEvent_getButtonState(e) & (AMOTION_EVENT_BUTTON_STYLUS_PRIMARY | AMOTION_EVENT_BUTTON_SECONDARY)) != 0;
     return p;
+}
+
+int32_t plain_pen_action(int32_t masked) {
+    switch (masked) {
+        case kPenButtonDown: return AMOTION_EVENT_ACTION_DOWN;
+        case kPenButtonUp: return AMOTION_EVENT_ACTION_UP;
+        case kPenButtonMove: return AMOTION_EVENT_ACTION_MOVE;
+        case kPenButtonCancel: return AMOTION_EVENT_ACTION_CANCEL;
+        default: return masked;
+    }
+}
+
+void feed_touch_mode(AInputEvent* e, int32_t masked, size_t idx) {
+    const double at = double(AMotionEvent_getEventTime(e)) / 1e6;
+    const int32_t plain = plain_pen_action(masked);
+    PointerAction action = to_action(plain);
+    if (action == PointerAction::Up && (AMotionEvent_getFlags(e) & kFlagCanceled)) action = PointerAction::Cancel;
+    const bool every = plain == AMOTION_EVENT_ACTION_MOVE || plain == AMOTION_EVENT_ACTION_CANCEL;
+    if (!every && action == PointerAction::Move) return;
+    const size_t from = every ? 0 : idx, to = every ? AMotionEvent_getPointerCount(e) : idx + 1;
+    for (size_t i = from; i < to; ++i) {
+        PointerEvent p = pointer_at(e, i, action);
+        p.first = plain == AMOTION_EVENT_ACTION_DOWN;
+        if (plain != masked) p.pen_button = true;
+        g_gestures.feed(p, at);
+    }
 }
 
 int32_t on_input(android_app*, AInputEvent* e) {
@@ -88,6 +246,8 @@ int32_t on_input(android_app*, AInputEvent* e) {
         k.ctrl = (meta & AMETA_CTRL_ON) != 0;
         k.alt = (meta & AMETA_ALT_ON) != 0;
         if (k.code == AKEYCODE_VOLUME_UP || k.code == AKEYCODE_VOLUME_DOWN) return 0;
+        g_held.erase(std::remove(g_held.begin(), g_held.end(), k.code), g_held.end());
+        if (k.down) g_held.push_back(k.code);
         g_keys.push_back(k);
         return 1;
     }
@@ -95,6 +255,10 @@ int32_t on_input(android_app*, AInputEvent* e) {
     const int32_t raw = AMotionEvent_getAction(e);
     const int32_t masked = raw & AMOTION_EVENT_ACTION_MASK;
     const size_t idx = size_t((raw & AMOTION_EVENT_ACTION_POINTER_INDEX_MASK) >> AMOTION_EVENT_ACTION_POINTER_INDEX_SHIFT);
+    if (g_touch_on) {
+        feed_touch_mode(e, masked, idx);
+        return 1;
+    }
     const double now = mono_ms();
     g_event_now_ms = now;
     const PointerAction action = to_action(masked);
@@ -106,12 +270,6 @@ int32_t on_input(android_app*, AInputEvent* e) {
     return 1;
 }
 
-JNIEnv* jni() {
-    JNIEnv* env = nullptr;
-    g_app->activity->vm->AttachCurrentThread(&env, nullptr);
-    return env;
-}
-
 std::string to_string(JNIEnv* env, jstring s) {
     if (!s) return {};
     const char* c = env->GetStringUTFChars(s, nullptr);
@@ -119,6 +277,13 @@ std::string to_string(JNIEnv* env, jstring s) {
     if (c) env->ReleaseStringUTFChars(s, c);
     env->DeleteLocalRef(s);
     return out;
+}
+
+void call_void(const char* method) {
+    JNIEnv* env = jni();
+    jclass cls = env->GetObjectClass(g_app->activity->clazz);
+    env->CallVoidMethod(g_app->activity->clazz, env->GetMethodID(cls, method, "()V"));
+    env->DeleteLocalRef(cls);
 }
 
 std::string call_string(const char* method) {
@@ -130,9 +295,27 @@ std::string call_string(const char* method) {
     return out;
 }
 
+int call_int(const char* method, int unknown) {
+    if (!g_app) return unknown;
+    JNIEnv* env = jni();
+    if (!env) return unknown;
+    jclass cls = env->GetObjectClass(g_app->activity->clazz);
+    jmethodID m = env->GetMethodID(cls, method, "()I");
+    int out = m ? int(env->CallIntMethod(g_app->activity->clazz, m)) : unknown;
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        out = unknown;
+    }
+    env->DeleteLocalRef(cls);
+    return out;
+}
+
 void log_pipe() {
+    static bool open = false;
+    if (open) return;
     int fds[2];
     if (pipe(fds) != 0) return;
+    open = true;
     dup2(fds[1], 1);
     dup2(fds[1], 2);
     setvbuf(stdout, nullptr, _IOLBF, 0);
@@ -152,6 +335,16 @@ void log_pipe() {
 
 void host_attach(android_app* app) {
     g_app = app;
+    g_window = nullptr;
+    g_paused = true;
+    g_quit = false;
+    g_surface_lost = nullptr;
+    g_gestures = TouchGestures();
+    g_touch_on = false;
+    g_px_per_mm = 0;
+    g_keys.clear();
+    g_held.clear();
+    g_multicast = 0;
     app->onAppCmd = on_cmd;
     app->onInputEvent = on_input;
     log_pipe();
@@ -186,7 +379,21 @@ void host_on_surface_lost(std::function<void()> fn) { g_surface_lost = std::move
 
 TouchFrame host_touch_frame(double now_ms) {
     if (g_window) g_gestures.set_view(float(ANativeWindow_getWidth(g_window)), float(ANativeWindow_getHeight(g_window)));
-    return g_gestures.next_frame(now_ms);
+    sync_touch_mode(now_ms);
+    const TouchFrame frame = g_gestures.next_frame(now_ms);
+    if (g_touch_on) {
+        TouchBatch batch;
+        batch.gestures = g_gestures.take_gestures();
+        int w = 0, h = 0;
+        host_window_size(w, h);
+        batch.view_w = float(w);
+        batch.view_h = float(h);
+        batch.px_per_dp = g_px_per_mm * kDpMm;
+        batch.now_ms = now_ms;
+        batch.pen = g_gestures.pen_last();
+        publish_touch(std::move(batch));
+    }
+    return frame;
 }
 
 std::vector<HostKey> host_take_keys() {
@@ -198,9 +405,79 @@ std::vector<HostKey> host_take_keys() {
 std::string host_internal_dir() { return g_app->activity->internalDataPath ? g_app->activity->internalDataPath : ""; }
 std::string host_external_dir() { return g_app->activity->externalDataPath ? g_app->activity->externalDataPath : host_internal_dir(); }
 std::string host_launch_args() { return call_string("launchArgs"); }
+void text_input_show() { call_void("showTextInput"); }
+void text_input_hide() { call_void("hideTextInput"); }
+std::string text_input_take() { return call_string("takeTypedText"); }
 std::string host_clipboard() { return call_string("clipboardText"); }
+std::string host_data_folder() { return call_string("dataFolder"); }
+
+void host_loading(int percent) {
+    JNIEnv* env = jni();
+    jobject act = g_app->activity->clazz;
+    jclass cls = env->GetObjectClass(act);
+    jmethodID m = env->GetMethodID(cls, "setLoading", "(I)V");
+    env->CallVoidMethod(act, m, jint(percent));
+    env->DeleteLocalRef(cls);
+}
+
+HostInsets host_safe_insets() {
+    HostInsets out;
+    JNIEnv* env = g_app ? jni() : nullptr;
+    if (!env) return out;
+    jclass cls = env->GetObjectClass(g_app->activity->clazz);
+    jmethodID m = env->GetMethodID(cls, "safeInsets", "()[I");
+    jintArray a = m ? static_cast<jintArray>(env->CallObjectMethod(g_app->activity->clazz, m)) : nullptr;
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+    } else if (a) {
+        jint v[4] = {0, 0, 0, 0};
+        if (env->GetArrayLength(a) == 4) env->GetIntArrayRegion(a, 0, 4, v);
+        out = HostInsets{int(v[0]), int(v[1]), int(v[2]), int(v[3])};
+        env->DeleteLocalRef(a);
+    }
+    env->DeleteLocalRef(cls);
+    return out;
+}
+
+float host_px_per_dp() { return px_per_mm() * kDpMm; }
+
+bool host_battery_celsius(double& celsius) {
+    const int tenths = call_int("batteryTenths", INT_MIN);
+    if (tenths == INT_MIN) return false;
+    celsius = double(tenths) / 10.0;
+    return true;
+}
+
+int host_thermal_status() { return call_int("thermalStatus", -1); }
+
+double host_native_heap_mb() { return double(std::size_t(mallinfo().uordblks)) / 1048576.0; }
+
+bool host_debuggable() { return call_int("debuggable", 0) == 1; }
+
+void host_open_importer(const std::string& reason) {
+    JNIEnv* env = jni();
+    jobject act = g_app->activity->clazz;
+    jclass cls = env->GetObjectClass(act);
+    jmethodID m = env->GetMethodID(cls, "openImporter", "(Ljava/lang/String;)V");
+    jstring jr = env->NewStringUTF(reason.c_str());
+    env->CallVoidMethod(act, m, jr);
+    env->DeleteLocalRef(jr);
+    env->DeleteLocalRef(cls);
+}
+
+void host_multicast(bool on) {
+    const int before = g_multicast;
+    g_multicast = std::max(0, before + (on ? 1 : -1));
+    if (!g_app || (before > 0) == (g_multicast > 0)) return;
+    JNIEnv* env = jni();
+    jclass cls = env->GetObjectClass(g_app->activity->clazz);
+    jmethodID m = env->GetMethodID(cls, "setMulticast", "(Z)V");
+    env->CallVoidMethod(g_app->activity->clazz, m, jboolean(on));
+    env->DeleteLocalRef(cls);
+}
 
 int host_dialog(const std::string& title, const std::string& message, const std::string& yes, const std::string& no) {
+    if (g_quit) return 0;
     JNIEnv* env = jni();
     jobject act = g_app->activity->clazz;
     jclass cls = env->GetObjectClass(act);
@@ -226,6 +503,7 @@ int host_dialog(const std::string& title, const std::string& message, const std:
 
 void host_detach_thread() {
     if (g_app) g_app->activity->vm->DetachCurrentThread();
+    g_app = nullptr;
 }
 
 }

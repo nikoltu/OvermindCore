@@ -130,6 +130,8 @@ struct ConsolePanel {
     }
 };
 
+class HudFrame;
+
 class HudRender {
 public:
     static std::vector<std::uint8_t> render(const HudContent& content,
@@ -145,6 +147,18 @@ public:
                             const CameraFootprint* cam = nullptr,
                             const MinimapBackdrop* backdrop = nullptr,
                             const ConsolePanel* console = nullptr);
+    static bool render_frame(HudFrame& frame, const HudContent& content, const sim::World& world,
+                             float map_w, float map_h, std::uint32_t out_w, std::uint32_t out_h,
+                             const CameraFootprint* cam = nullptr,
+                             const MinimapBackdrop* backdrop = nullptr,
+                             const ConsolePanel* console = nullptr);
+
+private:
+    static void paint(std::vector<std::uint8_t>& img, const HudContent& content,
+                      const sim::World& world, float map_w, float map_h,
+                      std::uint32_t out_w, std::uint32_t out_h, const CameraFootprint* cam,
+                      const MinimapBackdrop* backdrop, const ConsolePanel* console,
+                      HudFrame* frame);
 };
 
 }

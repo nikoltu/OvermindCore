@@ -72,7 +72,7 @@ std::string achievement_date(long long when) {
 #else
     localtime_r(&t, &tm);
 #endif
-    char buf[16];
+    char buf[32];
     std::snprintf(buf, sizeof buf, "%d/%d/%02d", tm.tm_mon + 1, tm.tm_mday, tm.tm_year % 100);
     return buf;
 }

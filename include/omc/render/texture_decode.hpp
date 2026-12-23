@@ -1,4 +1,5 @@
 #pragma once
+#include <atomic>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
@@ -53,6 +54,10 @@ inline std::size_t& upload_batch_budget_mb() {
     static std::size_t mb = 16;
     return mb;
 }
+inline bool upload_limit_old() {
+    static const bool old = std::getenv("OMC_UPLOAD_LIMIT_OLD") != nullptr;
+    return old;
+}
 inline std::uint32_t& portrait_texture_cap() {
     static std::uint32_t v = [] {
         const char* e = std::getenv("OMC_PORTRAIT_TEX_MAX");
@@ -66,6 +71,11 @@ inline bool& console_texture_half() {
     return on;
 }
 void halve_decoded(DecodedTexture& t);
+inline std::atomic<bool>& world_top_level_off() {
+    static std::atomic<bool> off{false};
+    return off;
+}
+void drop_top_level(DecodedTexture& t);
 
 class TextureDecodePool {
 public:

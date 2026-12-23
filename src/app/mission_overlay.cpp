@@ -8,6 +8,7 @@
 #include <filesystem>
 #include <fstream>
 
+#include "omc/app/hud_mission_ui.hpp"
 #include "omc/app/map_world.hpp"
 #include "omc/app/melee_game.hpp"
 #include "omc/app/overlay_draw.hpp"
@@ -94,15 +95,28 @@ void MissionOverlay::advance_to(std::int64_t tick) {
     }
 }
 
-MissionText mission_text_of(const campaign::MissionScript& ms) {
+MissionText mission_text_of(const campaign::MissionScript& ms, int script_player) {
     MissionText t;
     for (const std::string& l : ms.overlay_lines()) t.objectives.push_back(strip_text_markup(l));
+    for (const campaign::MissionScript::Objective& o : ms.objectives())
+        if (!o.destroyed && o.shown && o.state > 0 && !o.name.empty())
+            t.objective_rows.push_back({strip_text_markup(o.name), o.primary, o.state});
     campaign::MissionScript::Caption c;
     if (ms.caption(c)) {
         t.speaker = strip_text_markup(c.speaker);
         t.caption = strip_text_markup(c.text);
     }
+    for (const campaign::MissionScript::Caption& k : ms.captions())
+        t.captions.push_back({strip_text_markup(k.speaker), strip_text_markup(k.text), k.portrait.unit, k.portrait.model, k.portrait.animation,
+                              k.start_tick});
+    for (const campaign::MissionPing& p : ms.pings().shown(script_player))
+        t.marks.push_back({float(p.x.to_double()), float(p.y.to_double()), float(p.scale.to_double()), p.r, p.g, p.b});
     return t;
+}
+
+MissionText MissionMatch::text() const {
+    const int human = game_->human_player();
+    return mission_text_of(*ms_, ms_->script_player(human >= 0 ? human : 0));
 }
 
 MissionText MissionOverlay::text() const { return mission_text_of(*ms_); }
@@ -171,7 +185,7 @@ void save_campaign_progress(const campaign::CompletedSet& done) {
 
 std::shared_ptr<MissionMatch> MissionMatch::open(const casc::Storage& store, const data::Catalog& cat,
                                                  const std::string& map_path, const formats::PlacedObjects& objects,
-                                                 MeleeGame& game, int difficulty) {
+                                                 MeleeGame& game, int difficulty, const MissionStart& start) {
     if (!is_mission_map_path(map_path)) return nullptr;
     const std::string prefix = lower_path(map_path);
     try {
@@ -183,7 +197,9 @@ std::shared_ptr<MissionMatch> MissionMatch::open(const casc::Storage& store, con
         mm->ms_ = std::make_unique<campaign::MissionScript>(mm->load_.compiled.program, game.world(), mm->objects_,
                                                             mm->load_.regions, mm->load_.trigger_strings, 1);
         mm->ms_->set_player_offset(1);
-        mm->ms_->runtime().set_game_speed(int(game.speed()));
+        const bool record = start.saved || !mission_save_old();
+        if (record) mm->start_record(start, difficulty);
+        mm->ms_->runtime().set_game_speed(int(game.mission_sample(game.world().tick()).speed));
         mm->ms_->attach(mm->load_);
         mm->ms_->set_catalog(&cat);
         if (difficulty > 0) mm->ms_->set_difficulty(difficulty);
@@ -215,6 +231,7 @@ std::shared_ptr<MissionMatch> MissionMatch::open(const casc::Storage& store, con
             const std::shared_ptr<MissionMatch> live = weak.lock();
             return live && live->ms_ && live->ms_->skip_cinematic();
         });
+        LogRecorder::Script scripted(record ? game.order_recorder() : nullptr, ReplayPhase::Input);
         if (!mm->ms_->start()) return nullptr;
         mm->camera_seq_ = 0;
         mm->on_tick(game.world().tick());
@@ -225,11 +242,12 @@ std::shared_ptr<MissionMatch> MissionMatch::open(const casc::Storage& store, con
 }
 
 void MissionMatch::on_tick(int tick) {
+    const MissionSample& seen = game_->mission_sample(tick);
     const int human = game_->human_player();
     const int sp = ms_->script_player(human >= 0 ? human : 0);
     {
         std::vector<std::int64_t> handles;
-        for (std::uint32_t id : game_->selection()) handles.push_back(ms_->unit_handle(id));
+        for (std::uint32_t id : seen.selection) handles.push_back(ms_->unit_handle(id));
         ms_->observe_selection(sp, handles);
     }
     if (!pending_orders_->empty() && game_->catalog()) {
@@ -239,7 +257,7 @@ void MissionMatch::on_tick(int tick) {
             game_->script_ability_order(p.id, p.ability, p.cmd, p.target, p.has_point, sim::Fixed::from_double(p.x), sim::Fixed::from_double(p.y),
                                         p.queued);
     }
-    ms_->runtime().set_game_speed(int(game_->speed()));
+    ms_->runtime().set_game_speed(seen.speed);
     if (const bool vd = ms_->vision_disabled(); vd != vision_applied_) {
         if (vd) {
             vision_prev_ = game_->reveal_map();
@@ -319,11 +337,38 @@ bool MeleeGame::presentation_draw(std::uint32_t view_w, std::uint32_t view_h, st
     return true;
 }
 
+void MeleeGame::mission_subtitles(std::uint32_t view_w, std::uint32_t view_h, std::vector<std::uint8_t>& out,
+                                  const std::vector<MissionCaption>& captions) {
+    if (!mission_hud_old()) {
+        subtitles_draw(out, view_w, view_h, subtitle_stack(captions, view_w, view_h), true);
+        return;
+    }
+    const ConsolePanel console = console_view();
+    const ConsolePanel* cp = console_tex_.ok() ? &console : nullptr;
+    const HudRect panel = hud_unit_panel_rect(view_w, view_h, cp);
+    const int gap = mission_hud_px(view_h, mission_hud::kSubtitlePanelGap);
+    const int x1 = std::max(panel.x1, hud_command_cell(view_w, view_h, 0, cp).x0 - gap);
+    int top = cp ? panel.y0 : std::min(panel.y0, int(view_h) - hud_panel_height(view_h));
+    auto clear_of = [&](int tx0, int ty0, int tx1) {
+        if (tx1 > tx0 && tx0 < x1 && tx1 > panel.x0) top = std::min(top, ty0);
+    };
+    clear_of(hud_empty_group_tab_.x0, hud_empty_group_tab_.y0, hud_empty_group_tab_.x1);
+    for (const HudGroupButton& b : hud_group_buttons_) clear_of(b.rect.x0, b.rect.y0, b.rect.x1);
+    subtitles_draw(out, view_w, view_h, subtitle_layout(captions, panel.x0, x1, top - gap, view_h));
+}
+
 void MeleeGame::mission_text_draw(std::uint32_t view_w, std::uint32_t view_h, std::vector<std::uint8_t>& out,
                                   bool objectives) {
+    objectives_bottom_ = 0;
     if (!mission_text_) return;
     MissionText t = mission_text_(world_.tick());
-    if (!objectives) t.objectives.clear();
+    const bool rows_old = hud_switch_set("OMC_MISSION_OBJECTIVES_OLD");
+    if (!objectives || !rows_old) t.objectives.clear();
+    if (objectives && !rows_old) {
+        objectives_draw(out, view_w, view_h, t.objective_rows, cat_ ? &cat_->strings() : nullptr);
+        const std::vector<ObjectiveLine> shown = objective_layout(t.objective_rows, view_h);
+        if (!shown.empty()) objectives_bottom_ = shown.back().text_y + mission_hud_px(view_h, mission_hud::kObjectivesLineStep);
+    }
     if (t.caption != caption_text_) {
         caption_text_ = t.caption;
         caption_tick_ = world_.tick();
@@ -345,6 +390,18 @@ void MeleeGame::mission_text_draw(std::uint32_t view_w, std::uint32_t view_h, st
             draw::text(out, view_w, view_h, x0 + pad, y0 + pad + lh * int(i + 1), l, sc, done ? 120 : failed ? 220 : 225,
                        done ? 220 : failed ? 110 : 232, done ? 120 : failed ? 100 : 240);
         }
+    }
+    const bool portrait_old = hud_switch_set("OMC_MISSION_PORTRAIT_OLD");
+    if (mission_hud_old()) t.captions.clear();
+    if (t.captions.empty() && !t.caption.empty()) {
+        t.captions.emplace_back();
+        t.captions.back().speaker = t.speaker;
+        t.captions.back().text = t.caption;
+    }
+    if (!portrait_old && !presentation_.console_hidden) {
+        mission_portrait_window(view_w, view_h, out, mission_portrait_rect(view_h), t.captions);
+        mission_subtitles(view_w, view_h, out, t.captions);
+        return;
     }
     if (t.caption.empty()) return;
     const int max_w = int(view_w) * 3 / 5;
@@ -374,6 +431,7 @@ void MeleeGame::mission_text_draw(std::uint32_t view_w, std::uint32_t view_h, st
         const int cx = int(20.0f * k + 0.5f);
         int cy = int(view_h) - int(180.0f * k + 0.5f) - lh * rows;
         if (has_speaker) {
+            if (!portrait_old) mission_portrait_window(view_w, view_h, out, mission_portrait_rect_above(view_h, cy), t.captions);
             draw::text(out, view_w, view_h, cx, cy, t.speaker, sc, 240, 210, 120);
             cy += lh;
         }

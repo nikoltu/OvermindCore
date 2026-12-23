@@ -11,6 +11,8 @@
 #include <iterator>
 #include <thread>
 #include <map>
+#include <optional>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -19,20 +21,30 @@
 #endif
 #include "omc/app/boot.hpp"
 #include "omc/app/casc_maps.hpp"
+#include "omc/app/frame_monitor.hpp"
 #include "omc/app/front_end.hpp"
 #include "omc/app/glue_backdrop.hpp"
 #include "omc/app/ui_repaint.hpp"
 #include "omc/app/install.hpp"
 #include "omc/app/replay_orders.hpp"
+#include "omc/app/map_list.hpp"
 #include "omc/app/melee_models.hpp"
 #include "omc/app/mission_overlay.hpp"
+#include "omc/app/net_session.hpp"
 #include "omc/app/platform.hpp"
+#if defined(__ANDROID__)
+#include "omc/platform/app_host.hpp"
+#endif
+#include "omc/app/start_maps.hpp"
+#include "omc/app/player_profile.hpp"
+#include "omc/app/perf_overlay.hpp"
 #include "omc/app/player_variables.hpp"
 #include "omc/core/client_identity.hpp"
 #include "omc/core/version.hpp"
 #include "omc/platform/file.hpp"
 #include "omc/casc/storage.hpp"
 #include "omc/data/catalog.hpp"
+#include "omc/data/catalog_hash.hpp"
 #include "omc/data/melee_mods.hpp"
 #include "omc/formats/map_archive.hpp"
 #include "omc/formats/mpq.hpp"
@@ -76,10 +88,143 @@ const char kLicenceNotice[] =
 #endif
     "Everything else in this binary was written for this project.\n";
 
+class PerfFeed {
+public:
+    void loading(bool on) { overlay_.storage(now_ms(), on, casc::storage_bytes_read()); }
+
+    void defaults(app::FrontEnd& fe) {
+        bool on = std::getenv("OMC_SHOW_FPS") != nullptr;
+#if defined(__ANDROID__)
+        on = on || omc::platform::host_debuggable();
+#endif
+        if (on) fe.settings().set_default(app::kPerfOverlayKey, "1");
+    }
+
+    void frame(app::FrontEnd& fe, std::uint32_t view_w, std::uint32_t view_h) {
+        const double now = now_ms();
+        render::FrameLive& live = render::frame_live();
+        if (now >= options_at_) {
+            options_at_ = now + 250.0;
+            const bool was = overlay_.options().on;
+            overlay_.configure(app::perf_overlay_options([&fe](const std::string& k) { return fe.settings().get(k); }));
+            const app::PerfOverlayOptions& o = overlay_.options();
+            if (o.on && !was) {
+                live.restart();
+                seen_ = live.seq;
+                system_at_ = device_at_ = 0.0;
+            }
+            live.on = o.on;
+            live.gpu = o.shows(app::PerfMetric::Gpu);
+        }
+        loading(fe.showing_loading());
+        if (!overlay_.options().on) return;
+        if (live.seq != seen_) {
+            seen_ = live.seq;
+            const auto cell = [&live](render::LiveSlot s) { return live.done[std::size_t(s)]; };
+            app::PerfFrame f;
+            f.frame_ms = live.frame_ms;
+            f.wait_ms = cell(render::LiveSlot::Wait).ms;
+            f.sim_ms = cell(render::LiveSlot::Sim).ms;
+            f.sim_ticks = cell(render::LiveSlot::Sim).hits;
+            if (cell(render::LiveSlot::Gpu).hits) f.gpu_ms = cell(render::LiveSlot::Gpu).ms;
+            if (cell(render::LiveSlot::Input).hits) f.input_ms = cell(render::LiveSlot::Input).ms;
+            overlay_.frame(now, f);
+        }
+        if (now >= device_at_) {
+            device_at_ = now + 5000.0;
+            read_device();
+        }
+        if (now < system_at_) return;
+        system_at_ = now + 500.0;
+        const app::PerfOverlayOptions& o = overlay_.options();
+        if (o.shows(app::PerfMetric::Memory)) {
+            double process = 0.0, own = 0.0;
+            plat::process_memory_mb(process, own);
+            system_.process_mb = process > 0.0 ? std::optional<double>(process) : std::nullopt;
+            system_.private_mb = own > 0.0 ? std::optional<double>(own) : std::nullopt;
+#if defined(__ANDROID__)
+            const double heap = omc::platform::host_native_heap_mb();
+            system_.heap_mb = heap > 0.0 ? std::optional<double>(heap) : std::nullopt;
+#endif
+        }
+        system_.units.reset();
+        if (app::MeleeGame* g = fe.active_match(); g && o.shows(app::PerfMetric::Units)) {
+            std::size_t n = 0;
+            for (const sim::Unit& u : g->world().units()) n += u.alive ? 1 : 0;
+            system_.units = n;
+        }
+        system_.drawn = fe.active_match() && live.drawn >= 0 ? std::optional<std::size_t>(std::size_t(live.drawn)) : std::nullopt;
+        system_.width = live.width ? live.width : view_w;
+        system_.height = live.height ? live.height : view_h;
+        system_.scene_pct = int(render::render_quality().scale_pct);
+        overlay_.system(system_);
+    }
+
+    void draw(app::FrontEnd& fe, std::uint32_t view_w, std::uint32_t view_h, std::vector<std::uint8_t>& out) {
+        const std::vector<std::string>& lines = overlay_.lines(now_ms());
+        if (lines.empty()) return;
+        float px_per_dp = 0.0f, sx = 1.0f, sy = 1.0f;
+        int left = 0, top = 0;
+#if defined(__ANDROID__)
+        int ww = 0, wh = 0;
+        omc::platform::host_window_size(ww, wh);
+        if (ww > 0 && wh > 0) {
+            sx = float(view_w) / float(ww);
+            sy = float(view_h) / float(wh);
+        }
+        px_per_dp = omc::platform::host_px_per_dp() * sy;
+        left = insets_.left;
+        top = insets_.top;
+#endif
+        const app::MeleeGame* g = fe.active_match();
+        const app::PerfOverlayPlace at = app::perf_overlay_place(view_h, fe.settings().ui_scale(), px_per_dp, int(float(left) * sx), int(float(top) * sy),
+                                                                 g ? g->objectives_bottom() : 0);
+        const render::OverlayFont* before = app::draw::active_font();
+        const render::OverlayFont& face = fe.shell_face(app::theme::Face::Standard);
+        app::draw::set_active_font(face.valid() ? &face : nullptr);
+        app::perf_overlay_draw(out, view_w, view_h, lines, at);
+        app::draw::set_active_font(before);
+    }
+
+private:
+    static double now_ms() {
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    }
+
+    void read_device() {
+#if defined(__ANDROID__)
+        insets_ = omc::platform::host_safe_insets();
+        if (!overlay_.options().shows(app::PerfMetric::Temperature)) return;
+        double c = 0.0;
+        system_.battery_c = omc::platform::host_battery_celsius(c) ? std::optional<double>(c) : std::nullopt;
+        const int heat = omc::platform::host_thermal_status();
+        system_.thermal_status = heat >= 0 ? std::optional<int>(heat) : std::nullopt;
+#endif
+    }
+
+    app::PerfOverlay overlay_;
+    app::PerfSystem system_;
+    std::uint64_t seen_ = 0;
+    double options_at_ = 0.0, system_at_ = 0.0, device_at_ = 0.0;
+#if defined(__ANDROID__)
+    omc::platform::HostInsets insets_;
+#endif
+};
+
 app::InstallInfo resolve_install() {
     app::set_campaign_bank_root(omc::platform::u8string(omc::platform::u8path(plat::config_path()).parent_path()));
     std::string root = plat::get_config("install_root");
+#if defined(__ANDROID__)
+    const std::string chosen = omc::platform::host_data_folder();
+    if (!chosen.empty()) root = chosen;
+#endif
     app::InstallInfo info = root.empty() ? app::InstallInfo{} : app::probe_install(root);
+#if defined(__ANDROID__)
+    if (!info.valid) {
+        omc::platform::host_open_importer(info.message.empty() ? "The game files could not be read." : info.message);
+        return {};
+    }
+#endif
     if (!info.valid) {
         const std::string why = app::install_folder_prompt(root, info.message);
         if (!why.empty()) plat::alert(omc::identity::kName, why);
@@ -93,7 +238,8 @@ app::InstallInfo resolve_install() {
         }
         info = app::probe_install(picked);
         if (info.valid) {
-            plat::set_config("install_root", picked);
+            std::string note;
+            if (!plat::save_folder("install_root", picked, "", note)) plat::alert(omc::identity::kName, note);
         } else {
             plat::alert(omc::identity::kName,
                             "That folder is not a valid game installation:\n" + info.message +
@@ -504,6 +650,15 @@ int main(int argc, char** argv) {
     };
     mem_mark("process start");
     if (std::getenv("OMC_MEM_TRACE")) render::mem_mark_fn() = [&](const char* s) { mem_mark(s); };
+    const auto start_t0 = std::chrono::steady_clock::now();
+    const auto start_mark = [start_t0](const char* what) {
+        if (!std::getenv("OMC_START_TRACE")) return;
+        std::printf("overmindcore: start %8.0f ms %s\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start_t0).count(), what);
+        std::fflush(stdout);
+    };
+    casc::set_default_cache_dir(omc::platform::u8string(omc::platform::u8path(plat::config_path()).parent_path() / "cache"));
+    PerfFeed perf;
+    perf.loading(true);
     casc::Storage store;
     data::Catalog cat;
     app::MeleeModels models;
@@ -521,6 +676,7 @@ int main(int argc, char** argv) {
                                 : plan[i].kind == app::StartupStep::Kind::CatalogFile ? "extra catalog documents"
                                                                                       : "boot models";
                 mem_mark(k);
+                start_mark(k);
             }
         }
         if (std::getenv("OMC_MEM_TRACE")) {
@@ -542,35 +698,23 @@ int main(int argc, char** argv) {
     app::FrontEnd fe(cat, models, store);
     mem_mark("front end");
     fe.set_config_io(plat::get_config, plat::set_config);
+    perf.defaults(fe);
+    fe.set_top_layer([&](std::uint32_t w, std::uint32_t h, std::vector<std::uint8_t>& out) { perf.draw(fe, w, h, out); });
     fe.set_menu_data_dir(info.data_dir);
+    app::NetSessionConfig net_cfg;
+    net_cfg.identity = app::local_session_identity();
+    net_cfg.identity.install_build = info.build;
+    net_cfg.identity.data_hash = data::sim_data_hash(cat);
+    std::random_device dice;
+    for (std::uint8_t& b : net_cfg.uid) b = std::uint8_t(dice());
+    net_cfg.host_seed = (std::uint64_t(dice()) << 32) | dice();
+    net_cfg.report_dir = omc::platform::u8string(omc::platform::u8path(plat::config_path()).parent_path() / "reports");
+    app::NetSession net_session(net_cfg);
+    fe.set_net(&net_session);
 
     std::vector<plat::MapEntry> casc_entries;
-    for (const app::CascMap& cm : app::discover_casc_maps(store)) {
-        try {
-            std::vector<std::uint8_t> mb = store.read_by_name(cm.path);
-            std::string title = app::read_casc_map_name(mb);
-            formats::LoadedMap lm = formats::load_map_terrain(std::move(mb));
-            plat::MapEntry e;
-            e.path = cm.path;
-            e.casc = true;
-            const std::string sz = std::to_string(lm.width) + "x" + std::to_string(lm.height);
-            e.name = !title.empty() ? title + " (" + sz + ")"
-                     : (lm.tileset.empty() ? cm.name.substr(0, 8) : lm.tileset) + " " + sz;
-            casc_entries.push_back(std::move(e));
-        } catch (const std::exception&) {
-        }
-    }
-
-    if (!std::getenv("OMC_MISSION_MATCH_OLD"))
-        for (const app::CascMap& cm : app::discover_folder_maps(store)) {
-            plat::MapEntry e;
-            e.path = cm.path;
-            e.casc = true;
-            e.folder = true;
-            e.name = "Campaign: " + cm.name;
-            casc_entries.push_back(std::move(e));
-        }
     auto with_casc = [&](std::vector<plat::MapEntry> folder) {
+        if (!app::map_kinds_old()) app::add_imported_maps(folder, app::imported_maps_dir(plat::config_path()));
         folder.insert(folder.end(), casc_entries.begin(), casc_entries.end());
         return folder;
     };
@@ -580,28 +724,50 @@ int main(int argc, char** argv) {
     fe.set_wall_clock([] { return std::time(nullptr); });
     fe.set_open_folder_callback(plat::open_folder);
     fe.set_about(kLicenceNotice, plat::config_path());
-    fe.set_maps(with_casc(!maps_dir.empty() ? plat::list_maps(maps_dir)
-                                            : plat::list_maps(info.install_root)));
+    std::vector<plat::MapEntry> folder_entries;
+    const auto find_maps = [&](app::StartProgress& progress) {
+        casc_entries = app::cached_store_maps(store, app::start_scan_threads(), progress);
+        if (!progress.cancel.load()) folder_entries = plat::list_maps(maps_dir.empty() ? info.install_root : maps_dir);
+    };
+    const bool maps_in_window = !std::getenv("OMC_START_SERIAL_OLD") && !headless && !exit_after && !want_listen && !want_skirmish && want_map.empty();
+    if (!maps_in_window) {
+        app::StartProgress progress;
+        find_maps(progress);
+        fe.set_maps(with_casc(std::move(folder_entries)));
+        start_mark("map list");
+    }
     fe.set_maps_folder_callback([&] {
         std::string d = plat::pick_folder("Select a folder that contains .SC2Map files");
         if (d.empty()) return;
-        plat::set_config("maps_dir", d);
+        std::string note;
+        if (!plat::save_folder("maps_dir", d, "", note)) {
+            plat::alert(omc::identity::kName, note);
+            return;
+        }
         fe.set_maps(with_casc(plat::list_maps(d)));
     });
+#if !defined(__ANDROID__)
+    app::set_map_import_picker([] { return plat::pick_folder("Select a folder with maps to import"); });
+#endif
     fe.set_game_folder_callback([]() -> std::string {
+#if defined(__ANDROID__)
+        omc::platform::host_open_importer("");
+        return std::string();
+#endif
         const std::string d = plat::pick_folder("Select your game installation folder");
         if (d.empty()) return std::string();
         const app::InstallInfo probe = app::probe_install(d);
         if (!probe.valid) return "That folder is not a valid game installation: " + probe.message;
-        plat::set_config("install_root", d);
-        return "Game folder saved. It is used the next time the client starts.";
+        std::string note;
+        plat::save_folder("install_root", d, "Game folder saved. It is used the next time the client starts.", note);
+        return note;
     });
     fe.set_replays_folder_callback([&fe]() -> std::string {
         const std::string d = plat::pick_folder("Select the folder for match recordings");
         if (d.empty()) return std::string();
-        plat::set_config("replays_dir", d);
-        fe.set_replays_dir(d);
-        return "Replays folder set.";
+        std::string note;
+        if (plat::save_folder("replays_dir", d, "Replays folder set.", note)) fe.set_replays_dir(d);
+        return note;
     });
     fe.set_console_renderer([&fe](casc::Storage& st, const data::Catalog& c, const std::string& skin, std::uint32_t w, std::uint32_t h) {
         app::ConsoleView cv;
@@ -663,6 +829,7 @@ int main(int argc, char** argv) {
             sd = (cut == std::string::npos ? std::string(".") : cfgp.substr(0, cut)) + "/saves";
         }
         fe.set_saves_dir(sd);
+        app::set_match_history_path(omc::platform::u8string(omc::platform::u8path(plat::config_path()).parent_path() / "match_history.txt"));
     }
 
     fe.set_texture_callback([&](formats::Model& ground, const formats::LoadedMap& lm) { render::texture_map_ground(ground, store, lm); });
@@ -785,6 +952,7 @@ int main(int argc, char** argv) {
 #endif
         static int frame_failures = 0;
         bool cont = true;
+        perf.frame(fe, in.view_w, in.view_h);
         try {
             static int cam_frame = 0;
             ++cam_frame;
@@ -878,6 +1046,10 @@ int main(int argc, char** argv) {
                 fe.active_match()->set_keep_status_layer(true);
             }
             { OMC_PROF_SCOPE("fe.step"); cont = fe.step(scripted, dt_ms, scene, cam); }
+            if (app::FrameMonitor* fm = app::frame_monitor()) {
+                if (const app::MeleeGame* g = fe.active_match()) fm->selection(g->selection());
+                else fm->no_selection();
+            }
             { OMC_PROF_SCOPE("fe.overlay"); fe.build_overlay(in.view_w, in.view_h, overlay); }
             render::set_os_cursor_hidden(fe.cursor_drawn());
             frame_failures = 0;
@@ -1033,6 +1205,7 @@ int main(int argc, char** argv) {
         return cont;
     };
 
+    app::start_frame_monitor(plat::get_config("frame_monitor"), plat::config_path());
     fe.set_reveal_map(no_fog);
     fe.set_ground_fog(!no_fog);
     fe.set_software_cursor(png_at.empty());
@@ -1057,6 +1230,7 @@ int main(int argc, char** argv) {
             float x = 0.0f, y = 0.0f;
             std::string key;
             std::string screen;
+            std::string boot;
             float dt = -1.0f;
         };
         std::vector<HeadlessMove> moves;
@@ -1075,6 +1249,7 @@ int main(int argc, char** argv) {
                 const std::string a = item.substr(c1 + 1, c2 - c1 - 1), b = item.substr(c2 + 1);
                 if (a == "key") m.key = b;
                 else if (a == "follow") m.screen = b;
+                else if (a == "screen") m.boot = b;
                 else if (a == "dt") m.dt = float(std::atof(b.c_str()));
                 else {
                     m.x = float(std::atof(a.c_str()));
@@ -1090,6 +1265,7 @@ int main(int argc, char** argv) {
             for (const HeadlessMove& m : moves)
                 if (m.frame == f) {
                     if (m.dt > 0.0f) hdt = m.dt;
+                    else if (!m.boot.empty()) app::FrontEnd::request_boot_screen(m.boot);
                     else if (!m.screen.empty()) {
                         const bool ok = fe.follow_route(m.screen);
                         std::fprintf(stderr, "HEADLESS follow %s at frame %u: %s\n", m.screen.c_str(), unsigned(f), ok ? "ok" : "refused");
@@ -1123,9 +1299,38 @@ int main(int argc, char** argv) {
         }
         return 0;
     }
+    std::optional<app::StartJob> start_job, menu_job;
+    if (maps_in_window) start_job.emplace(find_maps);
+    const bool menu_in_window = maps_in_window && !std::getenv("OMC_START_MENU_OLD") && !render::frame_prof().on;
+    bool maps_wait = maps_in_window, first_frame = true;
+    float start_part = 0.0f;
+    const auto window_frame = [&](const render::InputState& in, float dt_ms, std::vector<render::SceneInstance>& scene, render::Camera& cam,
+                                  std::vector<std::uint8_t>& overlay) -> bool {
+        if (maps_wait) {
+            if (menu_in_window && !menu_job && in.view_w && in.view_h)
+                menu_job.emplace([&fe, w = in.view_w, h = in.view_h](app::StartProgress& p) { fe.prepare_menu(w, h, p); }, app::kStartMenuSteps);
+            const bool ready = start_job->ready() && (!menu_in_window || (menu_job && menu_job->ready()));
+            if (ready) {
+                start_job->finish();
+                if (menu_job) menu_job->finish();
+                fe.set_maps(with_casc(std::move(folder_entries)));
+                maps_wait = false;
+                start_mark("map list and menu");
+            } else {
+                std::this_thread::sleep_for(std::chrono::milliseconds(15));
+            }
+            start_part = std::max(start_part, app::start_fraction(start_job->progress(), menu_job ? &menu_job->progress() : nullptr));
+            app::paint_start_progress(overlay, in.view_w, in.view_h, start_part);
+            return !in.quit;
+        }
+        const bool more = frame(in, dt_ms, scene, cam, overlay);
+        if (first_frame) start_mark("first menu frame built");
+        first_frame = false;
+        return more;
+    };
     try {
         render::WindowResult r = render::run_game_window(
-            frame, &store, canvas_w, canvas_h, "", exit_after, [&] { return fe.current_environment(); },
+            window_frame, &store, canvas_w, canvas_h, "", exit_after, [&] { return fe.current_environment(); },
             app::melee_shadow_clip(cat),
             [&]() -> const render::FogField* { return fe.ground_fog(); });
         if (!r.created) {

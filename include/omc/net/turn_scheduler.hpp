@@ -8,7 +8,9 @@
 
 namespace omc::net {
 
-enum class NetCommandKind : uint8_t { Game = 0, Pause = 1, Resume = 2 };
+enum class NetCommandKind : uint8_t { Game = 0, Pause = 1, Resume = 2, Surrender = 3, Leave = 4, Drop = 5 };
+inline constexpr NetCommandKind kLastPeerCommand = NetCommandKind::Leave;
+inline constexpr NetCommandKind kLastTurnCommand = NetCommandKind::Drop;
 
 struct NetCommand {
     int32_t slot = 0;
@@ -37,8 +39,36 @@ struct TurnConfig {
     int32_t catch_up_until_ticks = 2;
     int32_t max_extra_ticks_per_frame = 2;
     int32_t max_ticks_per_frame = 8;
+    int32_t max_pauses_per_slot = 0;
+    double pause_hold_ms = 30000.0;
 
     static double interval_for(int32_t turn_ticks, double ticks_per_second);
+};
+
+struct DesyncGroup {
+    uint64_t hash = 0;
+    std::vector<int32_t> slots;
+};
+
+struct DesyncNotice {
+    uint32_t turn = 0;
+    std::vector<DesyncGroup> groups;
+    std::vector<int32_t> minority;
+};
+
+struct PauseBook {
+    bool paused = false;
+    int32_t by = -1;
+    double since = 0.0;
+    std::map<int32_t, int32_t> used;
+
+    int32_t count(int32_t slot) const;
+    bool may_pause(int32_t slot, int32_t limit) const { return !paused && count(slot) < limit; }
+    bool may_resume(int32_t slot, double now_ms, double hold_ms) const {
+        return paused && (slot == by || now_ms - since >= hold_ms);
+    }
+    std::vector<uint8_t> rule(const NetCommand& c, double now_ms, int32_t limit, double hold_ms);
+    bool follow(const NetCommand& c, double now_ms, int32_t limit);
 };
 
 enum class SubmitResult : uint8_t { Queued, Duplicate, Gap, Rejected, Kicked, Flood, NotPlaying };
@@ -53,6 +83,13 @@ public:
     SubmitResult submit(const NetCommand& c);
     bool acknowledge(int32_t slot, uint32_t turn, uint64_t hash);
     void leave(int32_t slot);
+    void drop(int32_t slot);
+    void resume_at(uint32_t turn, bool paused, int32_t slot, uint32_t next_seq);
+    void restore_pauses(PauseBook book) { pauses_ = std::move(book); }
+    bool waiting_for(int32_t slot) const;
+    bool held_up_by(int32_t slot) const;
+    int64_t last_ack(int32_t slot) const;
+    bool playing(int32_t slot) const;
     void install_validator(Validator v) { validator_ = std::move(v); }
 
     std::vector<Turn> poll(double now_ms);
@@ -64,6 +101,8 @@ public:
     int32_t strikes(int32_t slot) const;
     bool kicked(int32_t slot) const;
     int64_t desync_turn() const { return desync_turn_; }
+    const DesyncNotice& desync() const { return desync_; }
+    bool desync_halted() const { return desync_halt_; }
     std::size_t queued() const { return incoming_.size(); }
     std::size_t pending_hash_turns() const { return hashes_.size(); }
     const TurnConfig& config() const { return cfg_; }
@@ -76,7 +115,9 @@ private:
         uint32_t next_seq = 0;
         int32_t strikes = 0;
         int32_t queued = 0;
+        bool gone = false;
     };
+    void purge(int32_t slot);
     bool can_release(uint32_t n) const;
     Turn emit();
     void record_hash(int32_t slot, uint32_t turn, uint64_t hash);
@@ -87,14 +128,19 @@ private:
     TurnConfig cfg_;
     std::map<int32_t, Slot> slots_;
     std::deque<NetCommand> incoming_;
+    std::vector<NetCommand> injected_;
     Validator validator_;
     uint32_t next_turn_ = 0;
     double next_due_ = 0.0;
     double stalled_since_ = -1.0;
     bool started_ = false;
     bool paused_ = false;
+    PauseBook pauses_;
+    double clock_ms_ = 0.0;
     std::map<uint32_t, std::map<int32_t, uint64_t>> hashes_;
     int64_t desync_turn_ = -1;
+    DesyncNotice desync_;
+    bool desync_halt_ = false;
 };
 
 struct TurnAck {
@@ -109,6 +155,9 @@ public:
     bool receive(Turn t);
     std::vector<Turn> take_due();
     bool can_step() const { return remaining_ > 0; }
+    bool turn_ends() const { return remaining_ == 1; }
+    uint32_t expected_turn() const { return expect_; }
+    std::size_t queued_turns() const { return queue_.size(); }
     void stepped(uint64_t hash);
     std::vector<TurnAck> take_acks();
 
