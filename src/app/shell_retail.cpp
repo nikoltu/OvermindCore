@@ -8,10 +8,13 @@
 #include <exception>
 #include <functional>
 
+#include "omc/app/menu_ahead.hpp"
 #include "omc/app/overlay_draw.hpp"
 #include "omc/app/ui_layout_source.hpp"
 #include "omc/casc/storage.hpp"
-#include "omc/render/frame_prof.hpp"
+#include "omc/core/xml.hpp"
+#include "omc/core/frame_prof.hpp"
+#include "omc/ui/paint_probe.hpp"
 
 namespace omc::app {
 
@@ -117,16 +120,23 @@ int RetailGlue::hot_letter(const std::string& ref) const {
     return int(plain_text(r.substr(0, at)).size());
 }
 
-ui::FontStyle RetailGlue::style(const std::string& name) {
-    if (!styles_) return ui::FontStyle{};
+const ui::FontStyle& RetailGlue::style(const std::string& name) {
+    static const ui::FontStyle none;
+    if (!styles_) return none;
+    const bool by_race = !skin_.empty() && name.rfind("@@", 0) == 0;
+    const std::string raced_key = by_race ? name + '\x1f' + skin_ : std::string();
+    const std::string& key = by_race ? raced_key : name;
+    const auto known = style_cache_.find(key);
+    if (known != style_cache_.end()) return known->second;
+    ui::FontStyle& out = style_cache_[key];
     std::string n = name;
     const bool raced = n.rfind("@@", 0) == 0;
     while (!n.empty() && (n[0] == '@' || n[0] == '#')) n.erase(0, 1);
     if (raced && !skin_.empty()) {
         const ui::FontStyle st = styles_->resolve(n + "_" + skin_);
-        if (st.ok()) return st;
+        if (st.ok()) return out = st;
     }
-    return styles_->resolve(n);
+    return out = styles_->resolve(n);
 }
 
 const render::OverlayFont* RetailGlue::font(const ui::FontStyle& st) {
@@ -151,7 +161,7 @@ const render::OverlayFont* RetailGlue::font(const ui::FontStyle& st) {
 }
 
 float RetailGlue::text_width(const std::string& text, const std::string& style_name, float px_per_unit) {
-    const ui::FontStyle st = style(style_name);
+    const ui::FontStyle& st = style(style_name);
     const int h = st.height > 0 ? st.height : 16;
     const std::string s = st.uppercase ? upper(text) : text;
     const render::OverlayFont* f = font(st);
@@ -171,8 +181,14 @@ void RetailGlue::draw_label(std::vector<std::uint8_t>& rgba, std::uint32_t w, st
                             const std::string& raw, const std::string& style_name, float px_per_unit, const ui::FrameLook& look,
                             float alpha, int hot) {
     if (raw.empty() || alpha < 0.5f || rgba.size() < std::size_t(w) * h * 4) return;
+    ui::PaintHash id;
+    id.text(raw.data(), raw.size());
+    const std::uint64_t label_op = id.h;
+    int known = 0;
+    if (ui::paint_probe().op_skip(label_op, ui::PaintRect{ui::paint_region().x0, ui::paint_region().y0, ui::paint_region().x1, ui::paint_region().y1}, known)) return;
+    const ui::PaintOpScope op(label_op);
     OMC_PROF_SCOPE("ui.label");
-    const ui::FontStyle st = style(style_name);
+    const ui::FontStyle& st = style(style_name);
     const std::string s = st.uppercase ? upper(raw) : raw;
     const int em = std::max(1, int(std::lround(float(st.height > 0 ? st.height : 16) * px_per_unit)));
     const render::OverlayFont* f = font(st);
@@ -245,7 +261,18 @@ ui::PaintImage RetailGlue::image(const std::string& ref) {
             return out;
         }
     }
-    const IconAtlas::Icon& icon = atlas_.get(store_, path);
+    auto at = art_.find(path);
+    if (at == art_.end() && ahead_ && ahead_->on) {
+        ahead_->ask("art|" + path, [this, path](RetailGlue& g) -> MenuAhead::Adopt {
+            auto got = std::make_shared<ArtMap>();
+            got->emplace(path, load_art(g.store_, path));
+            return [this, got] { adopt_art(std::move(*got)); };
+        });
+        return out;
+    }
+    if (at == art_.end()) at = art_.emplace(path, load_art(store_, path)).first;
+    at->second.used = mapped_frame_;
+    const IconAtlas::Icon& icon = at->second.icon;
     if (!icon.ok()) {
         if (!missing_[ref]) {
             missing_[ref] = true;
@@ -262,6 +289,15 @@ ui::PaintImage RetailGlue::image(const std::string& ref) {
 RetailGlue::Backdrop RetailGlue::backdrop(const std::string& template_path) {
     Backdrop b;
     if (!ready()) return b;
+    if (ahead_ && ahead_->on) {
+        const auto known = backdrop_cache_.find(template_path);
+        if (known != backdrop_cache_.end()) return known->second;
+        ahead_->ask("back|" + template_path, [this, template_path](RetailGlue& g) -> MenuAhead::Adopt {
+            const Backdrop found = g.backdrop(template_path);
+            return [this, template_path, found] { backdrop_cache_[template_path] = found; };
+        });
+        throw MenuPending{};
+    }
     const ui::LayoutSet* set = layout_namespace(store_, kCoreLayoutRoot);
     const ui::Frame* src = set ? set->find_template(template_path) : nullptr;
     if (!src) return b;
@@ -299,8 +335,17 @@ RetailGlue::Backdrop RetailGlue::backdrop(const std::string& template_path) {
 }
 
 RetailGlue::ListGeom RetailGlue::pulldown_list(const std::string& template_path) {
-    ListGeom g;
-    if (!ready()) return g;
+    const auto had = list_cache_.find(template_path);
+    if (had != list_cache_.end()) return had->second;
+    if (!ready()) return ListGeom{};
+    if (ahead_ && ahead_->on) {
+        ahead_->ask("list|" + template_path, [this, template_path](RetailGlue& helper) -> MenuAhead::Adopt {
+            const ListGeom found = helper.pulldown_list(template_path);
+            return [this, template_path, found] { list_cache_[template_path] = found; };
+        });
+        throw MenuPending{};
+    }
+    ListGeom& g = list_cache_[template_path];
     const ui::LayoutSet* set = layout_namespace(store_, kCoreLayoutRoot);
     const ui::Frame* src = set ? set->find_template(template_path) : nullptr;
     if (!src) return g;
@@ -365,9 +410,15 @@ const RetailGlue::Scene* RetailGlue::build_scene(const std::string& template_pat
     for (const std::string& n : show) key += "|" + n;
     if (!edit_tag.empty()) key += "|#" + edit_tag;
     auto it = scenes_.find(key);
-    if (it != scenes_.end()) return it->second.frames.empty() ? nullptr : &it->second;
-    if (scenes_.size() > 48) scenes_.clear();
-    Scene& s = scenes_[key];
+    if (it != scenes_.end()) {
+        it->second.used = mapped_frame_;
+        return it->second.frames.empty() ? nullptr : &it->second;
+    }
+    if (ahead_ && ahead_->on) {
+        ask_scene(key, template_path, view_w, view_h, show, edit_tag, edit, true);
+        throw MenuPending{};
+    }
+    Scene& s = scene_slot(key);
     s.root = template_path;
     s.view_w = view_w;
     s.view_h = view_h;
@@ -467,6 +518,25 @@ std::string RetailGlue::race_constant(const std::string& name) const {
     return v ? *v : std::string();
 }
 
+std::string RetailGlue::constant(const std::string& name) const {
+    const ui::LayoutSet* set = layout_namespace(store_, kCoreLayoutRoot);
+    const std::string* v = set ? set->constant(name) : nullptr;
+    return v ? *v : std::string();
+}
+
+float RetailGlue::template_value(const std::string& template_path, const std::string& frame, const std::string& prop, float fallback) const {
+    const ui::LayoutSet* set = layout_namespace(store_, kCoreLayoutRoot);
+    const ui::Frame* src = set ? set->find_template(template_path) : nullptr;
+    if (!src) return fallback;
+    try {
+        const ui::Frame inst = set->instantiate(*src);
+        if (const ui::Frame* f = inst.name == frame ? &inst : inst.find(frame))
+            if (const core::XmlNode* p = f->prop(prop)) return std::stof(p->attr_or("val", ""));
+    } catch (const std::exception&) {
+    }
+    return fallback;
+}
+
 int RetailGlue::find(const Scene& s, const std::string& name, const std::string& parent) const {
     for (std::size_t i = 0; i < s.frames.size(); ++i)
         if (s.frames[i].name == name && (parent.empty() || s.frames[i].parent == parent)) return int(i);
@@ -497,8 +567,92 @@ bool age_old() {
 }
 }
 
+RetailGlue::Art RetailGlue::load_art(casc::Storage& store, const std::string& path) {
+    IconAtlas one;
+    return Art{one.get(store, path), 0};
+}
+
+void RetailGlue::adopt_art(ArtMap&& from) {
+    for (auto& kv : from) {
+        kv.second.used = mapped_frame_;
+        art_.emplace(kv.first, std::move(kv.second));
+    }
+}
+
+std::size_t RetailGlue::art_bytes() const {
+    std::size_t n = 0;
+    for (const auto& kv : art_) n += kv.second.icon.rgba.size();
+    return n;
+}
+
+void RetailGlue::trim_art() {
+    constexpr std::size_t kMost = std::size_t(96) << 20;
+    constexpr std::uint64_t kIdle = 600;
+    std::size_t n = art_bytes();
+    render::frame_prof_count("ui.art_mb", double(n) / 1048576.0);
+    while (n > kMost) {
+        auto oldest = art_.end();
+        for (auto it = art_.begin(); it != art_.end(); ++it)
+            if (!it->second.icon.rgba.empty() && it->second.used + kIdle < mapped_frame_ && (oldest == art_.end() || it->second.used < oldest->second.used)) oldest = it;
+        if (oldest == art_.end()) return;
+        n -= oldest->second.icon.rgba.size();
+        art_.erase(oldest);
+    }
+}
+
+void RetailGlue::reset_pass() {
+    skin_.clear();
+    warn_tint_ = false;
+}
+
+RetailGlue::Scene& RetailGlue::scene_slot(const std::string& key) {
+    constexpr std::size_t kScenes = 48;
+    while (scenes_.size() > kScenes) {
+        auto oldest = scenes_.begin();
+        for (auto e = scenes_.begin(); e != scenes_.end(); ++e)
+            if (e->second.used < oldest->second.used) oldest = e;
+        if (oldest->second.used + 1 >= mapped_frame_) break;
+        scenes_.erase(oldest);
+    }
+    Scene& s = scenes_[key];
+    s.used = mapped_frame_;
+    return s;
+}
+
+void RetailGlue::ask_scene(const std::string& key, const std::string& template_path, std::uint32_t view_w, std::uint32_t view_h,
+                           const std::vector<std::string>& show, const std::string& edit_tag, const Edit& edit, bool wanted) {
+    const std::string race = skin_;
+    ahead_->ask("scene|" + key, [this, key, template_path, view_w, view_h, show, edit_tag, edit, race](RetailGlue& g) -> MenuAhead::Adopt {
+        g.skin_ = race;
+        g.build_scene(template_path, view_w, view_h, show, edit_tag, edit);
+        g.skin_.clear();
+        auto made = std::make_shared<Scene>();
+        const auto at = g.scenes_.find(key);
+        if (at != g.scenes_.end()) *made = std::move(at->second);
+        g.scenes_.clear();
+        auto art = std::make_shared<ArtMap>();
+        art->swap(g.art_);
+        return [this, key, made, art] {
+            adopt_art(std::move(*art));
+            Scene& s = scene_slot(key);
+            s = std::move(*made);
+            s.used = mapped_frame_;
+        };
+    }, wanted);
+}
+
+void RetailGlue::warm(std::uint32_t view_w, std::uint32_t view_h) {
+    if (!ahead_ || !ready()) return;
+    for (const AheadScene& a : ahead_scenes()) {
+        std::string key = std::string(a.path) + "|" + std::to_string(view_w) + "x" + std::to_string(view_h) + "|";
+        for (const std::string& n : a.show) key += "|" + n;
+        if (!scenes_.count(key)) ask_scene(key, a.path, view_w, view_h, a.show, std::string(), Edit{}, false);
+    }
+}
+
 void RetailGlue::end_frame() {
     ++mapped_frame_;
+    if (mapped_frame_ % 60 == 0) trim_art();
     if (age_old() || mapped_frame_ <= kMappedAge) return;
     const std::uint64_t cut = mapped_frame_ - kMappedAge;
     for (auto e = mapped_.begin(); e != mapped_.end();) {
@@ -605,6 +759,11 @@ int RetailGlue::paint_template_at(const std::string& template_path, const ui::Re
 int RetailGlue::paint(const Scene& s, std::vector<std::uint8_t>& rgba, std::uint32_t w, std::uint32_t h, const Look& look,
                       const Skip& skip, int only_subtree) {
     if (rgba.size() < std::size_t(w) * h * 4) return 0;
+    ui::PaintHash id;
+    id.add(s.frames.size(), only_subtree);
+    int known = 0;
+    if (ui::paint_probe().op_skip(id.h, ui::PaintRect{ui::paint_region().x0, ui::paint_region().y0, ui::paint_region().x1, ui::paint_region().y1}, known)) return known;
+    ui::PaintOpScope op(id.h);
     const std::vector<ui::SolvedFrame>* frames = &s.frames;
     const std::vector<ui::PaintProps>* props = &s.props;
     std::vector<ui::SolvedFrame> sub_f;
@@ -643,6 +802,7 @@ int RetailGlue::paint(const Scene& s, std::vector<std::uint8_t>& rgba, std::uint
     render::frame_prof_count("ui.px_par", double(ps.px_par.load() - par0));
     render::frame_prof_count("ui.calls_serial", double(ps.calls_serial.load() - cs0));
     render::frame_prof_count("ui.calls_par", double(ps.calls_par.load() - cp0));
+    op.result = drawn;
     return drawn;
 }
 

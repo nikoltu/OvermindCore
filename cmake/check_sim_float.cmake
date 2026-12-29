@@ -5,14 +5,14 @@ if(NOT DEFINED ROOT)
 endif()
 
 set(ALLOWED
-  "src/sim/world.cpp|#include <cmath>"
-  "src/sim/world.cpp|std::sqrt(double(area) / 4096.0)"
-  "src/sim/world.cpp|std::cos(ang)"
-  "src/sim/world.cpp|std::sin(ang)"
-  "src/sim/world.cpp|std::sqrt(v0 * v0 + 2.0 * a * d)"
-  "include/omc/sim/fixed.hpp|int32_t floor() const"
-  "include/omc/sim/fixed.hpp|int32_t trunc() const"
-  "include/omc/sim/fixed.hpp|int32_t round() const")
+  "src/sim/effects.cpp|#include <cmath>"
+  "src/sim/effects.cpp|std::sqrt(double(area) / 4096.0)"
+  "src/sim/effects.cpp|std::cos(ang)"
+  "src/sim/effects.cpp|std::sin(ang)"
+  "src/sim/effects.cpp|std::sqrt(v0 * v0 + 2.0 * a * d)"
+  "include/omc/core/fixed.hpp|int32_t floor() const"
+  "include/omc/core/fixed.hpp|int32_t trunc() const"
+  "include/omc/core/fixed.hpp|int32_t round() const")
 
 set(ROOTS sqrt cbrt hypot pow exp exp2 expm1 log log2 log10 log1p logb sin cos tan asin acos atan atan2 sinh cosh tanh
   asinh acosh atanh floor ceil round trunc rint nearbyint lround llround lrint llrint fmod remainder remquo fma fabs
@@ -22,7 +22,8 @@ set(CALL "(^|[^A-Za-z0-9_.>])((__builtin_)?(${ROOTS})[fl]?)[ \t]*\\(")
 set(QUALIFIED "std[ \t]*::[ \t]*(${ROOTS})[fl]?($|[^A-Za-z0-9_])")
 set(HEADER "#[ \t]*include[ \t]*<(cmath|math\\.h|tgmath\\.h|ctgmath|complex|valarray|random|numbers)>")
 
-file(GLOB_RECURSE FILES RELATIVE "${ROOT}" "${ROOT}/src/sim/*" "${ROOT}/include/omc/sim/*")
+file(GLOB_RECURSE FILES RELATIVE "${ROOT}" "${ROOT}/src/sim/*" "${ROOT}/include/omc/sim/*"
+  "${ROOT}/include/omc/core/fixed.hpp" "${ROOT}/include/omc/core/nav_grid.hpp" "${ROOT}/include/omc/core/terrain_map.hpp")
 list(SORT FILES)
 if(NOT FILES)
   message(FATAL_ERROR "No simulation sources under ${ROOT}")

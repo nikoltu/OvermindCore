@@ -4,7 +4,10 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <iterator>
+#include <tuple>
 
+#include "omc/app/shell_mission_archive.hpp"
 #include "omc/app/shell_mission_panel.hpp"
 #include "omc/app/shell_page.hpp"
 #include "omc/app/shell_retail.hpp"
@@ -264,6 +267,80 @@ std::string text_key_of(const std::string& title) {
     return out;
 }
 
+bool page_art_old() {
+    static const bool old = std::getenv("OMC_CAMPAIGN_PAGE_ART_OLD") != nullptr;
+    return old;
+}
+
+void blit_art(Ui& ui, RetailGlue& rg, Rect r, const std::string& texture, ui::SliceKind kind, float k, theme::Rgb tint, float alpha, bool additive) {
+    std::vector<std::uint8_t>* out = ui.canvas();
+    if (!out || r.empty()) return;
+    const ui::PaintImage img = rg.image(texture);
+    if (!img.ok()) return;
+    ui::PaintTarget t;
+    t.rgba = out;
+    t.w = ui.view_w();
+    t.h = ui.view_h();
+    ui::blit_frame(t, r.x0, r.y0, r.x1, r.y1, img, kind, true, k, tint.r, tint.g, tint.b, alpha, additive);
+}
+
+bool details_old() {
+    static const bool old = std::getenv("OMC_CAMPAIGN_DETAILS_OLD") != nullptr;
+    return old;
+}
+
+constexpr float kPatternAlpha = 0.4f, kPulldownTextInset = 16.0f;
+
+void more_face(Ui& ui, RetailGlue& rg, Rect r, float hk, const std::string& label, float hover) {
+    const bool fit = !details_old();
+    const float k = float(ui.view_h()) / RetailGlue::kRefH;
+    const int x0 = r.x0 + int(std::lround(kPulldownTextInset * hk));
+    const int x1 = x0 + int(std::lround(rg.text_width(label, "BattlenetStandardButton", k) * k)) + 2;
+    if (fit) ui.publish_region("campaign/more_label", Rect{x0, r.y0, x1, r.y1}, label);
+    if (!ui.skin() || !ui.skin()->pulldown(ui, r, fit ? std::string() : label, hover, true))
+        return void(retail_text(ui, rg, r, label, "CampaignPanelItemTitle", false));
+    std::vector<std::uint8_t>* out = ui.canvas();
+    if (!fit || !out) return;
+    ui::FrameLook look;
+    look.hover = hover;
+    rg.draw_label(*out, ui.view_w(), ui.view_h(), x0, r.y0, x1, r.y1, label, "BattlenetStandardButton", k, look, 1.0f);
+}
+
+std::string hub_progress(ShellCtx& ctx, const campaign::CampaignFlow& flow) {
+    if (const campaign::CampaignShown* told = ctx.campaign_shown(flow.name); told && !plain_text(told->text).empty()) return plain_text(told->text);
+    campaign::CompletedSet done;
+    int total = 0, won = 0;
+    for (const campaign::MissionInfo& m : flow.missions) {
+        if (!m.mission) continue;
+        if (ctx.mission_done(m.id)) done.insert(m.id);
+        if (m.map_path.empty()) continue;
+        ++total;
+        won += ctx.mission_done(m.id) ? 1 : 0;
+    }
+    if (total <= 0) return "No playable mission yet";
+    if (!details_old() && !mission_archive_old()) std::tie(won, total) = mission_archive_count(flow, done);
+    return "Missions: " + std::to_string(won) + " / " + std::to_string(total);
+}
+
+Rect pattern_rect(RetailGlue& rg, const RetailGlue::Scene& page, Rect panel, float hk) {
+    int width = int(std::lround(980.0f * hk));
+    if (const int i = rg.find(page, "ContentBGShimmer"); i >= 0 && !details_old()) width = int(std::lround(rg.px_rect(page, i).w));
+    return panel.empty() ? Rect{} : Rect{panel.x0, panel.y0, panel.x0 + width, panel.y1};
+}
+void custom_outline(Ui& ui, RetailGlue& rg, float k) {
+    const auto u = [k](float v) { return int(std::lround(v * k)); };
+    const Rect box{u(244.0f), u(83.0f), u(382.0f), u(111.0f)};
+    ui.fill(box, theme::Rgb{12, 33, 53}, 153);
+    const theme::Rgb line{34, 110, 145};
+    const int t = std::max(1, u(1.5f));
+    ui.fill(Rect{box.x0, box.y0, box.x1, box.y0 + t}, line);
+    ui.fill(Rect{box.x0, box.y1 - t, box.x1, box.y1}, line);
+    ui.fill(Rect{box.x0, box.y0, box.x0 + t, box.y1}, line);
+    ui.fill(Rect{box.x1 - t, box.y0, box.x1, box.y1}, line);
+    blit_art(ui, rg, Rect{box.x1 - u(32.0f), box.y0 + u(5.0f), box.x1 - u(8.0f), box.y1 - u(5.0f)},
+             "Assets/Textures/UI_Battlenet_Glues_SubnavExtendedButtons_Arrows.dds", ui::SliceKind::Stretch, k, line, 1.0f, false);
+}
+
 void subnav_row(Ui& ui, RetailGlue& rg) {
     std::vector<std::uint8_t>* out = ui.canvas();
     const float k = float(ui.view_h()) / RetailGlue::kRefH;
@@ -285,7 +362,12 @@ void subnav_row(Ui& ui, RetailGlue& rg) {
     const ui::PaintImage slab = rg.image("@UI/Glues_Battlenet_TopNav_BottomHighlightAnim");
     ui.fill(Rect{ox0, y1 - std::max(1, int(std::lround(2.0f * k))), ox1, y1}, theme::Rgb{0, 160, 255});
     (void)slab;
-    const int cx0 = int(std::lround(244.0f * k)), cx1 = int(std::lround(380.0f * k));
+    int cx0 = int(std::lround(244.0f * k)), cx1 = int(std::lround(380.0f * k));
+    if (!page_art_old()) {
+        custom_outline(ui, rg, k);
+        cx0 = int(std::lround(250.0f * k));
+        cx1 = int(std::lround(348.0f * k));
+    }
     rg.draw_label(*out, ui.view_w(), ui.view_h(), cx0, cy - int(std::lround(14.0f * k)), cx1, cy + int(std::lround(14.0f * k)), custom.empty() ? "CUSTOM" : custom,
                   "BattlenetTopNav", k * 0.8f, ui::FrameLook{}, 1.0f);
 }
@@ -308,11 +390,161 @@ bool back_to_hub(Ui& ui, ShellCtx& ctx, RetailGlue& rg, const RetailGlue::Scene&
         rg.paint(page, *out, ui.view_w(), ui.view_h(), [lk](const std::string&) { return lk; }, [](const ui::SolvedFrame& f) { return f.name == "Label"; }, back);
         std::string label = rg.text("@UI/CampaignPanel/BacktoCampaignSelection");
         if (label.empty() || label[0] == '@') label = "BACK TO CAMPAIGN SELECTION";
-        rg.draw_label(*out, ui.view_w(), ui.view_h(), int(std::lround(r.x + 42.0f * k)), int(std::lround(r.y + 4.0f * k)), int(std::lround(r.x + 460.0f * k)),
+        const float text_x = page_art_old() ? 42.0f : 53.0f;
+        if (const int n = rg.find(page, "NormalImage", "BackButton"); n >= 0 && !page_art_old()) {
+            const ui::PaintImage arrow = rg.image("Assets/Textures/UI_Glues_BlueButtons_PageArrow.dds");
+            const ui::Rect b = rg.px_rect(page, n);
+            if (arrow.ok()) {
+                const float cx = b.x + b.w * 0.5f, cy = b.y + b.h * 0.5f, hw = float(arrow.w) * k * 0.5f, hh = float(arrow.h) * k * 0.5f;
+                blit_art(ui, rg, Rect{int(std::lround(cx - hw)), int(std::lround(cy - hh)), int(std::lround(cx + hw)), int(std::lround(cy + hh))},
+                         "Assets/Textures/UI_Glues_BlueButtons_PageArrow.dds", ui::SliceKind::Stretch, k, theme::Rgb{255, 255, 255}, 1.0f, false);
+            }
+        }
+        rg.draw_label(*out, ui.view_w(), ui.view_h(), int(std::lround(r.x + text_x * k)), int(std::lround(r.y + 4.0f * k)), int(std::lround(r.x + 470.0f * k)),
                       int(std::lround(r.y + r.h - 4.0f * k)), label, "Campaign_BackButton", k, lk, 1.0f);
     }
     (void)ctx;
     return clicked;
+}
+
+bool new_campaign_old() {
+    static const bool old = std::getenv("OMC_NEW_CAMPAIGN_OLD") != nullptr;
+    return old;
+}
+
+constexpr const char* kNewCampaign = "campaign/new";
+
+void hexagon(Ui& ui, int cx, int cy, float radius, theme::Rgb c, std::uint8_t alpha) {
+    for (int y = -int(radius); y <= int(radius); ++y) {
+        const int half = int(std::lround(std::min(radius * 0.866f, (radius - std::fabs(float(y))) * 1.732f)));
+        if (half > 0) ui.fill(Rect{cx - half, cy + y, cx + half, cy + y + 1}, c, alpha);
+    }
+}
+
+void new_campaign_dialog(Ui& ui, ShellCtx& ctx, RetailGlue& rg, float hk) {
+    static int chosen = -1;
+    if (ui.state().modal != kNewCampaign) {
+        chosen = -1;
+        return;
+    }
+    const float mid = float(ui.view_w()) * 0.5f;
+    const auto at = [hk](float v) { return int(std::lround(v * hk)); };
+    const auto box = [&](float x0, float y0, float x1, float y1) {
+        return Rect{int(std::lround(mid + (x0 - 768.0f) * hk)), at(y0), int(std::lround(mid + (x1 - 768.0f) * hk)), at(y1)};
+    };
+    const auto words = [&](const std::string& key, const char* fallback) {
+        std::string t = rg.text(key);
+        return t.empty() || t[0] == '@' ? std::string(fallback) : t;
+    };
+    const Rect frame = box(467.0f, 166.0f, 1069.0f, 698.0f);
+    if (!ui.modal_begin_bare(kNewCampaign, frame, "SELECT DIFFICULTY")) return;
+    ui.fill(Rect{0, 0, int(ui.view_w()), int(ui.view_h())}, theme::Rgb{0, 0, 0}, 170);
+    ui.fill(frame, theme::Rgb{2, 12, 34}, 245);
+    const theme::Rgb line{38, 122, 230};
+    const int t = std::max(2, at(3.0f));
+    ui.fill(Rect{frame.x0, frame.y0, frame.x1, frame.y0 + t}, line);
+    ui.fill(Rect{frame.x0, frame.y1 - t, frame.x1, frame.y1}, line);
+    ui.fill(Rect{frame.x0, frame.y0, frame.x0 + t, frame.y1}, line);
+    ui.fill(Rect{frame.x1 - t, frame.y0, frame.x1, frame.y1}, line);
+    retail_text(ui, rg, box(483.0f, 186.0f, 1052.0f, 214.0f), words("@UI/DifficultySelectionDialogTitle", "SELECT DIFFICULTY"), "BattlenetTopNav", false);
+    static const char* const kNames[] = {"CASUAL", "NORMAL", "HARD", "BRUTAL"};
+    const Align left = Align::Left;
+    for (int i = 0; i < 4; ++i) {
+        const float y = 231.0f + 97.0f * float(i);
+        const Rect row = box(483.0f, y, 1052.0f, y + 86.0f);
+        Ui::BareLook look;
+        if (ui.bare_button(std::string(kNewCampaign) + "/level" + std::to_string(i + 1), row, kNames[i], Opts{}, &look)) chosen = i;
+        const bool lit = chosen == i;
+        ui.fill(row, theme::Rgb{14, 32, 66});
+        ui.fill(Rect{row.x0 + 1, row.y0 + 1, row.x1 - 1, row.y1 - 1}, lit ? theme::Rgb{6, 34, 84} : look.hover > 0.5f ? theme::Rgb{3, 16, 40} : theme::Rgb{0, 1, 6});
+        const Rect hex = box(512.0f, y + 19.0f, 554.0f, y + 67.0f);
+        const int cx = (hex.x0 + hex.x1) / 2, cy = (hex.y0 + hex.y1) / 2;
+        hexagon(ui, cx, cy, 24.0f * hk, lit ? theme::Rgb{90, 180, 255} : theme::Rgb{38, 62, 142}, 255);
+        hexagon(ui, cx, cy, 21.0f * hk, lit ? theme::Rgb{30, 110, 220} : theme::Rgb{4, 8, 40}, 255);
+        const theme::Rgb name = lit ? theme::Rgb{235, 250, 255} : theme::Rgb{150, 190, 225};
+        const theme::Rgb note{62, 118, 158};
+        retail_text(ui, rg, box(577.0f, y + 19.0f, 1040.0f, y + 43.0f), kNames[i], "CampaignPanelItemTitle", false, &name, &left);
+        retail_text(ui, rg, box(578.0f, y + 41.0f, 1044.0f, y + 60.0f),
+                    words("@UI/Difficulty0" + std::to_string(i + 1) + "CampaignDescription", ""), "CampaignPanelLastMissionDescription", false, &note, &left);
+        ui.focus_outline(row, look.focused);
+    }
+    Opts ok;
+    ok.enabled = chosen >= 0;
+    ok.why_disabled = "Choose a difficulty first.";
+    const bool go = ui.button(std::string(kNewCampaign) + "/ok", box(564.0f, 630.0f, 762.0f, 671.0f), "OK", ButtonKind::Primary, ok) && chosen >= 0;
+    const bool cancel = ui.button(std::string(kNewCampaign) + "/cancel", box(774.0f, 630.0f, 972.0f, 671.0f), "CANCEL", ButtonKind::Normal, Opts{});
+    ui.modal_end();
+    if (!go && !cancel) return;
+    ui.close_modal();
+    if (go && !ctx.begin_campaign(chosen + 1)) ctx.fx.toast("The campaign could not be started.", true);
+}
+
+void more_menu(Ui& ui, ShellCtx& ctx, RetailGlue& rg, Rect r, float hk, const campaign::MissionInfo* first) {
+    const auto at = [hk](float v) { return int(std::lround(v * hk)); };
+    struct Entry {
+        const char* id;
+        const char* key;
+        bool enabled;
+    };
+    static constexpr Entry kEntries[] = {{"NEW CAMPAIGN", "@UI/CampaignPanelNewCampaign_Control", true},
+                                         {"LOAD SAVED GAME", "@UI/CampaignPanelLoad_Control", true},
+                                         {"WATCH CINEMATIC", "@UI/CampaignPanelWatchMovie_Control", false},
+                                         {"STORY SO FAR", "@UI/CampaignPanelWatchStorySoFar_Control", false},
+                                         {"MISSION ARCHIVES", "@UI/BattleReportPanelTitle", true}};
+    const std::string menu = "campaign/more";
+    const bool open = ui.state().modal == menu;
+    const int row_h = ui.touch_row(at(21.0f));
+    const Rect box{r.x0 - at(4.0f), r.y1 + at(5.0f), r.x1 + at(2.0f), r.y1 + at(15.0f) + row_h * int(std::size(kEntries))};
+    const bool in_menu = open && ui.modal_begin_bare(menu, box, "MORE");
+    std::string label = rg.text("@UI/CampaignPanel/More");
+    if (label.empty() || label[0] == '@') label = "MORE";
+    Ui::BareLook face;
+    Opts o;
+    o.hint = "New campaign, saved games, mission archives.";
+    if (ui.bare_button("campaign/missions", r, label, o, &face)) {
+        if (open) ui.close_modal();
+        else ui.open_modal(menu);
+    }
+    more_face(ui, rg, r, hk, upper_text(label), face.hover);
+    ui.focus_outline(r, face.focused);
+    if (!in_menu) return;
+    ui.fill(box, theme::Rgb{4, 14, 30}, 240);
+    const theme::Rgb line{40, 110, 180};
+    const int t = std::max(1, at(1.5f));
+    ui.fill(Rect{box.x0, box.y0, box.x1, box.y0 + t}, line);
+    ui.fill(Rect{box.x0, box.y1 - t, box.x1, box.y1}, line);
+    ui.fill(Rect{box.x0, box.y0, box.x0 + t, box.y1}, line);
+    ui.fill(Rect{box.x1 - t, box.y0, box.x1, box.y1}, line);
+    int picked = -1;
+    int y = box.y0 + at(5.0f);
+    for (int i = 0; i < int(std::size(kEntries)); ++i, y += row_h) {
+        const Entry& e = kEntries[i];
+        const Rect row{box.x0 + at(3.0f), y, box.x1 - at(3.0f), y + row_h};
+        Opts item;
+        item.enabled = e.enabled;
+        item.why_disabled = "The cinematics are not part of this client yet.";
+        Ui::BareLook bl;
+        const std::string id = std::string("campaign/missions/") + e.id;
+        if (ui.bare_button(id, row, e.id, item, &bl) && e.enabled) picked = i;
+        if (bl.hover > 0.5f || bl.focused) ui.fill(row, theme::Rgb{20, 70, 130}, 140);
+        std::string text = rg.text(e.key);
+        if (text.empty() || text[0] == '@') text = e.id;
+        const theme::Rgb ink = !e.enabled ? theme::Rgb{60, 90, 120} : bl.hover > 0.5f ? theme::Rgb{235, 250, 255} : theme::Rgb{82, 168, 220};
+        retail_text(ui, rg, Rect{row.x0 + at(7.0f), row.y0, row.x1, row.y1}, upper_text(text), "CampaignPanelItemTitle", false, &ink);
+    }
+    ui.modal_end();
+    if (picked < 0) return;
+    ui.close_modal();
+    if (picked == 1) {
+        ctx.router.follow("Load Game");
+        return;
+    }
+    if (picked == 0 && !new_campaign_old()) {
+        ui.open_modal(kNewCampaign);
+        return;
+    }
+    if (picked == 0 && first) ctx.pick_mission(first->id);
+    ctx.router.follow("select mission");
 }
 
 }
@@ -354,6 +586,9 @@ bool screen_campaign_hub(Ui& ui, ShellCtx& ctx) {
         const Rect hit{cx - int(std::lround(175.0f * k)), int(std::lround(100.0f * k)), cx + int(std::lround(175.0f * k)), int(std::lround(1100.0f * k))};
         if (!pack_status.empty())
             ui.publish_region("campaign/hub/" + std::to_string(i) + "/status", Rect{cx - int(std::lround(175.0f * k)), int(std::lround(223.5f * k)), cx + int(std::lround(175.0f * k)), int(std::lround(251.5f * k))}, pack_status);
+        const std::string counted = has ? hub_progress(ctx, flows[std::size_t(fi)]) : std::string();
+        if (has)
+            ui.publish_region("campaign/hub/" + std::to_string(i) + "/progress", Rect{cx - int(std::lround(175.0f * k)), int(std::lround(223.5f * k)), cx + int(std::lround(175.0f * k)), int(std::lround(251.5f * k))}, counted);
         Opts o;
         o.enabled = has;
         o.hint = has ? "Open this campaign." : "This campaign is not in the game data.";
@@ -375,14 +610,7 @@ bool screen_campaign_hub(Ui& ui, ShellCtx& ctx) {
             if (episode.empty() || episode[0] == '@') episode = i == 0 ? "EPISODE I" : i == 1 ? "EPISODE II" : i == 2 ? "EPISODE III" : "MISSION PACKS";
             std::string progress;
             if (has) {
-                const std::vector<campaign::MissionInfo>& ms = flows[std::size_t(fi)].missions;
-                int total = 0, done = 0;
-                for (const campaign::MissionInfo& m : ms)
-                    if (m.mission && !m.map_path.empty()) {
-                        ++total;
-                        done += ctx.mission_done(m.id) ? 1 : 0;
-                    }
-                progress = total > 0 ? "Missions: " + std::to_string(done) + " / " + std::to_string(total) : std::string("No playable mission yet");
+                progress = counted;
             } else {
                 progress = "Not in the game data";
                 if (!pack_status.empty()) progress = pack_status;
@@ -463,23 +691,30 @@ bool screen_campaign_page(Ui& ui, ShellCtx& ctx) {
         if (!page) return false;
     }
     const int left = side + at(327.0f);
-    const std::string heading = upper_text(title) + (total > 0 && done == total ? " COMPLETED!" : std::string());
+    const campaign::CampaignShown* told = ctx.campaign_shown(flow.name);
+    const IconAtlas::Icon* told_image = told && !told->image.empty() ? ctx.data_image(told->image) : nullptr;
+    const std::string heading = upper_text(title) + ((total > 0 && done == total) || (told && told->finished) ? " COMPLETED!" : std::string());
     std::string body = rg->text("@UI/" + text_key_of(title) + "Description");
     if (body.empty() || body[0] == '@') body = shown ? shown->summary : std::string();
     const Rect pr = px_of(rg->px_rect(*page, rg->find(*page, "MapPreviewIcon")));
     const Rect panel = px_of(rg->px_rect(*page, rg->find(*page, "ContentBG")));
     ui.publish_region("campaign/panel", panel);
-    ui.publish_region("campaign/preview", pr, shown ? shown->loading_image : std::string());
+    ui.publish_region("campaign/preview", pr, told_image ? told->image : shown ? shown->loading_image : std::string());
     const int pw = at(195.0f), ph = at(130.0f);
     const Rect pic{(pr.x0 + pr.x1 - pw) / 2, (pr.y0 + pr.y1 - ph) / 2, (pr.x0 + pr.x1 + pw) / 2, (pr.y0 + pr.y1 + ph) / 2};
 
+    const Rect pattern = page_art_old() ? Rect{} : pattern_rect(*rg, *page, panel, hk);
+    if (!pattern.empty()) ui.publish_region("campaign/pattern", pattern);
     if (std::vector<std::uint8_t>* out = ui.canvas()) {
         const auto look = [](const std::string&) { return ui::FrameLook{}; };
         for (const char* n : {"ContentBGBlur", "ContentBG"}) {
             const int i = rg->find(*page, n);
             if (i >= 0) rg->paint(*page, *out, ui.view_w(), ui.view_h(), look, nullptr, i);
         }
+        blit_art(ui, *rg, pattern, "@UI/SC2_UI_Battlenet_Glue_Campaign_PanelBg_Mask", ui::SliceKind::Stretch, k, theme::Rgb{255, 255, 255},
+                 details_old() ? 0.07f : kPatternAlpha, true);
         ctx.campaign_hero_front(*out, ui.view_w(), ui.view_h());
+        if (!page_art_old()) chrome_chat_front(ui, ctx);
         for (const char* n : {"BorderTop", "BorderBottom"}) {
             const int i = rg->find(*page, n);
             if (i >= 0) rg->paint(*page, *out, ui.view_w(), ui.view_h(), look, nullptr, i);
@@ -491,15 +726,22 @@ bool screen_campaign_page(Ui& ui, ShellCtx& ctx) {
             rg->draw_label(*out, ui.view_w(), ui.view_h(), r.x0, r.y0, r.x0 + at(800.0f), r.y1, upper_text(title), "Campaign_Title", k, ui::FrameLook{}, 1.0f);
         }
     }
-    ui.image(pic, shown ? ctx.data_image(shown->loading_image) : nullptr, draw::Fit::Contain, "");
-    if (std::vector<std::uint8_t>* out = ui.canvas()) {
-        rg->draw_label(*out, ui.view_w(), ui.view_h(), left, at(326.0f), left + at(480.0f), at(344.0f), heading, "GlueLabel", k, ui::FrameLook{}, 1.0f);
-    }
-    text_block(ui, Rect{left, at(354.0f), left + at(490.0f), at(470.0f)}, body, v2::kSmall, v2::kTextBody, at(15.0f));
+    ui.image(pic, told_image ? told_image : shown ? ctx.data_image(shown->loading_image) : nullptr, draw::Fit::Contain, "");
     const std::string miss = "MISSIONS COMPLETED: " + std::to_string(done);
     const std::string diff = std::string("DIFFICULTY: ") + upper_text(kLevels[std::max(0, std::min(3, ctx.campaign_difficulty() - 1))]);
-    ui.text(Rect{left, at(476.0f), left + at(300.0f), at(494.0f)}, miss, v2::kSmall, v2::kTextHi);
-    ui.text(Rect{left, at(504.0f), left + at(300.0f), at(522.0f)}, diff, v2::kSmall, v2::kTextHi);
+    if (page_art_old()) {
+        if (std::vector<std::uint8_t>* out = ui.canvas())
+            rg->draw_label(*out, ui.view_w(), ui.view_h(), left, at(326.0f), left + at(480.0f), at(344.0f), heading, "GlueLabel", k, ui::FrameLook{}, 1.0f);
+        text_block(ui, Rect{left, at(354.0f), left + at(490.0f), at(470.0f)}, body, v2::kSmall, v2::kTextBody, at(15.0f));
+        ui.text(Rect{left, at(476.0f), left + at(300.0f), at(494.0f)}, miss, v2::kSmall, v2::kTextHi);
+        ui.text(Rect{left, at(504.0f), left + at(300.0f), at(522.0f)}, diff, v2::kSmall, v2::kTextHi);
+    } else {
+        const Align left_side = Align::Left;
+        retail_text(ui, *rg, Rect{left, at(322.0f), left + at(540.0f), at(348.0f)}, upper_text(heading), "BattlenetTopNav", false, nullptr, &left_side);
+        retail_text(ui, *rg, Rect{left, at(355.0f), left + at(496.0f), at(466.0f)}, plain_text(body), "CampaignPanelLastMissionDescription", true);
+        retail_text(ui, *rg, Rect{left, at(476.0f), left + at(360.0f), at(494.0f)}, miss, "CampaignPanelItemTitle", false);
+        retail_text(ui, *rg, Rect{left, at(504.0f), left + at(360.0f), at(522.0f)}, diff, "CampaignPanelItemTitle", false);
+    }
 
     Opts c;
     c.trigger = "select mission";
@@ -507,23 +749,40 @@ bool screen_campaign_page(Ui& ui, ShellCtx& ctx) {
     c.why_disabled = "Every mission of this campaign is done. Pick one from the list.";
     c.hint = "Choose the difficulty and start the next mission.";
     const Rect cont{side + at(85.0f), at(559.0f), side + at(286.0f), at(601.0f)};
-    const std::string cont_label = rg->text("@UI/CampaignPanelContinue_Control");
-    if (ui.button("campaign/continue", cont, cont_label.empty() || cont_label[0] == '@' ? "CONTINUE" : cont_label, ButtonKind::Primary, c) && c.enabled)
-        ctx.router.follow("select mission");
+    const bool resume = !mission_archive_old() && (done > 0 || !new_campaign_old()) && !ctx.campaign_room().empty();
+    const bool fresh = !new_campaign_old() && !mission_archive_old() && done == 0 && !resume;
+    const std::string cont_label = rg->text(fresh ? "@UI/CampaignPanelNewCampaign_Control" : "@UI/CampaignPanelContinue_Control");
+    if (!mission_archive_old()) {
+        c.enabled = shown != nullptr;
+        c.trigger = resume ? "Continue to story" : "select mission";
+        c.hint = resume ? "Back to the room between missions." : fresh ? "Choose the difficulty and begin." : "Go on with the campaign.";
+        if (fresh) c.trigger = "Continue to story";
+    }
+    if (ui.button("campaign/continue", cont, cont_label.empty() || cont_label[0] == '@' ? "CONTINUE" : cont_label, ButtonKind::Primary, c) && c.enabled) {
+        if (fresh) ui.open_modal(kNewCampaign);
+        else if (!resume || !ctx.continue_to_room()) ctx.router.follow("select mission");
+    }
     Opts ch;
     ch.enabled = false;
     ch.why_disabled = "The challenges are not part of this client yet.";
     ui.button("campaign/challenges", Rect{side + at(298.0f), at(559.0f), side + at(495.0f), at(601.0f)}, "CHALLENGES", ButtonKind::Normal, ch);
-    Opts more;
-    more.hint = "Pick any open mission from the list.";
-    int more_value = 0;
-    ui.dropdown("campaign/missions", Rect{side + at(508.0f), at(559.0f), side + at(708.0f), at(598.0f)}, {"MORE", "MISSION LIST"}, more_value, more);
-    if (more_value == 1) ctx.set_campaign_view(2);
+    const Rect more_r{side + at(508.0f), at(559.0f), side + at(708.0f), at(598.0f)};
+    if (mission_archive_old()) {
+        Opts more;
+        more.hint = "Pick any open mission from the list.";
+        int more_value = 0;
+        ui.dropdown("campaign/missions", more_r, {"MORE", "MISSION LIST"}, more_value, more);
+        if (more_value == 1) ctx.set_campaign_view(2);
+    } else {
+        more_menu(ui, ctx, *rg, more_r, hk, first);
+        new_campaign_dialog(ui, ctx, *rg, hk);
+    }
     toasts(ui, ctx);
     return true;
 }
 
 bool screen_campaign_difficulty(Ui& ui, ShellCtx& ctx) {
+    if (!mission_archive_old() && screen_mission_archive(ui, ctx)) return true;
     if (!mission_panel_old()) return screen_mission_panel(ui, ctx);
     const campaign::MissionInfo* m = ctx.picked_mission();
     if (!m) return false;

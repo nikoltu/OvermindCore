@@ -16,7 +16,6 @@ public:
         jitter_ms_ = jitter_ms;
     }
     void freeze(double now_ms, double ms) { frozen_until_ = now_ms + ms; }
-    void thaw() { frozen_until_ = 0.0; }
     bool frozen(double now_ms) const { return now_ms < frozen_until_; }
     double release_time(double now_ms, double previous);
 
@@ -36,7 +35,6 @@ public:
     bool receive(double now_ms, std::vector<uint8_t>& out);
     FaultInjector& fault() { return fault_; }
     std::size_t in_flight() const { return queue_.size(); }
-    uint64_t bytes_sent() const { return bytes_sent_; }
 
 private:
     FaultInjector fault_;

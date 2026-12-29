@@ -3,9 +3,9 @@
 #include <string>
 #include <unordered_map>
 
-#include "omc/data/catalog.hpp"
-
 namespace omc::data {
+
+class Catalog;
 
 struct TechState {
     std::unordered_map<std::string, int> units_complete;

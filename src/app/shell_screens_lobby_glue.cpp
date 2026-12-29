@@ -4,7 +4,7 @@
 #include <cmath>
 #include <cstdlib>
 
-#include "omc/app/shell_retail.hpp"
+#include "omc/app/shell_page.hpp"
 
 namespace omc::app::shell {
 
@@ -48,9 +48,11 @@ bool lobby_glue_layout(Ui& ui, ShellCtx& ctx) {
     const Rect start_r = px_rect(rg->px_rect(*s, start));
     const float k = s->scale();
     const int pad = int(std::lround(16.0f * k));
-    ui.remap({Ui::Remap{layout::R{720.0f, 120.0f, 770.0f, 970.0f}, Rect{slot_r.x0 + pad, slot_r.y0 + pad, slot_r.x1 - pad, slot_r.y1 - pad}, true},
+    const bool wide = ui.view_w() * 9 > ui.view_h() * 16 + ui.view_h() / 4;
+    const auto even = [wide](const layout::R& src, const Rect& dst) { return Ui::Remap{src, wide ? centred_box(src, dst) : dst, true}; };
+    ui.remap({even(layout::R{720.0f, 120.0f, 770.0f, 970.0f}, Rect{slot_r.x0 + pad, slot_r.y0 + pad, slot_r.x1 - pad, slot_r.y1 - pad}),
               Ui::Remap{layout::R{40.0f, 120.0f, 680.0f, 990.0f}, Rect{opt_r.x0 + pad, opt_r.y0 + pad, opt_r.x1 - pad, box_r.y1 - pad}},
-              Ui::Remap{layout::R{1500.0f, 120.0f, 580.0f, 560.0f}, Rect{info_r.x0 + pad, info_r.y0 + pad, info_r.x1 - pad, info_r.y1 - pad}, true},
+              even(layout::R{1500.0f, 120.0f, 580.0f, 560.0f}, Rect{info_r.x0 + pad, info_r.y0 + pad, info_r.x1 - pad, info_r.y1 - pad}),
               Ui::Remap{layout::R{1500.0f, 690.0f, 580.0f, 290.0f}, Rect{info_r.x0 + pad, box_r.y0 + pad, box_r.x1 - pad, box_r.y1 - pad}},
               Ui::Remap{layout::s20_skirmish_setup::kStartGame, start_r}});
     ui.publish_region("lobby/slots", slot_r);

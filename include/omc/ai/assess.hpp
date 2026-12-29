@@ -4,8 +4,9 @@
 #include <cstdint>
 #include <cstdlib>
 #include <limits>
-#include <vector>
 
+#include "omc/core/fixed.hpp"
+#include "omc/sim/types.hpp"
 #include "omc/sim/world.hpp"
 
 namespace omc::ai {

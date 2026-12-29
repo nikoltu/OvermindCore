@@ -6,6 +6,8 @@
 namespace omc::sim {
 
 class World;
+
+class World;
 struct Unit;
 
 struct PlayerScore {
@@ -65,8 +67,6 @@ private:
 };
 
 }
-
-#include "omc/sim/world.hpp"
 
 namespace omc::sim {
 

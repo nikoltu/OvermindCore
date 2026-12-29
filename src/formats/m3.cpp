@@ -4,6 +4,7 @@
 #include <cctype>
 #include "omc/formats/m3.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <stdexcept>
@@ -54,9 +55,15 @@ void route_extra_uv_sets(Model& m, const std::vector<float>& uv2, const std::vec
     if ((!has2 && !has3) || m.regions.empty() || m.region_material.size() != m.regions.size()) return;
     const std::size_t nm = m.materials.size();
     std::vector<std::uint8_t> uses(nm, 0);
+    const bool undrawn_old = std::getenv("OMC_UV_SOURCE_UNDRAWN_OLD") != nullptr;
+    const bool ao_drawn = std::getenv("OMC_AO_LAYER") != nullptr;
+    const bool ao_follows = !ao_drawn && std::getenv("OMC_AO_LAYER_OLD") == nullptr;
+    std::vector<std::uint8_t> ao_uses(nm, 0);
     for (std::size_t i = 0; i < nm; ++i)
         for (const M3Layer& L : m.materials[i].layers) {
             if (L.raw_record.empty()) continue;
+            if (ao_follows && L.usage == "AmbientOcclusion") ao_uses[i] = L.word40 == 9 ? 2 : L.word40 == 10 ? 4 : 0;
+            if (!undrawn_old && (L.usage == "LightMap" || (L.usage == "AmbientOcclusion" && !ao_drawn))) continue;
             if (L.word40 == 1) uses[i] |= 1;
             if (L.word40 == 9) uses[i] |= 2;
             if (L.word40 == 10) uses[i] |= 4;
@@ -77,8 +84,12 @@ void route_extra_uv_sets(Model& m, const std::vector<float>& uv2, const std::vec
     std::vector<int> slot(m.regions.size(), 0);
     bool any = false;
     for (std::size_t ri = 0; ri < m.regions.size(); ++ri) {
-        std::uint8_t u = 0;
-        for (std::size_t mi : drawn[ri]) u |= uses[mi];
+        std::uint8_t u = 0, ao = 0;
+        for (std::size_t mi : drawn[ri]) {
+            u |= uses[mi];
+            ao |= ao_uses[mi];
+        }
+        if (!u) u = ao;
         if (u & 1) continue;
         if ((u & 2) && has2) slot[ri] = 2;
         else if ((u & 4) && !(u & 2) && has3) slot[ri] = 3;
@@ -96,7 +107,8 @@ void route_extra_uv_sets(Model& m, const std::vector<float>& uv2, const std::vec
         }
     }
     for (std::size_t mi = 0; mi < nm; ++mi) {
-        int need = (uses[mi] & 2) ? 2 : (uses[mi] & 4) ? 3 : 0;
+        const std::uint8_t own = uses[mi] ? uses[mi] : ao_uses[mi];
+        int need = (own & 2) ? 2 : (own & 4) ? 3 : 0;
         if (!need || (uses[mi] & 1)) continue;
         bool all = false;
         for (std::size_t ri = 0; ri < m.regions.size(); ++ri)
@@ -315,6 +327,11 @@ Model M3::decode_model() const {
     const bool has_uv3 = has_uv2 && (m.vertex_flags & 0x100000u) != 0 && stride >= uv_off + 20;
     std::vector<float> uv2, uv3;
     float mn[3] = {1e30f, 1e30f, 1e30f}, mx[3] = {-1e30f, -1e30f, -1e30f};
+    m.normals.reserve(size_t(m.vertex_count) * 3);
+    m.normals_w.reserve(m.vertex_count);
+    m.tangents.reserve(size_t(m.vertex_count) * 4);
+    if (has_uv1) m.uvs1.reserve(size_t(m.vertex_count) * 2);
+    if (has_vertex_color && stride >= 28) m.vertex_colors.reserve(size_t(m.vertex_count) * 4);
     for (uint32_t i = 0; i < m.vertex_count; ++i) {
         const uint8_t* p = vbuf + size_t(i) * stride;
         for (int a = 0; a < 3; ++a) {
@@ -455,20 +472,45 @@ const LayerSlot kLayerSlots[] = {
 };
 }
 
-void M3::decode_materials(Model& m) const {
-    const M3Section* modl = section_by_index(modl_index);
-    if (!modl) return;
-    size_t mo = modl->offset;
-    SharedBudget budget(data.size());
+namespace {
+struct RecordReader {
+    const M3& file;
+    Model& m;
+    const std::vector<uint8_t>& data;
+    const std::vector<M3Section>& sections;
+    const size_t mo;
+    SharedBudget budget;
 
-    auto read_char = [&](const M3Ref& r) {
-        std::string text = char_ref(r);
+    RecordReader(const M3& f, Model& out, size_t model_offset)
+        : file(f), m(out), data(f.data), sections(f.sections), mo(model_offset), budget(f.data.size()) {}
+
+    const M3Section* section_by_index(uint32_t i) const { return file.section_by_index(i); }
+    M3Ref read_ref(size_t offset) const { return file.read_ref(offset); }
+    uint32_t find_tag(const char* tag4) const { return file.first_section_with_tag(tag4); }
+
+    std::string read_char(const M3Ref& r) {
+        std::string text = file.char_ref(r);
         budget.take(text.size());
         return text;
-    };
-    auto find_tag = [&](const char* tag4) { return first_section_with_tag(tag4); };
-    size_t modl_span = section_size(*this, modl_index);
-    auto find_ref_to = [&](uint32_t idx) -> M3Ref {
+    }
+};
+
+struct MaterialReader : RecordReader {
+    const size_t modl_span = section_size(file, file.modl_index);
+    uint32_t matm_idx = find_tag("MATM");
+    uint32_t mat_idx = find_tag("MAT_");
+    uint32_t layr_idx = find_tag("LAYR");
+    const M3Section* mats = nullptr;
+    uint32_t mat_count = 0;
+    size_t mat_span = 0;
+    std::vector<const char*> slots;
+    size_t L = 0;
+    uint32_t mat_rec = 0;
+    std::vector<int> dis_material;
+
+    using RecordReader::RecordReader;
+
+    M3Ref find_ref_to(uint32_t idx) const {
         if (idx == UINT32_MAX || modl_span < 12) return {};
         for (size_t off = mo + 4; off + 12 <= mo + modl_span; off += 4) {
             M3Ref r = read_ref(off);
@@ -476,8 +518,54 @@ void M3::decode_materials(Model& m) const {
                 return r;
         }
         return {};
-    };
-    auto layer_from = [&](const M3Ref& lr, const std::string& usage, M3Layer& layer) -> bool {
+    }
+
+    void read_layer_anim(const M3Section* ls, const M3Ref& lr, M3Layer& layer) const {
+        const size_t base = ls->offset;
+        const size_t rec = ls->count ? section_size(file, lr.index) / ls->count : 0;
+        auto ref = [&](size_t off, uint16_t& interp, uint16_t& flags, uint32_t& id, float* init, int n) {
+            if (off + 8 + size_t(n) * 4 > rec || base + off + 8 + size_t(n) * 4 > data.size()) return;
+            interp = rd16(&data[base + off]);
+            flags = rd16(&data[base + off + 2]);
+            id = rd32(&data[base + off + 4]);
+            for (int i = 0; i < n; ++i) init[i] = rd_f32(&data[base + off + 8 + size_t(i) * 4]);
+        };
+        M3Layer::AnimRefs& a = layer.anim;
+        if (rec >= 28 && base + 28 <= data.size())
+            for (int i = 0; i < 4; ++i) a.color[i] = float(data[base + 24 + size_t(i)]) / 255.0f;
+        if (rec >= 24 && base + 24 <= data.size()) {
+            a.color_interp = rd16(&data[base + 16]);
+            a.color_flags = rd16(&data[base + 18]);
+            a.color_id = rd32(&data[base + 20]);
+        }
+        ref(48, a.bright_mult_interp, a.bright_mult_flags, a.bright_mult_id, &a.bright_mult, 1);
+        ref(68, a.midtone_interp, a.midtone_flags, a.midtone_id, &a.midtone_offset, 1);
+        const size_t d = ls->version > 23 ? 8 : 0;
+        ref(180 + d, a.uv_offset_interp, a.uv_offset_flags, a.uv_offset_id, a.uv_offset, 2);
+        ref(208 + d, a.uv_angle_interp, a.uv_angle_flags, a.uv_angle_id, a.uv_angle, 3);
+        ref(244 + d, a.uv_tiling_interp, a.uv_tiling_flags, a.uv_tiling_id, a.uv_tiling, 2);
+        ref(312 + d, a.brightness_interp, a.brightness_flags, a.brightness_id, &a.brightness, 1);
+        auto null1 = [&](size_t off, float& out) {
+            if (off + 16 <= rec && base + off + 16 <= data.size()) out = rd_f32(&data[base + off + 12]);
+        };
+        null1(48, a.bright_mult_null);
+        null1(312 + d, a.brightness_null);
+        static const bool kFlipbook = std::getenv("OMC_NO_FLIPBOOK") == nullptr;
+        const size_t fb = ls->version <= 23 ? 156 : 164;
+        if (kFlipbook && ls->version <= 26 && rec >= fb + 20 && base + fb + 20 <= data.size()) {
+            const uint32_t rows = rd32(&data[base + fb]), cols = rd32(&data[base + fb + 4]);
+            if (rows >= 1 && rows <= 32 && cols >= 1 && cols <= 32 && rows * cols > 1) {
+                a.flipbook_rows = rows;
+                a.flipbook_cols = cols;
+                a.flipbook_frame_interp = rd16(&data[base + fb + 8]);
+                a.flipbook_frame_flags = rd16(&data[base + fb + 10]);
+                a.flipbook_frame_id = rd32(&data[base + fb + 12]);
+                a.flipbook_frame = float(rd32(&data[base + fb + 16]));
+            }
+        }
+    }
+
+    bool layer_from(const M3Ref& lr, const std::string& usage, M3Layer& layer) {
         if (lr.count == 0 || lr.index >= sections.size()) return false;
         const M3Section* ls = section_by_index(lr.index);
         if (!ls || m3_tag(ls->tag) != "LAYR") return false;
@@ -501,62 +589,21 @@ void M3::decode_materials(Model& m) const {
             layer.word44 = rd32(&data[ls->offset + 44]);
         }
         layer.layr_version = ls->version;
-        {
-            const size_t base = ls->offset;
-            const size_t rec = ls->count ? section_size(*this, lr.index) / ls->count : 0;
-            auto ref = [&](size_t off, uint16_t& interp, uint16_t& flags, uint32_t& id, float* init, int n) {
-                if (off + 8 + size_t(n) * 4 > rec || base + off + 8 + size_t(n) * 4 > data.size()) return;
-                interp = rd16(&data[base + off]);
-                flags = rd16(&data[base + off + 2]);
-                id = rd32(&data[base + off + 4]);
-                for (int i = 0; i < n; ++i) init[i] = rd_f32(&data[base + off + 8 + size_t(i) * 4]);
-            };
-            M3Layer::AnimRefs& a = layer.anim;
-            if (rec >= 28 && base + 28 <= data.size())
-                for (int i = 0; i < 4; ++i) a.color[i] = float(data[base + 24 + size_t(i)]) / 255.0f;
-            ref(48, a.bright_mult_interp, a.bright_mult_flags, a.bright_mult_id, &a.bright_mult, 1);
-            ref(68, a.midtone_interp, a.midtone_flags, a.midtone_id, &a.midtone_offset, 1);
-            const size_t d = ls->version > 23 ? 8 : 0;
-            ref(180 + d, a.uv_offset_interp, a.uv_offset_flags, a.uv_offset_id, a.uv_offset, 2);
-            ref(208 + d, a.uv_angle_interp, a.uv_angle_flags, a.uv_angle_id, a.uv_angle, 3);
-            ref(244 + d, a.uv_tiling_interp, a.uv_tiling_flags, a.uv_tiling_id, a.uv_tiling, 2);
-            ref(312 + d, a.brightness_interp, a.brightness_flags, a.brightness_id, &a.brightness, 1);
-            auto null1 = [&](size_t off, float& out) {
-                if (off + 16 <= rec && base + off + 16 <= data.size()) out = rd_f32(&data[base + off + 12]);
-            };
-            null1(48, a.bright_mult_null);
-            null1(312 + d, a.brightness_null);
-            static const bool kFlipbook = std::getenv("OMC_NO_FLIPBOOK") == nullptr;
-            const size_t fb = ls->version <= 23 ? 156 : 164;
-            if (kFlipbook && ls->version <= 26 && rec >= fb + 20 && base + fb + 20 <= data.size()) {
-                const uint32_t rows = rd32(&data[base + fb]), cols = rd32(&data[base + fb + 4]);
-                if (rows >= 1 && rows <= 32 && cols >= 1 && cols <= 32 && rows * cols > 1) {
-                    a.flipbook_rows = rows;
-                    a.flipbook_cols = cols;
-                    a.flipbook_frame_interp = rd16(&data[base + fb + 8]);
-                    a.flipbook_frame_flags = rd16(&data[base + fb + 10]);
-                    a.flipbook_frame_id = rd32(&data[base + fb + 12]);
-                    a.flipbook_frame = float(rd32(&data[base + fb + 16]));
-                }
-            }
-        }
-        {
-            const size_t rec = ls->count ? section_size(*this, lr.index) / ls->count : 0;
-            if (rec && ls->offset + rec <= data.size()) {
-                budget.take(rec);
-                layer.raw_record.assign(data.begin() + ls->offset, data.begin() + ls->offset + rec);
-            }
+        read_layer_anim(ls, lr, layer);
+        const size_t rec = ls->count ? section_size(file, lr.index) / ls->count : 0;
+        if (rec && ls->offset + rec <= data.size()) {
+            budget.take(rec);
+            layer.raw_record.assign(data.begin() + ls->offset, data.begin() + ls->offset + rec);
         }
         return true;
-    };
+    }
 
-    uint32_t matm_idx = find_tag("MATM");
-    uint32_t mat_idx = find_tag("MAT_");
-    uint32_t layr_idx = find_tag("LAYR");
-    if (const uint32_t ci = find_tag("CREP"); ci != UINT32_MAX) {
+    void read_creep_materials() {
+        const uint32_t ci = find_tag("CREP");
+        if (ci == UINT32_MAX) return;
         const M3Section* cs = section_by_index(ci);
         constexpr size_t kCrepBytes = 28;
-        if (cs && section_size(*this, ci) >= size_t(cs->count) * kCrepBytes)
+        if (cs && section_size(file, ci) >= size_t(cs->count) * kCrepBytes)
             for (uint32_t k = 0; k < cs->count; ++k) {
                 const size_t b = cs->offset + size_t(k) * kCrepBytes;
                 if (b + kCrepBytes > data.size()) break;
@@ -566,10 +613,10 @@ void M3::decode_materials(Model& m) const {
                 m.creep_materials.push_back(std::move(c));
             }
     }
-    if (mat_idx == UINT32_MAX) return;
 
-    M3Ref matm_ref = find_ref_to(matm_idx);
-    if (matm_ref.count) {
+    void read_material_refs() {
+        M3Ref matm_ref = find_ref_to(matm_idx);
+        if (!matm_ref.count) return;
         const M3Section* ms = section_by_index(matm_idx);
         for (uint32_t i = 0; i < matm_ref.count; ++i) {
             size_t r = ms->offset + size_t(i) * 8;
@@ -578,22 +625,12 @@ void M3::decode_materials(Model& m) const {
         }
     }
 
-    const M3Section* mats = section_by_index(mat_idx);
-    M3Ref mat_ref = find_ref_to(mat_idx);
-    uint32_t mat_count = mat_ref.count ? mat_ref.count : mats->count;
-    if (mat_count == 0) return;
-    size_t mat_span = section_size(*this, mat_idx);
-
-    std::vector<const char*> slots;
-    for (const LayerSlot& s : kLayerSlots)
-        if (s.min_ver == 0 || int(mats->version) > s.min_ver) slots.push_back(s.usage);
-    const size_t L = slots.size();
-
-    auto is_layer_like = [&](const M3Ref& r) {
+    bool is_layer_like(const M3Ref& r) const {
         if (r.count == 0 && r.index == 0) return true;
         return r.index < sections.size() && m3_tag(sections[r.index].tag) == "LAYR";
-    };
-    auto scan_block = [&](size_t base, size_t limit) -> size_t {
+    }
+
+    size_t scan_block(size_t base, size_t limit) const {
         for (size_t off = base + 12; off + L * 12 <= limit; off += 4) {
             bool all = true, any_real = false;
             for (size_t k = 0; k < L; ++k) {
@@ -604,22 +641,30 @@ void M3::decode_materials(Model& m) const {
             if (all && any_real) return off;
         }
         return 0;
-    };
-
-    uint32_t mat_rec = 0;
-    if (size_t b0 = scan_block(mats->offset, mats->offset + mat_span)) {
-        if (size_t b1 = scan_block(b0 + L * 12, mats->offset + mat_span))
-            mat_rec = uint32_t(b1 - b0);
     }
-    if (mat_rec == 0 || size_t(mat_count) * mat_rec > mat_span ||
-        mat_span - size_t(mat_count) * mat_rec >= 16)
-        mat_rec = uint32_t(mat_span / mat_count);
-    if (mat_rec < 24) return;
 
-    for (uint32_t mi = 0; mi < mat_count; ++mi) {
-        size_t rec = mats->offset + size_t(mi) * mat_rec;
-        if (rec + mat_rec > data.size()) break;
-        M3Material mat;
+    bool measure_records() {
+        mats = section_by_index(mat_idx);
+        M3Ref mat_ref = find_ref_to(mat_idx);
+        mat_count = mat_ref.count ? mat_ref.count : mats->count;
+        if (mat_count == 0) return false;
+        mat_span = section_size(file, mat_idx);
+
+        for (const LayerSlot& s : kLayerSlots)
+            if (s.min_ver == 0 || int(mats->version) > s.min_ver) slots.push_back(s.usage);
+        L = slots.size();
+
+        if (size_t b0 = scan_block(mats->offset, mats->offset + mat_span)) {
+            if (size_t b1 = scan_block(b0 + L * 12, mats->offset + mat_span))
+                mat_rec = uint32_t(b1 - b0);
+        }
+        if (mat_rec == 0 || size_t(mat_count) * mat_rec > mat_span ||
+            mat_span - size_t(mat_count) * mat_rec >= 16)
+            mat_rec = uint32_t(mat_span / mat_count);
+        return mat_rec >= 24;
+    }
+
+    void read_fields(M3Material& mat, size_t rec) {
         mat.name = read_char(read_ref(rec));
         mat.raw_record.assign(data.begin() + std::ptrdiff_t(rec), data.begin() + std::ptrdiff_t(rec + mat_rec));
         if (rec + 36 <= data.size() && mat_rec >= 36) {
@@ -639,87 +684,104 @@ void M3::decode_materials(Model& m) const {
             if (sm == sm && sm >= 0.0f && sm <= 64.0f) mat.spec_mult = sm;
             if (em == em && em >= 0.0f && em <= 64.0f) mat.emis_mult = em;
         }
-        size_t block = scan_block(rec, rec + mat_rec);
-        if (block) {
-            auto name_score = [&](size_t b) {
-                static const char* const kw[][2] = {{"Diffuse", "diff"}, {"Normal", "norm"}, {"Specular", "spec"},
-                                                    {"Emissive", "emis"}};
-                int sc = 0;
-                for (size_t k = 0; k < L; ++k) {
-                    M3Ref lr = read_ref(b + k * 12);
-                    if (lr.count == 0 || lr.index >= sections.size()) continue;
-                    const M3Section* ls = section_by_index(lr.index);
-                    if (!ls || m3_tag(ls->tag) != "LAYR") continue;
-                    std::string path = read_char(read_ref(ls->offset + 4));
-                    for (char& c : path) c = char(std::tolower(static_cast<unsigned char>(c)));
-                    for (const auto& w : kw) {
-                        if (path.find(w[1]) == std::string::npos) continue;
-                        sc += std::string(slots[k]) == w[0] ? 1 : -1;
-                    }
-                }
-                return sc;
-            };
-            size_t best = block;
-            int best_sc = name_score(block);
-            for (size_t alt = block + 12; alt + L * 12 <= rec + mat_rec && alt <= block + 24; alt += 12) {
-                bool ok = true;
-                for (size_t k = 0; k < L && ok; ++k) ok = is_layer_like(read_ref(alt + k * 12));
-                if (!ok) break;
-                const int sc = name_score(alt);
-                if (sc > best_sc) { best_sc = sc; best = alt; }
-            }
-            block = best;
-        }
-        if (block) {
-            if (block + L * 12 + 12 <= rec + mat_rec && block + L * 12 + 12 <= data.size()) {
-                const uint32_t op = rd32(&data[block + L * 12 + 8]);
-                if (op <= 8) mat.emis_op = op;
-                if (block + L * 12 + 16 <= rec + mat_rec && block + L * 12 + 16 <= data.size()) {
-                    const uint32_t op2 = rd32(&data[block + L * 12 + 12]);
-                    if (op2 <= 8) mat.emis2_op = op2;
-                }
-            }
-            for (size_t k = 0; k < L; ++k) {
-                M3Layer layer;
-                if (layer_from(read_ref(block + k * 12), slots[k], layer)) mat.layers.push_back(std::move(layer));
-            }
-        }
-        if (mat.blend_mode >= 6 && material_alpha_mask(mat) && !OMC_ENV_ONCE("OMC_MASKED_BLEND_OLD")) mat.blend_mode = kBlendAlphaBlend;
-        m.materials.push_back(std::move(mat));
     }
 
-    std::vector<int> dis_material;
-    static const bool kDisplace = std::getenv("OMC_NO_DISPLACEMENT") == nullptr;
-    if (const uint32_t di = find_tag("DIS_"); kDisplace && di != UINT32_MAX) {
-        const M3Section* ds = section_by_index(di);
-        if (ds && ds->version == 4 && section_size(*this, di) >= size_t(ds->count) * 68)
-            for (uint32_t k = 0; k < ds->count; ++k) {
-                const size_t b = ds->offset + size_t(k) * 68;
-                if (b + 68 > data.size()) break;
-                M3Material dm;
-                dm.name = read_char(read_ref(b));
-                dm.blend_mode = kBlendAlphaBlend;
-                dm.displace_interp = rd16(&data[b + 16]);
-                dm.displace_flags = rd16(&data[b + 18]);
-                dm.displace_id = rd32(&data[b + 20]);
-                dm.displace = rd_f32(&data[b + 24]);
-                M3Layer nl, sl;
-                if (layer_from(read_ref(b + 36), "Normal", nl)) dm.layers.push_back(std::move(nl));
-                if (layer_from(read_ref(b + 48), "AlphaMask", sl)) dm.layers.push_back(std::move(sl));
-                if (!(dm.displace > 0.0f)) dm.displace = 1e-3f;
-                dis_material.push_back(int(m.materials.size()));
-                m.materials.push_back(std::move(dm));
+    int name_score(size_t b) {
+        static const char* const kw[][2] = {{"Diffuse", "diff"}, {"Normal", "norm"}, {"Specular", "spec"},
+                                            {"Emissive", "emis"}};
+        int sc = 0;
+        for (size_t k = 0; k < L; ++k) {
+            M3Ref lr = read_ref(b + k * 12);
+            if (lr.count == 0 || lr.index >= sections.size()) continue;
+            const M3Section* ls = section_by_index(lr.index);
+            if (!ls || m3_tag(ls->tag) != "LAYR") continue;
+            std::string path = read_char(read_ref(ls->offset + 4));
+            for (char& c : path) c = char(std::tolower(static_cast<unsigned char>(c)));
+            for (const auto& w : kw) {
+                if (path.find(w[1]) == std::string::npos) continue;
+                sc += std::string(slots[k]) == w[0] ? 1 : -1;
             }
+        }
+        return sc;
     }
-    m.displacement_materials = dis_material;
 
-    auto composite_first_standard = [&](uint32_t cmp_index) -> int {
+    size_t best_block(size_t block, size_t rec) {
+        size_t best = block;
+        int best_sc = name_score(block);
+        for (size_t alt = block + 12; alt + L * 12 <= rec + mat_rec && alt <= block + 24; alt += 12) {
+            bool ok = true;
+            for (size_t k = 0; k < L && ok; ++k) ok = is_layer_like(read_ref(alt + k * 12));
+            if (!ok) break;
+            const int sc = name_score(alt);
+            if (sc > best_sc) { best_sc = sc; best = alt; }
+        }
+        return best;
+    }
+
+    void read_layers(M3Material& mat, size_t block, size_t rec) {
+        if (block + L * 12 + 12 <= rec + mat_rec && block + L * 12 + 12 <= data.size()) {
+            const uint32_t op = rd32(&data[block + L * 12 + 8]);
+            if (op <= 8) mat.emis_op = op;
+            if (block + L * 12 + 16 <= rec + mat_rec && block + L * 12 + 16 <= data.size()) {
+                const uint32_t op2 = rd32(&data[block + L * 12 + 12]);
+                if (op2 <= 8) mat.emis2_op = op2;
+            }
+        }
+        for (size_t k = 0; k < L; ++k) {
+            M3Layer layer;
+            if (layer_from(read_ref(block + k * 12), slots[k], layer)) mat.layers.push_back(std::move(layer));
+        }
+    }
+
+    void read_materials() {
+        for (uint32_t mi = 0; mi < mat_count; ++mi) {
+            size_t rec = mats->offset + size_t(mi) * mat_rec;
+            if (rec + mat_rec > data.size()) break;
+            M3Material mat;
+            read_fields(mat, rec);
+            size_t block = scan_block(rec, rec + mat_rec);
+            if (block) block = best_block(block, rec);
+            if (block) read_layers(mat, block, rec);
+            if (mat.blend_mode >= 6 && material_alpha_mask(mat) && !OMC_ENV_ONCE("OMC_MASKED_BLEND_OLD")) mat.blend_mode = kBlendAlphaBlend;
+            m.materials.push_back(std::move(mat));
+        }
+    }
+
+    void read_displacement_materials() {
+        static const bool kDisplace = std::getenv("OMC_NO_DISPLACEMENT") == nullptr;
+        if (const uint32_t di = find_tag("DIS_"); kDisplace && di != UINT32_MAX) {
+            const M3Section* ds = section_by_index(di);
+            if (ds && ds->version == 4 && section_size(file, di) >= size_t(ds->count) * 68)
+                for (uint32_t k = 0; k < ds->count; ++k) {
+                    const size_t b = ds->offset + size_t(k) * 68;
+                    if (b + 68 > data.size()) break;
+                    M3Material dm;
+                    dm.name = read_char(read_ref(b));
+                    dm.blend_mode = kBlendAlphaBlend;
+                    dm.displace_interp = rd16(&data[b + 16]);
+                    dm.displace_flags = rd16(&data[b + 18]);
+                    dm.displace_id = rd32(&data[b + 20]);
+                    dm.displace = rd_f32(&data[b + 24]);
+                    M3Layer nl, sl;
+                    if (layer_from(read_ref(b + 36), "Normal", nl)) dm.layers.push_back(std::move(nl));
+                    if (layer_from(read_ref(b + 48), "AlphaMask", sl)) dm.layers.push_back(std::move(sl));
+                    if (!(dm.displace > 0.0f)) dm.displace = 1e-3f;
+                    dis_material.push_back(int(m.materials.size()));
+                    m.materials.push_back(std::move(dm));
+                }
+        }
+        m.displacement_materials = dis_material;
+    }
+
+    int composite_first_standard(uint32_t cmp_index) {
         budget.take(sections.size());
         const uint32_t ci = find_tag("CMP_");
         if (ci == UINT32_MAX) return -1;
         const M3Section* cs = section_by_index(ci);
         if (!cs || cmp_index >= cs->count) return -1;
-        const size_t span = section_size(*this, ci), rec = span / std::max<uint32_t>(cs->count, 1);
+        static const bool kSpanOld = std::getenv("OMC_COMPOSITE_SPAN_OLD") != nullptr;
+        const size_t span = section_size(file, ci);
+        const size_t rec = !kSpanOld && span >= size_t(cs->count) * 28 ? size_t(28) : span / std::max<uint32_t>(cs->count, 1);
         const size_t base = cs->offset + size_t(cmp_index) * rec;
         if (std::getenv("OMC_BAT_TRACE")) {
             std::fprintf(stderr, "CMP_ count %u rec %zu ver %u refs:", cs->count, rec, cs->version);
@@ -730,7 +792,7 @@ void M3::decode_materials(Model& m) const {
             const M3Ref r = read_ref(off);
             if (r.count == 0 || r.index >= sections.size() || m3_tag(sections[r.index].tag) != "CMS_") continue;
             const M3Section* ks = section_by_index(r.index);
-            const size_t kspan = section_size(*this, r.index);
+            const size_t kspan = section_size(file, r.index);
             const size_t krec = kspan >= size_t(ks->count) * 24 ? size_t(24) : kspan / std::max<uint32_t>(ks->count, 1);
             for (uint32_t k = 0; k < ks->count; ++k) {
                 const size_t ko = ks->offset + size_t(k) * krec;
@@ -744,10 +806,33 @@ void M3::decode_materials(Model& m) const {
             return -1;
         }
         return -1;
-    };
-    if (const uint32_t ci = find_tag("CMP_"); ci != UINT32_MAX) {
+    }
+
+    void read_composite_children(M3Composite& cmp, const M3Section* ks, const M3Ref& kr) {
+        for (uint32_t k = 0; k < ks->count && k < kr.count; ++k) {
+            const size_t ko = ks->offset + size_t(k) * 24;
+            if (ko + 24 > data.size()) break;
+            budget.take(24);
+            M3CompositeChild ch;
+            ch.matref = rd32(&data[ko]);
+            ch.alpha_interp = rd16(&data[ko + 4]);
+            ch.alpha_flags = rd16(&data[ko + 6]);
+            ch.alpha_id = rd32(&data[ko + 8]);
+            ch.alpha = rd_f32(&data[ko + 12]);
+            if (ch.matref < m.material_refs.size()) {
+                ch.type = m.material_refs[ch.matref].type;
+                ch.index = m.material_refs[ch.matref].index;
+                ch.resolved = true;
+            }
+            cmp.children.push_back(ch);
+        }
+    }
+
+    void read_composites() {
+        const uint32_t ci = find_tag("CMP_");
+        if (ci == UINT32_MAX) return;
         const M3Section* cs = section_by_index(ci);
-        const size_t span = section_size(*this, ci);
+        const size_t span = section_size(file, ci);
         const size_t rec = cs && span >= size_t(cs->count) * 28 ? size_t(28) : 0;
         for (uint32_t c = 0; rec && c < cs->count; ++c) {
             const size_t base = cs->offset + size_t(c) * rec;
@@ -757,30 +842,15 @@ void M3::decode_materials(Model& m) const {
             cmp.word12 = rd32(&data[base + 12]);
             const M3Ref kr = read_ref(base + 16);
             const M3Section* ks = kr.count && kr.index < sections.size() ? section_by_index(kr.index) : nullptr;
-            if (ks && m3_tag(ks->tag) == "CMS_" && section_size(*this, kr.index) >= size_t(ks->count) * 24) {
-                for (uint32_t k = 0; k < ks->count && k < kr.count; ++k) {
-                    const size_t ko = ks->offset + size_t(k) * 24;
-                    if (ko + 24 > data.size()) break;
-                    budget.take(24);
-                    M3CompositeChild ch;
-                    ch.matref = rd32(&data[ko]);
-                    ch.alpha_interp = rd16(&data[ko + 4]);
-                    ch.alpha_flags = rd16(&data[ko + 6]);
-                    ch.alpha_id = rd32(&data[ko + 8]);
-                    ch.alpha = rd_f32(&data[ko + 12]);
-                    if (ch.matref < m.material_refs.size()) {
-                        ch.type = m.material_refs[ch.matref].type;
-                        ch.index = m.material_refs[ch.matref].index;
-                        ch.resolved = true;
-                    }
-                    cmp.children.push_back(ch);
-                }
-            }
+            if (ks && m3_tag(ks->tag) == "CMS_" && section_size(file, kr.index) >= size_t(ks->count) * 24)
+                read_composite_children(cmp, ks, kr);
             m.composites.push_back(std::move(cmp));
         }
     }
-    uint32_t bat_idx = find_tag("BAT_");
-    if (bat_idx != UINT32_MAX && !m.regions.empty()) {
+
+    void assign_regions() {
+        uint32_t bat_idx = find_tag("BAT_");
+        if (bat_idx == UINT32_MAX || m.regions.empty()) return;
         m.region_material.assign(m.regions.size(), -1);
         m.region_composite.assign(m.regions.size(), -1);
         m.region_matref.assign(m.regions.size(), -1);
@@ -808,26 +878,41 @@ void M3::decode_materials(Model& m) const {
             m.region_bone[region] = int(int16_t(rd16(&data[r + 12])));
         }
     }
+};
 }
 
-void M3::decode_animation(Model& m) const {
+void M3::decode_materials(Model& m) const {
     const M3Section* modl = section_by_index(modl_index);
     if (!modl) return;
-    size_t mo = modl->offset;
-    SharedBudget budget(data.size());
+    MaterialReader reader(*this, m, modl->offset);
+    reader.read_creep_materials();
+    if (reader.mat_idx == UINT32_MAX) return;
+    reader.read_material_refs();
+    if (!reader.measure_records()) return;
+    reader.read_materials();
+    reader.read_displacement_materials();
+    reader.read_composites();
+    reader.assign_regions();
+}
 
-    auto read_char = [&](const M3Ref& r) {
-        std::string text = char_ref(r);
-        budget.take(text.size());
-        return text;
-    };
-    auto find_tag = [&](const char* tag4) { return first_section_with_tag(tag4); };
-    auto read_u32_array = [&](const M3Ref& r) {
-        std::vector<uint32_t> values = u32_array(r);
+namespace {
+bool is_printable(const std::string& s) {
+    if (s.empty()) return false;
+    for (unsigned char ch : s)
+        if (ch < 32 || ch > 126) return false;
+    return true;
+}
+
+struct AnimationReader : RecordReader {
+    using RecordReader::RecordReader;
+
+    std::vector<uint32_t> read_u32_array(const M3Ref& r) {
+        std::vector<uint32_t> values = file.u32_array(r);
         budget.take(values.size() * 4);
         return values;
-    };
-    auto read_anim_ref = [&](size_t off, int comps) {
+    }
+
+    M3AnimRef read_anim_ref(size_t off, int comps) const {
         M3AnimRef a;
         a.interp = rd16(&data[off]);
         a.anim_flags = rd16(&data[off + 2]);
@@ -835,175 +920,203 @@ void M3::decode_animation(Model& m) const {
         for (int i = 0; i < comps && i < 4; ++i)
             a.init[i] = rd_f32(&data[off + 8 + i * 4]);
         return a;
-    };
-    auto is_printable = [](const std::string& s) {
-        if (s.empty()) return false;
-        for (unsigned char ch : s)
-            if (ch < 32 || ch > 126) return false;
-        return true;
-    };
-
-    uint32_t bone_idx = find_tag("BONE");
-    if (bone_idx != UINT32_MAX) {
-        const M3Section* bs = section_by_index(bone_idx);
-        for (uint32_t i = 0; i < bs->count; ++i) {
-            size_t r = bs->offset + size_t(i) * 160;
-            if (r + 160 > data.size()) break;
-            M3Bone b;
-            b.name = read_char(read_ref(r + 4));
-            b.flags = rd32(&data[r + 16]);
-            b.parent = int16_t(rd16(&data[r + 20]));
-            b.location = read_anim_ref(r + 24, 3);
-            b.rotation = read_anim_ref(r + 60, 4);
-            b.scale = read_anim_ref(r + 104, 3);
-            b.visibility = read_anim_ref(r + 140, 0);
-            b.visibility.init[0] = float(rd32(&data[r + 148]));
-            m.bones.push_back(std::move(b));
-        }
     }
 
-    uint32_t iref_idx = find_tag("IREF");
-    if (iref_idx != UINT32_MAX) {
-        const M3Section* is = section_by_index(iref_idx);
-        const size_t iref_room = is->offset < data.size() ? (data.size() - is->offset) / 64 : 0;
-        uint32_t n = is->count > iref_room ? uint32_t(iref_room) : is->count;
-        m.inverse_bind.reserve(size_t(n) * 16);
-        for (uint32_t i = 0; i < n; ++i)
-            for (int k = 0; k < 16; ++k) {
-                size_t o = is->offset + (size_t(i) * 16 + k) * 4;
-                m.inverse_bind.push_back(o + 4 <= data.size() ? rd_f32(&data[o]) : 0.0f);
+    void read_bones() {
+        uint32_t bone_idx = find_tag("BONE");
+        if (bone_idx != UINT32_MAX) {
+            const M3Section* bs = section_by_index(bone_idx);
+            for (uint32_t i = 0; i < bs->count; ++i) {
+                size_t r = bs->offset + size_t(i) * 160;
+                if (r + 160 > data.size()) break;
+                M3Bone b;
+                b.name = read_char(read_ref(r + 4));
+                b.flags = rd32(&data[r + 16]);
+                b.parent = int16_t(rd16(&data[r + 20]));
+                b.location = read_anim_ref(r + 24, 3);
+                b.rotation = read_anim_ref(r + 60, 4);
+                b.scale = read_anim_ref(r + 104, 3);
+                b.visibility = read_anim_ref(r + 140, 0);
+                b.visibility.init[0] = float(rd32(&data[r + 148]));
+                m.bones.push_back(std::move(b));
             }
-    }
-
-    uint32_t seqs_idx = find_tag("SEQS");
-    if (seqs_idx != UINT32_MAX) {
-        const M3Section* ss = section_by_index(seqs_idx);
-        uint32_t rec = ss->version >= 2 ? 92 : 96;
-        for (uint32_t i = 0; i < ss->count; ++i) {
-            size_t r = ss->offset + size_t(i) * rec;
-            if (r + 40 > data.size()) break;
-            M3Sequence sq;
-            sq.name = read_char(read_ref(r + 8));
-            sq.start_ms = rd32(&data[r + 20]);
-            sq.end_ms = rd32(&data[r + 24]);
-            sq.movement_speed = rd_f32(&data[r + 28]);
-            sq.flags = rd32(&data[r + 32]);
-            sq.frequency = rd32(&data[r + 36]);
-            m.sequences.push_back(std::move(sq));
         }
     }
 
-    uint32_t stg_idx = find_tag("STG_");
-    if (stg_idx != UINT32_MAX) {
-        const M3Section* gs = section_by_index(stg_idx);
-        for (uint32_t i = 0; i < gs->count; ++i) {
-            size_t r = gs->offset + size_t(i) * 24;
-            if (r + 24 > data.size()) break;
-            M3STG g;
-            g.stc_indices = read_u32_array(read_ref(r + 12));
-            m.stg.push_back(std::move(g));
+    void read_inverse_bind() {
+        uint32_t iref_idx = find_tag("IREF");
+        if (iref_idx != UINT32_MAX) {
+            const M3Section* is = section_by_index(iref_idx);
+            const size_t iref_room = is->offset < data.size() ? (data.size() - is->offset) / 64 : 0;
+            uint32_t n = is->count > iref_room ? uint32_t(iref_room) : is->count;
+            m.inverse_bind.reserve(size_t(n) * 16);
+            for (uint32_t i = 0; i < n; ++i)
+                for (int k = 0; k < 16; ++k) {
+                    size_t o = is->offset + (size_t(i) * 16 + k) * 4;
+                    m.inverse_bind.push_back(o + 4 <= data.size() ? rd_f32(&data[o]) : 0.0f);
+                }
         }
     }
 
-    static const int kSlotComps[13] = {0, 2, 3, 4, 4, 1, 1, 1, 1, 1, 1, 1, 0};
-    uint32_t stc_idx = find_tag("STC_");
-    if (stc_idx != UINT32_MAX) {
-        const M3Section* cs = section_by_index(stc_idx);
-        for (uint32_t i = 0; i < cs->count; ++i) {
-            size_t r = cs->offset + size_t(i) * 204;
-            if (r + 204 > data.size()) break;
-            M3STC c;
-            c.name = read_char(read_ref(r));
-            c.anim_ids = read_u32_array(read_ref(r + 20));
-            c.anim_refs = read_u32_array(read_ref(r + 32));
-            for (int slot = 0; slot < 13; ++slot) {
-                M3Ref sdref = read_ref(r + 48 + slot * 12);
-                const M3Section* sd = section_by_index(sdref.index);
-                if (!sd || sdref.count == 0) continue;
-                int comps = kSlotComps[slot];
-                for (uint32_t e = 0; e < sdref.count; ++e) {
-                    size_t b = sd->offset + size_t(e) * 32;
-                    if (b + 32 > data.size()) break;
-                    budget.take(32);
-                    M3Track tr;
-                    tr.comps = uint8_t(comps);
-                    M3Ref kref = read_ref(b);
-                    M3Ref vref = read_ref(b + 20);
-                    const M3Section* ks = section_by_index(kref.index);
-                    if (ks)
-                        for (uint32_t j = 0; j < kref.count; ++j) {
-                            size_t o = ks->offset + size_t(j) * 4;
-                            if (o + 4 > data.size()) break;
-                            tr.keys.push_back(int32_t(rd32(&data[o])));
-                        }
-                    const M3Section* vs = section_by_index(vref.index);
-                    tr.slot = uint8_t(slot);
-                    if (vs && comps > 0) {
-                        const std::string vt = m3_tag(vs->tag);
-                        const auto rd = [&](size_t o, size_t n) { return o + n <= data.size(); };
-                        for (uint32_t j = 0; j < vref.count; ++j) {
-                            if (vt.rfind("COL", 0) == 0) {
-                                const size_t o = vs->offset + size_t(j) * 4;
-                                if (!rd(o, 4)) break;
-                                tr.values.push_back(data[o + 2] / 255.0f);
-                                tr.values.push_back(data[o + 1] / 255.0f);
-                                tr.values.push_back(data[o] / 255.0f);
-                                tr.values.push_back(data[o + 3] / 255.0f);
-                            } else if (vt == "U8__") {
-                                const size_t o = vs->offset + size_t(j);
-                                if (!rd(o, 1)) break;
-                                tr.values.push_back(float(data[o]));
-                            } else if (vt == "I16_" || vt == "U16_") {
-                                const size_t o = vs->offset + size_t(j) * 2;
-                                if (!rd(o, 2)) break;
-                                const uint16_t u = rd16(&data[o]);
-                                tr.values.push_back(vt == "I16_" ? float(int16_t(u)) : float(u));
-                            } else if (vt == "I32_" || vt == "U32_" || vt == "FLAG") {
-                                const size_t o = vs->offset + size_t(j) * 4;
-                                if (!rd(o, 4)) break;
-                                const uint32_t u = rd32(&data[o]);
-                                tr.values.push_back(vt == "I32_" ? float(int32_t(u)) : float(u));
-                            } else {
-                                if (!rd(vs->offset + size_t(j) * size_t(comps) * 4, 4)) break;
-                                for (int k = 0; k < comps; ++k) {
-                                    const size_t o = vs->offset + (size_t(j) * size_t(comps) + size_t(k)) * 4;
-                                    if (rd(o, 4)) tr.values.push_back(rd_f32(&data[o]));
-                                }
-                            }
-                        }
-                    }
-                    budget.take((tr.keys.size() + tr.values.size()) * 4);
-                    if (slot == 0 && vs && vref.count > 0) {
-                        const uint32_t erec =
-                            vs->version >= 2 ? 108 : (vs->version == 1 ? 104 : 100);
-                        for (uint32_t e = 0; e < vref.count; ++e) {
-                            size_t base = vs->offset + size_t(e) * erec;
-                            if (base + erec > data.size()) break;
-                            budget.take(erec);
-                            M3Event ev;
-                            std::string nm = read_char(read_ref(base));
-                            if (!is_printable(nm)) nm = read_char(read_ref(base + 4));
-                            ev.name = nm;
-                            int bi = int16_t(rd16(&data[base + 18]));
-                            if (bi < 0 || bi >= int(m.bones.size())) {
-                                int bi2 = int16_t(rd16(&data[base + 16]));
-                                if (bi2 >= 0 && bi2 < int(m.bones.size())) bi = bi2;
-                            }
-                            ev.bone = (bi >= 0 && bi < int(m.bones.size())) ? bi : -1;
-                            for (int k = 0; k < 16; ++k)
-                                ev.matrix[k] = rd_f32(&data[base + 20 + size_t(k) * 4]);
-                            ev.time_ms = e < tr.keys.size() ? tr.keys[e] : 0;
-                            tr.events.push_back(std::move(ev));
-                        }
-                    }
-                    c.sd[slot].push_back(std::move(tr));
+    void read_sequences() {
+        uint32_t seqs_idx = find_tag("SEQS");
+        if (seqs_idx != UINT32_MAX) {
+            const M3Section* ss = section_by_index(seqs_idx);
+            uint32_t rec = ss->version >= 2 ? 92 : 96;
+            for (uint32_t i = 0; i < ss->count; ++i) {
+                size_t r = ss->offset + size_t(i) * rec;
+                if (r + 40 > data.size()) break;
+                M3Sequence sq;
+                sq.name = read_char(read_ref(r + 8));
+                sq.start_ms = rd32(&data[r + 20]);
+                sq.end_ms = rd32(&data[r + 24]);
+                sq.movement_speed = rd_f32(&data[r + 28]);
+                sq.flags = rd32(&data[r + 32]);
+                sq.frequency = rd32(&data[r + 36]);
+                m.sequences.push_back(std::move(sq));
+            }
+        }
+    }
+
+    void read_groups() {
+        uint32_t stg_idx = find_tag("STG_");
+        if (stg_idx != UINT32_MAX) {
+            const M3Section* gs = section_by_index(stg_idx);
+            for (uint32_t i = 0; i < gs->count; ++i) {
+                size_t r = gs->offset + size_t(i) * 24;
+                if (r + 24 > data.size()) break;
+                M3STG g;
+                g.stc_indices = read_u32_array(read_ref(r + 12));
+                m.stg.push_back(std::move(g));
+            }
+        }
+    }
+
+    void read_keys(M3Track& tr, const M3Ref& kref) const {
+        const std::vector<uint8_t>& bytes = data;
+        const M3Section* ks = section_by_index(kref.index);
+        if (ks) {
+            const size_t room = ks->offset < bytes.size() ? (bytes.size() - ks->offset) / 4 : 0;
+            tr.keys.reserve(std::min(room, size_t(kref.count)));
+            for (uint32_t j = 0; j < kref.count; ++j) {
+                size_t o = ks->offset + size_t(j) * 4;
+                if (o + 4 > bytes.size()) break;
+                tr.keys.push_back(int32_t(rd32(&bytes[o])));
+            }
+        }
+    }
+
+    void read_values(M3Track& tr, const M3Section* vs, const M3Ref& vref, int comps) const {
+        const std::vector<uint8_t>& bytes = data;
+        const std::string vt = m3_tag(vs->tag);
+        const auto rd = [&](size_t o, size_t n) { return o + n <= bytes.size(); };
+        static const bool colour_old = std::getenv("OMC_LAYER_COLOUR_OLD") != nullptr;
+        const bool colour = vt.rfind("COL", 0) == 0 || (!colour_old && vt == "?COL"), one_byte = vt == "U8__", signed_half = vt == "I16_", half = signed_half || vt == "U16_",
+                   signed_word = vt == "I32_", word = signed_word || vt == "U32_" || vt == "FLAG";
+        const size_t per = colour ? 4 : one_byte || half || word ? 1 : size_t(comps);
+        const size_t unit = one_byte ? 1 : half ? 2 : colour || word ? 4 : per * 4;
+        const size_t room = vs->offset < bytes.size() ? (bytes.size() - vs->offset) / unit + 1 : 0;
+        tr.values.reserve(std::min(room, size_t(vref.count)) * per);
+        for (uint32_t j = 0; j < vref.count; ++j) {
+            if (colour) {
+                const size_t o = vs->offset + size_t(j) * 4;
+                if (!rd(o, 4)) break;
+                tr.values.push_back(bytes[o + 2] / 255.0f);
+                tr.values.push_back(bytes[o + 1] / 255.0f);
+                tr.values.push_back(bytes[o] / 255.0f);
+                tr.values.push_back(bytes[o + 3] / 255.0f);
+            } else if (one_byte) {
+                const size_t o = vs->offset + size_t(j);
+                if (!rd(o, 1)) break;
+                tr.values.push_back(float(bytes[o]));
+            } else if (half) {
+                const size_t o = vs->offset + size_t(j) * 2;
+                if (!rd(o, 2)) break;
+                const uint16_t u = rd16(&bytes[o]);
+                tr.values.push_back(signed_half ? float(int16_t(u)) : float(u));
+            } else if (word) {
+                const size_t o = vs->offset + size_t(j) * 4;
+                if (!rd(o, 4)) break;
+                const uint32_t u = rd32(&bytes[o]);
+                tr.values.push_back(signed_word ? float(int32_t(u)) : float(u));
+            } else {
+                if (!rd(vs->offset + size_t(j) * size_t(comps) * 4, 4)) break;
+                for (int k = 0; k < comps; ++k) {
+                    const size_t o = vs->offset + (size_t(j) * size_t(comps) + size_t(k)) * 4;
+                    if (rd(o, 4)) tr.values.push_back(rd_f32(&bytes[o]));
                 }
             }
-            m.stc.push_back(std::move(c));
         }
     }
 
-    if (m.bones.size() > 0 && m.vertex_count > 0 && m.stride >= 20) {
+    void read_events(M3Track& tr, const M3Section* vs, const M3Ref& vref) {
+        const uint32_t erec =
+            vs->version >= 2 ? 108 : (vs->version == 1 ? 104 : 100);
+        for (uint32_t e = 0; e < vref.count; ++e) {
+            size_t base = vs->offset + size_t(e) * erec;
+            if (base + erec > data.size()) break;
+            budget.take(erec);
+            M3Event ev;
+            std::string nm = read_char(read_ref(base));
+            if (!is_printable(nm)) nm = read_char(read_ref(base + 4));
+            ev.name = nm;
+            int bi = int16_t(rd16(&data[base + 18]));
+            if (bi < 0 || bi >= int(m.bones.size())) {
+                int bi2 = int16_t(rd16(&data[base + 16]));
+                if (bi2 >= 0 && bi2 < int(m.bones.size())) bi = bi2;
+            }
+            ev.bone = (bi >= 0 && bi < int(m.bones.size())) ? bi : -1;
+            for (int k = 0; k < 16; ++k)
+                ev.matrix[k] = rd_f32(&data[base + 20 + size_t(k) * 4]);
+            ev.time_ms = e < tr.keys.size() ? tr.keys[e] : 0;
+            tr.events.push_back(std::move(ev));
+        }
+    }
+
+    void read_track(M3Track& tr, size_t b, int slot, int comps) {
+        tr.comps = uint8_t(comps);
+        M3Ref kref = read_ref(b);
+        M3Ref vref = read_ref(b + 20);
+        read_keys(tr, kref);
+        const M3Section* vs = section_by_index(vref.index);
+        tr.slot = uint8_t(slot);
+        if (vs && comps > 0) read_values(tr, vs, vref, comps);
+        budget.take((tr.keys.size() + tr.values.size()) * 4);
+        if (slot == 0 && vs && vref.count > 0) read_events(tr, vs, vref);
+    }
+
+    void read_tracks() {
+        static const int kSlotComps[13] = {0, 2, 3, 4, 4, 1, 1, 1, 1, 1, 1, 1, 0};
+        uint32_t stc_idx = find_tag("STC_");
+        if (stc_idx != UINT32_MAX) {
+            const M3Section* cs = section_by_index(stc_idx);
+            for (uint32_t i = 0; i < cs->count; ++i) {
+                size_t r = cs->offset + size_t(i) * 204;
+                if (r + 204 > data.size()) break;
+                M3STC c;
+                c.name = read_char(read_ref(r));
+                c.anim_ids = read_u32_array(read_ref(r + 20));
+                c.anim_refs = read_u32_array(read_ref(r + 32));
+                for (int slot = 0; slot < 13; ++slot) {
+                    M3Ref sdref = read_ref(r + 48 + slot * 12);
+                    const M3Section* sd = section_by_index(sdref.index);
+                    if (!sd || sdref.count == 0) continue;
+                    int comps = kSlotComps[slot];
+                    for (uint32_t e = 0; e < sdref.count; ++e) {
+                        size_t b = sd->offset + size_t(e) * 32;
+                        if (b + 32 > data.size()) break;
+                        budget.take(32);
+                        M3Track tr;
+                        read_track(tr, b, slot, comps);
+                        c.sd[slot].push_back(std::move(tr));
+                    }
+                }
+                m.stc.push_back(std::move(c));
+            }
+        }
+    }
+
+    void read_vertex_bones() {
         M3Ref vref = read_ref(mo + 100);
         const M3Section* vsec = section_by_index(vref.index);
         if (vsec && vsec->offset + size_t(m.vertex_count) * m.stride <= data.size()) {
@@ -1028,14 +1141,15 @@ void M3::decode_animation(Model& m) const {
             }
     }
 
-    if (mo + 648 <= data.size()) {
+    void read_turrets() {
         const M3Ref pref = read_ref(mo + 624);
         const M3Ref gref = read_ref(mo + 636);
         const M3Section* ps = pref.count ? section_by_index(pref.index) : nullptr;
         const M3Section* gs = gref.count ? section_by_index(gref.index) : nullptr;
         if (ps && gs && m3_tag(ps->tag) == "PATU" && m3_tag(gs->tag) == "TRGD" && ps->count == pref.count &&
             gs->count == gref.count) {
-            constexpr size_t kPart = 152, kGroup = 32;
+            constexpr size_t kPart = 152;
+            const size_t kGroup = gs->version == 0 ? 24 : 32;
             for (uint32_t i = 0; i < ps->count; ++i) {
                 const size_t r = ps->offset + size_t(i) * kPart;
                 if (r + kPart > data.size()) break;
@@ -1048,6 +1162,8 @@ void M3::decode_animation(Model& m) const {
                 tp.pitch_min = rd_f32(&data[r + 120]);
                 tp.pitch_max = rd_f32(&data[r + 124]);
                 for (int c = 0; c < 3; ++c) tp.pivot[c] = rd_f32(&data[r + 140 + size_t(c) * 4]);
+                const float share = rd_f32(&data[r + 132]);
+                if (share > 0.0f && share <= 1.0f) tp.share = share;
                 m.turret_parts.push_back(tp);
             }
             for (uint32_t i = 0; i < gs->count; ++i) {
@@ -1061,59 +1177,63 @@ void M3::decode_animation(Model& m) const {
         }
     }
 
-    uint32_t att_idx = find_tag("ATT_");
-    if (att_idx != UINT32_MAX) {
-        const M3Section* as = section_by_index(att_idx);
-        for (uint32_t i = 0; i < as->count; ++i) {
-            size_t r = as->offset + size_t(i) * 20;
-            if (r + 20 > data.size()) break;
-            M3Attachment a;
-            a.name = read_char(read_ref(r + 4));
-            a.bone = rd32(&data[r + 16]);
-            m.attachments.push_back(std::move(a));
-        }
-        if (!m.attachments.empty()) {
-            uint32_t bl_index = read_ref(mo + 124).index;
-            for (uint32_t si = 0; si < sections.size(); ++si) {
-                if (si == bl_index || m3_tag(sections[si].tag) != "U16_") continue;
-                if (sections[si].count != uint32_t(m.attachments.size())) continue;
-                const M3Section* us = &sections[si];
-                for (uint32_t k = 0; k < us->count; ++k) {
-                    size_t o = us->offset + size_t(k) * 2;
-                    m.attachment_lookup.push_back(o + 2 <= data.size() ? rd16(&data[o]) : 0);
+    void read_attachments() {
+        uint32_t att_idx = find_tag("ATT_");
+        if (att_idx != UINT32_MAX) {
+            const M3Section* as = section_by_index(att_idx);
+            for (uint32_t i = 0; i < as->count; ++i) {
+                size_t r = as->offset + size_t(i) * 20;
+                if (r + 20 > data.size()) break;
+                M3Attachment a;
+                a.name = read_char(read_ref(r + 4));
+                a.bone = rd32(&data[r + 16]);
+                m.attachments.push_back(std::move(a));
+            }
+            if (!m.attachments.empty()) {
+                uint32_t bl_index = read_ref(mo + 124).index;
+                for (uint32_t si = 0; si < sections.size(); ++si) {
+                    if (si == bl_index || m3_tag(sections[si].tag) != "U16_") continue;
+                    if (sections[si].count != uint32_t(m.attachments.size())) continue;
+                    const M3Section* us = &sections[si];
+                    for (uint32_t k = 0; k < us->count; ++k) {
+                        size_t o = us->offset + size_t(k) * 2;
+                        m.attachment_lookup.push_back(o + 2 <= data.size() ? rd16(&data[o]) : 0);
+                    }
+                    break;
                 }
-                break;
             }
         }
     }
 
-    if (uint32_t vol_idx = find_tag("ATVL"); vol_idx != UINT32_MAX) {
-        const M3Section* vs = section_by_index(vol_idx);
-        for (uint32_t i = 0; i < vs->count; ++i) {
-            const size_t r = vs->offset + size_t(i) * 116;
-            if (r + 116 > data.size()) break;
-            M3AttachVolume v;
-            v.bone = rd32(&data[r]);
-            v.type = rd32(&data[r + 8]);
-            std::memcpy(v.m, &data[r + 16], sizeof(v.m));
-            std::memcpy(v.size, &data[r + 104], sizeof(v.size));
-            m.attach_volumes.push_back(v);
+    void read_attach_volumes() {
+        if (uint32_t vol_idx = find_tag("ATVL"); vol_idx != UINT32_MAX) {
+            const M3Section* vs = section_by_index(vol_idx);
+            for (uint32_t i = 0; i < vs->count; ++i) {
+                const size_t r = vs->offset + size_t(i) * 116;
+                if (r + 116 > data.size()) break;
+                M3AttachVolume v;
+                v.bone = rd32(&data[r]);
+                v.type = rd32(&data[r + 8]);
+                std::memcpy(v.m, &data[r + 16], sizeof(v.m));
+                std::memcpy(v.size, &data[r + 104], sizeof(v.size));
+                m.attach_volumes.push_back(v);
+            }
         }
     }
 
-    {
-        auto read_shape = [&](size_t b, M3HitShape& s) -> bool {
-            if (b + 108 > data.size()) return false;
-            s.shape = rd32(&data[b]);
-            s.bone = int(int16_t(rd16(&data[b + 4])));
-            for (int i = 0; i < 16; ++i) s.m[i] = rd_f32(&data[b + 8 + size_t(i) * 4]);
-            for (int i = 0; i < 3; ++i) s.size[i] = rd_f32(&data[b + 96 + size_t(i) * 4]);
-            return s.shape <= 2 && s.bone >= 0 && size_t(s.bone) < m.bones.size() && std::isfinite(s.size[0]) &&
-                   s.size[0] > 0.0f;
-        };
-        const uint32_t ssgs = find_tag("SSGS");
+    bool read_shape(size_t b, M3HitShape& s) const {
+        if (b + 108 > data.size()) return false;
+        s.shape = rd32(&data[b]);
+        s.bone = int(int16_t(rd16(&data[b + 4])));
+        for (int i = 0; i < 16; ++i) s.m[i] = rd_f32(&data[b + 8 + size_t(i) * 4]);
+        for (int i = 0; i < 3; ++i) s.size[i] = rd_f32(&data[b + 96 + size_t(i) * 4]);
+        return s.shape <= 2 && s.bone >= 0 && size_t(s.bone) < m.bones.size() && std::isfinite(s.size[0]) &&
+               s.size[0] > 0.0f;
+    }
+
+    size_t find_tight_shape(uint32_t ssgs, uint32_t version) const {
         size_t fref = 0;
-        const size_t modl_span = section_size(*this, modl_index);
+        const size_t modl_span = section_size(file, file.modl_index);
         if (ssgs != UINT32_MAX) {
             for (size_t off = mo + 4; off + 12 <= mo + modl_span; off += 4) {
                 const M3Ref r = read_ref(off);
@@ -1123,10 +1243,16 @@ void M3::decode_animation(Model& m) const {
                 }
             }
         } else {
-            const uint32_t v = modl->version;
-            const size_t slot = v == 23 ? 696 : v == 25 ? 720 : v == 29 ? 768 : 0;
-            if (slot && slot + 12 <= modl_span) fref = mo + slot;
-        }
+            const uint32_t v = version;
+                const size_t slot = v == 23 ? 696 : v == 25 ? 720 : v == 29 ? 768 : 0;
+                if (slot && slot + 12 <= modl_span) fref = mo + slot;
+            }
+        return fref;
+    }
+
+    void read_hit_shapes(uint32_t version) {
+        const uint32_t ssgs = find_tag("SSGS");
+        const size_t fref = find_tight_shape(ssgs, version);
         if (fref >= mo + 108) {
             M3HitShape t;
             if (read_shape(fref - 108, t)) {
@@ -1143,6 +1269,24 @@ void M3::decode_animation(Model& m) const {
             }
         }
     }
+};
+}
+
+void M3::decode_animation(Model& m) const {
+    const M3Section* modl = section_by_index(modl_index);
+    if (!modl) return;
+    AnimationReader reader(*this, m, modl->offset);
+    reader.read_bones();
+    reader.read_inverse_bind();
+    reader.read_sequences();
+    reader.read_groups();
+    reader.read_tracks();
+    settle_layer_colours(m);
+    if (m.bones.size() > 0 && m.vertex_count > 0 && m.stride >= 20) reader.read_vertex_bones();
+    if (reader.mo + 648 <= data.size()) reader.read_turrets();
+    reader.read_attachments();
+    reader.read_attach_volumes();
+    reader.read_hit_shapes(modl->version);
 }
 
 std::vector<M3Event> Model::events_for_sequence(size_t seq) const {

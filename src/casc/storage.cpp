@@ -99,6 +99,7 @@ void Storage::load_build_config(const std::string& install_root) {
 
 void Storage::open(const std::string& data_dir, const std::string& install_root) {
     data_dir_ = data_dir;
+    opened_id_ = next_id();
     idx_.build(data_dir);
 
     std::string root = install_root;
@@ -199,6 +200,17 @@ void Storage::set_overlay(std::unordered_map<std::string, std::vector<uint8_t>> 
     overlay_ = std::move(files);
     if (std::getenv("OMC_MAP_ASSETS_TRACE")) std::fprintf(stderr, "[mapassets] overlay set, %zu files\n", overlay_.size());
     overlay_names_.clear();
+    overlay_id_ = next_id();
+}
+
+std::uint64_t Storage::next_id() {
+    static std::atomic<std::uint64_t> n{0};
+    return ++n;
+}
+
+bool Storage::overlay_holds(const std::string& path) const {
+    std::lock_guard<std::mutex> lk(names_lock_.m);
+    return overlay_find(path) != nullptr;
 }
 
 const std::vector<uint8_t>* Storage::overlay_find(const std::string& path, std::string* key) const {

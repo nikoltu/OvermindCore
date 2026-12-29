@@ -320,7 +320,7 @@ bool MeleeGame::open_message_log() {
     m.message_log_open = true;
     if (!message_log_old()) {
         pause_menu_open_ = false;
-        clock_.set_paused(true);
+        ctx_.clock.set_paused(true);
     }
     message_log_window_.show_newest();
     return true;
@@ -330,7 +330,7 @@ bool MeleeGame::message_log_input(const render::InputState& in) {
     bool& open = hud_ui_.menu.message_log_open;
     if (!open) return false;
     open = message_log_window_.input(in, match_log_);
-    if (!open && !message_log_old()) clock_.set_paused(hud_ui_.menu.paused_by_key);
+    if (!open && !message_log_old()) ctx_.clock.set_paused(hud_ui_.menu.paused_by_key);
     return true;
 }
 
@@ -352,6 +352,7 @@ void MeleeGame::message_log_chat(int player, ChatRecipient to, const std::string
     channel = channel.substr(0, channel.find('%'));
     while (!channel.empty() && std::string(" (:[").find(channel.back()) != std::string::npos) channel.pop_back();
     if (channel.empty()) channel = all ? "All" : "Allies";
+    if (player < 0) channel.clear();
     const std::array<float, 4> c = team_colour_for(cat_, player, false);
     const auto byte = [](float v) { return int(std::lround(std::clamp(v, 0.0f, 1.0f) * 255.0f)); };
     match_log_.add(MatchLogKind::Chat, world_.tick(), chat_sender_name(player), text, message_log_old() ? std::string() : channel,
@@ -359,12 +360,12 @@ void MeleeGame::message_log_chat(int player, ChatRecipient to, const std::string
 }
 
 void MeleeGame::message_log_captions() {
-    if (mission_text_) match_log_.see_captions(world_.tick(), mission_text_(world_.tick()));
+    if (mission_view_.text) match_log_.see_captions(world_.tick(), mission_view_.text(world_.tick()));
 }
 
 void MeleeGame::message_log_forward() {
     const float dt_s = 1.0f / float(sim::World::kTicksPerSecond);
-    alerts_.observe(world_, messages_, dt_s);
+    sound_.alerts.observe(world_, messages_, dt_s);
     for (const sim::World::ResourceEmptyEvent& e : world_.take_resource_empty_events())
         if (cfg_.human_player >= 0 && e.player == cfg_.human_player) messages_.emit(MsgZone::Alert, resource_empty_text(e.is_gas));
     messages_.advance(dt_s);

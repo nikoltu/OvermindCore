@@ -52,8 +52,8 @@ bool MeleeGame::alert_recall() {
     }
     const HudMessage& m = *targets[targets.size() - 1 - std::size_t(s.alert_cycle) % targets.size()];
     s.alert_cycle = (s.alert_cycle + 1) % int(targets.size());
-    camctl_.focus = {m.tx, m.ty, ground_z_at(m.tx, m.ty)};
-    user_scrolled_ = true;
+    camera_.control.focus = {m.tx, m.ty, ground_z_at(m.tx, m.ty)};
+    camera_.user_scrolled = true;
     return true;
 }
 

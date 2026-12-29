@@ -1,4 +1,5 @@
 #include "omc/ui/layout_anim.hpp"
+#include "omc/core/xml.hpp"
 
 #include <algorithm>
 #include <atomic>

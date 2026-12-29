@@ -6,7 +6,7 @@
 
 #include "byte_codec.hpp"
 #include "omc/ai/difficulty.hpp"
-#include "omc/app/game_clock.hpp"
+#include "omc/session/game_clock.hpp"
 
 namespace omc::net {
 
@@ -596,15 +596,6 @@ LobbyRefusal LobbyHost::set_speed(uint8_t speed) {
     if (speed > kSpeedLast) return LobbyRefusal::BadRequest;
     const LobbyState before = state_;
     state_.speed = speed;
-    commit(before);
-    return LobbyRefusal::None;
-}
-
-LobbyRefusal LobbyHost::set_turn(const TurnSettings& turn) {
-    if (phase_ != LobbyPhase::Lobby) return LobbyRefusal::InProgress;
-    if (!turn_ok(turn)) return LobbyRefusal::BadRequest;
-    const LobbyState before = state_;
-    state_.turn = turn;
     commit(before);
     return LobbyRefusal::None;
 }

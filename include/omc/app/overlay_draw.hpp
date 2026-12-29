@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <climits>
 #include <cmath>
 #include <cstdint>
@@ -9,6 +10,8 @@
 
 #include "omc/render/font_ttf.hpp"
 #include "omc/ui/font.hpp"
+#include "omc/ui/layout_paint.hpp"
+#include "omc/ui/paint_probe.hpp"
 
 namespace omc::app::draw {
 
@@ -72,9 +75,25 @@ inline void blend(std::vector<std::uint8_t>& b, std::uint32_t w, std::uint32_t h
     b[i + 3] = std::uint8_t(a + da * ia / 255);
 }
 
+inline bool region_span(int& x0, int& y0, int& x1, int& y1) {
+    const ui::PaintRegion& c = ui::paint_region();
+    if (x0 < c.x0) x0 = c.x0;
+    if (y0 < c.y0) y0 = c.y0;
+    if (x1 > c.x1) x1 = c.x1;
+    if (y1 > c.y1) y1 = c.y1;
+    return x1 > x0 && y1 > y0;
+}
+
 inline void fill_a(std::vector<std::uint8_t>& b, std::uint32_t w, std::uint32_t h, int x0, int y0,
                    int x1, int y1, std::uint8_t r, std::uint8_t g, std::uint8_t bl,
                    std::uint8_t a) {
+    if (!region_span(x0, y0, x1, y1)) return;
+    if (ui::PaintProbe& pb = ui::paint_probe(); pb.on) {
+        ui::PaintHash k;
+        k.add(1, x0, y0, x1, y1, r, g, bl, a);
+        pb.note(x0, y0, x1, y1, k.h);
+        return;
+    }
     for (int y = y0; y < y1; ++y)
         for (int x = x0; x < x1; ++x) blend(b, w, h, x, y, r, g, bl, a);
 }
@@ -83,10 +102,17 @@ inline void vgrad(std::vector<std::uint8_t>& b, std::uint32_t w, std::uint32_t h
                   int x1, int y1, std::uint8_t r0, std::uint8_t g0, std::uint8_t b0,
                   std::uint8_t r1, std::uint8_t g1, std::uint8_t b1, std::uint8_t a0 = 255,
                   int a1 = -1) {
-    const int span = y1 - 1 - y0;
+    const int top = y0, span = y1 - 1 - y0;
     const int ae = a1 < 0 ? int(a0) : a1;
+    if (!region_span(x0, y0, x1, y1)) return;
+    if (ui::PaintProbe& pb = ui::paint_probe(); pb.on) {
+        ui::PaintHash k;
+        k.add(2, x0, y0, x1, y1, top, span, r0, g0, b0, r1, g1, b1, a0, ae);
+        pb.note(x0, y0, x1, y1, k.h);
+        return;
+    }
     for (int y = y0; y < y1; ++y) {
-        const int num = span > 0 ? (y - y0) : 0;
+        const int num = span > 0 ? (y - top) : 0;
         const int den = span > 0 ? span : 1;
         std::uint8_t r = std::uint8_t(int(r0) + (int(r1) - int(r0)) * num / den);
         std::uint8_t g = std::uint8_t(int(g0) + (int(g1) - int(g0)) * num / den);
@@ -99,27 +125,46 @@ inline void vgrad(std::vector<std::uint8_t>& b, std::uint32_t w, std::uint32_t h
 inline void box_a(std::vector<std::uint8_t>& b, std::uint32_t w, std::uint32_t h, int x0, int y0,
                   int x1, int y1, std::uint8_t r, std::uint8_t g, std::uint8_t bl,
                   std::uint8_t a = 255) {
-    for (int x = x0; x < x1; ++x) {
-        blend(b, w, h, x, y0, r, g, bl, a);
-        blend(b, w, h, x, y1 - 1, r, g, bl, a);
-    }
-    for (int y = y0; y < y1; ++y) {
-        blend(b, w, h, x0, y, r, g, bl, a);
-        blend(b, w, h, x1 - 1, y, r, g, bl, a);
-    }
+    fill_a(b, w, h, x0, y0, x1, y0 + 1, r, g, bl, a);
+    fill_a(b, w, h, x0, y1 - 1, x1, y1, r, g, bl, a);
+    fill_a(b, w, h, x0, y0, x0 + 1, y1, r, g, bl, a);
+    fill_a(b, w, h, x1 - 1, y0, x1, y1, r, g, bl, a);
 }
 
 inline void inset_hi(std::vector<std::uint8_t>& b, std::uint32_t w, std::uint32_t h, int x0,
                      int y0, int x1, int y1, std::uint8_t r, std::uint8_t g, std::uint8_t bl,
                      std::uint8_t a) {
     if (y1 - y0 < 3) return;
-    for (int x = x0 + 1; x < x1 - 1; ++x) blend(b, w, h, x, y0 + 1, r, g, bl, a);
+    fill_a(b, w, h, x0 + 1, y0 + 1, x1 - 1, y0 + 2, r, g, bl, a);
 }
 
 inline int text_tracked(std::vector<std::uint8_t>& b, std::uint32_t w, std::uint32_t h, int x,
                         int y, const std::string& s, int sc, int track_px, std::uint8_t r,
                         std::uint8_t g, std::uint8_t bl, int cx0 = INT_MIN, int cy0 = INT_MIN,
                         int cx1 = INT_MAX, int cy1 = INT_MAX) {
+    const ui::PaintRegion& region = ui::paint_region();
+    ui::PaintProbe& pb = ui::paint_probe();
+    if (pb.on || region.y1 < int(h) || region.x1 < int(w) || region.x0 > 0 || region.y0 > 0) {
+        const render::OverlayFont* f = active_font();
+        const bool real = f && f->valid();
+        const int em = real ? font_px_for(sc) : sc * 10;
+        int wide = 0;
+        for (std::size_t k = 0; k < s.size(); ++k) wide += (real ? f->advance_px(s[k], em) : (ui::kFontW + 1) * sc) + (k + 1 < s.size() ? track_px : 0);
+        const int pad = em + text_shadow_px();
+        if (!pb.on) {
+            cx0 = std::max(cx0, region.x0);
+            cy0 = std::max(cy0, region.y0);
+            cx1 = std::min(cx1, region.x1);
+            cy1 = std::min(cy1, region.y1);
+            if (cx1 <= cx0 || cy1 <= cy0 || x + wide + pad <= cx0 || x - pad >= cx1 || y + 2 * em + pad <= cy0 || y - pad >= cy1) return x + wide;
+        } else {
+            ui::PaintHash k;
+            k.add(3, x, y, sc, em, track_px, r, g, bl, cx0, cy0, cx1, cy1, text_shadow_off(), text_shadow_px(), reinterpret_cast<std::uintptr_t>(f));
+            k.text(s.data(), s.size());
+            pb.note(std::max(cx0, x - pad), std::max(cy0, y - pad), std::min(cx1, x + wide + pad), std::min(cy1, y + 2 * em + pad), k.h);
+            return x + wide;
+        }
+    }
     auto put = [&](int dx, int dy, std::uint8_t cr, std::uint8_t cg, std::uint8_t cb,
                    std::uint8_t ca) {
         if (dx < cx0 || dx >= cx1 || dy < cy0 || dy >= cy1) return;
@@ -275,6 +320,12 @@ inline void blend_raw(std::uint8_t* p, std::uint8_t r, std::uint8_t g, std::uint
 inline void fill_a_c(std::vector<std::uint8_t>& b, std::uint32_t w, std::uint32_t h, int x0, int y0, int x1, int y1,
                      std::uint8_t r, std::uint8_t g, std::uint8_t bl, std::uint8_t a = 255) {
     if (!clip_span(w, h, x0, y0, x1, y1)) return;
+    if (ui::PaintProbe& pb = ui::paint_probe(); pb.on) {
+        ui::PaintHash k;
+        k.add(4, x0, y0, x1, y1, r, g, bl, a);
+        pb.note(x0, y0, x1, y1, k.h);
+        return;
+    }
     for (int y = y0; y < y1; ++y) {
         std::uint8_t* p = &b[(std::size_t(y) * w + std::size_t(x0)) * 4];
         for (int x = x0; x < x1; ++x, p += 4) blend_raw(p, r, g, bl, a);
@@ -291,6 +342,12 @@ inline void vgrad_c(std::vector<std::uint8_t>& b, std::uint32_t w, std::uint32_t
     const int top = y0, span = y1 - 1 - y0;
     const int ae = a1 < 0 ? int(a0) : a1;
     if (!clip_span(w, h, x0, y0, x1, y1)) return;
+    if (ui::PaintProbe& pb = ui::paint_probe(); pb.on) {
+        ui::PaintHash k;
+        k.add(5, x0, y0, x1, y1, top, span, r0, g0, b0, r1, g1, b1, a0, ae);
+        pb.note(x0, y0, x1, y1, k.h);
+        return;
+    }
     for (int y = y0; y < y1; ++y) {
         const int num = span > 0 ? (y - top) : 0;
         const int den = span > 0 ? span : 1;
@@ -308,6 +365,12 @@ inline void hgrad(std::vector<std::uint8_t>& b, std::uint32_t w, std::uint32_t h
                   int a1) {
     const int left = x0, span = x1 - 1 - x0;
     if (!clip_span(w, h, x0, y0, x1, y1)) return;
+    if (ui::PaintProbe& pb = ui::paint_probe(); pb.on) {
+        ui::PaintHash k;
+        k.add(6, x0, y0, x1, y1, left, span, r0, g0, b0, a0, r1, g1, b1, a1);
+        pb.note(x0, y0, x1, y1, k.h);
+        return;
+    }
     for (int x = x0; x < x1; ++x) {
         const int num = span > 0 ? (x - left) : 0;
         const int den = span > 0 ? span : 1;
@@ -359,6 +422,13 @@ inline BlitRect blit_fit(std::vector<std::uint8_t>& b, std::uint32_t w, std::uin
     out.y1 = by0 + dh < y1 ? by0 + dh : y1;
     int cx0 = out.x0, cy0 = out.y0, cx1 = out.x1, cy1 = out.y1;
     if (!clip_span(w, h, cx0, cy0, cx1, cy1)) return out;
+    if (ui::PaintProbe& pb = ui::paint_probe(); pb.on) {
+        ui::PaintHash q;
+        q.add(7, bx0, by0, dw, dh, cx0, cy0, cx1, cy1, alpha);
+        q.image(src, sw, sh);
+        pb.note(cx0, cy0, cx1, cy1, q.h);
+        return out;
+    }
     const bool down = dw < int(sw) || dh < int(sh);
     for (int y = cy0; y < cy1; ++y) {
         const int ty = y - by0;

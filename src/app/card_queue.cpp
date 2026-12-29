@@ -5,7 +5,7 @@
 #include <utility>
 #include <vector>
 
-#include "omc/app/ability.hpp"
+#include "omc/rules/ability.hpp"
 #include "omc/data/catalog.hpp"
 
 namespace omc::app {
@@ -164,13 +164,13 @@ void MeleeGame::run_card_deferred(std::uint32_t id, const std::string& verb, std
 }
 
 void MeleeGame::begin_root_walk(std::uint32_t id, const std::string& abil, sim::Fixed x, sim::Fixed y) {
-    root_walks_[id] = RootWalk{abil, x, y};
+    order_rules_.kept.root_walks[id] = RootWalk{abil, x, y};
     world_.hold_orders(id, true);
 }
 
 void MeleeGame::sync_root_holds() {
     for (const sim::Unit& u : world_.units())
-        if (u.orders_held && !root_walks_.count(u.id)) world_.hold_orders(u.id, false);
+        if (u.orders_held && !order_rules_.kept.root_walks.count(u.id)) world_.hold_orders(u.id, false);
 }
 
 std::vector<sim::Order> MeleeGame::drawn_orders(std::uint32_t id) const {

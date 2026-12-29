@@ -1,3 +1,4 @@
+#include "omc/render/queue_lock.hpp"
 #include "omc/render/overlay_pass.hpp"
 
 #include <vulkan/vulkan.h>
@@ -159,6 +160,36 @@ std::vector<OverlayRowSpan> overlay_changed_rows(std::vector<uint8_t>& shown, co
     return spans;
 }
 
+static void record_overlay_copy(VkCommandBuffer cmd, VkBuffer stage, VkImage image, const std::vector<VkBufferImageCopy>& rgns, bool first,
+                                VkImageLayout settled_layout);
+
+bool record_overlay_upload(VkCommandBuffer cmd, FrameStage& stage, VkImage image, std::vector<uint8_t>& shown, const std::vector<uint8_t>& next,
+                           uint32_t width, uint32_t height, VkImageLayout settled_layout) {
+    const bool first = shown.size() != next.size();
+    const std::vector<OverlayRowSpan> spans = overlay_changed_rows(shown, next, width, height);
+    if (spans.empty()) return false;
+    const std::size_t row = std::size_t(width) * 4;
+    std::size_t bytes = 0;
+    for (const OverlayRowSpan& sp : spans) bytes += std::size_t(sp.y1 - sp.y0) * row;
+    FrameStage::Piece to = stage.take(bytes);
+    std::vector<VkBufferImageCopy> rgns;
+    rgns.reserve(spans.size());
+    for (const OverlayRowSpan& sp : spans) {
+        const std::size_t len = std::size_t(sp.y1 - sp.y0) * row;
+        std::memcpy(to.at, next.data() + std::size_t(sp.y0) * row, len);
+        VkBufferImageCopy rgn{};
+        rgn.bufferOffset = to.offset;
+        rgn.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        rgn.imageOffset = {0, int32_t(sp.y0), 0};
+        rgn.imageExtent = {width, sp.y1 - sp.y0, 1};
+        rgns.push_back(rgn);
+        to.at += len;
+        to.offset += len;
+    }
+    record_overlay_copy(cmd, to.buf, image, rgns, first, settled_layout);
+    return true;
+}
+
 bool record_overlay_upload(VkDevice dev, VkCommandBuffer cmd, VkDeviceMemory stage_mem, VkBuffer stage, VkImage image,
                            std::vector<uint8_t>& shown, const std::vector<uint8_t>& next, uint32_t width, uint32_t height,
                            VkImageLayout settled_layout) {
@@ -182,6 +213,12 @@ bool record_overlay_upload(VkDevice dev, VkCommandBuffer cmd, VkDeviceMemory sta
         rgns.push_back(rgn);
     }
     vkUnmapMemory(dev, stage_mem);
+    record_overlay_copy(cmd, stage, image, rgns, first, settled_layout);
+    return true;
+}
+
+static void record_overlay_copy(VkCommandBuffer cmd, VkBuffer stage, VkImage image, const std::vector<VkBufferImageCopy>& rgns, bool first,
+                                VkImageLayout settled_layout) {
     const bool sampled = settled_layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     VkImageMemoryBarrier b{};
     b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
@@ -203,7 +240,6 @@ bool record_overlay_upload(VkDevice dev, VkCommandBuffer cmd, VkDeviceMemory sta
         b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
         vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
     }
-    return true;
 }
 
 std::vector<uint8_t> composite_overlay(const std::vector<uint8_t>& base_rgba,
@@ -391,7 +427,7 @@ std::vector<uint8_t> composite_overlay(const std::vector<uint8_t>& base_rgba,
     VkSubmitInfo si{};
     si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
     si.commandBufferCount = 1; si.pCommandBuffers = &cmd;
-    check(vkQueueSubmit(queue, 1, &si, rawFence), "vkQueueSubmit");
+    check(queue_submit(queue, 1, &si, rawFence), "vkQueueSubmit");
     check(vkWaitForFences(dev, 1, &rawFence, VK_TRUE, UINT64_MAX), "vkWaitForFences");
 
     std::vector<uint8_t> out;

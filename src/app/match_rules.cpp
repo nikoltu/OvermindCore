@@ -1,4 +1,5 @@
 #include "omc/app/match_rules.hpp"
+#include "omc/sim/world.hpp"
 
 namespace omc::app {
 

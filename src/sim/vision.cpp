@@ -1,6 +1,6 @@
 #include "omc/sim/vision.hpp"
 
-#include "omc/sim/terrain_map.hpp"
+#include "omc/core/terrain_map.hpp"
 #include "omc/sim/world.hpp"
 
 namespace omc::sim {
@@ -35,7 +35,7 @@ void VisionGrid::compute(const World& world, int32_t player, Fixed sight_radius,
         if (v == Visibility::Visible) v = Visibility::Explored;
 
     const Fixed half0 = Fixed::from_raw(cell_.raw() / 2);
-    for (const World::ScriptRevealer& r : world.script_revealers()) {
+    for (const ScriptRevealer& r : world.script_revealers()) {
         if (!r.enabled || r.removed || !world.are_allied(r.player, player)) continue;
         for (int cy = 0; cy < h_; ++cy) {
             const Fixed wy = bounds_.min_y + cell_ * Fixed::from_int(cy) + half0;
@@ -113,6 +113,24 @@ void VisionGrid::compute(const World& world, int32_t player, Fixed sight_radius,
                 if (dx * dx + dy * dy <= r2) cells_[size_t(cy) * size_t(w_) + size_t(cx)] = Visibility::Visible;
             }
         }
+    }
+}
+
+int World::add_script_revealer(int32_t player, int w, int h, std::vector<std::uint8_t> cells) {
+    ScriptRevealer r;
+    r.player = player;
+    r.w = w;
+    r.h = h;
+    r.cells = std::move(cells);
+    map_.script_revealers.push_back(std::move(r));
+    return int(map_.script_revealers.size()) - 1;
+}
+
+void World::configure_watchtowers(Fixed capture_radius, bool same_cliff, bool skip_uncommandable) {
+    for (Watchtower& wt : map_.watchtowers) {
+        wt.capture_r2 = sq(capture_radius);
+        wt.same_cliff = same_cliff;
+        wt.skip_uncommandable = skip_uncommandable;
     }
 }
 

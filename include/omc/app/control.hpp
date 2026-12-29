@@ -5,8 +5,12 @@
 #include <vector>
 
 #include "omc/render/mat4.hpp"
-#include "omc/sim/fixed.hpp"
-#include "omc/sim/world.hpp"
+#include "omc/core/fixed.hpp"
+#include "omc/sim/types.hpp"
+
+namespace omc::sim {
+class World;
+}
 
 namespace omc::app {
 
@@ -27,6 +31,7 @@ struct GroundHeight {
 struct PickVolume {
     std::uint32_t shape = 0;
     bool tight = false;
+    float whole = 0.0f;
     render::Mat4 inv;
     float size[3] = {0, 0, 0};
 };
@@ -73,7 +78,6 @@ public:
                                      bool marquee = false) const;
 
     void set_ground_height(const GroundHeight* g) { ground_ = g; }
-    const GroundHeight* ground_height() const { return ground_; }
     void set_pick_seen(std::function<bool(const sim::Unit&)> seen) { pick_seen_ = std::move(seen); }
     using OrderFn = std::function<bool(uint32_t, const sim::Order&, bool)>;
     void set_order_fn(OrderFn fn) { order_fn_ = std::move(fn); }
@@ -97,8 +101,6 @@ public:
                           const ScreenPoint& p, bool attack_move = false,
                           bool queued = false) const;
 
-    sim::Fixed pick_radius() const { return pick_radius_; }
-
     bool project(float x, float y, float z, float& px, float& py) const;
 
     bool project_on_ground(float x, float y, float& px, float& py) const {
@@ -110,6 +112,7 @@ public:
     struct RayHit {
         std::uint32_t id = sim::kNoTarget;
         float t = 0.0f;
+        float whole = 0.0f;
         bool tight = false;
         float tight_t = 0.0f;
         bool fuzzy = false;
@@ -118,7 +121,6 @@ public:
     std::vector<RayHit> ray_hits(const sim::World& world, const ScreenPoint& p) const;
     enum class ClickRule { Nearest, TightFirst, OwnFirst, TightOnly, FuzzyOnly };
     std::uint32_t click_pick(const sim::World& world, const ScreenPoint& p, ClickRule rule = ClickRule::TightFirst) const;
-    bool has_pick_volumes() const { return volumes_ != nullptr; }
     bool body_has_volumes(std::uint32_t id) const {
         std::vector<PickVolume> v;
         return volumes_ && volumes_->volumes(id, v);
@@ -126,6 +128,9 @@ public:
 
     bool view_ray(const ScreenPoint& p, float o[3], float d[3]) const;
     void set_pick_volumes(const PickVolumes* v) { volumes_ = v; }
+    void set_pick_unselectable(bool on) { pick_unselectable_ = on; }
+    void set_pick_allowed(std::function<bool(std::uint32_t)> allowed) { pick_allowed_ = std::move(allowed); }
+    bool pick_allowed(std::uint32_t id) const { return !pick_allowed_ || pick_allowed_(id); }
 
     static constexpr std::size_t kSelectionCap = 500;
     struct BoxRules {
@@ -133,7 +138,6 @@ public:
         std::function<int(const sim::Unit&)> rank;
     };
     void set_box_rules(BoxRules r) { box_rules_ = std::move(r); }
-    const BoxRules& box_rules() const { return box_rules_; }
     bool volume_screen_rect(std::uint32_t id, ScreenRect& r, int which = 1) const;
 
 private:
@@ -150,6 +154,8 @@ private:
     OrderFn order_fn_;
     GatherFn gather_fn_;
     const PickVolumes* volumes_ = nullptr;
+    bool pick_unselectable_ = false;
+    std::function<bool(std::uint32_t)> pick_allowed_;
 
 };
 

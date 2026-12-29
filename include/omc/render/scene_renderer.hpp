@@ -14,11 +14,13 @@
 #include <utility>
 #include <vector>
 
+#include "omc/render/frame_poses.hpp"
 #include "omc/render/depth_format.hpp"
 #include "omc/render/fog_field.hpp"
 #include "omc/render/image_limit.hpp"
 #include "omc/render/shared_pipelines.hpp"
 #include "omc/render/texture_decode.hpp"
+#include "omc/render/frame_ring.hpp"
 #include "omc/render/upload_queue.hpp"
 #include "omc/render/gpu_prof.hpp"
 #include "omc/render/light_rig.hpp"
@@ -26,6 +28,15 @@
 #include "omc/render/vk_helpers.hpp"
 #include "omc/render/vk_raii.hpp"
 #include "mesh_build.hpp"
+#include "scene/fog_textures.hpp"
+#include "scene/frame_scratch.hpp"
+#include "scene/gpu_context.hpp"
+#include "scene/mesh_cache.hpp"
+#include "scene/render_targets.hpp"
+#include "scene/scene_pipelines.hpp"
+#include "scene/shadow_map.hpp"
+#include "scene/shadow_still.hpp"
+#include "scene/texture_cache.hpp"
 
 namespace omc::casc {
 class Storage;
@@ -46,8 +57,13 @@ struct SceneTargets {
     void clear();
 };
 
+struct BlendedDraw;
+struct FrameRecord;
+struct TonemapPC;
+
 class SceneRenderer {
 public:
+    FramePoses& frame_poses() { return scratch_.poses; }
     struct ParticleVertex {
         float pos[3];
         float uv[2];
@@ -110,6 +126,7 @@ public:
         float ao_radius = 0.1f, ao_power = 1.97f, ao_no_occlusion = 0.02f;
         float ao_detail_radius = 0.023f, ao_detail_power = 3.61f, ao_detail_no_occlusion = 0.015f;
         float hdr_spec_mult = 1.0f;
+        float planar_scale[2] = {0.09375f, 0.09375f}, planar_offset[2] = {0.0f, 0.0f};
         bool height_fog = false;
         float fog_color[3] = {0, 0, 0};
         float fog_density = 0.0f, fog_falloff = 0.0f, fog_start = 0.0f;
@@ -120,18 +137,19 @@ public:
         std::size_t upload_batch_mb = upload_limit_old() ? 0 : upload_batch_budget_mb();
         std::uint8_t gpu_timing = 0;
         bool live_quality = false;
+        std::uint8_t frames_in_flight = 1;
     };
     static bool request_model_textures(const formats::Model& m, const casc::Storage* storage, const std::string& texture_root,
                                        uint32_t max_dim);
     std::size_t gpu_bytes_estimate() const;
-    bool has_mesh(const formats::Model* m) const { return mesh_cache_.count(model_key(*m)) != 0 || mesh_at_.count(m) != 0; }
+    bool has_mesh(const formats::Model* m) const { return meshes_.meshes.count(model_key(*m)) != 0 || meshes_.model_at.count(m) != 0; }
     static bool model_key_old();
     static std::uint64_t model_key(const formats::Model& m) {
         return model_key_old() ? std::uint64_t(reinterpret_cast<std::uintptr_t>(&m)) : m.identity.value();
     }
-    std::size_t cached_meshes() const { return mesh_cache_.size(); }
-    std::size_t cached_splats() const { return splat_cache_.size(); }
-    std::size_t cached_textures() const { return textures_.size() - free_textures_.size(); }
+    std::size_t cached_meshes() const { return meshes_.meshes.size(); }
+    std::size_t cached_splats() const { return meshes_.splats.size(); }
+    std::size_t cached_textures() const { return textures_.pictures.size() - textures_.free_slots.size(); }
     bool preload_model_textures(const formats::Model& m, std::size_t byte_budget);
 
     SceneRenderer(VkPhysicalDevice pd, VkDevice dev, VkQueue queue, uint32_t gfx_family,
@@ -148,28 +166,25 @@ public:
     void set_fog(const FogField& fog);
     float fog_alpha_at(float x, float y) const;
     bool fog_field_contains(float x, float y) const {
-        return !fog_present_ || fog_world_w_ <= 0.0f || fog_world_h_ <= 0.0f || (x >= 0.0f && y >= 0.0f && x <= fog_world_w_ && y <= fog_world_h_);
+        return !fog_.present || fog_.world_w <= 0.0f || fog_.world_h <= 0.0f || (x >= 0.0f && y >= 0.0f && x <= fog_.world_w && y <= fog_.world_h);
     }
-    void flush_pending_fog(VkCommandBuffer cmd);
     void resize(uint32_t w, uint32_t h);
     void ensure_targets();
     void retire_uploads() { if (!upload_limit_old()) uploads_.retire(false); }
-    uint32_t lit_drawn() const { return lit_drawn_; }
-    uint32_t lit_culled() const { return lit_culled_; }
-    uint32_t shadow_culled() const { return shadow_culled_; }
+    uint32_t lit_drawn() const { return scratch_.lit_drawn; }
+    uint32_t lit_culled() const { return scratch_.lit_culled; }
+    uint32_t lit_light() const { return scratch_.lit_light; }
+    uint32_t shadow_culled() const { return scratch_.shadow_culled; }
     static void apply_environment(Tunables& tun, const data::EnvLight& env);
     const Tunables& tunables() const { return tun_; }
 
-    int resolve_texture(const formats::Model& m, int material, const char* usage, int def);
-    int resolve_env_texture(const formats::Model& m, int material);
-    int default_white() const { return kDefaultWhite; }
-    Vec3 trail_origin(std::uint64_t key, float now_s, float age_s, const Vec3& current);
-    void trail_note(std::uint64_t key, float now_s, const Vec3& current);
-    size_t lights_seen() const { return lights_seen_; }
-    size_t lights_drawn() const { return lights_drawn_; }
-    int default_normal() const { return kDefaultNormal; }
-    int default_emissive() const { return kDefaultEmissive; }
-    int default_specular() const { return kDefaultSpecular; }
+    int resolve_texture(const formats::Model& m, int material, const char* usage, int def) { return textures_.resolve(gpu_, uploads_, m, material, usage, def); }
+    int default_white() const { return textures_.white; }
+    Vec3 trail_origin(std::uint64_t key, float now_s, float age_s, const Vec3& current) const { return scratch_.trail_origin(key, now_s, age_s, current); }
+    void trail_note(std::uint64_t key, float now_s, const Vec3& current) { scratch_.trail_note(key, now_s, current); }
+    size_t lights_seen() const { return scratch_.lights_seen; }
+    size_t lights_drawn() const { return scratch_.lights_drawn; }
+    size_t lamps_casting() const { return scratch_.lamps_casting; }
 
     void prepare(const std::vector<const SceneInstance*>& live, const std::vector<const SceneInstance*>* light_only = nullptr);
 
@@ -178,246 +193,115 @@ public:
                 const std::vector<ParticleVertex>& pverts = {},
                 const std::vector<ParticleGroup>& pgroups = {});
 
-    Vec3 aabb_min() const { return aabb_min_; }
-    Vec3 aabb_max() const { return aabb_max_; }
+    Vec3 aabb_min() const { return scratch_.aabb_min; }
+    Vec3 aabb_max() const { return scratch_.aabb_max; }
 
-    VkImage ldr_image() const { return ldrColor_.img.get(); }
-    VkImageView ldr_view() const { return ldrColor_.view.get(); }
-    VkFormat ldr_format() const { return ldr_format_; }
-    uint32_t width() const { return width_; }
-    uint32_t height() const { return height_; }
-    GpuPassTimer& gpu_timer() { return gpu_; }
+    VkImage ldr_image() const { return targets_.ldr.img.get(); }
+    VkFormat ldr_format() const { return targets_.ldr_format; }
+    uint32_t width() const { return targets_.width; }
+    uint32_t height() const { return targets_.height; }
+    GpuPassTimer& gpu_timer() { return now().timer; }
+    FrameRing& frames() { return frames_; }
 
 private:
-    struct Mesh {
-        Buffer vbuf;
-        Buffer ibuf;
-        Vec3 lmin{0, 0, 0}, lmax{0, 0, 0};
-        std::vector<Draw> draws;
-        std::vector<std::array<int, 11>> draw_tex;
-        std::vector<std::array<float, 16>> draw_maskx;
-        bool any_maskx = false;
-        std::vector<std::array<float, 24>> draw_fres;
-        bool any_fres = false;
-        std::vector<std::array<float, 4>> draw_env;
-        bool any_env = false;
-        bool any_displace = false;
-        std::vector<VkDescriptorSet> draw_set;
-        std::uint64_t version = 0;
-        std::vector<std::uint8_t> draw_uvx;
-        bool any_uvx = false;
-        std::vector<std::array<float, 2>> draw_masklv;
-        bool any_masklv = false;
-        std::vector<std::uint8_t> draw_masklv_anim;
-        std::vector<float> draw_specm;
-        std::vector<float> draw_spec_anim;
-        bool any_specm = false;
-        std::vector<std::array<float, 3>> draw_specl;
-        std::vector<std::uint8_t> draw_specluma;
-        std::vector<std::array<float, 3>> draw_tri;
-        std::vector<std::uint16_t> draw_uvsrc;
-        std::vector<std::array<Vec3, 2>> draw_box;
-        std::vector<std::uint8_t> draw_box_static;
-        bool any_uvsrc = false;
-        std::vector<std::uint8_t> draw_axis_clamp;
-        bool any_axis_clamp = false;
-        const formats::Model* at = nullptr;
-        std::weak_ptr<const std::uint64_t> alive;
-    };
+    GpuContext gpu_;
+    RenderTargets targets_;
+    ScenePipelines pipes_;
 
-    void one_time(const std::function<void(VkCommandBuffer)>& rec, Buffer* keep = nullptr, std::size_t keep_bytes = 0);
-    int upload_texture(uint32_t w, uint32_t h, const std::vector<uint8_t>& rgba, bool srgb = false);
-    Mesh& ensure_mesh(const formats::Model& m, std::uint64_t version = 0);
-    std::vector<VkDescriptorSet> free_mat_sets_;
-
-    struct TerrainSplat {
-        Image diffuse_arr, weight_arr;
-        Image normal_arr;
-        VkDescriptorSet set = VK_NULL_HANDLE;
-        float extent[2] = {0, 0};
-        std::weak_ptr<const std::uint64_t> alive;
-    };
-    TerrainSplat* ensure_splat(const formats::Model& m);
-
-    VkPhysicalDevice pd_;
-    VkDevice dev_;
-    VkQueue queue_;
-    uint32_t gfx_family_;
-    uint32_t width_, height_;
-    std::vector<std::array<Vec3, 2>> inst_aabb_;
-    uint32_t lit_drawn_ = 0, lit_culled_ = 0;
-    uint32_t shadow_culled_ = 0;
-    void create_targets();
-    std::uint64_t targets_generation_ = 0;
-    VkFormat ldr_format_;
-    const casc::Storage* storage_;
-    std::string texture_root_;
+    bool boxed_without_pose(const SceneInstance& inst);
+    std::array<Vec3, 2> still_box(const SceneInstance& inst);
+    std::array<Vec3, 2> rough_box(const SceneInstance& inst);
+    std::array<Vec3, 2> posed_box(const SceneInstance& inst);
+    bool moves_past_box(const SceneInstance& inst) const;
+    std::array<Vec3, 2> farthest_box(const SceneInstance& inst);
+    std::array<Vec3, 2> moved_box(const SceneInstance& inst);
+    void want_moved(const std::vector<const SceneInstance*>& live, const std::vector<std::size_t>& which);
+    void settle_boxes(const std::vector<const SceneInstance*>& live, const std::vector<std::size_t>& which);
     Tunables tun_;
 
-    static constexpr VkFormat kHdr = VK_FORMAT_R16G16B16A16_SFLOAT;
-    VkFormat depthF_ = VK_FORMAT_D32_SFLOAT;
-    uint32_t image_limit_ = 16384;
-    bool top_off_ = false;
-    static constexpr VkFormat kTexColor = VK_FORMAT_R8G8B8A8_UNORM;
-    static constexpr VkFormat kTexColorSrgb = VK_FORMAT_R8G8B8A8_SRGB;
-    int kDefaultWhite = 0, kDefaultNormal = 1, kDefaultEmissive = 2, kDefaultSpecular = 3, kDefaultClear = 4;
-
-    std::vector<Image> textures_;
-    std::vector<std::size_t> texture_size_;
-    std::vector<int> free_textures_;
-    void drop_textures(const std::set<int>& dead);
+    SceneMesh& ensure_mesh(const formats::Model& m, std::uint64_t version = 0) { return meshes_.ensure(gpu_, uploads_, frames_, pipes_, textures_, m, version); }
+    TerrainSplat* ensure_splat(const formats::Model& m) { return meshes_.ensure_splat(gpu_, uploads_, pipes_, textures_, m); }
     void drop_unused(const std::vector<const SceneInstance*>& live);
-    std::size_t texture_bytes_ = 0;
-    int upload_batch_ = 0;
-    VkCommandBuffer batch_cb_ = VK_NULL_HANDLE;
-    std::vector<Buffer> batch_keep_;
-    std::size_t batch_keep_bytes_ = 0;
-    void flush_upload_batch();
-    void limit_uploads();
-    std::unordered_map<std::string, std::shared_ptr<DecodedTexture>> batch_taken_;
-    std::set<std::string> batch_shared_keys_;
-    std::shared_ptr<DecodedTexture> take_decoded(const std::string& key);
-    void keep_decoded(const std::string& key, const std::shared_ptr<DecodedTexture>& d);
-    void begin_upload_batch() { ++upload_batch_; }
-    void end_upload_batch();
-    const Image* shadow_ = nullptr;
-    std::unordered_map<std::string, int> tex_index_;
-    std::map<std::pair<std::uint64_t, const void*>, int> inline_index_;
-    std::unordered_map<std::uint64_t, Mesh> mesh_cache_;
-    std::unordered_map<const formats::Model*, std::uint64_t> mesh_at_;
-    std::unordered_map<std::uint64_t, Mesh>::iterator drop_mesh(std::unordered_map<std::uint64_t, Mesh>::iterator it);
-    bool drop_dead_models();
-    std::vector<VkDescriptorSet> free_splat_sets_;
-    std::vector<Unique<VkDescriptorPool>> splatPoolsExtra_;
 
-    std::shared_ptr<SharedPipelines> pipelines_;
-    Unique<VkCommandPool> cmdPool_;
-    Unique<VkSampler> sampler_;
-    Unique<VkSampler> depthSampler_;
-    bool depth_linear_ = true;
-    bool ao_layer_ = false;
-    Unique<VkSampler> shadowSampler_;
-    Unique<VkSampler> fogSampler_;
-    Image fogImg_;
-    std::vector<uint8_t> fog_last_;
-    uint32_t fog_w_ = 0, fog_h_ = 0;
-    std::vector<uint8_t> fog_pending_;
-    uint32_t fog_pending_w_ = 0, fog_pending_h_ = 0;
-    Buffer fog_stage_;
-    float fog_world_w_ = 0.0f, fog_world_h_ = 0.0f;
-    bool fog_present_ = false;
-    uint32_t fog_cpu_w_ = 0, fog_cpu_h_ = 0;
-    void upload_fog_image(uint32_t w, uint32_t h, const std::vector<uint8_t>& rgba);
-    Image creepImg_;
-    std::vector<uint8_t> creep_last_;
-    uint32_t creep_w_ = 0, creep_h_ = 0;
-    int cloak_tile_idx_ = -1;
-    void bind_cloak_tile(int idx);
-    void upload_creep_image(uint32_t w, uint32_t h, const std::vector<uint8_t>& r8);
-    Unique<VkDescriptorSetLayout> texLayout_;
-    Unique<VkDescriptorSetLayout> boneLayout_;
-    Unique<VkDescriptorSetLayout> globalLayout_;
-    Unique<VkDescriptorSetLayout> partLayout_;
-    Unique<VkDescriptorSetLayout> tmLayout_;
-    Unique<VkDescriptorSetLayout> splatLayout_;
-
-    Unique<VkPipelineLayout> layout_;
-    Unique<VkPipelineLayout> partPipeLayout_;
-    Unique<VkPipelineLayout> tmPipeLayout_;
-    Unique<VkPipelineLayout> splatPipeLayout_;
-    Unique<VkPipeline> litPipeline_;
-    Unique<VkPipeline> addPipeline_, alphaAddPipeline_;
-    Unique<VkPipeline> alphaBlendPipeline_;
-    std::set<int> env_sphere_tex_;
-    Unique<VkPipeline> depthPrepassPipeline_;
-    Unique<VkPipeline> alphaBlendEqualPipeline_;
-    struct FrameLight {
-        Vec3 pos, col;
-        float att_near = 0.0f, att_far = 0.0f;
-        Vec3 spot_dir{0, 0, 0};
-        float cos_outer = 0.0f, cone_scale = 0.0f;
-        float spec_scale = 0.0f, spec_packed = 0.0f;
-    };
-    std::vector<FrameLight> frame_lights_;
-    size_t lights_seen_ = 0, lights_drawn_ = 0;
-    Unique<VkPipeline> shadowPipeline_;
-    Unique<VkPipeline> shadowCutoutPipeline_;
-    Unique<VkShaderModule> sfs_;
-    Unique<VkPipeline> partPipeline_;
-    Unique<VkPipeline> partAddPipeline_;
-    Unique<VkPipeline> partAlphaBlendPipeline_;
-    Unique<VkPipeline> partGlowPipeline_, partGlowAddPipeline_, partGlowAlphaBlendPipeline_;
-    Unique<VkPipeline> addGlowPipeline_, alphaAddGlowPipeline_;
-    Unique<VkPipeline> tmPipeline_;
-    Unique<VkPipeline> aoPipelineA_, aoPipelineB_;
-    Unique<VkShaderModule> aofs_;
-    Unique<VkRenderPass> aoPass_;
-    Unique<VkFramebuffer> aoFb_;
-    Image bloomA_, bloomB_, bloomC_;
-    uint32_t bloom_w_ = 0, bloom_h_ = 0;
-    Unique<VkRenderPass> bloomPass_;
-    Unique<VkFramebuffer> bloomFbA_, bloomFbB_, bloomFbC_;
-    Unique<VkDescriptorPool> bloomPool_;
-    VkDescriptorSet bloom_set_[4] = {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
-    Unique<VkPipeline> bloomPipeline_;
-    Unique<VkShaderModule> bloomfs_;
-    Unique<VkPipeline> splatPipeline_;
-    Unique<VkPipeline> splatPipelineQ_[2];
-    Unique<VkShaderModule> splatfsQ_[2];
-    Unique<VkSampler> splatSamplerQ_[2];
-    std::uint8_t terrain_q_ = 0;
-    uint32_t base_shadow_dim_ = 2048;
-    VkSampler splat_sampler() const { return terrain_q_ == 0 ? sampler_.get() : splatSamplerQ_[terrain_q_ - 1].get(); }
-    VkPipeline splat_pipeline() const { return terrain_q_ == 0 ? splatPipeline_.get() : splatPipelineQ_[terrain_q_ - 1].get(); }
     void sync_live_quality();
     void set_shadow_dim(uint32_t dim);
     void set_terrain_quality(std::uint8_t q);
-    Unique<VkShaderModule> vs_, fs_, svs_, pvs_, pfs_, tmvs_, tmfs_, splatfs_;
 
-    Unique<VkRenderPass> litPass_;
-    Unique<VkRenderPass> shadowPass_;
-    Unique<VkRenderPass> tmPass_;
-    Unique<VkFramebuffer> litFb_;
-    Unique<VkFramebuffer> shadowFb_;
-    Unique<VkFramebuffer> tmFb_;
+    TextureCache textures_;
+    MeshCache meshes_;
+    ShadowMap shadow_, lamps_;
+    ShadowStill still_;
+    FogTextures fog_;
+    FrameSlots slots_;
+    FrameSlot& now() { return slots_.at[frames_.slot()]; }
+    FrameScratch scratch_;
+    void upload_bones(const std::vector<const SceneInstance*>& live, const Camera& cam);
 
-    Image hdrColor_, ldrColor_, depth_, shadowMap_;
-    Buffer fxBuf_;
-    uint32_t fx_cap_ = 0;
-    void ensure_fx_capacity(uint32_t records);
-    Image sceneCopy_;
-    Image depthCopy_;
-    uint32_t copy_w_ = 0, copy_h_ = 0;
-    Unique<VkRenderPass> litPassA_;
-    Unique<VkRenderPass> litPassB_;
+    struct ShadowPass;
+    struct BloomStep;
+    void record_start(FrameRecord& fr);
+    void fit_light(FrameRecord& fr);
+    void view_globals(FrameRecord& fr);
+    void rig_globals(FrameRecord& fr);
+    void ground_globals(FrameRecord& fr);
+    void light_globals(FrameRecord& fr);
+    void kernel_globals(FrameRecord& fr);
+    void tone_globals(FrameRecord& fr);
+    void record_globals(FrameRecord& fr);
+    void cull_instances(FrameRecord& fr);
+    bool instance_shows(const FrameRecord& fr, std::size_t i, bool displacing);
+    void fill_draw_fx(FrameRecord& fr, std::size_t i, std::size_t d, const SceneMesh& mesh, bool ext_free);
+    void fill_fx_records(FrameRecord& fr);
+    void upload_records(FrameRecord& fr);
+    VkDescriptorSet old_bone_set(FrameRecord& fr, std::size_t& bidx, const std::vector<float>& flat);
+    void upload_bones_old(FrameRecord& fr);
+    void record_bones(FrameRecord& fr);
+    void upload_particles(FrameRecord& fr);
+    void choose_copies(FrameRecord& fr);
+    void draw_particle_groups(FrameRecord& fr);
+    void record_particles(FrameRecord& fr);
+    void bind_shadow(const FrameRecord& fr, ShadowPass& pass, VkPipeline want);
+    void bind_caster(const FrameRecord& fr, ShadowPass& pass, const SceneInstance& inst, const SceneMesh& mesh, std::size_t i);
+    void bind_list(const FrameRecord& fr, ShadowPass& pass, VkBuffer list);
+    const ShadowLists* shadow_lists_of(const SceneInstance& inst, SceneMesh& mesh, ShadowPass& pass);
+    void draw_caster(const FrameRecord& fr, ShadowPass& pass, std::size_t i, std::size_t caster_first, std::size_t caster_end);
+    void draw_casters(FrameRecord& fr, ShadowPass& pass, const std::vector<std::uint8_t>& shown);
+    bool caster_still(const SceneInstance& inst);
+    void draw_planned(const FrameRecord& fr, ShadowPass& pass, bool moving, bool still);
+    void open_shadow(const FrameRecord& fr, VkFramebuffer to);
+    StillPlan::Step plan_still(FrameRecord& fr, ShadowPass& pass);
+    void record_shadow(FrameRecord& fr);
+    void fit_lamp_map();
+    void lamp_globals(FrameRecord& fr, const std::vector<FrameLight>& lights, std::size_t count);
+    void record_lamp_shadows(FrameRecord& fr);
+    void begin_lit_pass(FrameRecord& fr);
+    void draw_opaque(FrameRecord& fr, std::size_t i);
+    void bind_opaque(const FrameRecord& fr, std::size_t i);
+    void draw_solid(FrameRecord& fr, std::size_t i, std::size_t d, const float mpc[4], VkPipeline want);
+    void draw_cutouts(FrameRecord& fr);
+    void record_opaque(FrameRecord& fr);
+    void record_ground(FrameRecord& fr);
+    void copy_depth(const FrameRecord& fr);
+    void plan_copies(FrameRecord& fr);
+    void record_ssao(const FrameRecord& fr);
+    void copy_colour(const FrameRecord& fr);
+    void record_copies(FrameRecord& fr);
+    void copy_for_displacers(const FrameRecord& fr);
+    bool displaces(const FrameRecord& fr, const BlendedDraw& d);
+    bool additive_light(const FrameRecord& fr, const BlendedDraw& d);
+    void order_blended(FrameRecord& fr);
+    void draw_blended(FrameRecord& fr, const BlendedDraw& bd, VkPipeline& bound, bool depth_only = false);
+    bool depth_first_light(const FrameRecord& fr, const BlendedDraw& bd);
+    void record_blended(FrameRecord& fr);
+    void post_view_constants(const FrameRecord& fr, TonemapPC& tm);
+    void depth_for_reading(const FrameRecord& fr);
+    TonemapPC tonemap_constants(const FrameRecord& fr);
+    void draw_bloom_step(VkCommandBuffer cmd, const BloomStep& st);
+    void record_bloom(const FrameRecord& fr, TonemapPC& tm);
+    void record_tonemap(const FrameRecord& fr, const TonemapPC& tm);
 
-    Buffer globalsBuf_;
-    Unique<VkDescriptorPool> globalPool_;
-    VkDescriptorSet global_set_ = VK_NULL_HANDLE;
-    Unique<VkDescriptorPool> tmPool_;
-    VkDescriptorSet tm_set_ = VK_NULL_HANDLE;
-
-    Unique<VkDescriptorPool> matPool_;
-    std::unordered_map<std::uint64_t, TerrainSplat> splat_cache_;
-    Unique<VkDescriptorPool> splatPool_;
-    Unique<VkDescriptorPool> bonePool_;
-    Unique<VkDescriptorPool> partPool_;
-    std::vector<Unique<VkDescriptorPool>> matPoolsExtra_, bonePoolsExtra_, partPoolsExtra_;
-    VkDescriptorSet alloc_set(Unique<VkDescriptorPool>& main, std::vector<Unique<VkDescriptorPool>>& extra,
-                              VkDescriptorSetLayout layout, VkDescriptorType type, uint32_t per_set,
-                              uint32_t max_sets, const char* what);
-
-    std::vector<Buffer> bonebufs_;
-    std::vector<VkDeviceSize> bone_cap_;
-    Buffer partbuf_;
-    VkDeviceSize partbuf_size_ = 0;
-    void* partbuf_at_ = nullptr;
-
-    Vec3 aabb_min_{0, 0, 0}, aabb_max_{0, 0, 0};
-    struct TrailSample { float t; Vec3 p; };
-    std::unordered_map<std::uint64_t, std::vector<TrailSample>> trails_;
-    GpuPassTimer gpu_;
     UploadQueue uploads_;
+    FrameRing frames_;
 };
 
 void build_particles(SceneRenderer& sr, const std::vector<const SceneInstance*>& live,

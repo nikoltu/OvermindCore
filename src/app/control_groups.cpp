@@ -1,4 +1,5 @@
 #include "omc/app/control_groups.hpp"
+#include "omc/sim/world.hpp"
 
 #include <algorithm>
 #include <vector>

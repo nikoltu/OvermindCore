@@ -62,6 +62,19 @@ static std::string strip_ref_prefix(const std::string& ref, int* depth) {
     return ref.substr(n);
 }
 
+std::vector<std::string> StringTable::load_missing(const std::vector<uint8_t>& bytes) {
+    StringTable more;
+    more.load(bytes);
+    std::vector<std::string> added;
+    for (auto& [key, text] : more.map_)
+        if (map_.emplace(key, std::move(text)).second) added.push_back(key);
+    return added;
+}
+
+void StringTable::drop(const std::vector<std::string>& keys) {
+    for (const std::string& key : keys) map_.erase(key);
+}
+
 std::string StringTable::resolve(const std::string& ref) const {
     int depth = 0;
     const std::string key = strip_ref_prefix(ref, &depth);

@@ -5,7 +5,7 @@
 #include <string>
 #include <vector>
 
-#include "omc/app/replay.hpp"
+#include "omc/session/replay.hpp"
 #include "omc/formats/replay_events.hpp"
 
 namespace omc::app {

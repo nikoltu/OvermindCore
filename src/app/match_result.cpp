@@ -1,4 +1,6 @@
 #include "omc/app/match_result.hpp"
+#include "omc/sim/types.hpp"
+#include "omc/sim/world.hpp"
 
 #include <cstdlib>
 

@@ -1,6 +1,6 @@
 #include "omc/campaign/flow.hpp"
 
-#include "omc/app/install_ids.hpp"
+#include "omc/core/install_ids.hpp"
 #include "omc/casc/storage.hpp"
 #include "omc/core/xml.hpp"
 #include "omc/data/strings.hpp"

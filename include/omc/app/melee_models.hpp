@@ -2,8 +2,10 @@
 
 #include <map>
 #include <memory>
+#include <optional>
 #include <set>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 #include "omc/data/environment.hpp"
@@ -14,6 +16,9 @@ class Storage;
 }
 namespace omc::data {
 class Catalog;
+}
+namespace omc::campaign {
+class TextureDefs;
 }
 
 namespace omc::app {
@@ -27,6 +32,14 @@ public:
     const formats::Model* model_for(const std::string& type_token) const;
 
     const formats::Model* ensure(casc::Storage& store, const std::string& type_token);
+    void ensure_all(casc::Storage& store, const std::vector<std::string>& tokens, std::size_t limit_bytes = 0);
+    static std::size_t memory_limit();
+    using TypeAnim = std::pair<std::string, bool>;
+    bool set_type_anims(casc::Storage& store, const std::string& token, const std::vector<TypeAnim>& files);
+    void clear_type_anims();
+    bool over_limit() const;
+    std::set<std::string> held_names() const;
+    void drop_without_terrain(const std::set<std::string>& keep);
     const formats::Model* ensure_build(casc::Storage& store, const std::string& type_token);
 
     const formats::Model* doodad_model(casc::Storage& store, const std::string& doodad_type,
@@ -36,7 +49,6 @@ public:
     const formats::Model* doodad_terrain(casc::Storage& store, const std::string& doodad_type, int variation = 0);
     const formats::Model* foliage_model(casc::Storage& store, const std::string& foliage_id, int variation = 0);
     bool doodad_adjusts_terrain(casc::Storage& store, const std::string& doodad_type);
-    void set_texture_prop(const std::string& prop) { texture_prop_ = prop; }
     void set_tileset(casc::Storage& store, const std::string& tileset);
     const std::string& texture_prop() const { return texture_prop_; }
 
@@ -63,6 +75,10 @@ public:
         std::uint32_t first_seq = 0;
     };
     Glazed glazed_model(const formats::Model& body, const formats::Model& glaze);
+    struct TexturePick {
+        std::string id, slot, file;
+    };
+    const formats::Model* textured_model(casc::Storage& store, const formats::Model& body, const std::vector<TexturePick>& picks);
     BeamModel actor_beam_model(casc::Storage& store, const std::string& beam_actor_id);
     const formats::Model* death_model(casc::Storage& store, const std::string& actor_model_id, unsigned pick = 0);
     const formats::Model* scaffold_model(casc::Storage& store, const std::string& actor_model_id, float scale[3]);
@@ -87,6 +103,8 @@ public:
         formats::Model model;
         std::string path;
         float fov_rad = 0.0f;
+        float anim_speed = 1.0f;
+        formats::M3AnimRef fov_ref;
         int cam_bone = -1;
         float znear = 0.0f;
         float zfar = 0.0f;
@@ -98,8 +116,11 @@ public:
         std::string story_alias;
     };
     const Portrait* portrait(casc::Storage& store, const std::string& unit_id);
-    const Portrait* camera_model(casc::Storage& store, const std::string& model_id, const std::string& light_id);
+    const Portrait* camera_model(casc::Storage& store, const std::string& model_id, const std::string& light_id, const std::string& camera = std::string());
     const Portrait* cutscene_model(casc::Storage& store, const std::string& model_id, const std::string& light_id);
+    const Portrait* speaker_portrait(casc::Storage& store, const std::string& unit_id, const std::string& model_id);
+    static float story_fovy(const Portrait& p, std::uint32_t seq, float time_ms);
+    const Portrait* scene_model(casc::Storage& store, const std::string& path, const std::vector<std::string>& anim_files);
 
     const std::set<std::string>& doodad_misses() const { return doodad_misses_; }
 
@@ -111,8 +132,15 @@ public:
 
 private:
     void resolve_one(casc::Storage& store, const std::string& token);
+    bool apply_type_anims(casc::Storage& store, const std::string& token);
+    std::map<std::string, std::vector<TypeAnim>> type_anims_;
+    std::map<std::string, formats::Model> anim_base_;
     data::Catalog& catalog(casc::Storage& store);
     data::Catalog& unit_catalog(casc::Storage& store, const std::string& token, bool& story);
+    data::Catalog& portrait_catalog(casc::Storage& store, const std::string& unit_id, bool& story);
+    data::Catalog& model_catalog(casc::Storage& store, const std::string& model_id, bool& story);
+    void open_story_catalog(casc::Storage& store);
+    void finish_story_portrait(casc::Storage& store, const data::Catalog& cat, const std::string& model_id, formats::Model& model);
     std::unique_ptr<data::Catalog> story_catalog_;
     bool story_ready_ = false;
     std::unique_ptr<data::Catalog> glue_story_catalog_;
@@ -132,6 +160,13 @@ private:
         std::uint64_t body_id = 0, glaze_id = 0, glaze_version = 0;
     };
     std::map<std::pair<const formats::Model*, const formats::Model*>, GlazedSlot> glazed_;
+    struct TexturedSlot {
+        std::unique_ptr<formats::Model> model;
+        std::uint64_t body_id = 0;
+        bool changed = false;
+    };
+    std::map<std::pair<const formats::Model*, std::string>, TexturedSlot> textured_;
+    std::unique_ptr<campaign::TextureDefs> texture_defs_;
     std::map<std::string, std::string> weapon_beam_;
     std::map<std::string, std::vector<BurnState>> burn_;
     std::map<std::string, formats::Model> burn_models_;
@@ -172,6 +207,11 @@ private:
         if (!texture_prop_.empty()) k += '@' + texture_prop_;
         return k;
     }
+    struct Decoded { formats::Model model; std::string name; };
+    std::map<std::string, Decoded> decoded_;
+    std::optional<std::unordered_set<std::string>> story_ids_;
+    bool story_ids_ready_ = false;
+    mutable std::size_t weighed_count_ = 0, weighed_bytes_ = 0;
     std::unique_ptr<data::Catalog> catalog_;
     bool catalog_ready_ = false;
 };

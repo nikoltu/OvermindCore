@@ -7,6 +7,10 @@ namespace omc::casc {
 class Storage;
 }
 
+namespace omc::data {
+class StringTable;
+}
+
 namespace omc::app {
 
 struct CollectionItem {
@@ -40,6 +44,17 @@ public:
     const std::vector<PageItem>& pages(PageKind k) const { return pages_[int(k)]; }
 
 private:
+    void load_rewards(const casc::Storage& store, const data::StringTable& strings);
+    void load_packs(const casc::Storage& store, const data::StringTable& strings, const char* file, const char* cls, CollectionKind k, const char* name_key);
+    void load_skins(const casc::Storage& store, const data::StringTable& strings);
+    void load_commanders(const casc::Storage& store, const data::StringTable& strings);
+    void load_coop_missions(const data::StringTable& strings);
+    void load_skin_pages(const casc::Storage& store, const data::StringTable& strings);
+    void load_announcer_pages(const casc::Storage& store, const data::StringTable& strings);
+    void load_emoticon_pages(const casc::Storage& store, const data::StringTable& strings);
+    void load_console_pages(const casc::Storage& store, const data::StringTable& strings);
+    void load_commander_pages(const casc::Storage& store, const data::StringTable& strings);
+
     bool loaded_ = false;
     std::vector<CollectionItem> lists_[int(CollectionKind::Count)];
     std::vector<PageItem> pages_[int(PageKind::Count)];

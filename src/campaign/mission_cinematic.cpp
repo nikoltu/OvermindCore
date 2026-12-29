@@ -5,6 +5,8 @@
 #include <string>
 
 #include "omc/campaign/mission_script.hpp"
+#include "omc/script/script_math.hpp"
+#include "omc/sim/world.hpp"
 
 namespace omc::campaign {
 
@@ -145,17 +147,20 @@ void MissionScript::scan_properties() {
             default: return NAN;
         }
     };
+    static const bool shared_old = flag("OMC_SCRIPT_PROPERTY_SHARED_OLD");
+    const bool own_values = !shared_old && !rt_.vm().first_run_version();
     for (std::size_t i = 0; i < regs.size(); ++i) {
         const script::EventReg r = rt_.registrations()[i];
         if (r.event != "UnitProperty" || r.done || r.args.size() < 3) continue;
         const int prop = int(r.args[2].i);
         const std::int64_t only = r.args[1].i ? rt_.resolve_unitref(r.args[1].i) : 0;
+        if (own_values && r.args[1].i && !only) continue;
         for (const sim::Unit& u : world_.units()) {
             const std::int64_t h = unit_handle(u.id);
             if (only && only != h) continue;
             const double v = u.alive ? value_of(u, prop) : 0.0;
             if (std::isnan(v)) break;
-            auto key = std::make_pair(u.id, prop);
+            const auto key = std::make_pair(u.id, own_values ? int(i) : prop);
             auto it = prop_seen_.find(key);
             if (it == prop_seen_.end()) {
                 prop_seen_.emplace(key, v);
@@ -179,7 +184,7 @@ void MissionScript::bind_cinematic() {
     script::Vm& vm = rt_.vm();
     if (flag("OMC_CINEMATIC_OLD")) return;
     auto ticks = [](double seconds) {
-        return seconds <= 0 ? std::int64_t(0) : std::int64_t(std::ceil(seconds * script::Vm::kTicksPerSecond));
+        return seconds <= 0 ? std::int64_t(0) : script::whole_number(std::ceil(seconds * script::Vm::kTicksPerSecond));
     };
     auto has_human = [this](std::int64_t pg) {
         const script::PlayerGroupObj* g = rt_.vm().as<script::PlayerGroupObj>(pg);
@@ -283,6 +288,24 @@ void MissionScript::bind_cinematic() {
         }
         return Value{};
     });
+    vm.bind("UnitGroupSelect", [this](NativeCall& c) {
+        const script::UnitGroupObj* g = rt_.vm().as<script::UnitGroupObj>(c.i(0));
+        if (!g) return Value{};
+        const int player = int(c.i(1));
+        const std::vector<std::int64_t> units = g->units;
+        std::vector<std::int64_t>& cur = selections_[player];
+        std::vector<std::int64_t> turned;
+        for (std::int64_t h : units) {
+            const auto it = std::find(cur.begin(), cur.end(), h);
+            if (!unit(h) || c.b(2) == (it != cur.end())) continue;
+            if (c.b(2)) cur.push_back(h);
+            else cur.erase(it);
+            turned.push_back(h);
+        }
+        if (!turned.empty()) ++selection_seq_;
+        for (std::int64_t h : turned) fire_selected(player, h, c.b(2));
+        return Value{};
+    });
     vm.bind("UnitClearSelection", [this](NativeCall& c) {
         std::vector<std::int64_t>& cur = selections_[int(c.i(0))];
         if (cur.empty()) return Value{};
@@ -299,7 +322,7 @@ void MissionScript::bind_cinematic() {
     vm.bind("UnitGroupSelected", [this](NativeCall& c) { return Value::of_handle(new_group(selection(int(c.i(0))))); });
     vm.bind("EventUnitProperty", [](NativeCall& c) { return Value::of_int(c.th.ev.property); });
     vm.bind("EventUnitPropertyChangeFixed", [](NativeCall& c) { return Value::of_fixed(c.th.ev.amount); });
-    vm.bind("EventUnitPropertyChangeInt", [](NativeCall& c) { return Value::of_int(std::int64_t(std::llround(c.th.ev.amount))); });
+    vm.bind("EventUnitPropertyChangeInt", [](NativeCall& c) { return Value::of_int(script::whole_number(c.th.ev.amount)); });
 }
 
 void MissionScript::bind_music() {

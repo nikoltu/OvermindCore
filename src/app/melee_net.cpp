@@ -4,7 +4,7 @@
 #include "omc/app/match_result.hpp"
 #include "omc/app/melee_game.hpp"
 #include "omc/app/net_play.hpp"
-#include "omc/app/spawn.hpp"
+#include "omc/rules/spawn.hpp"
 
 namespace omc::app {
 
@@ -24,12 +24,15 @@ struct MeleeGame::NetBinding final : NetGame {
                                            [&](const NetBuild& b) { return b.worker == t.unit_id; });
             if (sent != g.net_builds_.end()) g.net_builds_.erase(sent);
         }
-        return g.match_.execute(player, t);
+        if (!t.is_command || t.command.proto.upgrades_folded == 0) return g.ctx_.match.execute(player, t);
+        TimedOrder own = t;
+        return g.proto_at_level(own.command.proto) && g.ctx_.match.execute(player, std::move(own));
     }
 
     void tick() override {
-        g.prev_pos_ = g.curr_pos_;
-        g.match_.tick(g.rules_);
+        g.scene_.prev_pos = g.scene_.curr_pos;
+        if (!g.replay_drive_) g.note_speed(g.replay_.log);
+        g.ctx_.match.tick(g.rules_);
     }
 
     void player_left(std::int32_t player, NetExit how) override {
@@ -37,7 +40,7 @@ struct MeleeGame::NetBinding final : NetGame {
         TimedOrder leave;
         leave.is_action = true;
         leave.action = PlayerRules::leave_action();
-        g.match_.execute(player, std::move(leave));
+        g.ctx_.match.execute(player, std::move(leave));
         g.net_exits_.push_back({player, how, g.world_.tick(), g.clock_ms_});
     }
 
@@ -48,23 +51,23 @@ struct MeleeGame::NetBinding final : NetGame {
     }
 
     const sim::World& world() const override { return g.world_; }
-    std::uint64_t state_hash() const override { return g.match_.state_hash(); }
-    const OrderLog* orders() const override { return &g.replay_log_; }
+    std::uint64_t state_hash() const override { return g.ctx_.match.state_hash(); }
+    const OrderLog* orders() const override { return &g.replay_.log; }
 };
 
 void MeleeGame::attach_net(NetPlay* net) {
     net_ = net;
     net_quit_ = false;
     net_builds_.clear();
-    clock_.set_paused(false);
+    ctx_.clock.set_paused(false);
     hud_ui_.menu.paused_by_key = false;
     if (!net_) {
-        match_.set_command_sender(nullptr);
+        ctx_.match.set_command_sender(nullptr);
         speed_lock_ = nullptr;
         return;
     }
-    match_.set_command_sender([this](const TimedOrder& t) { net_->send_order(t); });
-    clock_.set_speed(GameClock::Speed(net_->start().speed));
+    ctx_.match.set_command_sender([this](const TimedOrder& t) { net_->send_order(t); });
+    ctx_.clock.set_speed(GameClock::Speed(net_->start().speed));
     speed_lock_ = [] { return true; };
 }
 
@@ -73,7 +76,7 @@ bool MeleeGame::net_step(float dt_ms) {
     const int ran = net_->advance(game, double(dt_ms));
     accum_ms_ = float(net_->tick_phase_ms());
     const bool paused = net_->status().paused;
-    clock_.set_paused(paused);
+    ctx_.clock.set_paused(paused);
     hud_ui_.menu.paused_by_key = paused;
     return ran > 0;
 }
@@ -127,20 +130,20 @@ bool MeleeGame::net_send_charged_build(std::uint32_t caster, sim::Fixed x, sim::
     t.unit_id = caster;
     t.is_command = true;
     t.command.kind = sim::CommandKind::WorkerBuild;
-    t.command.proto = build_proto_;
+    t.command.proto = armed_.proto;
     t.command.x = x;
     t.command.y = y;
-    t.command.mineral_cost = build_cost_;
-    t.command.gas_cost = build_gas_cost_;
-    t.command.build_time = build_time_;
-    return match_.command(cfg_.human_player, t);
+    t.command.mineral_cost = armed_.cost;
+    t.command.gas_cost = armed_.gas_cost;
+    t.command.build_time = armed_.time;
+    return ctx_.match.command(cfg_.human_player, t);
 }
 
 bool MeleeGame::net_send_nova(std::uint32_t caster, sim::Fixed x, sim::Fixed y) {
     ClientAction a;
     a.kind = ActionKind::CastPoint;
     a.units = {caster};
-    a.abil = pending_cast_abil_;
+    a.abil = armed_.cast_abil;
     a.x = x;
     a.y = y;
     return act(std::move(a));

@@ -55,6 +55,9 @@ std::vector<Mat4> pose(const formats::Model& model, uint32_t seq, float time_ms,
 std::vector<Mat4> pose_world(const formats::Model& model, uint32_t seq, float time_ms);
 std::vector<Mat4> pose_world(const formats::Model& model, uint32_t seq, float time_ms, int yaw_bone, float yaw_rad,
                              const ClipLayers* global = nullptr, const LookAims* look = nullptr);
+void pose_world_into(const formats::Model& model, uint32_t seq, float time_ms, int yaw_bone, float yaw_rad, const ClipLayers* global,
+                     const LookAims* look, std::vector<Mat4>& world);
+void skin_into(const formats::Model& model, const std::vector<Mat4>& world, std::vector<Mat4>& skin);
 
 bool posed_bounds(const formats::Model& model, int seq, float time_ms, float mn[3], float mx[3]);
 
@@ -80,6 +83,7 @@ struct LayerBurst {
     uint32_t seq = 0;
 };
 LayerBurst layer_burst(const formats::Model& model, const formats::M3Particle& p, const ClipLayers& layers, float life_ms);
+bool sample_track(const formats::M3Track& track, float t, uint16_t interp, int comps, float* out);
 const formats::M3Track* find_track(const formats::Model& m, uint32_t seq, uint32_t anim_id);
 
 float particle_emission_speed(const formats::Model& model, uint32_t seq, const formats::M3Particle& p, float birth_ms, float u,

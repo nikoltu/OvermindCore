@@ -141,6 +141,7 @@ private:
     }
 
     std::string parse_attr_value() {
+        if (!more()) fail("expected quoted attribute value");
         char quote = *p_;
         if (quote != '"' && quote != '\'') fail("expected quoted attribute value");
         ++p_;

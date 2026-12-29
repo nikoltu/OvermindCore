@@ -2,8 +2,11 @@
 
 #include <string>
 
-#include "omc/data/catalog.hpp"
-#include "omc/sim/fixed.hpp"
+#include "omc/core/fixed.hpp"
+
+namespace omc::data {
+class Catalog;
+}
 
 namespace omc::app {
 

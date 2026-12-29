@@ -41,7 +41,7 @@ void World::fire_from_hold(uint32_t passenger, uint32_t transport) {
     else
         apply_weapon_fire(passenger, target, p.wpn_damage, p.wpn_bonus_attr, p.wpn_bonus_amount, p.wpn_hits,
                           p.wpn_armor_reduction, 0);
-    if (launch_log_.size() < 4096) launch_log_.push_back({passenger, target, std::uint8_t(slot)});
+    if (events_.launch_log.size() < 4096) events_.launch_log.push_back({passenger, target, std::uint8_t(slot)});
     Unit& shooter = units_[passenger];
     shooter.cooldown = reload_after_shot(shooter, period, rd_min, rd_max);
 }

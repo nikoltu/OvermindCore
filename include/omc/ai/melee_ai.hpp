@@ -8,9 +8,13 @@
 #include <vector>
 
 #include "omc/ai/combat.hpp"
+#include "omc/ai/hunt_gather.hpp"
 #include "omc/ai/hunt_sweep.hpp"
 #include "omc/sim/vision.hpp"
-#include "omc/sim/world.hpp"
+
+namespace omc::sim {
+class World;
+}
 
 namespace omc::ai {
 
@@ -127,6 +131,7 @@ public:
     void set_site_phase(bool on) { site_phase_ = on; }
     int workers_transferred() const { return workers_transferred_; }
     bool hunting() const { return hunting_; }
+    const HuntGather& gathering() const { return gather_; }
     bool hunt_point_near(sim::Fixed x, sim::Fixed y) const {
         for (const HuntPoint& p : hunt_points_) {
             const sim::Fixed dx = p.x - x, dy = p.y - y;
@@ -227,6 +232,7 @@ private:
     void run_hunt_points(sim::World& w, const std::vector<uint32_t>& army);
     void run_hunt_sweep(sim::World& w, const std::vector<uint32_t>& army);
     HuntSweep sweeps_[2];
+    HuntGather gather_;
     std::uint32_t regions_revision_ = 0;
     std::vector<int32_t> regions_;
     int regions_w_ = 0, regions_h_ = 0;

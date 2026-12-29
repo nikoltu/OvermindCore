@@ -84,11 +84,14 @@ public:
     bool acknowledge(int32_t slot, uint32_t turn, uint64_t hash);
     void leave(int32_t slot);
     void drop(int32_t slot);
+    void wait_for(int32_t slot, bool on);
     void resume_at(uint32_t turn, bool paused, int32_t slot, uint32_t next_seq);
     void restore_pauses(PauseBook book) { pauses_ = std::move(book); }
     bool waiting_for(int32_t slot) const;
     bool held_up_by(int32_t slot) const;
     int64_t last_ack(int32_t slot) const;
+    uint32_t next_seq(int32_t slot) const;
+    bool ending(int32_t slot) const;
     bool playing(int32_t slot) const;
     void install_validator(Validator v) { validator_ = std::move(v); }
 
@@ -116,6 +119,7 @@ private:
         int32_t strikes = 0;
         int32_t queued = 0;
         bool gone = false;
+        bool awaited = true;
     };
     void purge(int32_t slot);
     bool can_release(uint32_t n) const;

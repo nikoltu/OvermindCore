@@ -63,7 +63,7 @@ inline std::uint64_t glaze_version(const formats::Model& g) {
         s.list(m.raw_record);
         s.val(m.layers.size());
         for (const formats::M3Layer& l : m.layers) {
-            static_assert(sizeof(l.anim) == 132);
+            static_assert(sizeof(l.anim) == 160);
             s.str(l.usage);
             s.str(l.image_path);
             s.val(l.word36);

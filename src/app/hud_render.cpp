@@ -1,6 +1,6 @@
 #include "omc/core/env_once.hpp"
 #include <cstring>
-#include "omc/render/frame_prof.hpp"
+#include "omc/core/frame_prof.hpp"
 #include "omc/app/hud_render.hpp"
 #include "omc/app/hud_equipment.hpp"
 #include "omc/app/hud_frame.hpp"
@@ -13,7 +13,7 @@
 #include <cstdlib>
 #include <string>
 
-#include "omc/app/console_panel.hpp"
+#include "omc/render/console_panel.hpp"
 #include "omc/app/hud_mission_ui.hpp"
 #include "omc/sim/world.hpp"
 #include "omc/ui/font.hpp"
@@ -48,13 +48,15 @@ int panel_height(std::uint32_t out_h) {
 
 struct ConsoleGeom {
     bool active = false;
-    int x0 = 0, y0 = 0, w = 0, h = 0;
+    int x0 = 0, y0 = 0, w = 0, h = 0, art_w = 0;
 };
+bool console_fitted(const ConsolePanel* c) { return c && c->picture && c->authored && c->authored->ok && !console_fit_old(); }
 ConsoleGeom console_geom(std::uint32_t out_w, std::uint32_t out_h, const ConsolePanel* c) {
     ConsoleGeom g;
     if (!c || !c->ok() || out_w == 0 || out_h == 0) return g;
     const int dst_w = int(out_w);
-    int dst_h = int(std::int64_t(dst_w) * c->th / c->tw);
+    g.art_w = console_fitted(c) ? console_art_width(dst_w, int(out_h)) : dst_w;
+    int dst_h = int(std::int64_t(g.art_w) * c->th / c->tw);
     if (dst_h < 1) dst_h = 1;
     if (dst_h > int(out_h)) dst_h = int(out_h);
     g.active = true;
@@ -305,7 +307,7 @@ bool hud_covers_point(std::uint32_t out_w, std::uint32_t out_h, const ConsolePan
         return y >= float(int(out_h) - panel_height(out_h));
     if (x < float(g.x0) || x >= float(g.x0 + g.w) || y < float(g.y0) || y >= float(g.y0 + g.h))
         return false;
-    int sx = int((x - float(g.x0)) * float(console->tw) / float(g.w));
+    int sx = console_source_x(int(x) - g.x0, g.w, g.art_w, int(console->tw));
     int sy = int((y - float(g.y0)) * float(console->th) / float(g.h));
     if (sx < 0) sx = 0;
     if (sy < 0) sy = 0;
@@ -573,65 +575,265 @@ bool HudRender::render_frame(HudFrame& frame, const HudContent& content, const s
     return true;
 }
 
-void HudRender::paint(std::vector<std::uint8_t>& img, const HudContent& content,
-                      const sim::World& world, float map_w, float map_h,
-                      std::uint32_t out_w, std::uint32_t out_h, const CameraFootprint* cam,
-                      const MinimapBackdrop* backdrop, const ConsolePanel* console,
-                      HudFrame* frame) {
-    const std::size_t img_bytes = std::size_t(out_w) * out_h * 4;
-    if (out_w == 0 || out_h == 0) {
-        img.assign(img_bytes, 0);
-        return;
-    }
+namespace {
 
-    const int W = int(out_w), H = int(out_h);
-    const int ph = hud_panel_height(out_w, out_h, console);
-    const int panel_y0 = H - ph;
+struct MmTexel { float r, g, b, ax, ay; int x0, y0, x1, y1; };
+struct MmCache {
+    const void* terrain = nullptr;
+    std::size_t tsize = 0, tprobe = 0;
+    int tw = 0, th = 0, fw = 0, fh = 0, mw = 0, mh = 0;
+    float ext[4] = {0, 0, 0, 0}, text[4] = {0, 0, 0, 0}, mapw = 0, maph = 0;
+    bool fog = false, nearest = false;
+    std::vector<MmTexel> t;
+};
 
-    if (frame && frame->base_ready()) {
-        frame->restore_base();
-    } else if (console && console->ok()) {
-        static std::vector<std::uint8_t> s_base;
-        static std::uint32_t s_w = 0, s_h = 0, s_tw = 0, s_th = 0;
-        static const void* s_px = nullptr;
-        static std::size_t s_sz = 0;
-        const bool base_hit = !frame && s_px == static_cast<const void*>(console->rgba->data()) &&
-                              s_sz == console->rgba->size() && s_w == out_w && s_h == out_h &&
-                              s_tw == std::uint32_t(console->tw) && s_th == std::uint32_t(console->th) &&
-                              s_base.size() == img_bytes;
-        const auto t_cc0 = std::chrono::steady_clock::now();
-        if (base_hit) {
-            img.resize(img_bytes);
-            std::memcpy(img.data(), s_base.data(), img_bytes);
-        } else {
-            img.assign(img_bytes, 0);
-            {
-                const double kInfoStubTopFrac = (double(ref_height()) - 232.0) / double(ref_height());
-                const int band_y0 = int(double(H) * kInfoStubTopFrac + 0.5);
-                if (band_y0 >= 0 && band_y0 < H) fill_rect(img, out_w, out_h, 0, band_y0, W, H, 14, 16, 22, 1.0f);
+void keep_texels(MmCache& mmc, const MinimapBackdrop* backdrop, const MinimapExtent& mext, float map_w, float map_h, bool have_fog, bool mm_nearest_c, int mw, int mh,
+                 std::size_t probe) {
+    const std::vector<std::uint8_t>& tv = *backdrop->terrain;
+    const MinimapExtent& te = backdrop->terrain_extent;
+    mmc.terrain = tv.data();
+    mmc.tsize = tv.size();
+    mmc.tprobe = probe;
+    mmc.tw = backdrop->tw;
+    mmc.th = backdrop->th;
+    mmc.mw = mw;
+    mmc.mh = mh;
+    mmc.fw = have_fog ? backdrop->fw : 0;
+    mmc.fh = have_fog ? backdrop->fh : 0;
+    mmc.fog = have_fog;
+    mmc.nearest = mm_nearest_c;
+    mmc.ext[0] = mext.x0; mmc.ext[1] = mext.y0; mmc.ext[2] = mext.x1; mmc.ext[3] = mext.y1;
+    mmc.text[0] = te.x0; mmc.text[1] = te.y0; mmc.text[2] = te.x1; mmc.text[3] = te.y1;
+    mmc.mapw = map_w;
+    mmc.maph = map_h;
+    mmc.t.assign(std::size_t(mw) * std::size_t(mh), MmTexel{});
+    for (int py = 0; py < mh; ++py)
+        for (int px = 0; px < mw; ++px) {
+            MmTexel& k = mmc.t[std::size_t(py) * std::size_t(mw) + std::size_t(px)];
+            float fx = float(px) / float(mw - 1), fy = 1.0f - float(py) / float(mh - 1);
+            if (map_w > 0.0f && map_h > 0.0f && mext.ok()) {
+                fx = (mext.x0 + fx * (mext.x1 - mext.x0)) / map_w;
+                fy = (mext.y0 + fy * (mext.y1 - mext.y0)) / map_h;
+                fx = fx < 0.0f ? 0.0f : (fx > 1.0f ? 1.0f : fx);
+                fy = fy < 0.0f ? 0.0f : (fy > 1.0f ? 1.0f : fy);
             }
-            composite_console(img, out_w, out_h, console->rgba->data(), console->tw, console->th);
-            if (!frame) {
-                s_base = img;
-                s_px = static_cast<const void*>(console->rgba->data());
-                s_sz = console->rgba->size();
-                s_w = out_w; s_h = out_h;
-                s_tw = std::uint32_t(console->tw); s_th = std::uint32_t(console->th);
+            float tfx = fx, tfy = fy;
+            if (te.ok() && map_w > 0.0f && map_h > 0.0f) {
+                tfx = (fx * map_w - te.x0) / (te.x1 - te.x0);
+                tfy = (fy * map_h - te.y0) / (te.y1 - te.y0);
+                tfx = tfx < 0.0f ? 0.0f : (tfx > 1.0f ? 1.0f : tfx);
+                tfy = tfy < 0.0f ? 0.0f : (tfy > 1.0f ? 1.0f : tfy);
+            }
+            int sx = int(tfx * float(backdrop->tw));
+            int sy = int(tfy * float(backdrop->th));
+            if (sx >= backdrop->tw) sx = backdrop->tw - 1;
+            if (sy >= backdrop->th) sy = backdrop->th - 1;
+            const std::size_t si = (std::size_t(sy) * std::size_t(backdrop->tw) + std::size_t(sx)) * 3;
+            k.r = tv[si];
+            k.g = tv[si + 1];
+            k.b = tv[si + 2];
+            if (!mm_nearest_c) {
+                const float ux = tfx * float(backdrop->tw) - 0.5f, uy = tfy * float(backdrop->th) - 0.5f;
+                const int x0i = std::max(0, std::min(backdrop->tw - 1, int(std::floor(ux)))), y0i = std::max(0, std::min(backdrop->th - 1, int(std::floor(uy))));
+                const int x1i = std::min(backdrop->tw - 1, x0i + 1), y1i = std::min(backdrop->th - 1, y0i + 1);
+                const float ax = std::max(0.0f, std::min(1.0f, ux - float(x0i))), ay = std::max(0.0f, std::min(1.0f, uy - float(y0i)));
+                auto tx = [&](int x, int y, int c) { return float(tv[(std::size_t(y) * std::size_t(backdrop->tw) + std::size_t(x)) * 3 + std::size_t(c)]); };
+                float c[3];
+                for (int q = 0; q < 3; ++q)
+                    c[q] = (tx(x0i, y0i, q) * (1.0f - ax) + tx(x1i, y0i, q) * ax) * (1.0f - ay) + (tx(x0i, y1i, q) * (1.0f - ax) + tx(x1i, y1i, q) * ax) * ay;
+                k.r = c[0]; k.g = c[1]; k.b = c[2];
+            }
+            k.x0 = k.y0 = k.x1 = k.y1 = 0;
+            k.ax = k.ay = 0.0f;
+            if (have_fog && !mm_nearest_c) {
+                const float ux = fx * float(backdrop->fw) - 0.5f, uy = fy * float(backdrop->fh) - 0.5f;
+                k.x0 = std::max(0, std::min(backdrop->fw - 1, int(std::floor(ux))));
+                k.y0 = std::max(0, std::min(backdrop->fh - 1, int(std::floor(uy))));
+                k.x1 = std::min(backdrop->fw - 1, k.x0 + 1);
+                k.y1 = std::min(backdrop->fh - 1, k.y0 + 1);
+                k.ax = std::max(0.0f, std::min(1.0f, ux - float(k.x0)));
+                k.ay = std::max(0.0f, std::min(1.0f, uy - float(k.y0)));
+            } else if (have_fog) {
+                int cx = int(fx * float(backdrop->fw));
+                int cy = int(fy * float(backdrop->fh));
+                if (cx >= backdrop->fw) cx = backdrop->fw - 1;
+                if (cy >= backdrop->fh) cy = backdrop->fh - 1;
+                k.x0 = cx;
+                k.y0 = cy;
             }
         }
-        render::frame_prof_add("hud.console_composite", std::chrono::duration_cast<std::chrono::duration<double, std::milli>>(std::chrono::steady_clock::now() - t_cc0).count());
-    } else {
-        img.assign(img_bytes, 0);
-        fill_rect(img, out_w, out_h, 0, panel_y0, W, H, 14, 16, 22, 0.72f);
-        for (int x = 0; x < W; ++x) blend(img, out_w, out_h, x, panel_y0, 90, 120, 160, 0.85f);
+}
+
+void paint_kept_texels(std::vector<std::uint8_t>& img, std::uint32_t out_w, std::uint32_t out_h, const HudRect mm, const MinimapBackdrop* backdrop, const MinimapExtent mext,
+                       float map_w, float map_h, bool have_fog) {
+    static MmCache mmc;
+    const int mw = mm.w(), mh = mm.h();
+    static const bool mm_nearest_c = std::getenv("OMC_MINIMAP_NEAREST") != nullptr;
+    const std::vector<std::uint8_t>& tv = *backdrop->terrain;
+    std::size_t probe = 1469598103u;
+    for (std::size_t i = 0; i < tv.size(); i += 997) probe = (probe ^ tv[i]) * 1099511628211ull;
+    const MinimapExtent& te = backdrop->terrain_extent;
+    const bool same = mmc.terrain == static_cast<const void*>(tv.data()) && mmc.tsize == tv.size() && mmc.tprobe == probe &&
+                      mmc.tw == backdrop->tw && mmc.th == backdrop->th && mmc.mw == mw && mmc.mh == mh &&
+                      mmc.fw == (have_fog ? backdrop->fw : 0) && mmc.fh == (have_fog ? backdrop->fh : 0) && mmc.fog == have_fog &&
+                      mmc.nearest == mm_nearest_c && mmc.ext[0] == mext.x0 && mmc.ext[1] == mext.y0 && mmc.ext[2] == mext.x1 &&
+                      mmc.ext[3] == mext.y1 && mmc.text[0] == te.x0 && mmc.text[1] == te.y0 && mmc.text[2] == te.x1 && mmc.text[3] == te.y1 &&
+                      mmc.mapw == map_w && mmc.maph == map_h;
+    if (!same) keep_texels(mmc, backdrop, mext, map_w, map_h, have_fog, mm_nearest_c, mw, mh, probe);
+    const std::vector<std::uint8_t>* fogv = have_fog ? backdrop->fog : nullptr;
+    const std::size_t fwz = have_fog ? std::size_t(backdrop->fw) : 0;
+    for (int py = 0; py < mh; ++py)
+        for (int px = 0; px < mw; ++px) {
+            const MmTexel& k = mmc.t[std::size_t(py) * std::size_t(mw) + std::size_t(px)];
+            float r = k.r, g = k.g, b = k.b;
+            if (fogv && !mm_nearest_c) {
+                auto ff = [&](int x, int y) { return hud_minimap_fog_factor((*fogv)[std::size_t(y) * fwz + std::size_t(x)]); };
+                const float f = (ff(k.x0, k.y0) * (1.0f - k.ax) + ff(k.x1, k.y0) * k.ax) * (1.0f - k.ay) + (ff(k.x0, k.y1) * (1.0f - k.ax) + ff(k.x1, k.y1) * k.ax) * k.ay;
+                r *= f; g *= f; b *= f;
+            } else if (fogv) {
+                const float f = hud_minimap_fog_factor((*fogv)[std::size_t(k.y0) * fwz + std::size_t(k.x0)]);
+                r *= f; g *= f; b *= f;
+            }
+            blend(img, out_w, out_h, mm.x0 + px, mm.y0 + py, std::uint8_t(r + 0.5f), std::uint8_t(g + 0.5f), std::uint8_t(b + 0.5f), 1.0f);
+        }
+}
+
+void paint_terrain(std::vector<std::uint8_t>& img, std::uint32_t out_w, std::uint32_t out_h, const HudRect mm, const MinimapBackdrop* backdrop, const MinimapExtent mext,
+                   float map_w, float map_h, bool have_fog) {
+    const int mw = mm.w(), mh = mm.h();
+    for (int py = 0; py < mh; ++py) {
+        for (int px = 0; px < mw; ++px) {
+            float fx = float(px) / float(mw - 1), fy = 1.0f - float(py) / float(mh - 1);
+            if (map_w > 0.0f && map_h > 0.0f && mext.ok()) {
+                fx = (mext.x0 + fx * (mext.x1 - mext.x0)) / map_w;
+                fy = (mext.y0 + fy * (mext.y1 - mext.y0)) / map_h;
+                fx = fx < 0.0f ? 0.0f : (fx > 1.0f ? 1.0f : fx);
+                fy = fy < 0.0f ? 0.0f : (fy > 1.0f ? 1.0f : fy);
+            }
+            float tfx = fx, tfy = fy;
+            if (backdrop->terrain_extent.ok() && map_w > 0.0f && map_h > 0.0f) {
+                const MinimapExtent& te = backdrop->terrain_extent;
+                tfx = (fx * map_w - te.x0) / (te.x1 - te.x0);
+                tfy = (fy * map_h - te.y0) / (te.y1 - te.y0);
+                tfx = tfx < 0.0f ? 0.0f : (tfx > 1.0f ? 1.0f : tfx);
+                tfy = tfy < 0.0f ? 0.0f : (tfy > 1.0f ? 1.0f : tfy);
+            }
+            int sx = int(tfx * float(backdrop->tw));
+            int sy = int(tfy * float(backdrop->th));
+            if (sx >= backdrop->tw) sx = backdrop->tw - 1;
+            if (sy >= backdrop->th) sy = backdrop->th - 1;
+            const std::size_t si =
+                (std::size_t(sy) * std::size_t(backdrop->tw) + std::size_t(sx)) * 3;
+            float r = (*backdrop->terrain)[si];
+            float g = (*backdrop->terrain)[si + 1];
+            float b = (*backdrop->terrain)[si + 2];
+            static const bool mm_nearest = std::getenv("OMC_MINIMAP_NEAREST") != nullptr;
+            if (!mm_nearest) {
+                const float ux = tfx * float(backdrop->tw) - 0.5f, uy = tfy * float(backdrop->th) - 0.5f;
+                const int x0i = std::max(0, std::min(backdrop->tw - 1, int(std::floor(ux)))), y0i = std::max(0, std::min(backdrop->th - 1, int(std::floor(uy))));
+                const int x1i = std::min(backdrop->tw - 1, x0i + 1), y1i = std::min(backdrop->th - 1, y0i + 1);
+                const float ax = std::max(0.0f, std::min(1.0f, ux - float(x0i))), ay = std::max(0.0f, std::min(1.0f, uy - float(y0i)));
+                auto tx = [&](int x, int y, int k) { return float((*backdrop->terrain)[(std::size_t(y) * std::size_t(backdrop->tw) + std::size_t(x)) * 3 + std::size_t(k)]); };
+                float c[3];
+                for (int k = 0; k < 3; ++k)
+                    c[k] = (tx(x0i, y0i, k) * (1.0f - ax) + tx(x1i, y0i, k) * ax) * (1.0f - ay) + (tx(x0i, y1i, k) * (1.0f - ax) + tx(x1i, y1i, k) * ax) * ay;
+                r = c[0]; g = c[1]; b = c[2];
+            }
+            if (have_fog && !mm_nearest) {
+                const float ux = fx * float(backdrop->fw) - 0.5f, uy = fy * float(backdrop->fh) - 0.5f;
+                const int x0i = std::max(0, std::min(backdrop->fw - 1, int(std::floor(ux)))), y0i = std::max(0, std::min(backdrop->fh - 1, int(std::floor(uy))));
+                const int x1i = std::min(backdrop->fw - 1, x0i + 1), y1i = std::min(backdrop->fh - 1, y0i + 1);
+                const float ax = std::max(0.0f, std::min(1.0f, ux - float(x0i))), ay = std::max(0.0f, std::min(1.0f, uy - float(y0i)));
+                auto ff = [&](int x, int y) { return hud_minimap_fog_factor((*backdrop->fog)[std::size_t(y) * std::size_t(backdrop->fw) + std::size_t(x)]); };
+                const float f = (ff(x0i, y0i) * (1.0f - ax) + ff(x1i, y0i) * ax) * (1.0f - ay) + (ff(x0i, y1i) * (1.0f - ax) + ff(x1i, y1i) * ax) * ay;
+                r *= f; g *= f; b *= f;
+            } else if (have_fog) {
+                int cx = int(fx * float(backdrop->fw));
+                int cy = int(fy * float(backdrop->fh));
+                if (cx >= backdrop->fw) cx = backdrop->fw - 1;
+                if (cy >= backdrop->fh) cy = backdrop->fh - 1;
+                const float f = hud_minimap_fog_factor(
+                    (*backdrop->fog)[std::size_t(cy) * std::size_t(backdrop->fw) +
+                                     std::size_t(cx)]);
+                r *= f; g *= f; b *= f;
+            }
+            blend(img, out_w, out_h, mm.x0 + px, mm.y0 + py, std::uint8_t(r + 0.5f),
+                  std::uint8_t(g + 0.5f), std::uint8_t(b + 0.5f), 1.0f);
+        }
     }
-    if (frame) {
-        if (!frame->base_ready()) frame->keep_base(out_w, out_h);
-        HudFrameMarks::target() = frame;
+}
+
+}
+
+struct HudPainter {
+    std::vector<std::uint8_t>& img;
+    const HudContent& content;
+    const sim::World& world;
+    const float map_w, map_h;
+    const std::uint32_t out_w, out_h;
+    const CameraFootprint* const cam;
+    const MinimapBackdrop* const backdrop;
+    const ConsolePanel* const console;
+    HudFrame* const frame;
+    const int W, H, panel_y0;
+    HudRect mm{};
+    MinimapExtent mext{};
+    bool have_terrain = false, have_fog = false, kept_minimap = false;
+    struct BlipMark { int bx, by, lo, hi, border; std::uint8_t r, g, b; };
+    std::vector<BlipMark> marks{};
+
+    void base() {
+        const std::size_t img_bytes = std::size_t(out_w) * out_h * 4;
+        if (frame && frame->base_ready()) {
+            frame->restore_base();
+        } else if (console && console->ok()) {
+            static std::vector<std::uint8_t> s_base;
+            static std::uint32_t s_w = 0, s_h = 0, s_tw = 0, s_th = 0;
+            static const void* s_px = nullptr;
+            static std::size_t s_sz = 0;
+            const bool base_hit = !frame && s_px == static_cast<const void*>(console->rgba->data()) &&
+                                  s_sz == console->rgba->size() && s_w == out_w && s_h == out_h &&
+                                  s_tw == std::uint32_t(console->tw) && s_th == std::uint32_t(console->th) &&
+                                  s_base.size() == img_bytes;
+            const auto t_cc0 = std::chrono::steady_clock::now();
+            if (base_hit) {
+                img.resize(img_bytes);
+                std::memcpy(img.data(), s_base.data(), img_bytes);
+            } else {
+                img.assign(img_bytes, 0);
+                {
+                    const double kInfoStubTopFrac = (double(ref_height()) - 232.0) / double(ref_height());
+                    const int band_y0 = int(double(H) * kInfoStubTopFrac + 0.5);
+                    if (band_y0 >= 0 && band_y0 < H) fill_rect(img, out_w, out_h, 0, band_y0, W, H, 14, 16, 22, 1.0f);
+                }
+                composite_console(img, out_w, out_h, console->rgba->data(), console->tw, console->th, console_geom(out_w, out_h, console).art_w);
+                if (console_fitted(console) && console->authored->buttons_ok)
+                    for (int i = 0; i < kCommandCols * kCommandRows; ++i) {
+                        const HudRect c = hud_command_cell(out_w, out_h, i, console);
+                        const int m = std::max(1, int(out_h) / 300);
+                        fill_rect(img, out_w, out_h, c.x0 - m, c.y0 - m, c.x1 + m, c.y1 + m, 2, 3, 5, 1.0f);
+                    }
+                if (!frame) {
+                    s_base = img;
+                    s_px = static_cast<const void*>(console->rgba->data());
+                    s_sz = console->rgba->size();
+                    s_w = out_w; s_h = out_h;
+                    s_tw = std::uint32_t(console->tw); s_th = std::uint32_t(console->th);
+                }
+            }
+            render::frame_prof_add("hud.console_composite", std::chrono::duration_cast<std::chrono::duration<double, std::milli>>(std::chrono::steady_clock::now() - t_cc0).count());
+        } else {
+            img.assign(img_bytes, 0);
+            fill_rect(img, out_w, out_h, 0, panel_y0, W, H, 14, 16, 22, 0.72f);
+            for (int x = 0; x < W; ++x) blend(img, out_w, out_h, x, panel_y0, 90, 120, 160, 0.85f);
+        }
+        if (frame) {
+            if (!frame->base_ready()) frame->keep_base(out_w, out_h);
+            HudFrameMarks::target() = frame;
+        }
     }
 
-    const std::string clock = hud_clock_text(content.game_seconds);
-    if (!clock.empty() && console && console->ok() && !content.widget_art) {
+    void match_clock(const std::string& clock) {
         const double pt = double(out_h) / double(ref_height());
         const int cx = int(306.3 * pt + 0.5), cy = int(867.4 * pt + 0.5);
         const int scale = std::max(1, int(35.4 * pt / double(ui::kFontH) + 0.5));
@@ -640,259 +842,91 @@ void HudRender::paint(std::vector<std::uint8_t>& img, const HudContent& content,
                   6, 8, 9, 0.92f);
         draw_text(img, out_w, out_h, cx, cy, clock, scale, 143, 234, 174, 0, 0, int(out_w), int(out_h));
     }
-    const std::string res_head = ((clock.empty() || (console && console->ok())) ? std::string() : clock + "   ") +
-                                 (content.resources_hidden ? std::string() : "MIN " + std::to_string(content.minerals) + "   GAS " +
-                                 std::to_string(content.gas) + "   ");
-    const std::string res_sup = content.supply_hidden ? std::string() : "SUP " + std::to_string(content.supply_used) + "/" +
-                                std::to_string(content.supply_max);
-    const std::string res = res_head + res_sup;
-    const bool supply_blocked = hud_supply_blocked(content.supply_used, content.supply_max);
-    const int res_w = draw::text_w(res, 2);
-    HudRect rp;
-    if (console && console->authored &&
-        authored_rect(console, console->authored->resource, out_h, rp)) {
-        const HudAuthoredRects* au = console->authored;
-        if (au->resource_icons_ok) {
-            const std::string vals[3] = {
-                std::to_string(content.minerals), std::to_string(content.gas),
-                std::to_string(content.supply_used) + "/" + std::to_string(content.supply_max)};
-            const HudAuthoredRects::R* labs[3] = {&au->resource_label[0], &au->resource_label[1],
-                                                  &au->supply_label};
-            const bool blocked = hud_supply_blocked(content.supply_used, content.supply_max);
-            for (int i = 0; i < 3; ++i) {
-                HudRect lr;
-                if ((i < 2 && content.resources_hidden) || (i == 2 && content.supply_hidden)) continue;
-                if (!authored_rect(console, *labs[i], out_h, lr)) continue;
-                const int ly = lr.y0 + std::max(0, (lr.h() - ui::kFontH * 2) / 2);
-                const bool red = blocked && i == 2;
-                static const bool cream = std::getenv("OMC_RESOURCE_ICON_PLATES") != nullptr;
-                draw_text(img, out_w, out_h, lr.x0 + 2, ly, vals[i], 2,
-                          red ? kSupplyBlockedR : (cream ? 235 : 255), red ? kSupplyBlockedG : (cream ? 236 : 255),
-                          red ? kSupplyBlockedB : (cream ? 210 : 255), lr.x0, lr.y0, lr.x1, lr.y1);
+
+    void resources() {
+        const std::string clock = hud_clock_text(content.game_seconds);
+        if (!clock.empty() && console && console->ok() && !content.widget_art) match_clock(clock);
+        const std::string res_head = ((clock.empty() || (console && console->ok())) ? std::string() : clock + "   ") +
+                                     (content.resources_hidden ? std::string() : "MIN " + std::to_string(content.minerals) + "   GAS " +
+                                     std::to_string(content.gas) + "   ");
+        const std::string res_sup = content.supply_hidden ? std::string() : "SUP " + std::to_string(content.supply_used) + "/" +
+                                    std::to_string(content.supply_max);
+        const std::string res = res_head + res_sup;
+        const bool supply_blocked = hud_supply_blocked(content.supply_used, content.supply_max);
+        const int res_w = draw::text_w(res, 2);
+        HudRect rp;
+        if (console && console->authored &&
+            authored_rect(console, console->authored->resource, out_h, rp)) {
+            const HudAuthoredRects* au = console->authored;
+            if (au->resource_icons_ok) {
+                const std::string vals[3] = {
+                    std::to_string(content.minerals), std::to_string(content.gas),
+                    std::to_string(content.supply_used) + "/" + std::to_string(content.supply_max)};
+                const HudAuthoredRects::R* labs[3] = {&au->resource_label[0], &au->resource_label[1],
+                                                      &au->supply_label};
+                const bool blocked = hud_supply_blocked(content.supply_used, content.supply_max);
+                for (int i = 0; i < 3; ++i) {
+                    HudRect lr;
+                    if ((i < 2 && content.resources_hidden) || (i == 2 && content.supply_hidden)) continue;
+                    if (!authored_rect(console, *labs[i], out_h, lr)) continue;
+                    const int ly = lr.y0 + std::max(0, (lr.h() - ui::kFontH * 2) / 2);
+                    const bool red = blocked && i == 2;
+                    static const bool cream = std::getenv("OMC_RESOURCE_ICON_PLATES") != nullptr;
+                    draw_text(img, out_w, out_h, lr.x0 + 2, ly, vals[i], 2,
+                              red ? kSupplyBlockedR : (cream ? 235 : 255), red ? kSupplyBlockedG : (cream ? 236 : 255),
+                              red ? kSupplyBlockedB : (cream ? 210 : 255), lr.x0, lr.y0, lr.x1, lr.y1);
+                }
+            } else {
+                const int tx0 = std::max(rp.x0, rp.x1 - res_w - 12);
+                const int ty = rp.y0 + std::max(0, (rp.h() - ui::kFontH * 2) / 2);
+                const int pen = draw_text(img, out_w, out_h, tx0 + 6, ty, res_head, 2, 235, 236, 210,
+                                          tx0, rp.y0, rp.x1, rp.y1);
+                draw_text(img, out_w, out_h, pen, ty, res_sup, 2,
+                          supply_blocked ? kSupplyBlockedR : 235, supply_blocked ? kSupplyBlockedG : 236,
+                          supply_blocked ? kSupplyBlockedB : 210, tx0, rp.y0, rp.x1, rp.y1);
             }
         } else {
-            const int tx0 = std::max(rp.x0, rp.x1 - res_w - 12);
-            const int ty = rp.y0 + std::max(0, (rp.h() - ui::kFontH * 2) / 2);
-            const int pen = draw_text(img, out_w, out_h, tx0 + 6, ty, res_head, 2, 235, 236, 210,
-                                      tx0, rp.y0, rp.x1, rp.y1);
-            draw_text(img, out_w, out_h, pen, ty, res_sup, 2,
+            const int strip_h = ui::kFontH * 2 + 8;
+            const int res_x0 = W - kPad - res_w - 8;
+            if (!res.empty())
+                fill_rect(img, out_w, out_h, res_x0, 0, W, strip_h, 14, 16, 22, 0.55f);
+            const int pen = draw_text(img, out_w, out_h, res_x0 + 4, 4, res_head, 2, 235, 236, 210,
+                                      res_x0, 0, W, strip_h);
+            draw_text(img, out_w, out_h, pen, 4, res_sup, 2,
                       supply_blocked ? kSupplyBlockedR : 235, supply_blocked ? kSupplyBlockedG : 236,
-                      supply_blocked ? kSupplyBlockedB : 210, tx0, rp.y0, rp.x1, rp.y1);
+                      supply_blocked ? kSupplyBlockedB : 210, res_x0, 0, W, strip_h);
         }
-    } else {
-        const int strip_h = ui::kFontH * 2 + 8;
-        const int res_x0 = W - kPad - res_w - 8;
-        if (!res.empty())
-            fill_rect(img, out_w, out_h, res_x0, 0, W, strip_h, 14, 16, 22, 0.55f);
-        const int pen = draw_text(img, out_w, out_h, res_x0 + 4, 4, res_head, 2, 235, 236, 210,
-                                  res_x0, 0, W, strip_h);
-        draw_text(img, out_w, out_h, pen, 4, res_sup, 2,
-                  supply_blocked ? kSupplyBlockedR : 235, supply_blocked ? kSupplyBlockedG : 236,
-                  supply_blocked ? kSupplyBlockedB : 210, res_x0, 0, W, strip_h);
     }
 
-    const HudRect mm = hud_minimap_rect(out_w, out_h, console);
-    MinimapExtent mext;
-    if (backdrop && backdrop->extent.ok()) mext = backdrop->extent;
-    else { mext.x1 = map_w; mext.y1 = map_h; }
-    const bool have_terrain = backdrop && backdrop->terrain && backdrop->tw > 0 &&
-                              backdrop->th > 0 &&
-                              backdrop->terrain->size() >=
-                                  std::size_t(backdrop->tw) * std::size_t(backdrop->th) * 3;
-    const bool have_fog = backdrop && backdrop->fog && backdrop->fw > 0 && backdrop->fh > 0 &&
-                          backdrop->fog->size() >=
-                              std::size_t(backdrop->fw) * std::size_t(backdrop->fh);
-    const auto t_mm0 = std::chrono::steady_clock::now();
-    static const bool mm_uncached = std::getenv("OMC_MINIMAP_TEXEL_UNCACHED") != nullptr;
-    struct MmTexel { float r, g, b, ax, ay; int x0, y0, x1, y1; };
-    struct MmCache {
-        const void* terrain = nullptr;
-        std::size_t tsize = 0, tprobe = 0;
-        int tw = 0, th = 0, fw = 0, fh = 0, mw = 0, mh = 0;
-        float ext[4] = {0, 0, 0, 0}, text[4] = {0, 0, 0, 0}, mapw = 0, maph = 0;
-        bool fog = false, nearest = false;
-        std::vector<MmTexel> t;
-    };
-    static MmCache mmc;
-    HudFrameMarks::add(mm.x0, mm.y0, mm.x1, mm.y1);
-    const bool keep_minimap = frame && have_terrain && mm.w() > 1 && mm.h() > 1 && mm.x0 >= 0 && mm.y0 >= 0 &&
-                              mm.x1 <= W && mm.y1 <= H;
-    const bool kept_minimap = keep_minimap && frame->paste_minimap(mm);
-    if (kept_minimap) {
-    } else if (have_terrain && mm.w() > 1 && mm.h() > 1 && !mm_uncached) {
-        const int mw = mm.w(), mh = mm.h();
-        static const bool mm_nearest_c = std::getenv("OMC_MINIMAP_NEAREST") != nullptr;
-        const std::vector<std::uint8_t>& tv = *backdrop->terrain;
-        std::size_t probe = 1469598103u;
-        for (std::size_t i = 0; i < tv.size(); i += 997) probe = (probe ^ tv[i]) * 1099511628211ull;
-        const MinimapExtent& te = backdrop->terrain_extent;
-        const bool same = mmc.terrain == static_cast<const void*>(tv.data()) && mmc.tsize == tv.size() && mmc.tprobe == probe &&
-                          mmc.tw == backdrop->tw && mmc.th == backdrop->th && mmc.mw == mw && mmc.mh == mh &&
-                          mmc.fw == (have_fog ? backdrop->fw : 0) && mmc.fh == (have_fog ? backdrop->fh : 0) && mmc.fog == have_fog &&
-                          mmc.nearest == mm_nearest_c && mmc.ext[0] == mext.x0 && mmc.ext[1] == mext.y0 && mmc.ext[2] == mext.x1 &&
-                          mmc.ext[3] == mext.y1 && mmc.text[0] == te.x0 && mmc.text[1] == te.y0 && mmc.text[2] == te.x1 && mmc.text[3] == te.y1 &&
-                          mmc.mapw == map_w && mmc.maph == map_h;
-        if (!same) {
-            mmc.terrain = tv.data();
-            mmc.tsize = tv.size();
-            mmc.tprobe = probe;
-            mmc.tw = backdrop->tw;
-            mmc.th = backdrop->th;
-            mmc.mw = mw;
-            mmc.mh = mh;
-            mmc.fw = have_fog ? backdrop->fw : 0;
-            mmc.fh = have_fog ? backdrop->fh : 0;
-            mmc.fog = have_fog;
-            mmc.nearest = mm_nearest_c;
-            mmc.ext[0] = mext.x0; mmc.ext[1] = mext.y0; mmc.ext[2] = mext.x1; mmc.ext[3] = mext.y1;
-            mmc.text[0] = te.x0; mmc.text[1] = te.y0; mmc.text[2] = te.x1; mmc.text[3] = te.y1;
-            mmc.mapw = map_w;
-            mmc.maph = map_h;
-            mmc.t.assign(std::size_t(mw) * std::size_t(mh), MmTexel{});
-            for (int py = 0; py < mh; ++py)
-                for (int px = 0; px < mw; ++px) {
-                    MmTexel& k = mmc.t[std::size_t(py) * std::size_t(mw) + std::size_t(px)];
-                    float fx = float(px) / float(mw - 1), fy = 1.0f - float(py) / float(mh - 1);
-                    if (map_w > 0.0f && map_h > 0.0f && mext.ok()) {
-                        fx = (mext.x0 + fx * (mext.x1 - mext.x0)) / map_w;
-                        fy = (mext.y0 + fy * (mext.y1 - mext.y0)) / map_h;
-                        fx = fx < 0.0f ? 0.0f : (fx > 1.0f ? 1.0f : fx);
-                        fy = fy < 0.0f ? 0.0f : (fy > 1.0f ? 1.0f : fy);
-                    }
-                    float tfx = fx, tfy = fy;
-                    if (te.ok() && map_w > 0.0f && map_h > 0.0f) {
-                        tfx = (fx * map_w - te.x0) / (te.x1 - te.x0);
-                        tfy = (fy * map_h - te.y0) / (te.y1 - te.y0);
-                        tfx = tfx < 0.0f ? 0.0f : (tfx > 1.0f ? 1.0f : tfx);
-                        tfy = tfy < 0.0f ? 0.0f : (tfy > 1.0f ? 1.0f : tfy);
-                    }
-                    int sx = int(tfx * float(backdrop->tw));
-                    int sy = int(tfy * float(backdrop->th));
-                    if (sx >= backdrop->tw) sx = backdrop->tw - 1;
-                    if (sy >= backdrop->th) sy = backdrop->th - 1;
-                    const std::size_t si = (std::size_t(sy) * std::size_t(backdrop->tw) + std::size_t(sx)) * 3;
-                    k.r = tv[si];
-                    k.g = tv[si + 1];
-                    k.b = tv[si + 2];
-                    if (!mm_nearest_c) {
-                        const float ux = tfx * float(backdrop->tw) - 0.5f, uy = tfy * float(backdrop->th) - 0.5f;
-                        const int x0i = std::max(0, std::min(backdrop->tw - 1, int(std::floor(ux)))), y0i = std::max(0, std::min(backdrop->th - 1, int(std::floor(uy))));
-                        const int x1i = std::min(backdrop->tw - 1, x0i + 1), y1i = std::min(backdrop->th - 1, y0i + 1);
-                        const float ax = std::max(0.0f, std::min(1.0f, ux - float(x0i))), ay = std::max(0.0f, std::min(1.0f, uy - float(y0i)));
-                        auto tx = [&](int x, int y, int c) { return float(tv[(std::size_t(y) * std::size_t(backdrop->tw) + std::size_t(x)) * 3 + std::size_t(c)]); };
-                        float c[3];
-                        for (int q = 0; q < 3; ++q)
-                            c[q] = (tx(x0i, y0i, q) * (1.0f - ax) + tx(x1i, y0i, q) * ax) * (1.0f - ay) + (tx(x0i, y1i, q) * (1.0f - ax) + tx(x1i, y1i, q) * ax) * ay;
-                        k.r = c[0]; k.g = c[1]; k.b = c[2];
-                    }
-                    k.x0 = k.y0 = k.x1 = k.y1 = 0;
-                    k.ax = k.ay = 0.0f;
-                    if (have_fog && !mm_nearest_c) {
-                        const float ux = fx * float(backdrop->fw) - 0.5f, uy = fy * float(backdrop->fh) - 0.5f;
-                        k.x0 = std::max(0, std::min(backdrop->fw - 1, int(std::floor(ux))));
-                        k.y0 = std::max(0, std::min(backdrop->fh - 1, int(std::floor(uy))));
-                        k.x1 = std::min(backdrop->fw - 1, k.x0 + 1);
-                        k.y1 = std::min(backdrop->fh - 1, k.y0 + 1);
-                        k.ax = std::max(0.0f, std::min(1.0f, ux - float(k.x0)));
-                        k.ay = std::max(0.0f, std::min(1.0f, uy - float(k.y0)));
-                    } else if (have_fog) {
-                        int cx = int(fx * float(backdrop->fw));
-                        int cy = int(fy * float(backdrop->fh));
-                        if (cx >= backdrop->fw) cx = backdrop->fw - 1;
-                        if (cy >= backdrop->fh) cy = backdrop->fh - 1;
-                        k.x0 = cx;
-                        k.y0 = cy;
-                    }
-                }
-        }
-        const std::vector<std::uint8_t>* fogv = have_fog ? backdrop->fog : nullptr;
-        const std::size_t fwz = have_fog ? std::size_t(backdrop->fw) : 0;
-        for (int py = 0; py < mh; ++py)
-            for (int px = 0; px < mw; ++px) {
-                const MmTexel& k = mmc.t[std::size_t(py) * std::size_t(mw) + std::size_t(px)];
-                float r = k.r, g = k.g, b = k.b;
-                if (fogv && !mm_nearest_c) {
-                    auto ff = [&](int x, int y) { return hud_minimap_fog_factor((*fogv)[std::size_t(y) * fwz + std::size_t(x)]); };
-                    const float f = (ff(k.x0, k.y0) * (1.0f - k.ax) + ff(k.x1, k.y0) * k.ax) * (1.0f - k.ay) + (ff(k.x0, k.y1) * (1.0f - k.ax) + ff(k.x1, k.y1) * k.ax) * k.ay;
-                    r *= f; g *= f; b *= f;
-                } else if (fogv) {
-                    const float f = hud_minimap_fog_factor((*fogv)[std::size_t(k.y0) * fwz + std::size_t(k.x0)]);
-                    r *= f; g *= f; b *= f;
-                }
-                blend(img, out_w, out_h, mm.x0 + px, mm.y0 + py, std::uint8_t(r + 0.5f), std::uint8_t(g + 0.5f), std::uint8_t(b + 0.5f), 1.0f);
-            }
-        render::frame_prof_add("hud.minimap_terrain", std::chrono::duration_cast<std::chrono::duration<double, std::milli>>(std::chrono::steady_clock::now() - t_mm0).count());
-    } else if (have_terrain && mm.w() > 1 && mm.h() > 1) {
-        const int mw = mm.w(), mh = mm.h();
-        for (int py = 0; py < mh; ++py) {
-            for (int px = 0; px < mw; ++px) {
-                float fx = float(px) / float(mw - 1), fy = 1.0f - float(py) / float(mh - 1);
-                if (map_w > 0.0f && map_h > 0.0f && mext.ok()) {
-                    fx = (mext.x0 + fx * (mext.x1 - mext.x0)) / map_w;
-                    fy = (mext.y0 + fy * (mext.y1 - mext.y0)) / map_h;
-                    fx = fx < 0.0f ? 0.0f : (fx > 1.0f ? 1.0f : fx);
-                    fy = fy < 0.0f ? 0.0f : (fy > 1.0f ? 1.0f : fy);
-                }
-                float tfx = fx, tfy = fy;
-                if (backdrop->terrain_extent.ok() && map_w > 0.0f && map_h > 0.0f) {
-                    const MinimapExtent& te = backdrop->terrain_extent;
-                    tfx = (fx * map_w - te.x0) / (te.x1 - te.x0);
-                    tfy = (fy * map_h - te.y0) / (te.y1 - te.y0);
-                    tfx = tfx < 0.0f ? 0.0f : (tfx > 1.0f ? 1.0f : tfx);
-                    tfy = tfy < 0.0f ? 0.0f : (tfy > 1.0f ? 1.0f : tfy);
-                }
-                int sx = int(tfx * float(backdrop->tw));
-                int sy = int(tfy * float(backdrop->th));
-                if (sx >= backdrop->tw) sx = backdrop->tw - 1;
-                if (sy >= backdrop->th) sy = backdrop->th - 1;
-                const std::size_t si =
-                    (std::size_t(sy) * std::size_t(backdrop->tw) + std::size_t(sx)) * 3;
-                float r = (*backdrop->terrain)[si];
-                float g = (*backdrop->terrain)[si + 1];
-                float b = (*backdrop->terrain)[si + 2];
-                static const bool mm_nearest = std::getenv("OMC_MINIMAP_NEAREST") != nullptr;
-                if (!mm_nearest) {
-                    const float ux = tfx * float(backdrop->tw) - 0.5f, uy = tfy * float(backdrop->th) - 0.5f;
-                    const int x0i = std::max(0, std::min(backdrop->tw - 1, int(std::floor(ux)))), y0i = std::max(0, std::min(backdrop->th - 1, int(std::floor(uy))));
-                    const int x1i = std::min(backdrop->tw - 1, x0i + 1), y1i = std::min(backdrop->th - 1, y0i + 1);
-                    const float ax = std::max(0.0f, std::min(1.0f, ux - float(x0i))), ay = std::max(0.0f, std::min(1.0f, uy - float(y0i)));
-                    auto tx = [&](int x, int y, int k) { return float((*backdrop->terrain)[(std::size_t(y) * std::size_t(backdrop->tw) + std::size_t(x)) * 3 + std::size_t(k)]); };
-                    float c[3];
-                    for (int k = 0; k < 3; ++k)
-                        c[k] = (tx(x0i, y0i, k) * (1.0f - ax) + tx(x1i, y0i, k) * ax) * (1.0f - ay) + (tx(x0i, y1i, k) * (1.0f - ax) + tx(x1i, y1i, k) * ax) * ay;
-                    r = c[0]; g = c[1]; b = c[2];
-                }
-                if (have_fog && !mm_nearest) {
-                    const float ux = fx * float(backdrop->fw) - 0.5f, uy = fy * float(backdrop->fh) - 0.5f;
-                    const int x0i = std::max(0, std::min(backdrop->fw - 1, int(std::floor(ux)))), y0i = std::max(0, std::min(backdrop->fh - 1, int(std::floor(uy))));
-                    const int x1i = std::min(backdrop->fw - 1, x0i + 1), y1i = std::min(backdrop->fh - 1, y0i + 1);
-                    const float ax = std::max(0.0f, std::min(1.0f, ux - float(x0i))), ay = std::max(0.0f, std::min(1.0f, uy - float(y0i)));
-                    auto ff = [&](int x, int y) { return hud_minimap_fog_factor((*backdrop->fog)[std::size_t(y) * std::size_t(backdrop->fw) + std::size_t(x)]); };
-                    const float f = (ff(x0i, y0i) * (1.0f - ax) + ff(x1i, y0i) * ax) * (1.0f - ay) + (ff(x0i, y1i) * (1.0f - ax) + ff(x1i, y1i) * ax) * ay;
-                    r *= f; g *= f; b *= f;
-                } else if (have_fog) {
-                    int cx = int(fx * float(backdrop->fw));
-                    int cy = int(fy * float(backdrop->fh));
-                    if (cx >= backdrop->fw) cx = backdrop->fw - 1;
-                    if (cy >= backdrop->fh) cy = backdrop->fh - 1;
-                    const float f = hud_minimap_fog_factor(
-                        (*backdrop->fog)[std::size_t(cy) * std::size_t(backdrop->fw) +
-                                         std::size_t(cx)]);
-                    r *= f; g *= f; b *= f;
-                }
-                blend(img, out_w, out_h, mm.x0 + px, mm.y0 + py, std::uint8_t(r + 0.5f),
-                      std::uint8_t(g + 0.5f), std::uint8_t(b + 0.5f), 1.0f);
-            }
-        }
-    render::frame_prof_add("hud.minimap_terrain", std::chrono::duration_cast<std::chrono::duration<double, std::milli>>(std::chrono::steady_clock::now() - t_mm0).count());
-    } else {
-        fill_rect(img, out_w, out_h, mm.x0, mm.y0, mm.x1, mm.y1, 8, 10, 14, 0.92f);
+    void find_minimap() {
+        mm = content.minimap_off ? HudRect{} : hud_minimap_rect(out_w, out_h, console);
+        if (backdrop && backdrop->extent.ok()) mext = backdrop->extent;
+        else { mext.x1 = map_w; mext.y1 = map_h; }
+        have_terrain = backdrop && backdrop->terrain && backdrop->tw > 0 &&
+        backdrop->th > 0 &&
+        backdrop->terrain->size() >=
+            std::size_t(backdrop->tw) * std::size_t(backdrop->th) * 3;
+        have_fog = backdrop && backdrop->fog && backdrop->fw > 0 && backdrop->fh > 0 &&
+        backdrop->fog->size() >=
+            std::size_t(backdrop->fw) * std::size_t(backdrop->fh);
     }
-    if (!kept_minimap && (!(console && console->authored) || OMC_ENV_ONCE("OMC_MINIMAP_BOX")))
-        stroke_rect(img, out_w, out_h, mm.x0, mm.y0, mm.x1, mm.y1, 70, 90, 120, 0.9f);
-    if (!kept_minimap && content.minimap_creep && content.creep_alpha > 0.0f && content.creep_w > 0 && content.creep_h > 0 &&
-        content.creep_cell > 0.0f && content.minimap_creep->size() >= std::size_t(content.creep_w) * std::size_t(content.creep_h) &&
-        mm.w() > 1 && mm.h() > 1 && mext.ok()) {
+
+    void minimap_terrain() {
+        const auto t_mm0 = std::chrono::steady_clock::now();
+        static const bool mm_uncached = std::getenv("OMC_MINIMAP_TEXEL_UNCACHED") != nullptr;
+        if (kept_minimap) {
+        } else if (have_terrain && mm.w() > 1 && mm.h() > 1 && !mm_uncached) {
+            paint_kept_texels(img, out_w, out_h, mm, backdrop, mext, map_w, map_h, have_fog);
+            render::frame_prof_add("hud.minimap_terrain", std::chrono::duration_cast<std::chrono::duration<double, std::milli>>(std::chrono::steady_clock::now() - t_mm0).count());
+        } else if (have_terrain && mm.w() > 1 && mm.h() > 1) {
+            paint_terrain(img, out_w, out_h, mm, backdrop, mext, map_w, map_h, have_fog);
+            render::frame_prof_add("hud.minimap_terrain", std::chrono::duration_cast<std::chrono::duration<double, std::milli>>(std::chrono::steady_clock::now() - t_mm0).count());
+        } else {
+            fill_rect(img, out_w, out_h, mm.x0, mm.y0, mm.x1, mm.y1, 8, 10, 14, 0.92f);
+        }
+    }
+
+    void minimap_creep() {
         const int mw = mm.w(), mh = mm.h();
         std::vector<int> col(std::size_t(mw), -1), row(std::size_t(mh), -1);
         std::vector<int> fcol(std::size_t(mw), 0), frow(std::size_t(mh), 0);
@@ -925,92 +959,106 @@ void HudRender::paint(std::vector<std::uint8_t>& img, const HudContent& content,
             }
         }
     }
-    if (keep_minimap && !kept_minimap) frame->keep_minimap(mm);
-    if (map_w > 0.0f && map_h > 0.0f && mm.w() > 1 && mm.h() > 1) {
+
+    void minimap_ground() {
+        HudFrameMarks::add(mm.x0, mm.y0, mm.x1, mm.y1);
+        const bool keep_minimap = frame && have_terrain && mm.w() > 1 && mm.h() > 1 && mm.x0 >= 0 && mm.y0 >= 0 &&
+                                  mm.x1 <= W && mm.y1 <= H;
+        kept_minimap = keep_minimap && frame->paste_minimap(mm);
+        minimap_terrain();
+        if (!kept_minimap && (!(console && console->authored) || OMC_ENV_ONCE("OMC_MINIMAP_BOX")))
+            stroke_rect(img, out_w, out_h, mm.x0, mm.y0, mm.x1, mm.y1, 70, 90, 120, 0.9f);
+        if (!kept_minimap && content.minimap_creep && content.creep_alpha > 0.0f && content.creep_w > 0 && content.creep_h > 0 &&
+            content.creep_cell > 0.0f && content.minimap_creep->size() >= std::size_t(content.creep_w) * std::size_t(content.creep_h) &&
+            mm.w() > 1 && mm.h() > 1 && mext.ok())
+            minimap_creep();
+        if (keep_minimap && !kept_minimap) frame->keep_minimap(mm);
+    }
+
+    void blip_of(const sim::Unit& u) {
+        if (u.minimap_radius.raw() <= 0) return;
+        bool has_icon = false;
+        for (const HudContent::MinimapIcon& mi : content.minimap_icons)
+            if (mi.unit == u.id && mi.rgba) { has_icon = true; break; }
+        if (has_icon) return;
+        int bx, by;
+        hud_minimap_world_to_pixel(mm, mext, float(u.x.to_double()), float(u.y.to_double()), bx, by);
+        std::uint8_t r, g, b;
+        bool flashing = false;
+        for (const HudContent::MinimapFlash& fl : content.minimap_flashes)
+            if (fl.unit == u.id) { r = fl.r; g = fl.g; b = fl.b; flashing = true; break; }
+        if (flashing) {   }
+        else if (u.player >= 0 && std::size_t(u.player) < content.player_colors.size() &&
+                 content.player_colors[std::size_t(u.player)].set) {
+            const HudContent::MinimapTeamColor& tc = content.player_colors[std::size_t(u.player)];
+            const bool sel = std::find(content.minimap_selected.begin(),
+                                       content.minimap_selected.end(),
+                                       u.id) != content.minimap_selected.end();
+            const std::uint8_t* c = sel ? tc.sel_rgb : tc.rgb;
+            r = c[0]; g = c[1]; b = c[2];
+        }
+        else if (u.player == 0) { r = 230; g = 40; b = 40; }
+        else if (u.player == 1) { r = 60; g = 90; b = 230; }
+        else if (u.resource_left > 0) {
+            r = content.resource_rgb[0]; g = content.resource_rgb[1]; b = content.resource_rgb[2];
+        }
+        else { r = 150; g = 150; b = 150; }
+        int ex, ey;
+        hud_minimap_world_to_pixel(mm, mext, float((u.x + u.minimap_radius).to_double()),
+                                   float(u.y.to_double()), ex, ey);
+        const int span = ex - bx;
+        const int min_dot = std::max(1, int(content.min_dot_pt * float(out_h) /
+                                                app::ref_height() + 0.5f));
+        const bool floored = 2 * span + 1 < min_dot;
+        const int dot_lo = -(min_dot / 2), dot_hi = dot_lo + min_dot - 1;
+        const int border = content.border_px > 0 ? content.border_px : 0;
+        static const bool blip_odd = std::getenv("OMC_MINIMAP_BLIP_ODD") != nullptr;
+        int lo, hi;
+        if (floored) {
+            lo = dot_lo;
+            hi = dot_hi;
+        } else if (blip_odd) {
+            lo = -span;
+            hi = span;
+        } else {
+            int dx2, dy2;
+            hud_minimap_world_to_pixel(mm, mext, float((u.x + u.minimap_radius + u.minimap_radius).to_double()), float(u.y.to_double()), dx2, dy2);
+            const int side = std::max(min_dot, dx2 - bx);
+            lo = -(side / 2);
+            hi = lo + side - 1;
+        }
+        if (blip_odd) {
+            if (border > 0)
+                for (int dy = lo - border; dy <= hi + border; ++dy)
+                    for (int dx = lo - border; dx <= hi + border; ++dx) {
+                        const int px = bx + dx, py = by + dy;
+                        if (px >= mm.x0 && px < mm.x1 && py >= mm.y0 && py < mm.y1)
+                            blend(img, out_w, out_h, px, py, content.border_rgb[0], content.border_rgb[1], content.border_rgb[2], 1.0f);
+                    }
+            for (int dy = lo; dy <= hi; ++dy)
+                for (int dx = lo; dx <= hi; ++dx) {
+                    const int px = bx + dx, py = by + dy;
+                    if (px >= mm.x0 && px < mm.x1 && py >= mm.y0 && py < mm.y1) blend(img, out_w, out_h, px, py, r, g, b, 1.0f);
+                }
+        } else {
+            marks.push_back(BlipMark{bx, by, lo, hi, border, r, g, b});
+        }
+    }
+
+    void blips() {
         const auto t_bl0 = std::chrono::steady_clock::now();
         std::vector<std::uint32_t> blip_order;
         blip_order.reserve(world.units().size());
         for (const sim::Unit& u : world.units()) blip_order.push_back(u.id);
         if (!content.minimap_priority.empty()) {
             std::stable_sort(blip_order.begin(), blip_order.end(),
-                             [&content](std::uint32_t a, std::uint32_t b) {
+                             [this](std::uint32_t a, std::uint32_t b) {
                                  const std::size_t na = content.minimap_priority.size();
                                  const std::uint8_t ra = a < na ? content.minimap_priority[a] : 0;
                                  const std::uint8_t rb = b < na ? content.minimap_priority[b] : 0;
                                  return ra < rb;
                              });
         }
-        struct BlipMark { int bx, by, lo, hi, border; std::uint8_t r, g, b; };
-        std::vector<BlipMark> marks;
-        auto blip_of = [&](const sim::Unit& u) {
-            if (u.minimap_radius.raw() <= 0) return;
-            bool has_icon = false;
-            for (const HudContent::MinimapIcon& mi : content.minimap_icons)
-                if (mi.unit == u.id && mi.rgba) { has_icon = true; break; }
-            if (has_icon) return;
-            int bx, by;
-            hud_minimap_world_to_pixel(mm, mext, float(u.x.to_double()), float(u.y.to_double()), bx, by);
-            std::uint8_t r, g, b;
-            bool flashing = false;
-            for (const HudContent::MinimapFlash& fl : content.minimap_flashes)
-                if (fl.unit == u.id) { r = fl.r; g = fl.g; b = fl.b; flashing = true; break; }
-            if (flashing) {   }
-            else if (u.player >= 0 && std::size_t(u.player) < content.player_colors.size() &&
-                     content.player_colors[std::size_t(u.player)].set) {
-                const HudContent::MinimapTeamColor& tc = content.player_colors[std::size_t(u.player)];
-                const bool sel = std::find(content.minimap_selected.begin(),
-                                           content.minimap_selected.end(),
-                                           u.id) != content.minimap_selected.end();
-                const std::uint8_t* c = sel ? tc.sel_rgb : tc.rgb;
-                r = c[0]; g = c[1]; b = c[2];
-            }
-            else if (u.player == 0) { r = 230; g = 40; b = 40; }
-            else if (u.player == 1) { r = 60; g = 90; b = 230; }
-            else if (u.resource_left > 0) {
-                r = content.resource_rgb[0]; g = content.resource_rgb[1]; b = content.resource_rgb[2];
-            }
-            else { r = 150; g = 150; b = 150; }
-            int ex, ey;
-            hud_minimap_world_to_pixel(mm, mext, float((u.x + u.minimap_radius).to_double()),
-                                       float(u.y.to_double()), ex, ey);
-            const int span = ex - bx;
-            const int min_dot = std::max(1, int(content.min_dot_pt * float(out_h) /
-                                                    app::ref_height() + 0.5f));
-            const bool floored = 2 * span + 1 < min_dot;
-            const int dot_lo = -(min_dot / 2), dot_hi = dot_lo + min_dot - 1;
-            const int border = content.border_px > 0 ? content.border_px : 0;
-            static const bool blip_odd = std::getenv("OMC_MINIMAP_BLIP_ODD") != nullptr;
-            int lo, hi;
-            if (floored) {
-                lo = dot_lo;
-                hi = dot_hi;
-            } else if (blip_odd) {
-                lo = -span;
-                hi = span;
-            } else {
-                int dx2, dy2;
-                hud_minimap_world_to_pixel(mm, mext, float((u.x + u.minimap_radius + u.minimap_radius).to_double()), float(u.y.to_double()), dx2, dy2);
-                const int side = std::max(min_dot, dx2 - bx);
-                lo = -(side / 2);
-                hi = lo + side - 1;
-            }
-            if (blip_odd) {
-                if (border > 0)
-                    for (int dy = lo - border; dy <= hi + border; ++dy)
-                        for (int dx = lo - border; dx <= hi + border; ++dx) {
-                            const int px = bx + dx, py = by + dy;
-                            if (px >= mm.x0 && px < mm.x1 && py >= mm.y0 && py < mm.y1)
-                                blend(img, out_w, out_h, px, py, content.border_rgb[0], content.border_rgb[1], content.border_rgb[2], 1.0f);
-                        }
-                for (int dy = lo; dy <= hi; ++dy)
-                    for (int dx = lo; dx <= hi; ++dx) {
-                        const int px = bx + dx, py = by + dy;
-                        if (px >= mm.x0 && px < mm.x1 && py >= mm.y0 && py < mm.y1) blend(img, out_w, out_h, px, py, r, g, b, 1.0f);
-                    }
-            } else {
-                marks.push_back(BlipMark{bx, by, lo, hi, border, r, g, b});
-            }
-        };
         for (std::uint32_t blip_id : blip_order) {
             if (blip_id >= world.units().size()) continue;
             const sim::Unit& u = world.units()[blip_id];
@@ -1061,7 +1109,9 @@ void HudRender::paint(std::vector<std::uint8_t>& img, const HudContent& content,
                     }
             }
         render::frame_prof_add("hud.blips", std::chrono::duration_cast<std::chrono::duration<double, std::milli>>(std::chrono::steady_clock::now() - t_bl0).count());
+    }
 
+    void icons_and_ranges() {
         for (const HudContent::MinimapIcon& mi : content.minimap_icons) {
             if (!mi.rgba || mi.tw <= 0 || mi.th <= 0) continue;
             if (mi.rgba->size() < std::size_t(mi.tw) * std::size_t(mi.th) * 4) continue;
@@ -1106,7 +1156,9 @@ void HudRender::paint(std::vector<std::uint8_t>& img, const HudContent& content,
                               content.range_alpha * cover);
                 }
         }
+    }
 
+    void radar_and_pings() {
         for (const std::pair<float, float>& b : content.radar_blips) {
             int bx, by;
             hud_minimap_world_to_pixel(mm, mext, b.first, b.second, bx, by);
@@ -1136,103 +1188,108 @@ void HudRender::paint(std::vector<std::uint8_t>& img, const HudContent& content,
                         blend(img, out_w, out_h, px, py, p.r, p.g, p.b, alpha);
                 }
         }
+    }
 
-        minimap_marks_draw(img, out_w, out_h, mm, mext, content.marks);
+    void camera_frame() {
+        int px[4], py[4];
+        for (int k = 0; k < 4; ++k) {
+            hud_minimap_world_to_pixel(mm, mext, cam->x[k], cam->y[k], px[k], py[k]);
+        }
+        for (int k = 0; k < 4; ++k)
+            draw_line(img, out_w, out_h, px[k], py[k], px[(k + 1) % 4], py[(k + 1) % 4],
+                      mm.x0, mm.y0, mm.x1, mm.y1, content.frustum_rgb[0], content.frustum_rgb[1],
+                      content.frustum_rgb[2], 1.0f);
+    }
 
-        if (cam && cam->valid) {
-            int px[4], py[4];
-            for (int k = 0; k < 4; ++k) {
-                hud_minimap_world_to_pixel(mm, mext, cam->x[k], cam->y[k], px[k], py[k]);
+    void equipment() {
+        const int equip_n = int(content.equipment.size());
+        if (equip_n > 0 && hud_equipment_cell(out_w, out_h, 0, console, equip_n).w() > 0) {
+            for (int q = 0; q < equip_n; ++q) {
+                const HudRect ec = hud_equipment_cell(out_w, out_h, q, console, equip_n);
+                if (ec.w() <= 0) break;
+                if (!equipment_cell_backed(content.equipment[std::size_t(q)])) continue;
+                fill_rect(img, out_w, out_h, ec.x0, ec.y0, ec.x1, ec.y1, 10, 12, 16, 0.85f);
+                if (OMC_ENV_ONCE("OMC_NO_EQUIPMENT_BORDER")) stroke_rect(img, out_w, out_h, ec.x0, ec.y0, ec.x1, ec.y1, 60, 70, 80, 0.9f);
             }
-            for (int k = 0; k < 4; ++k)
-                draw_line(img, out_w, out_h, px[k], py[k], px[(k + 1) % 4], py[(k + 1) % 4],
-                          mm.x0, mm.y0, mm.x1, mm.y1, content.frustum_rgb[0], content.frustum_rgb[1],
-                          content.frustum_rgb[2], 1.0f);
-        }
-    }
-
-    const int equip_n = int(content.equipment.size());
-    if (equip_n > 0 && hud_equipment_cell(out_w, out_h, 0, console, equip_n).w() > 0) {
-        for (int q = 0; q < equip_n; ++q) {
-            const HudRect ec = hud_equipment_cell(out_w, out_h, q, console, equip_n);
-            if (ec.w() <= 0) break;
-            if (!equipment_cell_backed(content.equipment[std::size_t(q)])) continue;
-            fill_rect(img, out_w, out_h, ec.x0, ec.y0, ec.x1, ec.y1, 10, 12, 16, 0.85f);
-            if (OMC_ENV_ONCE("OMC_NO_EQUIPMENT_BORDER")) stroke_rect(img, out_w, out_h, ec.x0, ec.y0, ec.x1, ec.y1, 60, 70, 80, 0.9f);
-        }
-    } else if (!content.equipment.empty() || content.lead_kills > 0) {
-        HudRect ep;
-        if (console && console->authored && authored_rect(console, console->authored->equipment, out_h, ep) &&
-            ep.w() > 8 && ep.h() > 8) {
-            const int cell = std::min(ep.h(), 64 * int(out_h) / int(ref_height()) > 8 ? 64 * int(out_h) / int(ref_height()) : ep.h());
-            int x = ep.x0;
-            int drawn = 0;
-            for (const EquipmentEntry& e : content.equipment) {
-                const HudRect ec = hud_equipment_cell(out_w, out_h, drawn, console);
-                const int cx0 = ec.w() > 0 ? ec.x0 : x, cy0 = ec.w() > 0 ? ec.y0 : ep.y0;
-                const int cx1 = ec.w() > 0 ? ec.x1 : x + cell, cy1 = ec.w() > 0 ? ec.y1 : ep.y0 + cell;
-                if (cx1 > ep.x1) break;
-                fill_rect(img, out_w, out_h, cx0, cy0, cx1, cy1, 18, 24, 32, 0.80f);
-                stroke_rect(img, out_w, out_h, cx0, cy0, cx1, cy1, 120, 150, 190, 0.95f);
-                const std::string lvl = std::to_string(e.level);
-                const int lw = draw::text_w(lvl, 1);
-                draw_text(img, out_w, out_h, cx1 - 8 - lw, cy1 - 3 - ui::kFontH, lvl, 1, 235, 236, 210,
-                          cx0, cy0, cx1, cy1);
-                x = cx1 + 2;
-                ++drawn;
+        } else if (!content.equipment.empty() || content.lead_kills > 0) {
+            HudRect ep;
+            if (console && console->authored && authored_rect(console, console->authored->equipment, out_h, ep) &&
+                ep.w() > 8 && ep.h() > 8) {
+                const int cell = std::min(ep.h(), 64 * int(out_h) / int(ref_height()) > 8 ? 64 * int(out_h) / int(ref_height()) : ep.h());
+                int x = ep.x0;
+                int drawn = 0;
+                for (const EquipmentEntry& e : content.equipment) {
+                    const HudRect ec = hud_equipment_cell(out_w, out_h, drawn, console);
+                    const int cx0 = ec.w() > 0 ? ec.x0 : x, cy0 = ec.w() > 0 ? ec.y0 : ep.y0;
+                    const int cx1 = ec.w() > 0 ? ec.x1 : x + cell, cy1 = ec.w() > 0 ? ec.y1 : ep.y0 + cell;
+                    if (cx1 > ep.x1) break;
+                    fill_rect(img, out_w, out_h, cx0, cy0, cx1, cy1, 18, 24, 32, 0.80f);
+                    stroke_rect(img, out_w, out_h, cx0, cy0, cx1, cy1, 120, 150, 190, 0.95f);
+                    const std::string lvl = std::to_string(e.level);
+                    const int lw = draw::text_w(lvl, 1);
+                    draw_text(img, out_w, out_h, cx1 - 8 - lw, cy1 - 3 - ui::kFontH, lvl, 1, 235, 236, 210,
+                              cx0, cy0, cx1, cy1);
+                    x = cx1 + 2;
+                    ++drawn;
+                }
+                if (content.lead_kills > 0)
+                    draw_text(img, out_w, out_h, x + 4, ep.y0 + 4, std::to_string(content.lead_kills), 2, 235, 236,
+                              210, x, ep.y0, ep.x1, ep.y0 + cell);
             }
-            if (content.lead_kills > 0)
-                draw_text(img, out_w, out_h, x + 4, ep.y0 + 4, std::to_string(content.lead_kills), 2, 235, 236,
-                          210, x, ep.y0, ep.x1, ep.y0 + cell);
         }
     }
 
-    if (content.idle_workers > 0 && !content.widget_art) {
-        const HudRect ib = hud_idle_button_rect(out_w, out_h, console);
-        if (ib.w() > 2 && ib.h() > 2) {
-            fill_rect(img, out_w, out_h, ib.x0, ib.y0, ib.x1, ib.y1, 18, 24, 32, 0.80f);
-            stroke_rect(img, out_w, out_h, ib.x0, ib.y0, ib.x1, ib.y1, 120, 150, 190, 0.95f);
-            const std::string n = std::to_string(content.idle_workers);
-            draw_text(img, out_w, out_h, ib.x0 + 6, ib.y0 + ib.h() / 2 - ui::kFontH, n, 2, 235, 236, 210,
-                      ib.x0, ib.y0, ib.x1, ib.y1);
+    void count_buttons() {
+        if (content.idle_workers > 0 && !content.widget_art) {
+            const HudRect ib = hud_idle_button_rect(out_w, out_h, console);
+            if (ib.w() > 2 && ib.h() > 2) {
+                fill_rect(img, out_w, out_h, ib.x0, ib.y0, ib.x1, ib.y1, 18, 24, 32, 0.80f);
+                stroke_rect(img, out_w, out_h, ib.x0, ib.y0, ib.x1, ib.y1, 120, 150, 190, 0.95f);
+                const std::string n = std::to_string(content.idle_workers);
+                draw_text(img, out_w, out_h, ib.x0 + 6, ib.y0 + ib.h() / 2 - ui::kFontH, n, 2, 235, 236, 210,
+                          ib.x0, ib.y0, ib.x1, ib.y1);
+            }
+        }
+
+        if (content.army_units > 0 && !content.widget_art) {
+            const HudRect ab = hud_army_button_rect(out_w, out_h, console);
+            if (ab.w() > 2 && ab.h() > 2) {
+                fill_rect(img, out_w, out_h, ab.x0, ab.y0, ab.x1, ab.y1, 18, 24, 32, 0.80f);
+                stroke_rect(img, out_w, out_h, ab.x0, ab.y0, ab.x1, ab.y1, 120, 150, 190, 0.95f);
+                const std::string n = std::to_string(content.army_units);
+                draw_text(img, out_w, out_h, ab.x0 + 6, ab.y0 + ab.h() / 2 - ui::kFontH, n, 2, 235, 236, 210,
+                          ab.x0, ab.y0, ab.x1, ab.y1);
+            }
+        }
+
+        static const bool kWarpButtonArtOld = std::getenv("OMC_WARP_BUTTON_ART_OLD") != nullptr;
+        if (content.warp_gates_ready > 0 && (!content.widget_art || kWarpButtonArtOld)) {
+            const HudRect wb = hud_warp_button_rect(out_w, out_h, console);
+            if (wb.w() > 2 && wb.h() > 2) {
+                fill_rect(img, out_w, out_h, wb.x0, wb.y0, wb.x1, wb.y1, 18, 24, 32, 0.80f);
+                stroke_rect(img, out_w, out_h, wb.x0, wb.y0, wb.x1, wb.y1, 120, 150, 190, 0.95f);
+                const std::string n = std::to_string(content.warp_gates_ready);
+                draw_text(img, out_w, out_h, wb.x0 + 6, wb.y0 + wb.h() / 2 - ui::kFontH, n, 2, 235, 236, 210,
+                          wb.x0, wb.y0, wb.x1, wb.y1);
+            }
         }
     }
 
-    if (content.army_units > 0 && !content.widget_art) {
-        const HudRect ab = hud_army_button_rect(out_w, out_h, console);
-        if (ab.w() > 2 && ab.h() > 2) {
-            fill_rect(img, out_w, out_h, ab.x0, ab.y0, ab.x1, ab.y1, 18, 24, 32, 0.80f);
-            stroke_rect(img, out_w, out_h, ab.x0, ab.y0, ab.x1, ab.y1, 120, 150, 190, 0.95f);
-            const std::string n = std::to_string(content.army_units);
-            draw_text(img, out_w, out_h, ab.x0 + 6, ab.y0 + ab.h() / 2 - ui::kFontH, n, 2, 235, 236, 210,
-                      ab.x0, ab.y0, ab.x1, ab.y1);
+    void selection_line() {
+        HudRect ip;
+        if (console && console->authored &&
+            authored_rect(console, console->authored->info, out_h, ip)) {
+            draw_text(img, out_w, out_h, ip.x0 + kPad * 2, ip.y0 + kPad * 2,
+                      content.selection_summary, 2, 220, 224, 232, ip.x0, ip.y0, ip.x1, ip.y1);
+        } else {
+            const HudRect beside = hud_minimap_rect(out_w, out_h, console);
+            const int info_x = beside.x1 + kPad * 2;
+            draw_text(img, out_w, out_h, info_x, beside.y0, content.selection_summary, 2, 220, 224, 232,
+                      info_x, beside.y0, W, H);
         }
     }
 
-    static const bool kWarpButtonArtOld = std::getenv("OMC_WARP_BUTTON_ART_OLD") != nullptr;
-    if (content.warp_gates_ready > 0 && (!content.widget_art || kWarpButtonArtOld)) {
-        const HudRect wb = hud_warp_button_rect(out_w, out_h, console);
-        if (wb.w() > 2 && wb.h() > 2) {
-            fill_rect(img, out_w, out_h, wb.x0, wb.y0, wb.x1, wb.y1, 18, 24, 32, 0.80f);
-            stroke_rect(img, out_w, out_h, wb.x0, wb.y0, wb.x1, wb.y1, 120, 150, 190, 0.95f);
-            const std::string n = std::to_string(content.warp_gates_ready);
-            draw_text(img, out_w, out_h, wb.x0 + 6, wb.y0 + wb.h() / 2 - ui::kFontH, n, 2, 235, 236, 210,
-                      wb.x0, wb.y0, wb.x1, wb.y1);
-        }
-    }
-
-    HudRect ip;
-    if (console && console->authored &&
-        authored_rect(console, console->authored->info, out_h, ip)) {
-        draw_text(img, out_w, out_h, ip.x0 + kPad * 2, ip.y0 + kPad * 2,
-                  content.selection_summary, 2, 220, 224, 232, ip.x0, ip.y0, ip.x1, ip.y1);
-    } else {
-        const int info_x = mm.x1 + kPad * 2;
-        draw_text(img, out_w, out_h, info_x, mm.y0, content.selection_summary, 2, 220, 224, 232,
-                  info_x, mm.y0, W, H);
-    }
-
-    {
+    void messages() {
         HudRect err_rect{0, 0, 0, 0}, warn_rect{0, 0, 0, 0};
         if (console && console->authored) {
             authored_rect(console, console->authored->error_display, out_h, err_rect);
@@ -1252,7 +1309,7 @@ void HudRender::paint(std::vector<std::uint8_t>& img, const HudContent& content,
         const float warn_fade_s = (console && console->authored)
                                       ? console->authored->warning_timing.fade_ms / 1000.0f : 0.0f;
         int err_drawn = 0, warn_drawn = 0;
-        auto msg_px = [out_h](const HudMessageStyle& st) {
+        auto msg_px = [this](const HudMessageStyle& st) {
             if (!st.set || st.height_pt <= 0) return 0;
             const int px = int(float(st.height_pt) * float(out_h) / app::ref_height() + 0.5f);
             return px > 0 ? px : 0;
@@ -1353,6 +1410,36 @@ void HudRender::paint(std::vector<std::uint8_t>& img, const HudContent& content,
             }
         }
     }
+};
+
+void HudRender::paint(std::vector<std::uint8_t>& img, const HudContent& content,
+                      const sim::World& world, float map_w, float map_h,
+                      std::uint32_t out_w, std::uint32_t out_h, const CameraFootprint* cam,
+                      const MinimapBackdrop* backdrop, const ConsolePanel* console,
+                      HudFrame* frame) {
+    if (out_w == 0 || out_h == 0) {
+        img.assign(std::size_t(out_w) * out_h * 4, 0);
+        return;
+    }
+
+    const int W = int(out_w), H = int(out_h);
+    const int ph = hud_panel_height(out_w, out_h, console);
+    HudPainter p{img, content, world, map_w, map_h, out_w, out_h, cam, backdrop, console, frame, W, H, H - ph};
+    p.base();
+    p.resources();
+    p.find_minimap();
+    p.minimap_ground();
+    if (map_w > 0.0f && map_h > 0.0f && p.mm.w() > 1 && p.mm.h() > 1) {
+        p.blips();
+        p.icons_and_ranges();
+        p.radar_and_pings();
+        minimap_marks_draw(img, out_w, out_h, p.mm, p.mext, content.marks);
+        if (cam && cam->valid) p.camera_frame();
+    }
+    p.equipment();
+    p.count_buttons();
+    p.selection_line();
+    p.messages();
 }
 
 }

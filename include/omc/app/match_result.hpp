@@ -3,7 +3,10 @@
 #include <string>
 
 #include "omc/data/strings.hpp"
-#include "omc/sim/world.hpp"
+
+namespace omc::sim {
+class World;
+}
 
 namespace omc::app {
 

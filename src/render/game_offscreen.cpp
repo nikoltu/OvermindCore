@@ -1,3 +1,4 @@
+#include "omc/render/queue_lock.hpp"
 #include "omc/render/game_window.hpp"
 
 #include <vulkan/vulkan.h>
@@ -9,7 +10,7 @@
 
 #include "omc/casc/storage.hpp"
 #include "omc/render/device.hpp"
-#include "omc/render/frame_prof.hpp"
+#include "omc/core/frame_prof.hpp"
 #include "omc/render/overlay_pass.hpp"
 #include "omc/render/quality.hpp"
 #include "omc/render/scene_renderer.hpp"
@@ -193,7 +194,7 @@ WindowResult run_game_offscreen(const GameFrameFn& frame, const casc::Storage* s
         si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
         si.commandBufferCount = 1;
         si.pCommandBuffers = &cmd;
-        check(vkQueueSubmit(queue, 1, &si, raw_fence), "vkQueueSubmit(game_offscreen)");
+        check(queue_submit(queue, 1, &si, raw_fence), "queue_submit(game_offscreen)");
         ++result.frames_presented;
         frame_prof_tick();
         if (dump_now) {
@@ -217,7 +218,7 @@ WindowResult run_game_offscreen(const GameFrameFn& frame, const casc::Storage* s
     }
     vkWaitForFences(dev, 1, &raw_fence, VK_TRUE, UINT64_MAX);
     sr.gpu_timer().collect();
-    vkDeviceWaitIdle(dev);
+    device_idle(dev);
     return result;
 }
 

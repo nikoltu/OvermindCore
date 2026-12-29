@@ -21,6 +21,7 @@ const HudUnitFacts& HudCatalogCache::unit(const data::Catalog& cat, const std::s
     f.range_rings = cat.minimap_range_rings(unit_id);
     f.render_priority = cat.minimap_render_priority(unit_id);
     f.radar_range = cat.radar_range(unit_id);
+    f.warps_in = !cat.unit_warp_products(unit_id).empty();
     f.radar_off_while_constructing = cat.radar_disabled_while_constructing(unit_id);
     return units_.emplace(unit_id, std::move(f)).first->second;
 }

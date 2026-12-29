@@ -6,7 +6,9 @@
 #include <unordered_map>
 #include <vector>
 
-#include "omc/core/xml.hpp"
+namespace omc::core {
+struct XmlNode;
+}
 
 namespace omc::campaign {
 

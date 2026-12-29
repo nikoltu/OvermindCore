@@ -107,6 +107,13 @@ bool ScriptRuntime::write_state(StateWriter& w, std::string& error) const {
     write_ticks(w, real_waits_);
     w.i32(speed_request_);
     w.flag(speed_locked_);
+    if (vm_.trigger_rules()) {
+        for (std::uint32_t k : order_) w.u32(k);
+        w.flag(ai_paused_);
+        w.i64(ai_held_);
+        w.flag(nesting_logged_);
+        w.flag(threads_logged_);
+    }
     return true;
 }
 
@@ -155,11 +162,27 @@ bool ScriptRuntime::read_state(StateReader& r, State& s, std::string& error) con
     s.real_waits = read_ticks(r);
     s.speed_request = r.i32();
     s.speed_locked = r.flag();
+    s.order.resize(s.regs.size());
+    std::vector<char> listed(s.regs.size(), 0);
+    for (std::size_t k = 0; k < s.order.size(); ++k) {
+        s.order[k] = r.version() >= kTriggerRunVersion ? r.u32() : std::uint32_t(k);
+        if (s.order[k] >= listed.size() || listed[s.order[k]]++) {
+            r.reject();
+            break;
+        }
+    }
+    if (r.version() >= kTriggerRunVersion) {
+        s.ai_paused = r.flag();
+        s.ai_held = r.i64();
+        if (s.ai_held < 0) r.reject();
+        s.nesting_logged = r.flag();
+        s.threads_logged = r.flag();
+    }
 
     if (s.rng == 0 || s.speed_index < 0 || s.speed_index > 4 || s.speed_request < -1 || s.speed_request > 4) r.reject();
     const std::int64_t functions = std::int64_t(vm_.program().functions.size());
-    for (const auto& o : s.machine.objects)
-        if (const auto* t = dynamic_cast<const TriggerObj*>(o.get()); t && (t->function < -1 || t->function >= functions))
+    for (const auto& h : s.machine.objects)
+        if (const auto* t = dynamic_cast<const TriggerObj*>(h.object.get()); t && (t->function < -1 || t->function >= functions))
             r.reject();
     if (!r.ok()) error = "script state is damaged: runtime section";
     return r.ok();
@@ -168,6 +191,8 @@ bool ScriptRuntime::read_state(StateReader& r, State& s, std::string& error) con
 void ScriptRuntime::adopt(State&& s) {
     vm_.adopt(std::move(s.machine));
     regs_ = std::move(s.regs);
+    order_ = std::move(s.order);
+    for (std::size_t k = 0; k < regs_.size(); ++k) regs_[k].repeat = repeats_earlier(k);
     triggers_ = std::move(s.triggers);
     timers_ = std::move(s.timers);
     timeline_ = std::move(s.timeline);
@@ -187,6 +212,10 @@ void ScriptRuntime::adopt(State&& s) {
     real_waits_ = std::move(s.real_waits);
     speed_request_ = s.speed_request;
     speed_locked_ = s.speed_locked;
+    ai_paused_ = s.ai_paused;
+    ai_held_ = s.ai_held;
+    nesting_logged_ = s.nesting_logged;
+    threads_logged_ = s.threads_logged;
 }
 
 bool ScriptRuntime::save_state(std::vector<std::uint8_t>& out, std::string& error) const {

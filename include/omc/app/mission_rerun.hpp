@@ -3,7 +3,7 @@
 #include <cstdint>
 #include <string>
 
-#include "omc/app/replay.hpp"
+#include "omc/session/replay.hpp"
 
 namespace omc::app {
 

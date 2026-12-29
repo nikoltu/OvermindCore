@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 
 #include "omc/app/overlay_draw.hpp"
 #include "omc/app/ui_settings.hpp"
@@ -193,12 +194,33 @@ PerfOverlayPlace perf_overlay_place(std::uint32_t view_h, float ui_scale, float 
     return p;
 }
 
+static int overlay_pad(const PerfOverlayPlace& at) { return std::max(3, at.em_px / 3); }
+static int overlay_step(const PerfOverlayPlace& at) { return draw::text_h_em(at.em_px) + std::max(2, at.em_px / 5); }
+
+std::vector<std::string> perf_overlay_strip(const std::vector<std::string>& lines) {
+    static const bool old = std::getenv("OMC_PERF_OVERLAY_BLOCK_OLD") != nullptr;
+    if (old || lines.size() < 2) return lines;
+    std::string all;
+    for (const std::string& l : lines) all += (all.empty() ? "" : "   ") + l.substr(0, l.find("  private"));
+    return {all};
+}
+
+void perf_overlay_fit(PerfOverlayPlace& at, const std::string& line, int room) {
+    while (at.em_px > 11 && draw::text_w_em(line, at.em_px, 0.0f) + overlay_pad(at) * 2 > room) --at.em_px;
+}
+
+PerfOverlayPlace perf_overlay_at_foot(PerfOverlayPlace at, std::uint32_t view_h, std::size_t lines) {
+    static const bool old = std::getenv("OMC_PERF_OVERLAY_TOP_OLD") != nullptr;
+    if (!old) at.y = std::max(at.y, int(view_h) - overlay_step(at) * int(lines) - overlay_pad(at) * 2 - at.em_px / 2);
+    return at;
+}
+
 void perf_overlay_draw(std::vector<std::uint8_t>& out, std::uint32_t view_w, std::uint32_t view_h, const std::vector<std::string>& lines,
                        const PerfOverlayPlace& at) {
     if (lines.empty() || !view_w || !view_h) return;
     if (out.size() != std::size_t(view_w) * view_h * 4) out.assign(std::size_t(view_w) * view_h * 4, 0);
-    const int pad = std::max(3, at.em_px / 3);
-    const int step = draw::text_h_em(at.em_px) + std::max(2, at.em_px / 5);
+    const int pad = overlay_pad(at);
+    const int step = overlay_step(at);
     int wide = 0;
     for (const std::string& l : lines) wide = std::max(wide, draw::text_w_em(l, at.em_px, 0.0f));
     draw::fill_a_c(out, view_w, view_h, at.x, at.y, at.x + wide + pad * 2, at.y + step * int(lines.size()) + pad * 2, 6, 10, 16, 165);

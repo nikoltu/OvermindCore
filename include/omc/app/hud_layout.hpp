@@ -5,7 +5,7 @@
 #include <string>
 #include <vector>
 
-#include "omc/app/ui_canvas.hpp"
+#include "omc/ui/ui_canvas.hpp"
 #include "omc/ui/layout.hpp"
 
 namespace omc::casc {
@@ -97,13 +97,20 @@ struct HudPauseRects {
     R achievements, messages, pause;
     bool ok = false;
 };
-enum class PauseQuitText { Surrender, AbortMission, QuitReplay };
+enum class PauseQuitText { Surrender, AbortMission, QuitReplay, QuitCampaign };
 struct PauseMenuState {
     bool paused = false;
     PauseQuitText quit = PauseQuitText::Surrender;
 };
 bool pause_menu_old();
 void pause_menu_edit(ui::Frame& root, const PauseMenuState& state);
+float pause_menu_ref_height();
+bool touch_back_opens_menu(int card_page);
+struct PauseMenuView {
+    float k = 1.0f, x = 0.0f, y = 0.0f;
+};
+PauseMenuView pause_menu_view(const HudAuthoredRects::R& panel, std::uint32_t view_w, std::uint32_t view_h, float finger_px);
+float pause_menu_finger_px(std::uint32_t view_h);
 const HudPauseRects* hud_pause_rects(casc::Storage& store, float aspect, bool replay = false);
 
 bool hud_console_color(casc::Storage& store, int race, const std::string& name, int rgb[3]);

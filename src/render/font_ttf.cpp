@@ -327,226 +327,229 @@ const OverlayFont::Outline& OverlayFont::outline(int gid) const {
     return outline_cache_.emplace(gid, std::move(o)).first->second;
 }
 
-const GlyphBitmap& OverlayFont::glyph(char ch, int pixel_height) const {
-    int key_ch = static_cast<unsigned char>(ch);
-    auto key = std::make_pair(key_ch, pixel_height);
-    auto cit = raster_cache_.find(key);
-    if (cit != raster_cache_.end()) return cit->second;
+namespace {
 
-    GlyphBitmap bmp;
-    if (!valid_ || pixel_height <= 0) return raster_cache_.emplace(key, std::move(bmp)).first->second;
+constexpr std::size_t kRasterLimit = std::size_t(4) << 20;
+constexpr std::uint64_t kRasterKeep = 65536;
+constexpr std::size_t kRasterNode = 128;
 
-    std::uint16_t gid = glyph_id(std::uint32_t(key_ch));
-    const double scale = height_px(pixel_height) / units_per_em_;
-    bmp.advance = int(std::lround(advance_units(gid) * scale));
+}
 
-    const Outline& ol = outline(gid);
-    struct Edge { float x0, y0, x1, y1; };
-    std::vector<Edge> edges;
-    float xmin = 1e30f, ymin = 1e30f, xmax = -1e30f, ymax = -1e30f;
-    auto acc = [&](float px, float py) {
-        xmin = std::min(xmin, px); xmax = std::max(xmax, px);
-        ymin = std::min(ymin, py); ymax = std::max(ymax, py);
-    };
-
-    for (const auto& c : ol.contours)
-        for (const auto& p : c) acc(float(p.x * scale), float(p.y * scale));
-    if (ol.contours.empty() || xmax < xmin) {
-        return raster_cache_.emplace(key, std::move(bmp)).first->second;
-    }
-
-    static const bool kDarkenOld = std::getenv("OMC_TEXT_DARKEN_OLD") != nullptr;
-    const bool dark_path = !kDarkenOld && is_cff_ && cff_ && cff_->std_vw() > 0.0;
-    double dark = 0.0;
-    if (dark_path) {
-        static const double kStem[4] = {500.0, 1000.0, 1667.0, 2333.0};
-        static const double kDark[4] = {400.0, 275.0, 275.0, 0.0};
-        const double stem = cff_->std_vw() * scale * 1000.0;
-        dark = kDark[3];
-        if (stem <= kStem[0]) {
-            dark = kDark[0];
+void OverlayFont::trim_rasters() const {
+    static const bool old = std::getenv("OMC_GLYPH_LIMIT_OLD") != nullptr;
+    if (old) return;
+    for (auto it = raster_cache_.begin(); it != raster_cache_.end();) {
+        if (it->second.used + kRasterKeep < raster_clock_) {
+            raster_bytes_ -= it->second.bmp.coverage.capacity() + kRasterNode;
+            it = raster_cache_.erase(it);
         } else {
-            for (int k = 0; k < 3; ++k)
-                if (stem <= kStem[k + 1]) {
-                    dark = kDark[k] + (kDark[k + 1] - kDark[k]) * (stem - kStem[k]) / (kStem[k + 1] - kStem[k]);
-                    break;
-                }
+            ++it;
         }
     }
-    const float half = float(dark / 2000.0);
-    std::vector<std::pair<float, float>> ymap;
-    static const bool kSnapOld = std::getenv("OMC_TEXT_HSTEM_SNAP_OLD") != nullptr;
-    if (dark_path && !kSnapOld) {
-        std::vector<std::pair<float, float>> stems;
-        for (const auto& h : ol.hstems) {
-            const float w = h.second - h.first;
-            if (w == -20.0f || w == -21.0f || w == 0.0f) continue;
-            stems.push_back({float(std::min(h.first, h.second) * scale), float(std::max(h.first, h.second) * scale)});
+    raster_trim_at_ = std::max(kRasterLimit, raster_bytes_ + raster_bytes_ / 4);
+}
+
+const GlyphBitmap& OverlayFont::glyph(char ch, int pixel_height) const {
+    const int key_ch = static_cast<unsigned char>(ch);
+    const auto key = std::make_pair(key_ch, pixel_height);
+    ++raster_clock_;
+    const auto cit = raster_cache_.find(key);
+    if (cit != raster_cache_.end()) {
+        cit->second.used = raster_clock_;
+        return cit->second.bmp;
+    }
+    if (raster_bytes_ > std::max(kRasterLimit, raster_trim_at_)) trim_rasters();
+    Raster r;
+    r.bmp = rasterize(key_ch, pixel_height);
+    r.used = raster_clock_;
+    raster_bytes_ += r.bmp.coverage.capacity() + kRasterNode;
+    return raster_cache_.emplace(key, std::move(r)).first->second.bmp;
+}
+
+namespace {
+
+struct Edge { float x0, y0, x1, y1; };
+
+double stem_darkening(double stem) {
+    static const double kStem[4] = {500.0, 1000.0, 1667.0, 2333.0};
+    static const double kDark[4] = {400.0, 275.0, 275.0, 0.0};
+    if (stem <= kStem[0]) return kDark[0];
+    for (int k = 0; k < 3; ++k)
+        if (stem <= kStem[k + 1]) return kDark[k] + (kDark[k + 1] - kDark[k]) * (stem - kStem[k]) / (kStem[k + 1] - kStem[k]);
+    return kDark[3];
+}
+
+using HeightMap = std::vector<std::pair<float, float>>;
+
+HeightMap snap_stems(const std::vector<std::pair<float, float>>& hstems, double scale, float half) {
+    HeightMap ymap;
+    std::vector<std::pair<float, float>> stems;
+    for (const auto& h : hstems) {
+        const float w = h.second - h.first;
+        if (w == -20.0f || w == -21.0f || w == 0.0f) continue;
+        stems.push_back({float(std::min(h.first, h.second) * scale), float(std::max(h.first, h.second) * scale)});
+    }
+    std::sort(stems.begin(), stems.end());
+    float last = -1e30f;
+    for (const auto& st : stems) {
+        if (st.first < last) continue;
+        const float d0 = st.first - half, d1 = st.second + half;
+        const float wpx = std::max(1.0f, std::round(d1 - d0));
+        const float n0 = std::round((d0 + d1) * 0.5f - wpx * 0.5f);
+        ymap.push_back({st.first, n0 + half});
+        ymap.push_back({st.second, n0 + wpx - half});
+        last = st.second;
+    }
+    return ymap;
+}
+
+float remap(const HeightMap& ymap, float v) {
+    if (ymap.empty()) return v;
+    if (v <= ymap.front().first) return v + ymap.front().second - ymap.front().first;
+    if (v >= ymap.back().first) return v + ymap.back().second - ymap.back().first;
+    for (std::size_t k = 0; k + 1 < ymap.size(); ++k)
+        if (v <= ymap[k + 1].first) {
+            const float span = ymap[k + 1].first - ymap[k].first;
+            if (span <= 1e-6f) return v + ymap[k].second - ymap[k].first;
+            const float t = (v - ymap[k].first) / span;
+            return ymap[k].second + t * (ymap[k + 1].second - ymap[k].second);
         }
-        std::sort(stems.begin(), stems.end());
-        float last = -1e30f;
-        for (const auto& st : stems) {
-            if (st.first < last) continue;
-            const float d0 = st.first - half, d1 = st.second + half;
-            const float wpx = std::max(1.0f, std::round(d1 - d0));
-            const float n0 = std::round((d0 + d1) * 0.5f - wpx * 0.5f);
-            ymap.push_back({st.first, n0 + half});
-            ymap.push_back({st.second, n0 + wpx - half});
-            last = st.second;
+    return v;
+}
+
+struct GlyphSpace {
+    double scale;
+    int left, top;
+    const HeightMap& ymap;
+    float x(double fx) const { return float(fx * scale) - float(left); }
+    float y(double fy) const { return float(top) - remap(ymap, float(fy * scale)); }
+};
+
+template <class Point>
+void add_contour(const std::vector<Point>& c, const GlyphSpace& to, std::vector<Edge>& edges) {
+    int m = int(c.size());
+    if (m < 2) return;
+    std::vector<Point> pts;
+    pts.reserve(std::size_t(m) * 2);
+    for (int i = 0; i < m; ++i) {
+        const Point& cur = c[std::size_t(i)];
+        pts.push_back(cur);
+        const Point& nxt = c[std::size_t((i + 1) % m)];
+        if (!cur.on && !nxt.on)
+            pts.push_back({(cur.x + nxt.x) * 0.5f, (cur.y + nxt.y) * 0.5f, true});
+    }
+    int startIdx = -1;
+    for (int i = 0; i < int(pts.size()); ++i)
+        if (pts[std::size_t(i)].on) { startIdx = i; break; }
+    if (startIdx < 0) return;
+
+    int cnt = int(pts.size());
+    float px = to.x(pts[std::size_t(startIdx)].x), py = to.y(pts[std::size_t(startIdx)].y);
+    float sx = px, sy = py;
+    int i = 1;
+    while (i <= cnt) {
+        const Point& p = pts[std::size_t((startIdx + i) % cnt)];
+        if (p.on) {
+            float nx = to.x(p.x), ny = to.y(p.y);
+            edges.push_back({px, py, nx, ny});
+            px = nx; py = ny;
+            ++i;
+        } else {
+            const Point& e = pts[std::size_t((startIdx + i + 1) % cnt)];
+            float cx = to.x(p.x), cy = to.y(p.y);
+            float ex = to.x(e.x), ey = to.y(e.y);
+            const int SEG = 8;
+            float lx = px, ly = py;
+            for (int s = 1; s <= SEG; ++s) {
+                float t = float(s) / SEG, u = 1.0f - t;
+                float qx = u * u * px + 2 * u * t * cx + t * t * ex;
+                float qy = u * u * py + 2 * u * t * cy + t * t * ey;
+                edges.push_back({lx, ly, qx, qy});
+                lx = qx; ly = qy;
+            }
+            px = ex; py = ey;
+            i += 2;
         }
     }
-    auto remap = [&](float v) {
-        if (ymap.empty()) return v;
-        if (v <= ymap.front().first) return v + ymap.front().second - ymap.front().first;
-        if (v >= ymap.back().first) return v + ymap.back().second - ymap.back().first;
-        for (std::size_t k = 0; k + 1 < ymap.size(); ++k)
-            if (v <= ymap[k + 1].first) {
-                const float span = ymap[k + 1].first - ymap[k].first;
-                if (span <= 1e-6f) return v + ymap[k].second - ymap[k].first;
-                const float t = (v - ymap[k].first) / span;
-                return ymap[k].second + t * (ymap[k + 1].second - ymap[k].second);
-            }
-        return v;
-    };
+    edges.push_back({px, py, sx, sy});
+}
 
-    const int pad = dark_path ? 2 : 1;
-    int ix0 = int(std::floor(xmin)) - pad;
-    int iy1 = int(std::ceil(ymax)) + pad;
-    int W = int(std::ceil(xmax)) + pad - ix0;
-    int H = iy1 - (int(std::floor(ymin)) - pad);
-    if (W <= 0 || H <= 0 || W > 4096 || H > 4096) {
-        return raster_cache_.emplace(key, std::move(bmp)).first->second;
+void crossings_at(const std::vector<Edge>& edges, float yy, std::vector<std::pair<float, int>>& xs) {
+    xs.clear();
+    for (const auto& e : edges) {
+        float y0 = e.y0, y1 = e.y1, x0 = e.x0, x1 = e.x1;
+        int dir = 1;
+        if (y0 > y1) { std::swap(y0, y1); std::swap(x0, x1); dir = -1; }
+        if (yy < y0 || yy >= y1) continue;
+        const float t = (yy - y0) / (y1 - y0);
+        xs.push_back({x0 + t * (x1 - x0), dir});
     }
+    std::sort(xs.begin(), xs.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+}
 
-    auto mapx = [&](double fx) { return float(fx * scale) - float(ix0); };
-    auto mapy = [&](double fy) { return float(iy1) - remap(float(fy * scale)); };
+using Spans = std::vector<std::vector<std::pair<float, float>>>;
 
-    for (const auto& c : ol.contours) {
-        int m = int(c.size());
-        if (m < 2) continue;
-        std::vector<Point> pts;
-        pts.reserve(std::size_t(m) * 2);
-        for (int i = 0; i < m; ++i) {
-            const Point& cur = c[std::size_t(i)];
-            pts.push_back(cur);
-            const Point& nxt = c[std::size_t((i + 1) % m)];
-            if (!cur.on && !nxt.on)
-                pts.push_back({(cur.x + nxt.x) * 0.5f, (cur.y + nxt.y) * 0.5f, true});
+Spans widened_spans(const std::vector<Edge>& edges, int H, int SY, float half) {
+    Spans rows(std::size_t(H) * SY);
+    std::vector<std::pair<float, int>> xs;
+    for (int r = 0; r < H * SY; ++r) {
+        const float yy = (float(r) + 0.5f) / SY;
+        crossings_at(edges, yy, xs);
+        int wind = 0;
+        for (std::size_t k = 0; k + 1 < xs.size(); ++k) {
+            wind += xs[k].second;
+            if (wind != 0 && xs[k + 1].first > xs[k].first)
+                rows[std::size_t(r)].push_back({xs[k].first - half, xs[k + 1].first + half});
         }
-        int startIdx = -1;
-        for (int i = 0; i < int(pts.size()); ++i)
-            if (pts[std::size_t(i)].on) { startIdx = i; break; }
-        if (startIdx < 0) continue;
-
-        int cnt = int(pts.size());
-        float px = mapx(pts[std::size_t(startIdx)].x), py = mapy(pts[std::size_t(startIdx)].y);
-        float sx = px, sy = py;
-        int i = 1;
-        while (i <= cnt) {
-            const Point& p = pts[std::size_t((startIdx + i) % cnt)];
-            if (p.on) {
-                float nx = mapx(p.x), ny = mapy(p.y);
-                edges.push_back({px, py, nx, ny});
-                px = nx; py = ny;
-                ++i;
-            } else {
-                const Point& e = pts[std::size_t((startIdx + i + 1) % cnt)];
-                float cx = mapx(p.x), cy = mapy(p.y);
-                float ex = mapx(e.x), ey = mapy(e.y);
-                const int SEG = 8;
-                float lx = px, ly = py;
-                for (int s = 1; s <= SEG; ++s) {
-                    float t = float(s) / SEG, u = 1.0f - t;
-                    float qx = u * u * px + 2 * u * t * cx + t * t * ex;
-                    float qy = u * u * py + 2 * u * t * cy + t * t * ey;
-                    edges.push_back({lx, ly, qx, qy});
-                    lx = qx; ly = qy;
-                }
-                px = ex; py = ey;
-                i += 2;
-            }
-        }
-        edges.push_back({px, py, sx, sy});
     }
+    return rows;
+}
 
-    bmp.width = W;
-    bmp.height = H;
-    bmp.bearing_x = ix0;
-    bmp.bearing_y = iy1;
-    if (dark_path) {
-        const int SY = 16;
-        const int reach = int(half * SY + 0.5f);
-        std::vector<std::vector<std::pair<float, float>>> rows(std::size_t(H) * SY);
-        std::vector<std::pair<float, int>> xs;
-        for (int r = 0; r < H * SY; ++r) {
-            const float yy = (float(r) + 0.5f) / SY;
-            xs.clear();
-            for (const auto& e : edges) {
-                float y0 = e.y0, y1 = e.y1, x0 = e.x0, x1 = e.x1;
-                int dir = 1;
-                if (y0 > y1) { std::swap(y0, y1); std::swap(x0, x1); dir = -1; }
-                if (yy < y0 || yy >= y1) continue;
-                const float t = (yy - y0) / (y1 - y0);
-                xs.push_back({x0 + t * (x1 - x0), dir});
+void fill_dark(const std::vector<Edge>& edges, float half, GlyphBitmap& bmp) {
+    const int W = bmp.width, H = bmp.height, SY = 16;
+    const int reach = int(half * SY + 0.5f);
+    const Spans rows = widened_spans(edges, H, SY, half);
+    std::vector<float> acc(std::size_t(W) * H, 0.0f);
+    std::vector<std::pair<float, float>> u;
+    for (int r = 0; r < H * SY; ++r) {
+        u.clear();
+        for (int q = std::max(0, r - reach); q <= std::min(H * SY - 1, r + reach); ++q)
+            u.insert(u.end(), rows[std::size_t(q)].begin(), rows[std::size_t(q)].end());
+        if (u.empty()) continue;
+        std::sort(u.begin(), u.end());
+        float a = u[0].first, b = u[0].second;
+        auto emit = [&](float xa, float xb) {
+            xa = std::max(xa, 0.0f);
+            xb = std::min(xb, float(W));
+            for (int px = int(std::floor(xa)); px < W && float(px) < xb; ++px) {
+                const float lo = std::max(xa, float(px)), hi = std::min(xb, float(px + 1));
+                if (hi > lo) acc[std::size_t(r / SY) * W + px] += (hi - lo) / SY;
             }
-            std::sort(xs.begin(), xs.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
-            int wind = 0;
-            for (std::size_t k = 0; k + 1 < xs.size(); ++k) {
-                wind += xs[k].second;
-                if (wind != 0 && xs[k + 1].first > xs[k].first)
-                    rows[std::size_t(r)].push_back({xs[k].first - half, xs[k + 1].first + half});
-            }
-        }
-        std::vector<float> acc(std::size_t(W) * H, 0.0f);
-        std::vector<std::pair<float, float>> u;
-        for (int r = 0; r < H * SY; ++r) {
-            u.clear();
-            for (int q = std::max(0, r - reach); q <= std::min(H * SY - 1, r + reach); ++q)
-                u.insert(u.end(), rows[std::size_t(q)].begin(), rows[std::size_t(q)].end());
-            if (u.empty()) continue;
-            std::sort(u.begin(), u.end());
-            float a = u[0].first, b = u[0].second;
-            auto emit = [&](float xa, float xb) {
-                xa = std::max(xa, 0.0f);
-                xb = std::min(xb, float(W));
-                for (int px = int(std::floor(xa)); px < W && float(px) < xb; ++px) {
-                    const float lo = std::max(xa, float(px)), hi = std::min(xb, float(px + 1));
-                    if (hi > lo) acc[std::size_t(r / SY) * W + px] += (hi - lo) / SY;
-                }
-            };
-            for (std::size_t k = 1; k < u.size(); ++k) {
-                if (u[k].first <= b) { b = std::max(b, u[k].second); continue; }
-                emit(a, b);
-                a = u[k].first;
-                b = u[k].second;
-            }
+        };
+        for (std::size_t k = 1; k < u.size(); ++k) {
+            if (u[k].first <= b) { b = std::max(b, u[k].second); continue; }
             emit(a, b);
+            a = u[k].first;
+            b = u[k].second;
         }
-        bmp.linear = true;
-        bmp.coverage.assign(std::size_t(W) * H, 0);
-        for (std::size_t k = 0; k < acc.size(); ++k)
-            bmp.coverage[k] = std::uint8_t(std::min(255L, std::lround(double(acc[k]) * 255.0)));
-        return raster_cache_.emplace(key, std::move(bmp)).first->second;
+        emit(a, b);
     }
+    bmp.linear = true;
+    bmp.coverage.assign(std::size_t(W) * H, 0);
+    for (std::size_t k = 0; k < acc.size(); ++k)
+        bmp.coverage[k] = std::uint8_t(std::min(255L, std::lround(double(acc[k]) * 255.0)));
+}
 
+void fill_plain(const std::vector<Edge>& edges, GlyphBitmap& bmp) {
+    const int W = bmp.width, H = bmp.height;
     const int SS = 4;
     std::vector<std::uint16_t> accum(std::size_t(W) * H, 0);
     std::vector<std::pair<float, int>> xs;
     for (int row = 0; row < H; ++row) {
         for (int sub = 0; sub < SS; ++sub) {
             float yy = float(row) + (float(sub) + 0.5f) / SS;
-            xs.clear();
-            for (const auto& e : edges) {
-                float y0 = e.y0, y1 = e.y1, x0 = e.x0, x1 = e.x1;
-                int dir = 1;
-                if (y0 > y1) { std::swap(y0, y1); std::swap(x0, x1); dir = -1; }
-                if (yy < y0 || yy >= y1) continue;
-                float t = (yy - y0) / (y1 - y0);
-                xs.push_back({x0 + t * (x1 - x0), dir});
-            }
+            crossings_at(edges, yy, xs);
             if (xs.empty()) continue;
-            std::sort(xs.begin(), xs.end(),
-                      [](const auto& a, const auto& b) { return a.first < b.first; });
             int wind = 0;
             for (std::size_t k = 0; k + 1 < xs.size(); ++k) {
                 wind += xs[k].second;
@@ -561,17 +564,62 @@ const GlyphBitmap& OverlayFont::glyph(char ch, int pixel_height) const {
             }
         }
     }
+    bmp.coverage.assign(std::size_t(W) * H, 0);
+    const int maxc = SS * SS;
+    for (std::size_t k = 0; k < bmp.coverage.size(); ++k)
+        bmp.coverage[k] = std::uint8_t(std::min(255, int(accum[k]) * 255 / maxc));
+}
+
+}
+
+GlyphBitmap OverlayFont::rasterize(int key_ch, int pixel_height) const {
+    GlyphBitmap bmp;
+    if (!valid_ || pixel_height <= 0) return bmp;
+
+    std::uint16_t gid = glyph_id(std::uint32_t(key_ch));
+    const double scale = height_px(pixel_height) / units_per_em_;
+    bmp.advance = int(std::lround(advance_units(gid) * scale));
+
+    const Outline& ol = outline(gid);
+    float xmin = 1e30f, ymin = 1e30f, xmax = -1e30f, ymax = -1e30f;
+    auto acc = [&](float px, float py) {
+        xmin = std::min(xmin, px); xmax = std::max(xmax, px);
+        ymin = std::min(ymin, py); ymax = std::max(ymax, py);
+    };
+
+    for (const auto& c : ol.contours)
+        for (const auto& p : c) acc(float(p.x * scale), float(p.y * scale));
+    if (ol.contours.empty() || xmax < xmin) {
+        return bmp;
+    }
+
+    static const bool kDarkenOld = std::getenv("OMC_TEXT_DARKEN_OLD") != nullptr;
+    const bool dark_path = !kDarkenOld && is_cff_ && cff_ && cff_->std_vw() > 0.0;
+    const double dark = dark_path ? stem_darkening(cff_->std_vw() * scale * 1000.0) : 0.0;
+    const float half = float(dark / 2000.0);
+    static const bool kSnapOld = std::getenv("OMC_TEXT_HSTEM_SNAP_OLD") != nullptr;
+    const HeightMap ymap = dark_path && !kSnapOld ? snap_stems(ol.hstems, scale, half) : HeightMap{};
+
+    const int pad = dark_path ? 2 : 1;
+    int ix0 = int(std::floor(xmin)) - pad;
+    int iy1 = int(std::ceil(ymax)) + pad;
+    int W = int(std::ceil(xmax)) + pad - ix0;
+    int H = iy1 - (int(std::floor(ymin)) - pad);
+    if (W <= 0 || H <= 0 || W > 4096 || H > 4096) {
+        return bmp;
+    }
+
+    const GlyphSpace to{scale, ix0, iy1, ymap};
+    std::vector<Edge> edges;
+    for (const auto& c : ol.contours) add_contour(c, to, edges);
 
     bmp.width = W;
     bmp.height = H;
     bmp.bearing_x = ix0;
     bmp.bearing_y = iy1;
-    bmp.coverage.assign(std::size_t(W) * H, 0);
-    const int maxc = SS * SS;
-    for (std::size_t k = 0; k < bmp.coverage.size(); ++k)
-        bmp.coverage[k] = std::uint8_t(std::min(255, int(accum[k]) * 255 / maxc));
-
-    return raster_cache_.emplace(key, std::move(bmp)).first->second;
+    if (dark_path) fill_dark(edges, half, bmp);
+    else fill_plain(edges, bmp);
+    return bmp;
 }
 
 }

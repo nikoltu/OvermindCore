@@ -2,6 +2,7 @@
 #include <cstdint>
 
 #include "omc/ai/melee_ai.hpp"
+#include "omc/sim/tick.hpp"
 
 namespace omc::ai {
 
@@ -51,7 +52,7 @@ inline int difficulty_period_ticks(int apm) {
 inline void apply_difficulty(MeleeConfig& cfg, Difficulty d, int& period_ticks) {
     const DifficultyRung* r = difficulty_rung(d);
     if (!r) return;
-    cfg.worker_train_delay_ticks = r->worker_delay_s * sim::World::kTicksPerSecond;
+    cfg.worker_train_delay_ticks = r->worker_delay_s * sim::kTicksPerSecond;
     cfg.flee_damage = r->flee_damage;
     period_ticks = difficulty_period_ticks(r->apm);
     const int tier = d <= Difficulty::Harder ? int(d) - 1 : 4;

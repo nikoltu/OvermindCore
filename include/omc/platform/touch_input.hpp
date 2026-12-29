@@ -9,11 +9,7 @@ namespace omc::platform {
 
 enum class ControlMode { KeyboardMouse, Touch };
 
-#if defined(__ANDROID__)
-inline constexpr ControlMode kDefaultControlMode = ControlMode::Touch;
-#else
-inline constexpr ControlMode kDefaultControlMode = ControlMode::KeyboardMouse;
-#endif
+extern const ControlMode kDefaultControlMode;
 ControlMode control_mode();
 void set_control_mode(ControlMode mode);
 bool touch_mode_on();
@@ -41,6 +37,7 @@ struct TouchBatch {
 void publish_touch(TouchBatch batch);
 bool touch_source_present();
 bool touch_hides_cursor();
+bool touch_pen_last();
 
 inline constexpr float kFingerMm = 9.0f;
 

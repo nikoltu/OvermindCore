@@ -4,8 +4,13 @@
 #include <string>
 #include <vector>
 
-#include "omc/data/catalog.hpp"
-#include "omc/sim/world.hpp"
+namespace omc::data {
+class Catalog;
+}
+
+namespace omc::sim {
+class World;
+}
 
 namespace omc::app {
 

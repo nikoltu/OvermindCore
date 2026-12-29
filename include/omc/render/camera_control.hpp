@@ -63,10 +63,6 @@ struct CameraControl {
         focus.x += gr.x * rx + gf.x * forward_amt;
         focus.y += gr.y * rx + gf.y * forward_amt;
     }
-    void pan_world(float dx, float dy) {
-        focus.x += dx;
-        focus.y += dy;
-    }
 
     void zoom(float delta) {
         distance = std::clamp(distance + delta, min_distance, max_distance);

@@ -1,4 +1,6 @@
 #include "omc/sim/trigger.hpp"
+#include "omc/sim/types.hpp"
+#include "omc/sim/world.hpp"
 
 namespace omc::sim {
 

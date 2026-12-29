@@ -4,12 +4,18 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <vector>
 
 #include "omc/formats/m3.hpp"
 #include "omc/render/anim.hpp"
-#include "omc/sim/world.hpp"
+#include "omc/core/fixed.hpp"
+#include "omc/sim/types.hpp"
+
+namespace omc::sim {
+class World;
+}
 
 namespace omc::data {
 class Catalog;
@@ -18,6 +24,7 @@ class Catalog;
 namespace omc::render {
 
 struct ActorRules;
+struct AnimArgs;
 
 struct AudioSink;
 
@@ -46,6 +53,10 @@ struct AnimSlot {
     bool release_on_close = false;
     float rate = 1.0f;
     float phase_rate = 1.0f;
+    float blend_in_ms = -1.0f;
+    float blend_out_ms = -1.0f;
+    bool timed = false;
+    std::uint32_t play = 0;
 };
 
 struct ActorEventRule {
@@ -84,6 +95,7 @@ struct LookAtState {
 std::vector<LookAtDef> lookat_defs_for(const data::Catalog& cat, const std::vector<ActorEventRule>& rules);
 
 struct ActorInstance;
+struct SiteRun;
 struct ActorChild {
     std::string name;
     std::vector<ActorEventRule> rules;
@@ -96,6 +108,7 @@ struct ActorChild {
     float finish_len_ms = 0.0f;
     bool addition = false;
     std::string site;
+    std::shared_ptr<SiteRun> site_run;
     float offset[3] = {0.0f, 0.0f, 0.0f};
     std::vector<std::pair<std::string, std::vector<std::string>>> pending;
     float alive_ms = 0.0f;
@@ -121,6 +134,8 @@ struct ActorInstance {
     int prev_seq = -1;
     float prev_time_ms = 0;
     float blend_left_ms = 0, blend_total_ms = 0;
+    std::uint32_t noted_play = 0;
+    float noted_blend_out_ms = -1.0f;
     int noted_seq = -1;
     float noted_time_ms = 0.0f;
     bool noted_loops = false;
@@ -178,6 +193,7 @@ struct ActorInstance {
     uint32_t idle_loops = 0;
     uint32_t walk_loops = 0;
     uint32_t slot_plays = 0;
+    uint32_t play_count = 0;
     uint32_t oneshot_plays = 0;
     std::vector<std::string> paused_names;
     bool paused_all = false;
@@ -191,6 +207,9 @@ struct ActorInstance {
     std::vector<AnimSlot> slots;
 
     std::vector<ActorEventRule> event_rules;
+    uint32_t events_seen = 0;
+    std::string model_link;
+    std::string model_link_for;
 
     int model_variation = -1;
 
@@ -198,9 +217,12 @@ struct ActorInstance {
     int apply_birth_groups(const std::string& unit_id);
     std::vector<ActorTimer> timers;
     std::vector<ActorEvent> queued;
+    bool sending = false;
     std::size_t bus_overflow = 0;
     std::size_t unhandled_verbs = 0;
     std::map<std::string, std::size_t> dropped_verbs;
+    std::vector<std::string> texture_picks;
+    bool textures_seeded = false;
     void drop_verb(const ActorEventRule& r);
     float bus_tint[3] = {1.0f, 1.0f, 1.0f};
     bool bus_tint_set = false;
@@ -248,6 +270,13 @@ struct ActorInstance {
                const std::string& sub = std::string(),
                std::vector<std::pair<std::string, std::string>> ctx = {});
     void pump(float dt_ms);
+    void expire_timers(float dt_ms);
+    void send_to_child(const ActorEventRule& r);
+    bool route_rule(const ActorEventRule& r, std::size_t& done);
+    void start_slot(const ActorEventRule& r, const ActorEvent& ev,
+                    std::set<std::string>& bracket_started);
+    void stop_slot(const ActorEventRule& r);
+    void destroy_children(const ActorEvent& ev);
     bool timer_armed(const std::string& name) const;
 
     std::vector<ActorChild> children;
@@ -260,8 +289,13 @@ struct ActorInstance {
     AnimState current() const { return has_oneshot ? oneshot : baseline; }
     void fit_slot_to_event(const std::string& slot, const ActorEvent& ev);
     void anim_play(const std::string& name, const std::vector<std::string>& props,
-                   bool looping = true, int priority = 0);
+                   bool looping = true, int priority = 0, bool full_match = false);
+    void report_missing_clip(const std::string& name);
+    void time_slot(const std::string& name, const AnimArgs& how);
+    float play_blend_ms();
     void anim_clear(const std::string& name);
+    void anim_clear_all_but(const std::string& name);
+    void set_clear_blend(const std::vector<std::string>& args);
     bool anim_playing(const std::string& name) const;
     const AnimSlot* top_slot() const;
     AnimSlot* top_slot();
@@ -387,6 +421,19 @@ struct ActorDriver {
     }
     std::vector<char> placed;
     void observe(const sim::World& world, float dt_ms, bool sim_ticked = true);
+    void observe_upgrades(const sim::World& world);
+    void finish_burrow(const sim::Unit& u, Shadow& s, ActorInstance& a);
+    void first_sight(const sim::World& world, const sim::Unit& u, Shadow& s, ActorInstance& a);
+    void burrow_edge(const sim::Unit& u, Shadow& s, ActorInstance& a);
+    void depot_edge(const sim::Unit& u, Shadow& s, ActorInstance& a, float dt_ms);
+    void resource_edges(const sim::Unit& u, Shadow& s, ActorInstance& a);
+    void look_targets(const sim::World& world, const sim::Unit& u, ActorInstance& a);
+    void weapon_start(const sim::World& world, const sim::Unit& u, Shadow& s, ActorInstance& a);
+    void morph_edges(const sim::World& world, const sim::Unit& u, Shadow& s, ActorInstance& a);
+    void heading(const sim::World& world, const sim::Unit& u, Shadow& s, ActorInstance& a);
+    void fidget(const sim::Unit& u, Shadow& s, ActorInstance& a, float dt_ms);
+    void cargo_edge(const sim::World& world, const sim::Unit& u, Shadow& s, ActorInstance& a, bool sim_ticked);
+    void cooldown_edges(const sim::Unit& u, Shadow& s, ActorInstance& a, bool sim_ticked);
     std::map<std::string, std::map<std::string, std::size_t>> dropped_by_unit(const sim::World& world) const;
 };
 

@@ -3,7 +3,8 @@
 #include <cstdint>
 #include <cstdlib>
 
-#include "omc/sim/terrain_map.hpp"
+#include "omc/core/terrain_map.hpp"
+#include "omc/sim/types.hpp"
 #include "omc/sim/world.hpp"
 
 namespace omc::sim {

@@ -1,12 +1,62 @@
 #pragma once
 
 #include <cstdint>
+#include <cstring>
 #include <vector>
 
 #include "omc/render/mat4.hpp"
-#include "omc/sim/world.hpp"
+
+namespace omc::sim {
+class World;
+}
 
 namespace omc::render {
+
+class StatusLayer {
+public:
+    static constexpr int kTileW = 64, kTileH = 8;
+
+    void begin(uint32_t view_w, uint32_t view_h) {
+        const int cols = (int(view_w) + kTileW - 1) / kTileW, rows = (int(view_h) + kTileH - 1) / kTileH;
+        if (cols != cols_ || rows != rows_ || w_ != int(view_w) || h_ != int(view_h)) {
+            cols_ = cols;
+            rows_ = rows;
+            w_ = int(view_w);
+            h_ = int(view_h);
+            slot_.assign(size_t(cols) * size_t(rows), -1);
+        } else {
+            for (int t : used_) slot_[size_t(t)] = -1;
+        }
+        used_.clear();
+    }
+    int width() const { return w_; }
+    int height() const { return h_; }
+    int cols() const { return cols_; }
+
+    uint8_t* at(int x, int y) {
+        const int t = (y / kTileH) * cols_ + x / kTileW;
+        if (slot_[size_t(t)] < 0) open(t);
+        return px_.data() + size_t(slot_[size_t(t)]) * kTileBytes + size_t((y % kTileH) * kTileW + x % kTileW) * 4;
+    }
+    const uint8_t* row(int col, int y) const {
+        const int s = slot_[size_t(y / kTileH) * size_t(cols_) + size_t(col)];
+        return s < 0 ? nullptr : px_.data() + size_t(s) * kTileBytes + size_t(y % kTileH) * kTileW * 4;
+    }
+    size_t bytes() const { return px_.capacity() + (slot_.capacity() + used_.capacity()) * sizeof(int); }
+
+private:
+    static constexpr size_t kTileBytes = size_t(kTileW) * kTileH * 4;
+    void open(int tile) {
+        const size_t s = used_.size();
+        if (px_.size() < (s + 1) * kTileBytes) px_.resize((s + 1) * kTileBytes);
+        std::memset(px_.data() + s * kTileBytes, 0, kTileBytes);
+        slot_[size_t(tile)] = int(s);
+        used_.push_back(tile);
+    }
+    std::vector<uint8_t> px_;
+    std::vector<int> slot_, used_;
+    int cols_ = 0, rows_ = 0, w_ = 0, h_ = 0;
+};
 
 class UnitOverlay {
 public:
@@ -51,6 +101,12 @@ public:
                                        const StatusBarOptions& o) const;
     void render_status_into(std::vector<uint8_t>& rgba, int& dirty_y0, int& dirty_y1, const sim::World& w, const Mat4& mvp,
                             uint32_t view_w, uint32_t view_h, const StatusBarOptions& o) const;
+    void render_status_layer(StatusLayer& layer, const sim::World& w, const Mat4& mvp, uint32_t view_w, uint32_t view_h,
+                             const StatusBarOptions& o) const;
+
+private:
+    template <class Buf>
+    void draw_status(Buf& rgba, const sim::World& w, const Mat4& mvp, uint32_t view_w, uint32_t view_h, const StatusBarOptions& o) const;
 };
 
 }

@@ -9,7 +9,11 @@
 
 #include "omc/formats/m3.hpp"
 #include "omc/render/actor.hpp"
-#include "omc/sim/world.hpp"
+#include "omc/render/site_rig.hpp"
+
+namespace omc::sim {
+class World;
+}
 
 namespace omc::data {
 class Catalog;
@@ -24,6 +28,7 @@ struct EffectActor {
     std::string site;
     std::uint64_t instance = 0;
     std::string site_op;
+    mutable render::SiteRun site_run;
     std::uint32_t unit = sim::kNoTarget;
     bool stationary = false;
     bool from_field = false;
@@ -40,6 +45,8 @@ struct EffectActor {
     float time_ms = 0.0f;
     float age_ms = 0.0f;
     float orphan_ms = -1.0f;
+    float end_ms = -1.0f;
+    std::uint64_t fade_id = 0;
     std::uint64_t field_key = 0;
     float field_on_s = -1.0f;
     std::string field_on_behavior;
@@ -70,6 +77,8 @@ struct EffectActor {
     std::vector<ModelEvt> model_evts;
 };
 
+float projector_fade_ms(const formats::Model* model);
+
 struct UnitGlaze {
     std::string cmodel;
     std::string owner;
@@ -95,6 +104,7 @@ struct UnitLook {
 class EffectActorHost {
 public:
     static constexpr float kOrphanMs = 10000.0f;
+    static constexpr std::size_t kMostFading = 256;
     using ModelLookup = std::function<const formats::Model*(const std::string& cmodel_id)>;
     using SoundCue = std::function<void(const std::string& sound_id)>;
     using UnitSend = std::function<void(std::uint32_t unit, const std::string& verb, const std::vector<std::string>& args)>;
@@ -113,6 +123,7 @@ public:
     }
 
     const std::vector<EffectActor>& actors() const { return actors_; }
+    const std::vector<EffectActor>& fading() const { return fading_; }
     std::size_t count(const std::string& actor) const;
     const EffectActor* find(const std::string& actor) const;
     const std::vector<std::string>& sounds() const { return sounds_; }
@@ -155,6 +166,7 @@ private:
                  const std::string& from_cmodel, std::vector<render::ActorEventRule> sends);
     const std::vector<render::ActorEventRule>& unit_rules(const std::string& catalog_id);
     std::string family_of(const std::string& actor) const;
+    std::shared_ptr<const data::SiteOps> site_ops_of(const std::string& family, const std::string& actor);
     const std::string& channel_abil(const std::string& effect);
     void sync_glazes();
     void action_damage(const sim::World& w, const Edge& e, const EffectActor& a);
@@ -178,12 +190,33 @@ private:
     std::unordered_map<std::uint32_t, UnitLook> looks_;
     std::unordered_map<std::string, std::vector<render::ActorEventRule>> unit_rules_;
     std::unordered_map<std::string, std::string> channel_abils_;
+    std::unordered_map<std::string, std::shared_ptr<const data::SiteOps>> site_ops_;
     bool channel_built_ = false;
     const data::Catalog* cat_ = nullptr;
     ModelLookup models_;
     SoundCue sound_;
     std::vector<EffectActor> actors_;
+    std::vector<EffectActor> fading_;
+    std::uint64_t next_fade_ = 0;
+    void step_fading(const sim::World& w, float dt_ms);
+    void play_presentation(const sim::World& w);
+    void watch_births(const sim::World& w);
+    void watch_behaviors(const sim::World& w);
+    void field_actors_on(std::uint64_t k, float elapsed);
+    void field_body_on(const sim::World& w, const sim::ForceFieldInstance& ff, std::uint64_t k, float elapsed);
+    void watch_fields(const sim::World& w);
+    void advance_actor(const sim::World& w, EffectActor& a, float dt_ms);
+    void send_messages(const sim::World& w, std::size_t i);
+    static bool age_actor(EffectActor& a, float dt_ms);
+    void retire_actor(const sim::World& w, EffectActor& a);
+    void step_actors(const sim::World& w, float dt_ms);
+    void step_looks(const sim::World& w, float dt_ms);
     std::uint64_t last_seq_ = 0;
+
+public:
+    void start_over(const sim::World& w);
+
+private:
     std::map<std::uint32_t, std::set<std::uint32_t>> held_;
     std::map<std::uint64_t, bool> fields_;
     mutable std::unordered_map<std::uint32_t, std::string> effect_names_, behavior_names_, unit_names_, abil_names_;

@@ -5,6 +5,8 @@
 #include <string>
 #include <vector>
 
+#include "omc/app/ui_frames.hpp"
+
 namespace omc::app {
 
 struct MissionObjective {
@@ -48,6 +50,7 @@ struct MissionText {
 
 struct MissionPresentation {
     bool input_locked = false;
+    bool camera_locked = false;
     bool console_hidden = false;
     float letterbox = 0.0f;
     float fade = 0.0f;
@@ -55,6 +58,8 @@ struct MissionPresentation {
     bool world_hidden = false;
     bool resources_hidden = false;
     bool supply_hidden = false;
+    std::uint32_t frames_hidden = 0;
+    bool hides(UiFrame f) const { return (frames_hidden & ui_frame_bit(f)) != 0; }
     bool active() const { return input_locked || console_hidden || letterbox > 0.0f || fade > 0.0f || world_hidden; }
 };
 

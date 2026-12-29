@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
+#include <cstring>
 #include <stdexcept>
 #include <string>
 
@@ -103,6 +105,131 @@ static void decode_bc_chan(const uint8_t* b, int out[16]) {
     for (int i = 0; i < 6; ++i) bits |= uint64_t(b[2 + i]) << (8 * i);
     for (int k = 0; k < 16; ++k) out[k] = lut[(bits >> (3 * k)) & 7];
 }
+
+static bool blocks_old() {
+    static const bool old = std::getenv("OMC_DDS_BLOCKS_OLD") != nullptr;
+    return old;
+}
+
+static void bc_lut(const uint8_t* b, uint32_t lut[8]) {
+    const int e0 = b[0], e1 = b[1];
+    lut[0] = uint32_t(e0);
+    lut[1] = uint32_t(e1);
+    if (e0 > e1)
+        for (int k = 1; k <= 6; ++k) lut[k + 1] = uint32_t(rdiv((7 - k) * e0 + k * e1, 7));
+    else {
+        for (int k = 1; k <= 4; ++k) lut[k + 1] = uint32_t(rdiv((5 - k) * e0 + k * e1, 5));
+        lut[6] = 0;
+        lut[7] = 255;
+    }
+}
+
+static uint64_t bc_bits(const uint8_t* b) {
+    return uint64_t(rd32(b + 2)) | uint64_t(rd16(b + 6)) << 32;
+}
+
+static void put_pixel(uint8_t* d, uint32_t v) {
+    d[0] = uint8_t(v);
+    d[1] = uint8_t(v >> 8);
+    d[2] = uint8_t(v >> 16);
+    d[3] = uint8_t(v >> 24);
+}
+
+template <class Block>
+static std::vector<uint8_t> decode_blocks(const std::vector<uint8_t>& data, size_t off, uint32_t w, uint32_t h, size_t blk, const Block& block) {
+    std::vector<uint8_t> out(size_t(w) * h * 4, 0);
+    const uint32_t bxn = (w + 3) / 4, byn = (h + 3) / 4;
+    const size_t have = data.size() > off ? (data.size() - off) / blk : 0;
+    const size_t row = size_t(w) * 4;
+    const uint8_t* src = data.data() + off;
+    size_t n = 0;
+    for (uint32_t by = 0; by < byn; ++by)
+        for (uint32_t bx = 0; bx < bxn; ++bx, ++n, src += blk) {
+            if (n >= have) return out;
+            uint32_t px[16];
+            block(src, px);
+            uint8_t* d = &out[(size_t(by) * 4 * w + size_t(bx) * 4) * 4];
+            const uint32_t cols = std::min(4u, w - bx * 4), rows = std::min(4u, h - by * 4);
+            for (uint32_t y = 0; y < rows; ++y, d += row)
+                for (uint32_t x = 0; x < cols; ++x) put_pixel(d + x * 4, px[y * 4 + x]);
+        }
+    return out;
+}
+
+static void colour_palette(uint16_t c0, uint16_t c1, bool onebit, uint32_t alpha, uint32_t pal[4]) {
+    const Rgb r0 = color565(c0), r1 = color565(c1);
+    const auto pack = [alpha](int r, int g, int b) { return uint32_t(r) | uint32_t(g) << 8 | uint32_t(b) << 16 | alpha; };
+    pal[0] = pack(r0.r, r0.g, r0.b);
+    pal[1] = pack(r1.r, r1.g, r1.b);
+    if (onebit) {
+        pal[2] = pack((r0.r + r1.r) >> 1, (r0.g + r1.g) >> 1, (r0.b + r1.b) >> 1);
+        pal[3] = 0;
+    } else {
+        pal[2] = pack(rdiv(2 * r0.r + r1.r, 3), rdiv(2 * r0.g + r1.g, 3), rdiv(2 * r0.b + r1.b, 3));
+        pal[3] = pack(rdiv(r0.r + 2 * r1.r, 3), rdiv(r0.g + 2 * r1.g, 3), rdiv(r0.b + 2 * r1.b, 3));
+    }
+}
+
+static std::vector<uint8_t> decode_dxt_blocks(const std::vector<uint8_t>& data, size_t off, uint32_t w, uint32_t h, int dxt) {
+    if (dxt == 1)
+        return decode_blocks(data, off, w, h, 8, [](const uint8_t* b, uint32_t px[16]) {
+            const uint16_t c0 = rd16(b), c1 = rd16(b + 2);
+            uint32_t pal[4];
+            colour_palette(c0, c1, c0 <= c1, 0xFF000000u, pal);
+            uint32_t idx = rd32(b + 4);
+            for (int k = 0; k < 16; ++k, idx >>= 2) px[k] = pal[idx & 3];
+        });
+    if (dxt == 3)
+        return decode_blocks(data, off, w, h, 16, [](const uint8_t* b, uint32_t px[16]) {
+            uint32_t pal[4];
+            colour_palette(rd16(b + 8), rd16(b + 10), false, 0, pal);
+            uint64_t alpha = uint64_t(rd32(b)) | uint64_t(rd32(b + 4)) << 32;
+            uint32_t idx = rd32(b + 12);
+            for (int k = 0; k < 16; ++k, idx >>= 2, alpha >>= 4) px[k] = pal[idx & 3] | (uint32_t(alpha & 15) * 17) << 24;
+        });
+    return decode_blocks(data, off, w, h, 16, [](const uint8_t* b, uint32_t px[16]) {
+        uint32_t pal[4], lut[8];
+        colour_palette(rd16(b + 8), rd16(b + 10), false, 0, pal);
+        bc_lut(b, lut);
+        for (uint32_t& v : lut) v <<= 24;
+        uint64_t bits = bc_bits(b);
+        uint32_t idx = rd32(b + 12);
+        for (int k = 0; k < 16; ++k, idx >>= 2, bits >>= 3) px[k] = pal[idx & 3] | lut[bits & 7];
+    });
+}
+
+static uint8_t normal_third(int r, int g) {
+    const double nx = r / 255.0 * 2.0 - 1.0, ny = g / 255.0 * 2.0 - 1.0;
+    const double nz = std::sqrt(std::max(0.0, 1.0 - nx * nx - ny * ny));
+    return uint8_t(int(std::lround((nz * 0.5 + 0.5) * 255.0)));
+}
+
+static std::vector<uint8_t> decode_bc45_blocks(const std::vector<uint8_t>& data, size_t off, uint32_t w, uint32_t h, bool two_channel) {
+    if (!two_channel)
+        return decode_blocks(data, off, w, h, 8, [](const uint8_t* b, uint32_t px[16]) {
+            uint32_t lut[8];
+            bc_lut(b, lut);
+            uint64_t bits = bc_bits(b);
+            for (int k = 0; k < 16; ++k, bits >>= 3) px[k] = lut[bits & 7] | 0xFF000000u;
+        });
+    static const std::vector<uint8_t> third = [] {
+        std::vector<uint8_t> t(65536);
+        for (int r = 0; r < 256; ++r)
+            for (int g = 0; g < 256; ++g) t[size_t(r) * 256 + size_t(g)] = normal_third(r, g);
+        return t;
+    }();
+    const uint8_t* blue = third.data();
+    return decode_blocks(data, off, w, h, 16, [blue](const uint8_t* b, uint32_t px[16]) {
+        uint32_t red[8], green[8];
+        bc_lut(b, red);
+        bc_lut(b + 8, green);
+        uint64_t rb = bc_bits(b), gb = bc_bits(b + 8);
+        for (int k = 0; k < 16; ++k, rb >>= 3, gb >>= 3) {
+            const uint32_t r = red[rb & 7], g = green[gb & 7];
+            px[k] = r | g << 8 | uint32_t(blue[r * 256 + g]) << 16 | 0xFF000000u;
+        }
+    });
+}
 }
 
 std::vector<uint8_t> decode_dxt(const std::vector<uint8_t>& data, size_t off,
@@ -119,6 +246,7 @@ std::vector<uint8_t> decode_dxt(const std::vector<uint8_t>& data, size_t off,
                                  "' (decode_dxt handles only DXT1/2/3/4/5 block formats)");
     size_t blk = (dxt == 1) ? 8 : 16;
     check_block_surface(w, h, blk, off, data.size());
+    if (!blocks_old()) return decode_dxt_blocks(data, off, w, h, dxt);
     std::vector<uint8_t> out(size_t(w) * h * 4, 0);
     uint32_t bxn = (w + 3) / 4, byn = (h + 3) / 4;
     size_t p = off;
@@ -176,6 +304,7 @@ std::vector<uint8_t> decode_bc45(const std::vector<uint8_t>& data, size_t off, u
                                  uint32_t h, bool two_channel) {
     const size_t blk = two_channel ? 16 : 8;
     check_block_surface(w, h, blk, off, data.size());
+    if (!blocks_old()) return decode_bc45_blocks(data, off, w, h, two_channel);
     std::vector<uint8_t> out(size_t(w) * h * 4, 0);
     uint32_t bxn = (w + 3) / 4, byn = (h + 3) / 4;
     size_t p = off;
@@ -224,7 +353,7 @@ uint8_t expand_channel(uint32_t value, uint32_t mask) {
     return uint8_t(out >> (((8 + bits - 1) / bits) * bits - 8));
 }
 
-std::vector<uint8_t> decode_uncompressed(const std::vector<uint8_t>& data, const DdsInfo& info) {
+size_t check_uncompressed(const std::vector<uint8_t>& data, const DdsInfo& info) {
     const uint32_t bpp = info.rgb_bit_count;
     if (bpp != 8 && bpp != 16 && bpp != 24 && bpp != 32)
         throw std::runtime_error("dds: unsupported uncompressed bit count " + std::to_string(bpp));
@@ -232,6 +361,11 @@ std::vector<uint8_t> decode_uncompressed(const std::vector<uint8_t>& data, const
     check_surface_dims(info.width, info.height, info.data_offset, data.size());
     const size_t need = size_t(info.width) * size_t(info.height) * stride;
     if (need > data.size() - info.data_offset) throw std::runtime_error("dds: truncated surface");
+    return stride;
+}
+
+std::vector<uint8_t> decode_uncompressed(const std::vector<uint8_t>& data, const DdsInfo& info) {
+    const size_t stride = check_uncompressed(data, info);
     constexpr uint32_t kAlphaPixels = 0x1, kLuminance = 0x20000;
     std::vector<uint8_t> out(size_t(info.width) * size_t(info.height) * 4);
     const uint8_t* src = data.data() + info.data_offset;
@@ -259,24 +393,107 @@ std::vector<uint8_t> decode_uncompressed(const std::vector<uint8_t>& data, const
 
 }
 
+namespace {
+
+enum class DdsForm { Plain, Bc4, Bc5, Dxt1, Dxt3, Dxt5, Named };
+
+DdsForm dds_form(const DdsInfo& info) {
+    const std::string& fc = info.fourcc;
+    const uint32_t dx = info.dxgi_format;
+    if (info.uncompressed()) return DdsForm::Plain;
+    if (fc == "ATI2" || fc == "BC5U" || fc == "BC5S" || (fc == "DX10" && dx >= 82 && dx <= 84)) return DdsForm::Bc5;
+    if (fc == "ATI1" || fc == "BC4U" || fc == "BC4S" || (fc == "DX10" && dx >= 79 && dx <= 81)) return DdsForm::Bc4;
+    if (fc == "DX10") return dx >= 70 && dx <= 72 ? DdsForm::Dxt1 : dx >= 73 && dx <= 75 ? DdsForm::Dxt3 : DdsForm::Dxt5;
+    return DdsForm::Named;
+}
+
+}
+
 std::vector<uint8_t> dds_decode_rgba(const std::vector<uint8_t>& data, DdsInfo& out) {
     out = dds_parse(data);
-    const std::string& fc = out.fourcc;
-    const uint32_t dx = out.dxgi_format;
-    if (out.uncompressed()) return decode_uncompressed(data, out);
-    const bool is_bc4 = fc == "ATI1" || fc == "BC4U" || fc == "BC4S" ||
-                        (fc == "DX10" && dx >= 79 && dx <= 81);
-    const bool is_bc5 = fc == "ATI2" || fc == "BC5U" || fc == "BC5S" ||
-                        (fc == "DX10" && dx >= 82 && dx <= 84);
-    if (is_bc5) return decode_bc45(data, out.data_offset, out.width, out.height, true);
-    if (is_bc4) return decode_bc45(data, out.data_offset, out.width, out.height, false);
-    if (fc == "DX10") {
-        const char* mapped = (dx >= 70 && dx <= 72) ? "DXT1"
-                             : (dx >= 73 && dx <= 75) ? "DXT3"
-                                                      : "DXT5";
-        return decode_dxt(data, out.data_offset, out.width, out.height, mapped);
+    switch (dds_form(out)) {
+        case DdsForm::Plain: return decode_uncompressed(data, out);
+        case DdsForm::Bc5: return decode_bc45(data, out.data_offset, out.width, out.height, true);
+        case DdsForm::Bc4: return decode_bc45(data, out.data_offset, out.width, out.height, false);
+        case DdsForm::Dxt1: return decode_dxt(data, out.data_offset, out.width, out.height, "DXT1");
+        case DdsForm::Dxt3: return decode_dxt(data, out.data_offset, out.width, out.height, "DXT3");
+        case DdsForm::Dxt5: return decode_dxt(data, out.data_offset, out.width, out.height, "DXT5");
+        case DdsForm::Named: break;
     }
     return decode_dxt(data, out.data_offset, out.width, out.height, out.fourcc);
+}
+
+DdsInfo dds_measure(const std::vector<uint8_t>& data) {
+    DdsInfo info = dds_parse(data);
+    const DdsForm form = dds_form(info);
+    const std::string& fc = info.fourcc;
+    if (form == DdsForm::Plain) check_uncompressed(data, info);
+    else if (form == DdsForm::Bc4 || form == DdsForm::Dxt1 || fc == "DXT1")
+        check_block_surface(info.width, info.height, 8, info.data_offset, data.size());
+    else if (form != DdsForm::Named || fc == "DXT2" || fc == "DXT3" || fc == "DXT4" || fc == "DXT5")
+        check_block_surface(info.width, info.height, 16, info.data_offset, data.size());
+    else dds_decode_rgba(data, info);
+    return info;
+}
+
+BlockPicture dds_blocks(const std::vector<uint8_t>& data) {
+    const DdsInfo info = dds_measure(data);
+    BlockPicture out;
+    const std::string& fc = info.fourcc;
+    switch (dds_form(info)) {
+        case DdsForm::Plain: return out;
+        case DdsForm::Bc4: out.form = BlockForm::Bc4; break;
+        case DdsForm::Bc5: out.form = BlockForm::Bc5; break;
+        case DdsForm::Dxt1: out.form = BlockForm::Bc1; break;
+        case DdsForm::Dxt3: out.form = BlockForm::Bc2; break;
+        case DdsForm::Dxt5: out.form = BlockForm::Bc3; break;
+        case DdsForm::Named: out.form = fc == "DXT1" ? BlockForm::Bc1 : fc == "DXT2" || fc == "DXT3" ? BlockForm::Bc2 : BlockForm::Bc3; break;
+    }
+    uint32_t w = info.width, h = info.height;
+    size_t at = info.data_offset;
+    for (uint32_t i = 0; i < info.mip_count; ++i) {
+        const size_t bytes = size_t((w + 3) / 4) * ((h + 3) / 4) * out.block_bytes();
+        if (at > data.size() || bytes > data.size() - at) break;
+        out.levels.push_back({w, h, at, bytes});
+        if (w == 1 && h == 1) break;
+        at += bytes;
+        w = w > 1 ? w / 2 : 1;
+        h = h > 1 ? h / 2 : 1;
+    }
+    if (out.levels.empty()) out.form = BlockForm::None;
+    return out;
+}
+
+std::vector<uint8_t> decode_level(const std::vector<uint8_t>& data, const BlockPicture& picture, size_t level) {
+    if (level >= picture.levels.size()) throw std::runtime_error("dds: no such level");
+    const BlockLevel& l = picture.levels[level];
+    switch (picture.form) {
+        case BlockForm::Bc4: return decode_bc45(data, l.offset, l.width, l.height, false);
+        case BlockForm::Bc5: return decode_bc45(data, l.offset, l.width, l.height, true);
+        case BlockForm::Bc1: return decode_dxt(data, l.offset, l.width, l.height, "DXT1");
+        case BlockForm::Bc2: return decode_dxt(data, l.offset, l.width, l.height, "DXT3");
+        case BlockForm::Bc3: return decode_dxt(data, l.offset, l.width, l.height, "DXT5");
+        case BlockForm::None: break;
+    }
+    throw std::runtime_error("dds: no blocks");
+}
+
+bool widen_bc1(const uint8_t* bc1, size_t bytes, std::vector<uint8_t>& bc3) {
+    const size_t blocks = bytes / 8, start = bc3.size();
+    for (size_t i = 0; i < blocks; ++i) {
+        const uint8_t* b = bc1 + i * 8;
+        if (rd16(b) > rd16(b + 2)) continue;
+        if (rd16(b) < rd16(b + 2)) return false;
+        for (uint32_t bits = rd32(b + 4), k = 0; k < 16; ++k, bits >>= 2)
+            if ((bits & 3) == 3) return false;
+    }
+    bc3.resize(start + blocks * 16, 0);
+    for (size_t i = 0; i < blocks; ++i) {
+        uint8_t* o = &bc3[start + i * 16];
+        o[0] = o[1] = 255;
+        std::memcpy(o + 8, bc1 + i * 8, 8);
+    }
+    return true;
 }
 
 }

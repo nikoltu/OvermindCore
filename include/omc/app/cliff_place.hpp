@@ -1,6 +1,7 @@
 #pragma once
 
 #include "omc/core/env_once.hpp"
+#include "omc/core/par_rows.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
@@ -8,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <map>
+#include <mutex>
 #include <set>
 #include <string>
 #include <vector>
@@ -19,6 +21,14 @@
 #include "omc/render/scene.hpp"
 
 namespace omc::app {
+
+inline bool cliff_cell_at(std::uint32_t index, std::uint32_t grid_w, int& cx, int& cy) {
+    constexpr std::uint32_t kLimit = 1u << 24;
+    if (grid_w == 0 || index % grid_w >= kLimit || index / grid_w >= kLimit) return false;
+    cx = int(index % grid_w);
+    cy = int(index / grid_w);
+    return true;
+}
 
 struct CliffField {
     std::map<std::string, formats::Model> pieces;
@@ -45,10 +55,27 @@ inline std::string cliff_xml_first(const std::string& xml, const std::string& op
 
 inline bool cliff_piece_is_ground(const formats::Model& m);
 
-inline CliffField place_cliffs(casc::Storage& store, const formats::LoadedMap& map, int order = 0,
-                               float tier_h = 2.0f, float ccx = 0, float ccy = 0, float crad = 0) {
-    CliffField cf;
-    if (map.cliff.empty()) return cf;
+template <class Cell, class Scan, class Join>
+inline void cliff_parts(std::size_t instances, std::vector<Cell>& cells, const Scan& scan, const Join& join) {
+    const int n = int(instances);
+    const int workers = std::getenv("OMC_CLIFF_SCAN_SERIAL_OLD") ? 0 : core::RowPool::instance().workers();
+    if (workers == 0 || n < 64) {
+        scan(0, n, cells);
+        return;
+    }
+    const std::vector<Cell> blank = cells;
+    std::mutex mu;
+    core::RowPool::instance().run(0, n, n / (workers + 1) + 1, [&](int a, int b) {
+        std::vector<Cell> own = blank;
+        scan(a, b, own);
+        const std::lock_guard<std::mutex> lk(mu);
+        for (std::size_t i = 0; i < cells.size(); ++i) cells[i] = join(cells[i], own[i]);
+    });
+}
+
+struct CliffSet { std::string mesh, root; std::vector<formats::M3Layer> skin; float native = 0.0f; std::uint32_t blend = 0; };
+
+inline std::vector<CliffSet> read_cliff_sets(casc::Storage& store, const formats::LoadedMap& map, CliffField& cf) {
     const std::string assetbase = "mods/liberty.sc2mod/base.sc2assets/";
     auto read_text = [&](const std::string& name) -> std::string {
         try { auto b = store.read_by_name(name); return std::string(b.begin(), b.end()); }
@@ -73,10 +100,9 @@ inline CliffField place_cliffs(casc::Storage& store, const formats::LoadedMap& m
         }
         if (!s.empty()) sets.push_back(s);
     }
-    if (sets.empty()) return cf;
+    if (sets.empty()) return {};
 
-    struct SetInfo { std::string mesh, root; std::vector<formats::M3Layer> skin; float native = 0.0f; std::uint32_t blend = 0; };
-    std::vector<SetInfo> setinfo(sets.size());
+    std::vector<CliffSet> setinfo(sets.size());
     for (std::size_t s = 0; s < sets.size(); ++s) {
         std::size_t cp = cliffxml.find("<CCliff id=\"" + sets[s] + "\">");
         const std::size_t ce = cp == std::string::npos ? std::string::npos : cliffxml.find("</CCliff>", cp);
@@ -107,39 +133,112 @@ inline CliffField place_cliffs(casc::Storage& store, const formats::LoadedMap& m
             else ++cf.missing_materials;
         } catch (...) { ++cf.missing_materials; }
     }
-    if (setinfo[0].mesh.empty()) return cf;
+    return setinfo;
+}
 
+inline int cliff_code(const int t[4], std::string& code) {
+    int best_r = 0;
+    for (int r = 1; r < 4; ++r)
+        for (int k = 0; k < 4; ++k) {
+            const int a = t[(k + r) & 3], b = t[(k + best_r) & 3];
+            if (a != b) { if (a < b) best_r = r; break; }
+        }
+    int mn = t[0], mx = t[0];
+    for (int k = 1; k < 4; ++k) { mn = t[k] < mn ? t[k] : mn; mx = t[k] > mx ? t[k] : mx; }
+    int shift = mx > 3 ? mx - 3 : 0;
+    if (mn - shift < 0 || OMC_ENV_ONCE("OMC_CLIFF_RELATIVE_CODES")) shift = mn;
+    code.clear();
+    for (int k = 0; k < 4; ++k) code += char('A' + (t[(k + best_r) & 3] - shift));
+    return best_r;
+}
+
+inline void clear_masked_vertices(casc::Storage& store, formats::Model& m) {
+    const formats::M3Layer* ml = formats::material_alpha_mask(m.materials[0]);
+    const int ch = formats::material_alpha_mask_channel(m.materials[0]);
+    const std::vector<float>& uv = ml->word40 == 1 && m.uvs1.size() >= std::size_t(m.vertex_count) * 2 ? m.uvs1 : m.uvs;
+    static std::map<std::string, std::pair<formats::DdsInfo, std::vector<std::uint8_t>>> masks;
+    auto mit = masks.find(ml->image_path);
+    if (mit == masks.end()) {
+        std::pair<formats::DdsInfo, std::vector<std::uint8_t>> d;
+        std::string ip = ml->image_path;
+        for (char& c : ip)
+            if (c == '\\') c = '/';
+        for (const char* r : {"mods/liberty.sc2mod/base.sc2assets/", "mods/core.sc2mod/base.sc2assets/", "mods/swarm.sc2mod/base.sc2assets/", "mods/void.sc2mod/base.sc2assets/", ""}) {
+            try { d.second = formats::dds_decode_rgba(store.read_by_name(std::string(r) + ip), d.first); } catch (...) { d.second.clear(); }
+            if (!d.second.empty()) break;
+        }
+        mit = masks.emplace(ml->image_path, std::move(d)).first;
+    }
+    const formats::DdsInfo& di = mit->second.first;
+    const std::vector<std::uint8_t>& px = mit->second.second;
+    if (!px.empty() && di.width && di.height && uv.size() >= std::size_t(m.vertex_count) * 2 &&
+        px.size() >= std::size_t(di.width) * di.height * 4) {
+        const float tu = ml->anim.uv_tiling[0] != 0.0f ? ml->anim.uv_tiling[0] : 1.0f, tv = ml->anim.uv_tiling[1] != 0.0f ? ml->anim.uv_tiling[1] : 1.0f;
+        const float mul = ml->raw_record.empty() ? 1.0f : ml->anim.bright_mult, add = ml->raw_record.empty() ? 0.0f : ml->anim.midtone_offset;
+        const int sel = ch == 1 ? 3 : ch - 2;
+        m.vertex_colors.assign(std::size_t(m.vertex_count) * 4, 255);
+        for (std::uint32_t v = 0; v < m.vertex_count; ++v) {
+            float fu = uv[std::size_t(v) * 2] * tu, fv = uv[std::size_t(v) * 2 + 1] * tv;
+            fu -= std::floor(fu); fv -= std::floor(fv);
+            const std::uint32_t x = std::min(di.width - 1, std::uint32_t(fu * float(di.width)));
+            const std::uint32_t y = std::min(di.height - 1, std::uint32_t(fv * float(di.height)));
+            const float a = std::clamp(float(px[(std::size_t(y) * di.width + x) * 4 + std::size_t(sel)]) / 255.0f * mul + add, 0.0f, 1.0f);
+            m.vertex_colors[std::size_t(v) * 4 + 3] = std::uint8_t(a * 255.0f + 0.5f);
+        }
+        m.vertex_flags |= 0x200u;
+        m.cliff_skin_opaque = false;
+    }
+}
+
+struct CliffPlacer {
+    casc::Storage& store;
+    const formats::LoadedMap& map;
+    CliffField& cf;
+    const std::vector<CliffSet>& setinfo;
+    const float tier_h, sign;
     const formats::CliffMap& cm = map.cliff;
-    auto lvl = [&](int x, int y) -> int {
-        if (x < 0 || y < 0 || x >= int(cm.width) || y >= int(cm.height)) return -1;
-        return int(cm.levels[std::size_t(y) * cm.width + x]);
-    };
     const formats::SyncHeightMap& shm = map.sync_height;
     const bool have_vlev = !shm.empty() && shm.level.size() == std::size_t(shm.width) * shm.height;
-    auto vlvl = [&](int x, int y) -> int {
+    const bool have_raw = cm.raw.size() == std::size_t(cm.width) * cm.height;
+    const std::vector<float> tier_z = formats::tier_heights(map);
+    const bool offset_once = std::getenv("OMC_CLIFF_OFFSET_OLD") == nullptr;
+    const float piece_offset = offset_once ? formats::engine_z_offset(map) : 0.0f;
+    std::vector<float> sculpt_of_level, pure_of_level;
+
+    CliffPlacer(casc::Storage& files, const formats::LoadedMap& from, CliffField& field, const std::vector<CliffSet>& sets, float tier_height, int order)
+        : store(files), map(from), cf(field), setinfo(sets), tier_h(tier_height), sign((order & 1) ? -1.0f : 1.0f) {}
+
+    int lvl(int x, int y) const {
+        if (x < 0 || y < 0 || x >= int(cm.width) || y >= int(cm.height)) return -1;
+        return int(cm.levels[std::size_t(y) * cm.width + x]);
+    }
+    int vlvl(int x, int y) const {
         if (!have_vlev) return -1;
         if (x < 0 || y < 0 || x >= int(shm.width) || y >= int(shm.height)) return -1;
         return int(shm.level[std::size_t(y) * shm.width + x]);
-    };
-    const bool have_raw = cm.raw.size() == std::size_t(cm.width) * cm.height;
-    auto is_ramp = [&](int x, int y) -> bool {
+    }
+    bool is_ramp(int x, int y) const {
         if (!have_raw || x < 0 || y < 0 || x >= int(cm.width) || y >= int(cm.height)) return false;
         return (cm.raw[std::size_t(y) * cm.width + x] & 63) != 0;
-    };
-    const std::vector<float> tier_z = formats::tier_heights(map);
-    auto tier_top = [&](int L) -> float {
+    }
+    float tier_top(int L) const {
         if (tier_z.empty()) return float(L) * tier_h;
         const std::size_t i = L < 0 ? 0 : std::size_t(L);
         return tier_z[i < tier_z.size() ? i : tier_z.size() - 1];
-    };
-    auto tier_rise = [&](int L) -> float {
+    }
+    float tier_rise(int L) const {
         if (tier_z.size() < 2) return tier_h;
         const std::size_t i = L < 0 ? 0 : std::size_t(L);
         if (i + 1 < tier_z.size()) return tier_z[i + 1] - tier_z[i];
         return tier_z[tier_z.size() - 1] - tier_z[tier_z.size() - 2];
-    };
-    std::vector<float> sculpt_of_level, pure_of_level;
-    if (!std::getenv("OMC_CLIFF_SCULPT_TWICE") && map.quantize.found && map.heightmap.width > 0 && map.heightmap.height > 0) {
+    }
+    float pure_top(int L) const {
+        const std::size_t i = L < 0 ? 0 : std::size_t(L);
+        if (i < pure_of_level.size() && pure_of_level[i] < 1e29f) return pure_of_level[i];
+        return tier_top(L) - (i < sculpt_of_level.size() ? sculpt_of_level[i] : 0.0f);
+    }
+
+    void measure_levels() {
         const float stdh = float(map.quantize.standard_height);
         const float zoff_pure = formats::engine_z_offset(map);
         std::map<int, std::vector<float>> by_level, pure_by_level;
@@ -165,16 +264,10 @@ inline CliffField place_cliffs(casc::Storage& store, const formats::LoadedMap& m
             sculpt_of_level[std::size_t(kv.first)] = kv.second[kv.second.size() / 2];
         }
     }
-    auto pure_top = [&](int L) -> float {
-        const std::size_t i = L < 0 ? 0 : std::size_t(L);
-        if (i < pure_of_level.size() && pure_of_level[i] < 1e29f) return pure_of_level[i];
-        return tier_top(L) - (i < sculpt_of_level.size() ? sculpt_of_level[i] : 0.0f);
-    };
-    const float sign = (order & 1) ? -1.0f : 1.0f;
 
-    auto load_piece = [&](int& si, const std::string& code, int var) -> const formats::Model* {
+    const formats::Model* load_piece(int& si, const std::string& code, int var) {
         if (si < 0 || si >= int(setinfo.size()) || setinfo[std::size_t(si)].mesh.empty()) si = 0;
-        const SetInfo& S = setinfo[std::size_t(si)];
+        const CliffSet& S = setinfo[std::size_t(si)];
         char vc = char('0' + (var >= 0 && var <= 3 ? var : 0));
         const std::string key = S.mesh + "_" + code + "_" + std::to_string(si) + "_" + vc;
         auto it = cf.pieces.find(key);
@@ -191,49 +284,83 @@ inline CliffField place_cliffs(casc::Storage& store, const formats::LoadedMap& m
             m.cliff_skin_opaque = (m.vertex_flags & 0x200u) == 0;
             static const bool kSolidMasked = std::getenv("OMC_CLIFF_SOLID_MASKED") != nullptr;
             if (m.cliff_skin_opaque && !kSolidMasked && m.vertex_count && !m.materials.empty() &&
-                formats::material_alpha_mask_channel(m.materials[0]) >= 1 && formats::material_alpha_mask_channel(m.materials[0]) <= 4) {
-                const formats::M3Layer* ml = formats::material_alpha_mask(m.materials[0]);
-                const int ch = formats::material_alpha_mask_channel(m.materials[0]);
-                const std::vector<float>& uv = ml->word40 == 1 && m.uvs1.size() >= std::size_t(m.vertex_count) * 2 ? m.uvs1 : m.uvs;
-                static std::map<std::string, std::pair<formats::DdsInfo, std::vector<std::uint8_t>>> masks;
-                auto mit = masks.find(ml->image_path);
-                if (mit == masks.end()) {
-                    std::pair<formats::DdsInfo, std::vector<std::uint8_t>> d;
-                    std::string ip = ml->image_path;
-                    for (char& c : ip)
-                        if (c == '\\') c = '/';
-                    for (const char* r : {"mods/liberty.sc2mod/base.sc2assets/", "mods/core.sc2mod/base.sc2assets/", "mods/swarm.sc2mod/base.sc2assets/", "mods/void.sc2mod/base.sc2assets/", ""}) {
-                        try { d.second = formats::dds_decode_rgba(store.read_by_name(std::string(r) + ip), d.first); } catch (...) { d.second.clear(); }
-                        if (!d.second.empty()) break;
-                    }
-                    mit = masks.emplace(ml->image_path, std::move(d)).first;
-                }
-                const formats::DdsInfo& di = mit->second.first;
-                const std::vector<std::uint8_t>& px = mit->second.second;
-                if (!px.empty() && di.width && di.height && uv.size() >= std::size_t(m.vertex_count) * 2 &&
-                    px.size() >= std::size_t(di.width) * di.height * 4) {
-                    const float tu = ml->anim.uv_tiling[0] != 0.0f ? ml->anim.uv_tiling[0] : 1.0f, tv = ml->anim.uv_tiling[1] != 0.0f ? ml->anim.uv_tiling[1] : 1.0f;
-                    const float mul = ml->raw_record.empty() ? 1.0f : ml->anim.bright_mult, add = ml->raw_record.empty() ? 0.0f : ml->anim.midtone_offset;
-                    const int sel = ch == 1 ? 3 : ch - 2;
-                    m.vertex_colors.assign(std::size_t(m.vertex_count) * 4, 255);
-                    for (std::uint32_t v = 0; v < m.vertex_count; ++v) {
-                        float fu = uv[std::size_t(v) * 2] * tu, fv = uv[std::size_t(v) * 2 + 1] * tv;
-                        fu -= std::floor(fu); fv -= std::floor(fv);
-                        const std::uint32_t x = std::min(di.width - 1, std::uint32_t(fu * float(di.width)));
-                        const std::uint32_t y = std::min(di.height - 1, std::uint32_t(fv * float(di.height)));
-                        const float a = std::clamp(float(px[(std::size_t(y) * di.width + x) * 4 + std::size_t(sel)]) / 255.0f * mul + add, 0.0f, 1.0f);
-                        m.vertex_colors[std::size_t(v) * 4 + 3] = std::uint8_t(a * 255.0f + 0.5f);
-                    }
-                    m.vertex_flags |= 0x200u;
-                    m.cliff_skin_opaque = false;
-                }
-            }
+                formats::material_alpha_mask_channel(m.materials[0]) >= 1 && formats::material_alpha_mask_channel(m.materials[0]) <= 4)
+                clear_masked_vertices(store, m);
             it = cf.pieces.emplace(key, std::move(m)).first;
         }
         return &it->second;
-    };
+    }
 
-    auto emit = [&](int si, const std::string& code_in, float wx, float wy, int mn, int steps, float xy, int var) {
+    int code_span(const std::string& code) const {
+        int span = 1;
+        {
+            char lo = 'Z', hi = 'A';
+            bool plain = true;
+            for (char ch : code) { plain = plain && ch >= 'A' && ch <= 'D'; lo = std::min(lo, ch); hi = std::max(hi, ch); }
+            if (plain) span = std::max(1, int(hi - lo));
+            else for (char ch : code) span = std::max(span, int(ch - 'A'));
+        }
+        return span;
+    }
+
+    void seat(const std::string& code, float wx, float wy, int mn, float xy, bool abs_code, float& base_z, float (&shear)[3], bool& on_pure) const {
+        on_pure = !sculpt_of_level.empty();
+        if (on_pure) base_z = pure_top(mn);
+        const float off = offset_once ? piece_offset : formats::engine_z_offset(map);
+        const float stdh = map.quantize.found ? float(map.quantize.standard_height) : 0.0f;
+        const bool has_sculpt = map.heightmap.width > 0 && map.heightmap.height > 0 && map.quantize.found;
+        const float h = xy >= 0.75f ? 1.0f : 0.5f;
+        const int n = xy >= 0.75f ? 3 : 2;
+        float lowest = 1e30f, sx = 0.0f, sy = 0.0f, sm = 0.0f, sxx = 0.0f;
+        int cnt = 0;
+        for (int j = 0; j < n; ++j)
+            for (int i = 0; i < n; ++i) {
+                const float dx = n == 3 ? float(i - 1) : (i ? h : -h), dy = n == 3 ? float(j - 1) : (j ? h : -h);
+                const int vx = int(std::lround(wx + dx)), vy = int(std::lround(wy + dy));
+                if (vx < 0 || vy < 0 || vx > int(cm.width) || vy > int(cm.height)) continue;
+                const float delta = has_sculpt ? formats::map_sculpt_height(map, std::uint32_t(vx), std::uint32_t(vy)) - stdh : 0.0f;
+                bool uniform = true;
+                if (on_pure)
+                    for (int oy = -1; oy <= 0 && uniform; ++oy)
+                        for (int ox = -1; ox <= 0 && uniform; ++ox) {
+                            const int cx2 = std::clamp(vx + ox, 0, int(cm.width) - 1), cy2 = std::clamp(vy + oy, 0, int(cm.height) - 1);
+                            const std::size_t k = std::size_t(cy2) * cm.width + std::size_t(cx2);
+                            uniform = int(cm.levels[k]) == lvl(std::clamp(vx, 0, int(cm.width) - 1), std::clamp(vy, 0, int(cm.height) - 1)) &&
+                                      !(have_raw && (cm.raw[k] & 63));
+                        }
+                if (uniform) lowest = std::min(lowest, formats::vertex_ground_z(map, tier_z, off, std::uint32_t(vx), std::uint32_t(vy)) - delta);
+                sx += dx * delta; sy += dy * delta; sm += delta; sxx += dx * dx;
+                ++cnt;
+            }
+        const float block_lowest = lowest;
+        float wide_lowest = lowest;
+        if (cnt && n == 3 && !OMC_ENV_ONCE("OMC_CLIFF_BASE_BLOCK_ONLY"))
+            for (int j = -2; j <= 2; ++j)
+                for (int i = -2; i <= 2; ++i) {
+                    const int vx = int(std::lround(wx)) + i, vy = int(std::lround(wy)) + j;
+                    if (vx < 1 || vy < 1 || vx >= int(cm.width) || vy >= int(cm.height)) continue;
+                    bool low = true;
+                    for (int oy = -1; oy <= 0 && low; ++oy)
+                        for (int ox = -1; ox <= 0 && low; ++ox) {
+                            const std::size_t k = std::size_t(vy + oy) * cm.width + std::size_t(vx + ox);
+                            low = int(cm.levels[k]) == mn && !(cm.raw.size() == cm.levels.size() && (cm.raw[k] & 63));
+                        }
+                    if (!low) continue;
+                    const float delta = has_sculpt ? formats::map_sculpt_height(map, std::uint32_t(vx), std::uint32_t(vy)) - stdh : 0.0f;
+                    wide_lowest = std::min(wide_lowest, formats::vertex_ground_z(map, tier_z, off, std::uint32_t(vx), std::uint32_t(vy)) - delta);
+                }
+        static const float kDrop = std::getenv("OMC_CLIFF_BASE_DROP") ? float(std::atof(std::getenv("OMC_CLIFF_BASE_DROP"))) : 3.25f;
+        if (OMC_ENV_ONCE("OMC_CLIFF_PIECE_DUMP") && block_lowest - wide_lowest > 0.5f)
+            std::fprintf(stderr, "[base] %s at %.1f %.1f mn %d block %.2f wide %.2f table %.2f\n", code.c_str(), double(wx), double(wy), mn, double(block_lowest), double(wide_lowest), double(base_z));
+        if (abs_code && code.find('A') != std::string::npos && block_lowest - wide_lowest <= kDrop) lowest = wide_lowest;
+        if (cnt) {
+            if (lowest < base_z - 0.5f) base_z = lowest;
+            if (sxx > 1e-6f) { shear[0] = sx / sxx; shear[1] = sy / sxx; }
+            shear[2] = sm / float(cnt);
+        }
+    }
+
+    void emit(int si, const std::string& code_in, float wx, float wy, int mn, int steps, float xy, int var) {
         std::string code = code_in;
         const formats::Model* piece = load_piece(si, code, var);
         if (piece->vertex_count == 0) {
@@ -247,7 +374,7 @@ inline CliffField place_cliffs(casc::Storage& store, const formats::LoadedMap& m
                 if (alt->vertex_count) { piece = alt; code = rel; }
             }
         }
-        const SetInfo& S = setinfo[std::size_t(si)];
+        const CliffSet& S = setinfo[std::size_t(si)];
         if (piece->vertex_count == 0) {
             ++cf.missing_pieces;
             cf.missing_codes.insert(code);
@@ -255,75 +382,13 @@ inline CliffField place_cliffs(casc::Storage& store, const formats::LoadedMap& m
         }
         render::SceneInstance inst;
         inst.model = piece;
-        int span = 1;
-        {
-            char lo = 'Z', hi = 'A';
-            bool plain = true;
-            for (char ch : code) { plain = plain && ch >= 'A' && ch <= 'D'; lo = std::min(lo, ch); hi = std::max(hi, ch); }
-            if (plain) span = std::max(1, int(hi - lo));
-            else for (char ch : code) span = std::max(span, int(ch - 'A'));
-        }
+        const int span = code_span(code);
         bool abs_code = true;
         for (char ch : code) abs_code = abs_code && ch >= 'A' && ch <= 'D';
         float base_z = tier_top(mn);
         float shear[3] = {0.0f, 0.0f, 0.0f};
         bool on_pure = false;
-        if (!OMC_ENV_ONCE("OMC_CLIFF_TIER_BASE")) {
-            on_pure = !sculpt_of_level.empty();
-            if (on_pure) base_z = pure_top(mn);
-            const float off = formats::engine_z_offset(map);
-            const float stdh = map.quantize.found ? float(map.quantize.standard_height) : 0.0f;
-            const bool has_sculpt = map.heightmap.width > 0 && map.heightmap.height > 0 && map.quantize.found;
-            const float h = xy >= 0.75f ? 1.0f : 0.5f;
-            const int n = xy >= 0.75f ? 3 : 2;
-            float lowest = 1e30f, sx = 0.0f, sy = 0.0f, sm = 0.0f, sxx = 0.0f;
-            int cnt = 0;
-            for (int j = 0; j < n; ++j)
-                for (int i = 0; i < n; ++i) {
-                    const float dx = n == 3 ? float(i - 1) : (i ? h : -h), dy = n == 3 ? float(j - 1) : (j ? h : -h);
-                    const int vx = int(std::lround(wx + dx)), vy = int(std::lround(wy + dy));
-                    if (vx < 0 || vy < 0 || vx > int(cm.width) || vy > int(cm.height)) continue;
-                    const float delta = has_sculpt ? formats::map_sculpt_height(map, std::uint32_t(vx), std::uint32_t(vy)) - stdh : 0.0f;
-                    bool uniform = true;
-                    if (on_pure)
-                        for (int oy = -1; oy <= 0 && uniform; ++oy)
-                            for (int ox = -1; ox <= 0 && uniform; ++ox) {
-                                const int cx2 = std::clamp(vx + ox, 0, int(cm.width) - 1), cy2 = std::clamp(vy + oy, 0, int(cm.height) - 1);
-                                const std::size_t k = std::size_t(cy2) * cm.width + std::size_t(cx2);
-                                uniform = int(cm.levels[k]) == lvl(std::clamp(vx, 0, int(cm.width) - 1), std::clamp(vy, 0, int(cm.height) - 1)) &&
-                                          !(have_raw && (cm.raw[k] & 63));
-                            }
-                    if (uniform) lowest = std::min(lowest, formats::vertex_ground_z(map, tier_z, off, std::uint32_t(vx), std::uint32_t(vy)) - delta);
-                    sx += dx * delta; sy += dy * delta; sm += delta; sxx += dx * dx;
-                    ++cnt;
-                }
-            const float block_lowest = lowest;
-            float wide_lowest = lowest;
-            if (cnt && n == 3 && !OMC_ENV_ONCE("OMC_CLIFF_BASE_BLOCK_ONLY"))
-                for (int j = -2; j <= 2; ++j)
-                    for (int i = -2; i <= 2; ++i) {
-                        const int vx = int(std::lround(wx)) + i, vy = int(std::lround(wy)) + j;
-                        if (vx < 1 || vy < 1 || vx >= int(cm.width) || vy >= int(cm.height)) continue;
-                        bool low = true;
-                        for (int oy = -1; oy <= 0 && low; ++oy)
-                            for (int ox = -1; ox <= 0 && low; ++ox) {
-                                const std::size_t k = std::size_t(vy + oy) * cm.width + std::size_t(vx + ox);
-                                low = int(cm.levels[k]) == mn && !(cm.raw.size() == cm.levels.size() && (cm.raw[k] & 63));
-                            }
-                        if (!low) continue;
-                        const float delta = has_sculpt ? formats::map_sculpt_height(map, std::uint32_t(vx), std::uint32_t(vy)) - stdh : 0.0f;
-                        wide_lowest = std::min(wide_lowest, formats::vertex_ground_z(map, tier_z, off, std::uint32_t(vx), std::uint32_t(vy)) - delta);
-                    }
-            static const float kDrop = std::getenv("OMC_CLIFF_BASE_DROP") ? float(std::atof(std::getenv("OMC_CLIFF_BASE_DROP"))) : 3.25f;
-            if (OMC_ENV_ONCE("OMC_CLIFF_PIECE_DUMP") && block_lowest - wide_lowest > 0.5f)
-                std::fprintf(stderr, "[base] %s at %.1f %.1f mn %d block %.2f wide %.2f table %.2f\n", code.c_str(), double(wx), double(wy), mn, double(block_lowest), double(wide_lowest), double(base_z));
-            if (abs_code && code.find('A') != std::string::npos && block_lowest - wide_lowest <= kDrop) lowest = wide_lowest;
-            if (cnt) {
-                if (lowest < base_z - 0.5f) base_z = lowest;
-                if (sxx > 1e-6f) { shear[0] = sx / sxx; shear[1] = sy / sxx; }
-                shear[2] = sm / float(cnt);
-            }
-        }
+        if (!OMC_ENV_ONCE("OMC_CLIFF_TIER_BASE")) seat(code, wx, wy, mn, xy, abs_code, base_z, shear, on_pure);
         const float top_z = !on_pure ? (span > 1 ? tier_top(mn + span) : tier_top(mn) + tier_rise(mn))
                             : span > 1 || std::size_t(mn) + 1 < tier_z.size() ? pure_top(mn + span)
                                                                                : pure_top(mn) + tier_rise(mn);
@@ -339,28 +404,13 @@ inline CliffField place_cliffs(casc::Storage& store, const formats::LoadedMap& m
         inst.team = {0, 0, 0, -1.0f};
         inst.seq = -1;
         cf.instances.push_back(inst);
-    };
-    auto codeify = [](const int t[4], std::string& code) -> int {
-        int best_r = 0;
-        for (int r = 1; r < 4; ++r)
-            for (int k = 0; k < 4; ++k) {
-                const int a = t[(k + r) & 3], b = t[(k + best_r) & 3];
-                if (a != b) { if (a < b) best_r = r; break; }
-            }
-        int mn = t[0], mx = t[0];
-        for (int k = 1; k < 4; ++k) { mn = t[k] < mn ? t[k] : mn; mx = t[k] > mx ? t[k] : mx; }
-        int shift = mx > 3 ? mx - 3 : 0;
-        if (mn - shift < 0 || OMC_ENV_ONCE("OMC_CLIFF_RELATIVE_CODES")) shift = mn;
-        code.clear();
-        for (int k = 0; k < 4; ++k) code += char('A' + (t[(k + best_r) & 3] - shift));
-        return best_r;
-    };
+    }
 
-    if (!map.cliff_cells.empty() && map.cliff_grid_w > 1) {
-        const int gw = int(map.cliff_grid_w);
+    void place_cells() {
         for (const formats::CliffCell& c : map.cliff_cells) {
             if (!(c.flag & 1)) continue;
-            const int cx = int(c.index) % gw, cy = int(c.index) / gw;
+            int cx = 0, cy = 0;
+            if (!cliff_cell_at(c.index, map.cliff_grid_w, cx, cy)) continue;
             int t[4];
             if (have_vlev) {
                 t[0] = vlvl(2 * cx, 2 * cy);
@@ -383,11 +433,13 @@ inline CliffField place_cliffs(casc::Storage& store, const formats::LoadedMap& m
                 if (t[0] == t[1] && t[1] == t[2] && t[2] == t[3]) continue;
             }
             std::string code;
-            const int steps = codeify(t, code);
+            const int steps = cliff_code(t, code);
             const int mn = std::min(std::min(t[0], t[1]), std::min(t[2], t[3]));
             emit(int(c.cid), code, float(2 * cx + 1), float(2 * cy + 1), mn, steps, 1.0f, int(c.cvar));
         }
-    } else {
+    }
+
+    void place_corners(float ccx, float ccy, float crad) {
         for (int vy = 1; vy < int(cm.height); ++vy)
             for (int vx = 1; vx < int(cm.width); ++vx) {
                 const int t[4] = {lvl(vx - 1, vy - 1), lvl(vx, vy - 1), lvl(vx, vy), lvl(vx - 1, vy)};
@@ -401,148 +453,149 @@ inline CliffField place_cliffs(casc::Storage& store, const formats::LoadedMap& m
                     if (ddx * ddx + ddy * ddy > crad * crad) continue;
                 }
                 std::string code;
-                const int steps = codeify(t, code);
+                const int steps = cliff_code(t, code);
                 const int mn = std::min(std::min(t[0], t[1]), std::min(t[2], t[3]));
                 emit(0, code, float(vx), float(vy), mn, steps, 0.5f, 0);
             }
     }
-    cf.first_ramp_instance = cf.instances.size();
-    if (have_vlev && !map.ramps.empty()) {
+
+    void emit_ramp(int si, const formats::RampFrame& f, bool left, int var, const formats::RampFrame& mid) {
         static const bool kOldFlanks = std::getenv("OMC_RAMP_OLD_FLANKS") != nullptr;
-        auto emit_ramp = [&](int si, const formats::RampFrame& f, bool left, int var, const formats::RampFrame& mid) {
-            if (!f.used()) return;
-            const float sgn_r[4] = {-1.0f, 1.0f, 1.0f, -1.0f};
-            const float sgn_u[4] = {-1.0f, -1.0f, 1.0f, 1.0f};
-            const float ramp_side = left ? 1.0f : -1.0f;
-            struct Miss { CliffField& cf; bool armed = true; ~Miss() { if (armed) ++cf.unresolved_ramp_frames; } } miss{cf};
-            if (f.w <= 0.0f || f.h <= 0.0f) return;
-            int lv[4];
-            bool on_deck[4];
-            float corner_z[4];
-            const float zoff = formats::engine_z_offset(map);
-            for (int k = 0; k < 4; ++k) {
-                const float x = f.cx + sgn_r[k] * f.w * f.rx + sgn_u[k] * f.h * f.ux;
-                const float y = f.cy + sgn_r[k] * f.w * f.ry + sgn_u[k] * f.h * f.uy;
-                lv[k] = vlvl(int(std::lround(x)), int(std::lround(y)));
-                if (lv[k] < 0) return;
-                on_deck[k] = sgn_r[k] == ramp_side;
-                if (!kOldFlanks && mid.used() && mid.w > 0.0f)
-                    on_deck[k] = std::fabs((x - mid.cx) * mid.rx + (y - mid.cy) * mid.ry) <= mid.w + 0.01f;
-                corner_z[k] = formats::vertex_ground_z(map, tier_z, zoff, std::uint32_t(std::lround(x)), std::uint32_t(std::lround(y)));
+        if (!f.used()) return;
+        const float sgn_r[4] = {-1.0f, 1.0f, 1.0f, -1.0f};
+        const float sgn_u[4] = {-1.0f, -1.0f, 1.0f, 1.0f};
+        const float ramp_side = left ? 1.0f : -1.0f;
+        struct Miss { CliffField& cf; bool armed = true; ~Miss() { if (armed) ++cf.unresolved_ramp_frames; } } miss{cf};
+        if (f.w <= 0.0f || f.h <= 0.0f) return;
+        int lv[4];
+        bool on_deck[4];
+        float corner_z[4];
+        const float zoff = offset_once ? piece_offset : formats::engine_z_offset(map);
+        for (int k = 0; k < 4; ++k) {
+            const float x = f.cx + sgn_r[k] * f.w * f.rx + sgn_u[k] * f.h * f.ux;
+            const float y = f.cy + sgn_r[k] * f.w * f.ry + sgn_u[k] * f.h * f.uy;
+            lv[k] = vlvl(int(std::lround(x)), int(std::lround(y)));
+            if (lv[k] < 0) return;
+            on_deck[k] = sgn_r[k] == ramp_side;
+            if (!kOldFlanks && mid.used() && mid.w > 0.0f)
+                on_deck[k] = std::fabs((x - mid.cx) * mid.rx + (y - mid.cy) * mid.ry) <= mid.w + 0.01f;
+            corner_z[k] = formats::vertex_ground_z(map, tier_z, zoff, std::uint32_t(std::lround(x)), std::uint32_t(std::lround(y)));
+        }
+        int lo = lv[0];
+        for (int k = 1; k < 4; ++k) lo = lv[k] < lo ? lv[k] : lo;
+        const int base = lo > 0 ? lo - 1 : 0;
+        std::string letters(4, ' ');
+        for (int k = 0; k < 4; ++k) {
+            const int rel = lv[k] - base;
+            if (on_deck[k]) {
+                if (rel < 1 || rel > 3) return;
+                letters[std::size_t(k)] = "QRS"[rel - 1];
+            } else {
+                if (rel > 3) return;
+                letters[std::size_t(k)] = "ABCD"[rel];
             }
-            int lo = lv[0];
-            for (int k = 1; k < 4; ++k) lo = lv[k] < lo ? lv[k] : lo;
-            const int base = lo > 0 ? lo - 1 : 0;
-            std::string letters(4, ' ');
+        }
+        std::vector<std::string> cands{letters};
+        for (int mask = 1; mask < 4; ++mask) {
+            std::string c = letters;
+            bool changed = false;
+            int far = 0;
             for (int k = 0; k < 4; ++k) {
+                if (on_deck[k]) continue;
                 const int rel = lv[k] - base;
-                if (on_deck[k]) {
-                    if (rel < 1 || rel > 3) return;
-                    letters[std::size_t(k)] = "QRS"[rel - 1];
-                } else {
-                    if (rel > 3) return;
-                    letters[std::size_t(k)] = "ABCD"[rel];
-                }
+                if ((mask >> far) & 1 && rel >= 1 && rel <= 3) { c[std::size_t(k)] = "QRS"[rel - 1]; changed = true; }
+                ++far;
             }
-            std::vector<std::string> cands{letters};
-            for (int mask = 1; mask < 4; ++mask) {
-                std::string c = letters;
-                bool changed = false;
-                int far = 0;
-                for (int k = 0; k < 4; ++k) {
-                    if (on_deck[k]) continue;
-                    const int rel = lv[k] - base;
-                    if ((mask >> far) & 1 && rel >= 1 && rel <= 3) { c[std::size_t(k)] = "QRS"[rel - 1]; changed = true; }
-                    ++far;
-                }
-                if (changed) cands.push_back(c);
+            if (changed) cands.push_back(c);
+        }
+        const float want_r = 2.0f * f.w, want_u = 2.0f * f.h;
+        for (const std::string& cand : cands)
+        for (int yaw = 0; yaw < 4; ++yaw) {
+            std::string code(4, ' ');
+            for (int k = 0; k < 4; ++k) code[std::size_t(k)] = cand[std::size_t((k + yaw) & 3)];
+            int use = si;
+            const formats::Model* piece = load_piece(use, code, var);
+            if (piece->vertex_count == 0) continue;
+            const float ex = piece->bounds_max[0] - piece->bounds_min[0];
+            const float ey = piece->bounds_max[1] - piece->bounds_min[1];
+            const float need_x = (yaw & 1) ? want_u : want_r;
+            const float need_y = (yaw & 1) ? want_r : want_u;
+            if (need_x != need_y) {
+                const bool frame_x_longer = need_x > need_y;
+                const bool mesh_x_longer = ex > ey;
+                if (frame_x_longer != mesh_x_longer) continue;
             }
-            const float want_r = 2.0f * f.w, want_u = 2.0f * f.h;
-            for (const std::string& cand : cands)
-            for (int yaw = 0; yaw < 4; ++yaw) {
-                std::string code(4, ' ');
-                for (int k = 0; k < 4; ++k) code[std::size_t(k)] = cand[std::size_t((k + yaw) & 3)];
-                int use = si;
-                const formats::Model* piece = load_piece(use, code, var);
-                if (piece->vertex_count == 0) continue;
-                const float ex = piece->bounds_max[0] - piece->bounds_min[0];
-                const float ey = piece->bounds_max[1] - piece->bounds_min[1];
-                const float need_x = (yaw & 1) ? want_u : want_r;
-                const float need_y = (yaw & 1) ? want_r : want_u;
-                if (need_x != need_y) {
-                    const bool frame_x_longer = need_x > need_y;
-                    const bool mesh_x_longer = ex > ey;
-                    if (frame_x_longer != mesh_x_longer) continue;
-                }
-                int lo = lv[0], hi = lv[0];
-                for (int k = 1; k < 4; ++k) { lo = lv[k] < lo ? lv[k] : lo; hi = lv[k] > hi ? lv[k] : hi; }
-                const float rspan = piece->bounds_max[2] - piece->bounds_min[2];
-                const float rnative = setinfo[std::size_t(use)].native > 0.0f
-                                          ? setinfo[std::size_t(use)].native
-                                          : rspan;
-                const float zscale = rnative > 1e-3f && hi > lo
-                                         ? (tier_top(hi) - tier_top(lo)) / rnative
-                                         : 1.0f;
-                render::SceneInstance inst;
-                inst.model = piece;
-                float base_z = tier_top(lo) - zscale * piece->bounds_min[2], zs = zscale;
-                float fshear[3] = {0.0f, 0.0f, 0.0f};
-                if (!kOldFlanks) {
-                    float cz[4] = {corner_z[0], corner_z[1], corner_z[2], corner_z[3]};
-                    static const bool kFlankSculptOld = std::getenv("OMC_CLIFF_SCULPT_TWICE") != nullptr;
-                    const bool has_sculpt = !kFlankSculptOld && map.heightmap.width > 0 && map.heightmap.height > 0 && map.quantize.found;
-                    if (has_sculpt) {
-                        const float stdh = float(map.quantize.standard_height);
-                        auto delta_at = [&](float x, float y) {
-                            const long vx = std::lround(x), vy = std::lround(y);
-                            if (vx < 0 || vy < 0 || vx > long(cm.width) || vy > long(cm.height)) return 0.0f;
-                            return formats::map_sculpt_height(map, std::uint32_t(vx), std::uint32_t(vy)) - stdh;
-                        };
-                        for (int k = 0; k < 4; ++k) {
-                            const float x = f.cx + sgn_r[k] * f.w * f.rx + sgn_u[k] * f.h * f.ux;
-                            const float y = f.cy + sgn_r[k] * f.w * f.ry + sgn_u[k] * f.h * f.uy;
-                            cz[k] -= delta_at(x, y);
-                        }
-                        const int ex = int(std::ceil(std::max(std::fabs(f.w * f.rx) + std::fabs(f.h * f.ux), std::fabs(f.w * f.ry) + std::fabs(f.h * f.uy))));
-                        float sx = 0.0f, sy = 0.0f, sm = 0.0f, sxx = 0.0f, syy = 0.0f;
-                        int cnt = 0;
-                        for (int j = -ex; j <= ex; ++j)
-                            for (int i = -ex; i <= ex; ++i) {
-                                const float d = delta_at(f.cx + float(i), f.cy + float(j));
-                                sx += float(i) * d; sy += float(j) * d; sm += d; sxx += float(i * i); syy += float(j * j);
-                                ++cnt;
-                            }
-                        if (cnt) {
-                            fshear[0] = sxx > 0.0f ? sx / sxx : 0.0f;
-                            fshear[1] = syy > 0.0f ? sy / syy : 0.0f;
-                            fshear[2] = sm / float(cnt);
-                        }
+            int lo = lv[0], hi = lv[0];
+            for (int k = 1; k < 4; ++k) { lo = lv[k] < lo ? lv[k] : lo; hi = lv[k] > hi ? lv[k] : hi; }
+            const float rspan = piece->bounds_max[2] - piece->bounds_min[2];
+            const float rnative = setinfo[std::size_t(use)].native > 0.0f
+                                      ? setinfo[std::size_t(use)].native
+                                      : rspan;
+            const float zscale = rnative > 1e-3f && hi > lo
+                                     ? (tier_top(hi) - tier_top(lo)) / rnative
+                                     : 1.0f;
+            render::SceneInstance inst;
+            inst.model = piece;
+            float base_z = tier_top(lo) - zscale * piece->bounds_min[2], zs = zscale;
+            float fshear[3] = {0.0f, 0.0f, 0.0f};
+            if (!kOldFlanks) {
+                float cz[4] = {corner_z[0], corner_z[1], corner_z[2], corner_z[3]};
+                static const bool kFlankSculptOld = std::getenv("OMC_CLIFF_SCULPT_TWICE") != nullptr;
+                const bool has_sculpt = !kFlankSculptOld && map.heightmap.width > 0 && map.heightmap.height > 0 && map.quantize.found;
+                if (has_sculpt) {
+                    const float stdh = float(map.quantize.standard_height);
+                    auto delta_at = [&](float x, float y) {
+                        const long vx = std::lround(x), vy = std::lround(y);
+                        if (vx < 0 || vy < 0 || vx > long(cm.width) || vy > long(cm.height)) return 0.0f;
+                        return formats::map_sculpt_height(map, std::uint32_t(vx), std::uint32_t(vy)) - stdh;
+                    };
+                    for (int k = 0; k < 4; ++k) {
+                        const float x = f.cx + sgn_r[k] * f.w * f.rx + sgn_u[k] * f.h * f.ux;
+                        const float y = f.cy + sgn_r[k] * f.w * f.ry + sgn_u[k] * f.h * f.uy;
+                        cz[k] -= delta_at(x, y);
                     }
-                    const float zlo = std::min(std::min(cz[0], cz[1]), std::min(cz[2], cz[3]));
-                    const float zhi = std::max(std::max(cz[0], cz[1]), std::max(cz[2], cz[3]));
-                    base_z = zlo;
-                    zs = hi > lo && zhi - zlo > 1e-3f ? (zhi - zlo) / (2.0f * float(hi - lo)) : 1.0f;
+                    const int ex = int(std::ceil(std::max(std::fabs(f.w * f.rx) + std::fabs(f.h * f.ux), std::fabs(f.w * f.ry) + std::fabs(f.h * f.uy))));
+                    float sx = 0.0f, sy = 0.0f, sm = 0.0f, sxx = 0.0f, syy = 0.0f;
+                    int cnt = 0;
+                    for (int j = -ex; j <= ex; ++j)
+                        for (int i = -ex; i <= ex; ++i) {
+                            const float d = delta_at(f.cx + float(i), f.cy + float(j));
+                            sx += float(i) * d; sy += float(j) * d; sm += d; sxx += float(i * i); syy += float(j * j);
+                            ++cnt;
+                        }
+                    if (cnt) {
+                        fshear[0] = sxx > 0.0f ? sx / sxx : 0.0f;
+                        fshear[1] = syy > 0.0f ? sy / syy : 0.0f;
+                        fshear[2] = sm / float(cnt);
+                    }
                 }
-                inst.world = render::translation(f.cx, f.cy, base_z) *
-                             render::rotation_z(std::atan2(f.ry, f.rx) +
-                                                sign * float(yaw) * 1.5707963f) *
-                             render::scaling(1.0f, 1.0f, zs);
-                inst.world.m[2] += fshear[0] * inst.world.m[0] + fshear[1] * inst.world.m[1];
-                inst.world.m[6] += fshear[0] * inst.world.m[4] + fshear[1] * inst.world.m[5];
-                inst.world.m[14] += fshear[2];
-                inst.team = {0, 0, 0, -1.0f};
-                inst.seq = -1;
-                if (std::getenv("OMC_RAMP_TRACE"))
-                    std::fprintf(stderr, "[ramp] %s c=(%.1f,%.1f) lv=%d%d%d%d read=%s code=%s yaw=%d verts=%u bounds x %.2f..%.2f y %.2f..%.2f z %.2f..%.2f zscale %.3f base %.2f\n",
-                                 left ? "L" : "R", double(f.cx), double(f.cy), lv[0], lv[1], lv[2], lv[3], letters.c_str(), code.c_str(), yaw, piece->vertex_count,
-                                 double(piece->bounds_min[0]), double(piece->bounds_max[0]), double(piece->bounds_min[1]), double(piece->bounds_max[1]),
-                                 double(piece->bounds_min[2]), double(piece->bounds_max[2]), double(zs), double(base_z));
-                cf.instances.push_back(inst);
-                ++cf.ramp_pieces;
-                miss.armed = false;
-                return;
+                const float zlo = std::min(std::min(cz[0], cz[1]), std::min(cz[2], cz[3]));
+                const float zhi = std::max(std::max(cz[0], cz[1]), std::max(cz[2], cz[3]));
+                base_z = zlo;
+                zs = hi > lo && zhi - zlo > 1e-3f ? (zhi - zlo) / (2.0f * float(hi - lo)) : 1.0f;
             }
-        };
+            inst.world = render::translation(f.cx, f.cy, base_z) *
+                         render::rotation_z(std::atan2(f.ry, f.rx) +
+                                            sign * float(yaw) * 1.5707963f) *
+                         render::scaling(1.0f, 1.0f, zs);
+            inst.world.m[2] += fshear[0] * inst.world.m[0] + fshear[1] * inst.world.m[1];
+            inst.world.m[6] += fshear[0] * inst.world.m[4] + fshear[1] * inst.world.m[5];
+            inst.world.m[14] += fshear[2];
+            inst.team = {0, 0, 0, -1.0f};
+            inst.seq = -1;
+            if (std::getenv("OMC_RAMP_TRACE"))
+                std::fprintf(stderr, "[ramp] %s c=(%.1f,%.1f) lv=%d%d%d%d read=%s code=%s yaw=%d verts=%u bounds x %.2f..%.2f y %.2f..%.2f z %.2f..%.2f zscale %.3f base %.2f\n",
+                             left ? "L" : "R", double(f.cx), double(f.cy), lv[0], lv[1], lv[2], lv[3], letters.c_str(), code.c_str(), yaw, piece->vertex_count,
+                             double(piece->bounds_min[0]), double(piece->bounds_max[0]), double(piece->bounds_min[1]), double(piece->bounds_max[1]),
+                             double(piece->bounds_min[2]), double(piece->bounds_max[2]), double(zs), double(base_z));
+            cf.instances.push_back(inst);
+            ++cf.ramp_pieces;
+            miss.armed = false;
+            return;
+        }
+    }
+
+    void place_ramps() {
         for (const formats::TerrainRamp& r : map.ramps) {
             emit_ramp(int(r.cid), r.left_lo, true, int(r.left_lo_var), r.mid);
             emit_ramp(int(r.cid), r.right_lo, false, int(r.right_lo_var), r.mid);
@@ -551,7 +604,7 @@ inline CliffField place_cliffs(casc::Storage& store, const formats::LoadedMap& m
         }
     }
 
-    if (!std::getenv("OMC_CLIFF_NO_CONFORM") && !std::getenv("OMC_RAMP_OLD_FLANKS")) {
+    void conform_to_ground() {
         constexpr float kSnap = 0.25f;
         const float zoff = formats::engine_z_offset(map);
         const float FW = float(cm.width), FH = float(cm.height);
@@ -585,36 +638,54 @@ inline CliffField place_cliffs(casc::Storage& store, const formats::LoadedMap& m
             if (moved) in.model = &cf.pieces.emplace("#conf" + std::to_string(i), std::move(copy)).first->second;
         }
     }
-    if (std::getenv("OMC_CLIFF_PIECE_DUMP")) {
-        for (const auto& kv : cf.pieces) {
-            const formats::Model* pm = &kv.second;
-            const char* code = kv.first.c_str();
-            std::fprintf(stderr, "[piece] %s verts=%u idx=%zu flags=%x\n", code, pm->vertex_count, pm->indices.size(), unsigned(pm->vertex_flags));
-            for (std::uint32_t v = 0; v < pm->vertex_count; ++v)
-                std::fprintf(stderr, "[pv] %s %u %.4f %.4f %.4f %d\n", code, v, double(pm->positions[v * 3]), double(pm->positions[v * 3 + 1]), double(pm->positions[v * 3 + 2]),
-                             pm->vertex_colors.size() >= std::size_t(pm->vertex_count) * 4 ? int(pm->vertex_colors[std::size_t(v) * 4 + 3]) : -1);
-            for (const formats::M3Region& pr : pm->regions)
-                for (std::uint32_t t = 0; t + 2 < pr.num_indices; t += 3)
-                    std::fprintf(stderr, "[pt] %s %u %u %u\n", code, pr.first_vertex + pm->indices[pr.first_index + t], pr.first_vertex + pm->indices[pr.first_index + t + 1],
-                                 pr.first_vertex + pm->indices[pr.first_index + t + 2]);
-        }
-        for (std::size_t i = 0; i < cf.instances.size(); ++i) {
-            const render::SceneInstance& in = cf.instances[i];
-            const char* key = "?";
-            for (const auto& kv : cf.pieces) if (&kv.second == in.model) key = kv.first.c_str();
-            std::fprintf(stderr, "[cpl] %s %d", key, int(i >= cf.first_ramp_instance));
-            for (int k = 0; k < 16; ++k) std::fprintf(stderr, " %.4f", double(in.world.m[std::size_t(k)]));
-            std::fprintf(stderr, "\n");
-        }
+};
+
+inline void dump_cliff_pieces(const CliffField& cf) {
+    for (const auto& kv : cf.pieces) {
+        const formats::Model* pm = &kv.second;
+        const char* code = kv.first.c_str();
+        std::fprintf(stderr, "[piece] %s verts=%u idx=%zu flags=%x\n", code, pm->vertex_count, pm->indices.size(), unsigned(pm->vertex_flags));
+        for (std::uint32_t v = 0; v < pm->vertex_count; ++v)
+            std::fprintf(stderr, "[pv] %s %u %.4f %.4f %.4f %d\n", code, v, double(pm->positions[v * 3]), double(pm->positions[v * 3 + 1]), double(pm->positions[v * 3 + 2]),
+                         pm->vertex_colors.size() >= std::size_t(pm->vertex_count) * 4 ? int(pm->vertex_colors[std::size_t(v) * 4 + 3]) : -1);
+        for (const formats::M3Region& pr : pm->regions)
+            for (std::uint32_t t = 0; t + 2 < pr.num_indices; t += 3)
+                std::fprintf(stderr, "[pt] %s %u %u %u\n", code, pr.first_vertex + pm->indices[pr.first_index + t], pr.first_vertex + pm->indices[pr.first_index + t + 1],
+                             pr.first_vertex + pm->indices[pr.first_index + t + 2]);
     }
-    if (const char* only = std::getenv("OMC_CLIFF_ONLY")) {
-        const std::string o = only;
-        if (o == "walls") cf.instances.resize(cf.first_ramp_instance);
-        else if (o == "ramps") { cf.instances.erase(cf.instances.begin(), cf.instances.begin() + std::ptrdiff_t(cf.first_ramp_instance)); cf.first_ramp_instance = 0; }
-        else if (o == "none") { cf.instances.clear(); cf.first_ramp_instance = 0; }
+    for (std::size_t i = 0; i < cf.instances.size(); ++i) {
+        const render::SceneInstance& in = cf.instances[i];
+        const char* key = "?";
+        for (const auto& kv : cf.pieces) if (&kv.second == in.model) key = kv.first.c_str();
+        std::fprintf(stderr, "[cpl] %s %d", key, int(i >= cf.first_ramp_instance));
+        for (int k = 0; k < 16; ++k) std::fprintf(stderr, " %.4f", double(in.world.m[std::size_t(k)]));
+        std::fprintf(stderr, "\n");
     }
-    return cf;
 }
+
+inline CliffField place_cliffs(casc::Storage& store, const formats::LoadedMap& map, int order = 0,
+                               float tier_h = 2.0f, float ccx = 0, float ccy = 0, float crad = 0) {
+    CliffField cf;
+    if (map.cliff.empty()) return cf;
+    const std::vector<CliffSet> setinfo = read_cliff_sets(store, map, cf);
+    if (setinfo.empty() || setinfo[0].mesh.empty()) return cf;
+
+    CliffPlacer placer(store, map, cf, setinfo, tier_h, order);
+    if (!std::getenv("OMC_CLIFF_SCULPT_TWICE") && map.quantize.found && map.heightmap.width > 0 && map.heightmap.height > 0) placer.measure_levels();
+    if (!map.cliff_cells.empty() && map.cliff_grid_w > 1) placer.place_cells();
+    else placer.place_corners(ccx, ccy, crad);
+    cf.first_ramp_instance = cf.instances.size();
+    if (placer.have_vlev && !map.ramps.empty()) placer.place_ramps();
+    if (!std::getenv("OMC_CLIFF_NO_CONFORM") && !std::getenv("OMC_RAMP_OLD_FLANKS")) placer.conform_to_ground();
+    if (std::getenv("OMC_CLIFF_PIECE_DUMP")) dump_cliff_pieces(cf);
+        if (const char* only = std::getenv("OMC_CLIFF_ONLY")) {
+            const std::string o = only;
+            if (o == "walls") cf.instances.resize(cf.first_ramp_instance);
+            else if (o == "ramps") { cf.instances.erase(cf.instances.begin(), cf.instances.begin() + std::ptrdiff_t(cf.first_ramp_instance)); cf.first_ramp_instance = 0; }
+            else if (o == "none") { cf.instances.clear(); cf.first_ramp_instance = 0; }
+        }
+        return cf;
+    }
 
 inline bool cliff_piece_is_ground(const formats::Model& m) {
     return m.vertex_alpha_coverage && !m.cliff_skin_opaque && m.vertex_colors.size() >= std::size_t(m.vertex_count) * 4;
@@ -656,7 +727,9 @@ inline std::vector<std::uint8_t> cliff_ground_cells(const CliffField& cf, const 
                 }
         }
         static constexpr float kOff[5][2] = {{0.5f, 0.5f}, {0.2f, 0.2f}, {0.8f, 0.2f}, {0.2f, 0.8f}, {0.8f, 0.8f}};
-        for (const render::SceneInstance& inst : cf.instances) {
+        const auto scan = [&](int from, int to, std::vector<std::uint8_t>& cover) {
+        for (int n = from; n < to; ++n) {
+            const render::SceneInstance& inst = cf.instances[std::size_t(n)];
             if (!inst.model || !cliff_piece_is_ground(*inst.model)) continue;
             const formats::Model& m = *inst.model;
             const float* M = inst.world.m.data();
@@ -700,6 +773,8 @@ inline std::vector<std::uint8_t> cliff_ground_cells(const CliffField& cf, const 
                 }
             }
         }
+        };
+        cliff_parts(cf.instances.size(), cover, scan, [](std::uint8_t a, std::uint8_t b) { return std::uint8_t(a | b); });
         for (std::size_t i = 0; i < cells.size(); ++i)
             if (cover[i] != 31) cells[i] = 0;
     }
@@ -720,7 +795,9 @@ inline std::size_t append_cliff_ground(formats::Model& ground, const CliffField&
         auto build_low = [&]() {
             low.assign(std::size_t(CW) * CH, 1e30f);
             static constexpr float kOff[5][2] = {{0.5f, 0.5f}, {0.2f, 0.2f}, {0.8f, 0.2f}, {0.2f, 0.8f}, {0.8f, 0.8f}};
-            for (const render::SceneInstance& inst : cf.instances) {
+            const auto scan = [&](int from, int to, std::vector<float>& low) {
+            for (int n = from; n < to; ++n) {
+                const render::SceneInstance& inst = cf.instances[std::size_t(n)];
                 if (!inst.model || !cliff_piece_is_ground(*inst.model)) continue;
                 const formats::Model& m = *inst.model;
                 const float* M = inst.world.m.data();
@@ -769,6 +846,8 @@ inline std::size_t append_cliff_ground(formats::Model& ground, const CliffField&
                     }
                 }
             }
+            };
+            cliff_parts(cf.instances.size(), low, scan, [](float a, float b) { return std::min(a, b); });
         };
         for (std::size_t ri = ground.regions.size(); ri-- > 0;) {
             const formats::M3Region& rg = ground.regions[ri];
@@ -942,8 +1021,16 @@ inline std::size_t apply_cliff_depth_gain(CliffField& cf) {
 
 inline std::size_t weld_cliff_seams(CliffField& cf) {
     if (std::getenv("OMC_CLIFF_SEAM_WELD_OLD")) return 0;
+    static const bool kMapOld = std::getenv("OMC_CLIFF_WELD_MAP_OLD") != nullptr;
     struct Ref { float z; std::uint32_t inst; std::uint32_t vert; };
+    struct Placed { long long x, y; Ref ref; };
     std::map<std::pair<long long, long long>, std::vector<Ref>> cells;
+    std::vector<Placed> flat;
+    if (!kMapOld) {
+        std::size_t n = 0;
+        for (const render::SceneInstance& in : cf.instances) n += in.model ? in.model->vertex_count : 0;
+        flat.reserve(n);
+    }
     for (std::size_t i = 0; i < cf.instances.size(); ++i) {
         const render::SceneInstance& in = cf.instances[i];
         if (!in.model || in.model->positions.size() < std::size_t(in.model->vertex_count) * 3) continue;
@@ -955,13 +1042,14 @@ inline std::size_t weld_cliff_seams(CliffField& cf) {
             const float wx = M[0] * x + M[4] * y + M[8] * z + M[12];
             const float wy = M[1] * x + M[5] * y + M[9] * z + M[13];
             const float wz = M[2] * x + M[6] * y + M[10] * z + M[14];
-            cells[{std::llround(double(wx) * 1000.0), std::llround(double(wy) * 1000.0)}].push_back({wz, std::uint32_t(i), v});
+            const long long kx = std::llround(double(wx) * 1000.0), ky = std::llround(double(wy) * 1000.0);
+            if (kMapOld) cells[{kx, ky}].push_back({wz, std::uint32_t(i), v});
+            else flat.push_back({kx, ky, {wz, std::uint32_t(i), v}});
         }
     }
     std::map<std::uint32_t, std::vector<std::pair<std::uint32_t, float>>> moves;
-    for (auto& kv : cells) {
-        std::vector<Ref>& refs = kv.second;
-        if (refs.size() < 2) continue;
+    const auto weld = [&moves](std::vector<Ref>& refs) {
+        if (refs.size() < 2) return;
         std::sort(refs.begin(), refs.end(), [](const Ref& a, const Ref& b) { return a.z < b.z; });
         std::size_t s = 0;
         while (s < refs.size()) {
@@ -977,6 +1065,23 @@ inline std::size_t weld_cliff_seams(CliffField& cf) {
             if (multi && refs[e - 1].z - refs[s].z > 1e-5f)
                 for (std::size_t k = s; k < e; ++k) moves[refs[k].inst].push_back({refs[k].vert, target});
             s = e;
+        }
+    };
+    for (auto& kv : cells) weld(kv.second);
+    if (!flat.empty()) {
+        std::sort(flat.begin(), flat.end(), [](const Placed& a, const Placed& b) {
+            return a.x != b.x ? a.x < b.x : a.y != b.y ? a.y < b.y : a.ref.inst != b.ref.inst ? a.ref.inst < b.ref.inst : a.ref.vert < b.ref.vert;
+        });
+        std::vector<Ref> refs;
+        for (std::size_t a = 0; a < flat.size();) {
+            std::size_t b = a + 1;
+            while (b < flat.size() && flat[b].x == flat[a].x && flat[b].y == flat[a].y) ++b;
+            if (b - a > 1) {
+                refs.clear();
+                for (std::size_t k = a; k < b; ++k) refs.push_back(flat[k].ref);
+                weld(refs);
+            }
+            a = b;
         }
     }
     for (auto& kv : moves) {

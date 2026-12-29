@@ -2,10 +2,12 @@
 
 #include <string>
 
-#include "omc/data/catalog.hpp"
+#include "omc/data/behavior_records.hpp"
 
 namespace omc::data {
 
-void fold_modification_layers(const Catalog& cat, const std::string& behavior_id, Catalog::BehaviorBuff& bb);
+class Catalog;
+
+void fold_modification_layers(const Catalog& cat, const std::string& behavior_id, BehaviorBuff& bb);
 
 }

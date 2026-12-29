@@ -4,10 +4,13 @@
 #include <string>
 #include <vector>
 
-#include "omc/app/ability.hpp"
+#include "omc/rules/ability.hpp"
 #include "omc/data/actor_catalog.hpp"
 #include "omc/render/actor.hpp"
-#include "omc/sim/world.hpp"
+
+namespace omc::sim {
+class World;
+}
 
 namespace omc::app {
 

@@ -76,7 +76,6 @@ public:
     const_iterator begin() const { return const_iterator(p_.data()); }
     const_iterator end() const { return const_iterator(p_.data() + p_.size()); }
     const_iterator cbegin() const { return begin(); }
-    const_iterator cend() const { return end(); }
     const_reverse_iterator rbegin() const { return const_reverse_iterator(end()); }
     const_reverse_iterator rend() const { return const_reverse_iterator(begin()); }
     std::size_t size() const { return p_.size(); }
@@ -88,12 +87,6 @@ public:
     void append(const XmlNodeList& o) { p_.insert(p_.end(), o.p_.begin(), o.p_.end()); }
     void reserve(std::size_t n) { p_.reserve(n); }
     std::size_t memory_bytes() const { return p_.capacity() * sizeof(const XmlNode*); }
-    std::vector<XmlNode> to_vector() const {
-        std::vector<XmlNode> v;
-        v.reserve(p_.size());
-        for (const XmlNode* n : p_) v.push_back(*n);
-        return v;
-    }
 
 private:
     std::vector<const XmlNode*> p_;

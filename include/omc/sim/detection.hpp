@@ -3,7 +3,7 @@
 #include <cstdint>
 #include <vector>
 
-#include "omc/sim/fixed.hpp"
+#include "omc/core/fixed.hpp"
 #include "omc/sim/vision.hpp"
 
 namespace omc::sim {

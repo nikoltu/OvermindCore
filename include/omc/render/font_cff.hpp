@@ -14,7 +14,6 @@ public:
     bool parse(const std::uint8_t* data, std::size_t n, std::uint32_t cff_off, std::uint32_t cff_len);
     bool valid() const { return valid_; }
 
-    int num_glyphs() const { return int(charstrings_.count()); }
     double std_vw() const { return std_vw_; }
 
     void glyph_contours(int gid, std::vector<Contour>& out, std::vector<std::pair<float, float>>* hstems = nullptr) const;

@@ -1,18 +1,16 @@
 #pragma once
-#include <cstdint>
 #include <functional>
 #include <map>
 #include <string>
 #include <vector>
 
-#include "omc/app/game_clock.hpp"
+#include "omc/session/game_clock.hpp"
 #include "omc/app/melee_game.hpp"
 #include "omc/app/profile_data.hpp"
-#include "omc/app/race.hpp"
+#include "omc/session/race.hpp"
 #include "omc/app/settings_snapshot.hpp"
 #include "omc/render/input.hpp"
 #include "omc/render/scene.hpp"
-#include "omc/sim/world.hpp"
 #include "omc/render/quality.hpp"
 #include "omc/render/unit_overlay.hpp"
 #include "omc/ui/layout.hpp"

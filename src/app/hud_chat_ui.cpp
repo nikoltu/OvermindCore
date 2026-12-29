@@ -64,6 +64,7 @@ void MeleeGame::set_player_name(int player, const std::string& name) {
 }
 
 std::string MeleeGame::chat_sender_name(int player) const {
+    if (player < 0) return {};
     if (player >= 0 && std::size_t(player) < player_names_.size() && !player_names_[std::size_t(player)].empty())
         return player_names_[std::size_t(player)];
     return "Player " + std::to_string(player + 1);
@@ -72,6 +73,7 @@ std::string MeleeGame::chat_sender_name(int player) const {
 void MeleeGame::hud_chat_send(int player, ChatRecipient to, const std::string& text) {
     if (text.empty()) return;
     message_log_chat(player, to, text);
+    if (player == cfg_.human_player && mission_view_.hooks.input) mission_input({MissionInputKind::Chat, 0, 0, text});
     HudChatUi& c = hud_ui_.chat;
     float ttl = 15.0f;
     int cap = 16;
@@ -152,7 +154,6 @@ void MeleeGame::hud_chat_draw(std::uint32_t view_w, std::uint32_t view_h, std::v
     const double sc = double(view_h) / double(ref_height());
     auto X = [&](float v) { return int(double(v) * sc + 0.5); };
     const int race = human_race();
-    const ui::StyleSet* styles = hud_style_set();
     const int saved_px = draw::forced_font_px();
     auto px_of = [&](const LabelLook& l) { return std::max(6, int(double(l.height > 0 ? l.height : 16) * sc + 0.5)); };
     auto text_at = [&](const LabelLook& l, int x, int y, const std::string& s, std::uint8_t r, std::uint8_t g, std::uint8_t b) {
@@ -191,7 +192,7 @@ void MeleeGame::hud_chat_draw(std::uint32_t view_w, std::uint32_t view_h, std::v
         }
         int edit_x = ar.chat_edit.ok() ? X(ar.chat_edit.x0) : bx0;
         if (ar.chat_recipient_label.ok()) {
-            const LabelLook rl = resolve_label_style(styles, ar.style_chat_recipient, race);
+            const LabelLook rl = hud_.look(ctx_, ar.style_chat_recipient, race);
             std::string who = chat_text(c.recipient == ChatRecipient::All ? "UI/ChatHelpTooltipAll" : "UI/ChatHelpTooltipAllies");
             replace_token(who, "%allHotkey%", "");
             replace_token(who, "%alliesHotkey%", "");
@@ -199,7 +200,7 @@ void MeleeGame::hud_chat_draw(std::uint32_t view_w, std::uint32_t view_h, std::v
             const int ry = (X(ar.chat_recipient_label.y0) + X(ar.chat_recipient_label.y1) - px_of(rl)) / 2;
             if (!who.empty()) edit_x = std::max(edit_x, rx + text_at(rl, rx, ry, who + ":", rl.r, rl.g, rl.b) + X(5.0f));
         }
-        const LabelLook el = resolve_label_style(styles, ar.style_chat_bar, race);
+        const LabelLook el = hud_.look(ctx_, ar.style_chat_bar, race);
         const int ey0 = ar.chat_edit.ok() ? X(ar.chat_edit.y0) : by0;
         const int ey1 = ar.chat_edit.ok() ? X(ar.chat_edit.y1) : by1;
         const int ty = (ey0 + ey1 - px_of(el)) / 2;
@@ -207,7 +208,7 @@ void MeleeGame::hud_chat_draw(std::uint32_t view_w, std::uint32_t view_h, std::v
         if ((int(clock_ms_ / 500.0) & 1) == 0)
             draw::fill(out, view_w, view_h, edit_x + w + 1, ty, edit_x + w + 2, ty + px_of(el), el.r, el.g, el.b, 255);
         if (ar.chat_help.ok()) {
-            const LabelLook hl = resolve_label_style(styles, ar.style_chat_help, race);
+            const LabelLook hl = hud_.look(ctx_, ar.style_chat_help, race);
             std::string help = chat_text("UI/ChatCycle");
             const std::string* spec = cat_->hotkeys().find("UI/Hotkey/ChatRecipient");
             replace_token(help, "%chatRecipientHotkey%", spec ? *spec : std::string());

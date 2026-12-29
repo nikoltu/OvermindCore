@@ -12,14 +12,14 @@
 #include <algorithm>
 #include <vector>
 
-#include "omc/app/console_panel.hpp"
+#include "omc/render/console_panel.hpp"
 #include "omc/data/catalog.hpp"
-#include "omc/render/frame_prof.hpp"
+#include "omc/core/frame_prof.hpp"
 #include "omc/render/scene_renderer.hpp"
 #include "omc/render/texture_decode.hpp"
 #include "omc/formats/m3.hpp"
 #include "omc/render/mat4.hpp"
-#include "omc/app/ui_canvas.hpp"
+#include "omc/ui/ui_canvas.hpp"
 #include "omc/ui/layout.hpp"
 
 namespace omc::render {
@@ -220,6 +220,12 @@ std::vector<std::uint8_t> render_portrait(casc::Storage& store, const formats::M
             if (r.rgba.size() == std::size_t(w) * h * 4) return std::move(r.rgba);
             return {};
         }
+        static const bool wait_old = std::getenv("OMC_PORTRAIT_WAIT_OLD") != nullptr;
+        struct LateScope {
+            bool was = render::scene_late();
+            ~LateScope() { render::scene_late() = was; }
+        } late_scope;
+        render::scene_late() = portrait_load_mode() == 1 && !wait_old;
         char key[160];
         std::snprintf(key, sizeof(key), "portrait:%p:%p:%s:%.4f:%zu", static_cast<const void*>(&model), static_cast<const void*>(&store),
                       pe ? pe->light_id.c_str() : "-", pe ? pe->hdr_exposure : 0.0, pe ? pe->params.size() : std::size_t(0));
@@ -306,6 +312,10 @@ ConsoleTexture render_console_models(casc::Storage& store, const data::Catalog& 
             float mn[3], mx[3];
             if (!render::posed_bounds(models[std::size_t(i)], inst.seq, 0.0f, mn, mx)) { posed_ok = false; break; }
             band = std::max(band, az + std::max(mn[2] * scl[i][2], mx[2] * scl[i][2]));
+            if (i == 1) {
+                const app::ConsoleInfoFit fit = app::console_info_fit(view.frame_w, view.frame_h, std::min(mn[0] * scl[i][0], mx[0] * scl[i][0]), std::max(mn[0] * scl[i][0], mx[0] * scl[i][0]));
+                inst.world = render::translation(fit.shift, 0.0f, 0.0f) * inst.world * render::scaling(fit.scale, 1.0f, 1.0f);
+            }
             one_view.push_back(inst);
         }
         const std::uint32_t out_w = std::uint32_t(view.frame_w + 0.5f);

@@ -140,4 +140,70 @@ void World::step_land_wait(Unit& u) {
     u.land_timer = Fixed::from_int(-1);
 }
 
+void World::detach_builder(uint32_t id) {
+    if (id >= units_.size()) return;
+    const uint32_t bld = units_[id].construct_target;
+    if (bld == kNoTarget) return;
+    units_[id].construct_target = kNoTarget;
+    if (bld < units_.size() && units_[bld].builder == id) units_[bld].builder = kNoTarget;
+}
+
+void World::set_rally(uint32_t id, Fixed x, Fixed y) {
+    if (id >= units_.size()) return;
+    if (abil_link_disabled(units_[id], units_[id].rally_abil_tag)) return;
+    if (reporting()) {
+        Command c;
+        c.kind = CommandKind::RallySet;
+        c.x = x;
+        c.y = y;
+        report_command(id, c);
+    }
+    if (units_[id].dual_rally) {
+        for (const Unit& o : units_) {
+            if (!o.alive || o.resource_left <= 0) continue;
+            const Fixed dx = o.x - x, dy = o.y - y;
+            if (dx * dx + dy * dy <= o.radius * o.radius) {
+                units_[id].has_worker_rally = true;
+                units_[id].worker_rally_x = o.x;
+                units_[id].worker_rally_y = o.y;
+                return;
+            }
+        }
+    }
+    units_[id].has_rally = true;
+    units_[id].rally_x = x;
+    units_[id].rally_y = y;
+}
+
+void World::clear_rally(uint32_t id) {
+    if (id >= units_.size()) return;
+    if (reporting()) {
+        Command c;
+        c.kind = CommandKind::RallyClear;
+        report_command(id, c);
+    }
+    units_[id].has_rally = false;
+    units_[id].has_worker_rally = false;
+}
+
+void World::start_patrol(uint32_t id, Order& o, bool queued) const {
+    const Unit& u = units_[id];
+    o.px = u.x;
+    o.py = u.y;
+    if (!queued) return;
+    for (auto it = u.orders.rbegin(); it != u.orders.rend(); ++it)
+        if (it->tx.raw() != 0 || it->ty.raw() != 0) {
+            o.px = it->tx;
+            o.py = it->ty;
+            return;
+        }
+}
+
+bool World::worker_committed(uint32_t id) const {
+    if (id < units_.size() && units_[id].construct_target != kNoTarget) return true;
+    for (const WorkerBuild& wb : production_.worker_builds)
+        if (wb.builder == id) return true;
+    return false;
+}
+
 }

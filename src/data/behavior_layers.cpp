@@ -1,4 +1,7 @@
 #include "omc/data/behavior_layers.hpp"
+#include "omc/core/xml.hpp"
+#include "omc/data/behavior_records.hpp"
+#include "omc/data/catalog.hpp"
 
 #include <cstdlib>
 #include <map>

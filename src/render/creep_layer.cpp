@@ -51,9 +51,8 @@ std::string resolve_creep_diffuse(const casc::Storage& store) {
     for (const char* root : kRoots) {
         try {
             std::vector<uint8_t> bytes = store.read_by_name(std::string(root) + rel);
-            formats::DdsInfo info;
-            std::vector<uint8_t> rgba = formats::dds_decode_rgba(bytes, info);
-            if (!rgba.empty() && info.width && info.height) return rel;
+            const formats::DdsInfo info = formats::dds_measure(bytes);
+            if (info.width && info.height) return rel;
         } catch (const std::exception&) {
         }
     }
@@ -149,6 +148,69 @@ formats::Model build_creep_model(const sim::CreepGrid& grid,
 
     set_model_diffuse(m, diffuse_path);
     return m;
+}
+
+static bool creep_beside(const sim::CreepGrid& grid, int cx, int cy) {
+    for (int dy = -1; dy <= 1; ++dy)
+        for (int dx = -1; dx <= 1; ++dx)
+            if (grid.is_creep_cell(cx + dx, cy + dy)) return true;
+    return false;
+}
+
+void drape_creep_model(formats::Model& creep, const sim::CreepGrid& grid, const formats::Model& ground, std::uint32_t first_region,
+                       float z_offset, float uv_tiles, float map_w, float map_h, float uv_angle) {
+    const float cell = float(grid.cell_size().to_double());
+    if (creep.vertex_count == 0 || cell <= 0.0f || map_w <= 0.0f || map_h <= 0.0f) return;
+    const float ox = float(grid.origin_x().to_double()), oy = float(grid.origin_y().to_double());
+    const float uc = std::cos(uv_angle), us = std::sin(uv_angle);
+    std::vector<std::int32_t> moved;
+    for (std::size_t ri = first_region; ri < ground.regions.size(); ++ri) {
+        const formats::M3Region& rg = ground.regions[ri];
+        if (std::size_t(rg.first_index) + rg.num_indices > ground.indices.size() ||
+            (std::size_t(rg.first_vertex) + rg.num_vertices) * 3 > ground.positions.size()) continue;
+        formats::M3Region out;
+        out.first_vertex = std::uint32_t(creep.positions.size() / 3);
+        out.first_index = std::uint32_t(creep.indices.size());
+        moved.assign(rg.num_vertices, -1);
+        std::uint32_t count = 0;
+        for (std::uint32_t t = 0; t + 2 < rg.num_indices; t += 3) {
+            const auto* tri = &ground.indices[std::size_t(rg.first_index) + t];
+            if (tri[0] >= rg.num_vertices || tri[1] >= rg.num_vertices || tri[2] >= rg.num_vertices) continue;
+            float mx = 0.0f, my = 0.0f;
+            for (int k = 0; k < 3; ++k) {
+                mx += ground.positions[(std::size_t(rg.first_vertex) + tri[k]) * 3] / 3.0f;
+                my += ground.positions[(std::size_t(rg.first_vertex) + tri[k]) * 3 + 1] / 3.0f;
+            }
+            if (!creep_beside(grid, int(std::floor((mx - ox) / cell)), int(std::floor((my - oy) / cell)))) continue;
+            const float* a = &ground.positions[(std::size_t(rg.first_vertex) + tri[0]) * 3];
+            const float* b = &ground.positions[(std::size_t(rg.first_vertex) + tri[1]) * 3];
+            const float* c = &ground.positions[(std::size_t(rg.first_vertex) + tri[2]) * 3];
+            const bool turned = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]) < 0.0f;
+            for (const int k : {0, turned ? 2 : 1, turned ? 1 : 2}) {
+                std::int32_t& to = moved[tri[k]];
+                if (to < 0) {
+                    to = std::int32_t(count++);
+                    const float* p = &ground.positions[(std::size_t(rg.first_vertex) + tri[k]) * 3];
+                    const float z = p[2] + z_offset, tx = p[0] / map_w, ty = -p[1] / map_h;
+                    creep.positions.insert(creep.positions.end(), {p[0], p[1], z});
+                    creep.uvs.push_back((uc * tx - us * ty) * uv_tiles);
+                    creep.uvs.push_back((us * tx + uc * ty) * uv_tiles);
+                    for (int axis = 0; axis < 3; ++axis) {
+                        const float v = axis == 2 ? z : p[axis];
+                        creep.bounds_min[axis] = std::min(creep.bounds_min[axis], v);
+                        creep.bounds_max[axis] = std::max(creep.bounds_max[axis], v);
+                    }
+                }
+                creep.indices.push_back(std::uint16_t(to));
+            }
+        }
+        if (count == 0) continue;
+        out.num_vertices = count;
+        out.num_indices = std::uint32_t(creep.indices.size()) - out.first_index;
+        creep.regions.push_back(out);
+        creep.region_material.push_back(creep.region_material.empty() ? -1 : creep.region_material.front());
+    }
+    creep.vertex_count = std::uint32_t(creep.positions.size() / 3);
 }
 
 std::vector<std::uint8_t> creep_model_cells(const formats::Model& model,

@@ -5,6 +5,7 @@
 
 #include "omc/data/catalog.hpp"
 #include "omc/render/quality.hpp"
+#include "omc/sim/world.hpp"
 
 namespace omc::app {
 

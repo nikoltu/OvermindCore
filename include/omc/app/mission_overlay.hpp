@@ -1,6 +1,7 @@
 #pragma once
 
 #include <memory>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -26,9 +27,24 @@ std::string strip_text_markup(const std::string& s);
 MissionText mission_text_of(const campaign::MissionScript& ms, int script_player = 1);
 bool mission_match_old();
 std::string campaign_bank_dir();
+std::string next_mission_path(const std::string& current_map_path, const std::string& next_map);
+bool is_story_map(const casc::Storage& store, const std::string& map_path);
 void set_campaign_bank_root(const std::string& profile_dir);
 campaign::CompletedSet load_campaign_progress();
 void save_campaign_progress(const campaign::CompletedSet& done);
+void set_campaign_banks_aside();
+
+struct CampaignRecord {
+    std::string mission;
+    int difficulty = 0;
+    int seconds = 0;
+};
+std::vector<CampaignRecord> load_campaign_records();
+void add_campaign_record(const std::string& mission, int difficulty, int seconds);
+std::string load_campaign_room();
+void save_campaign_room(const std::string& map_path);
+std::map<std::string, campaign::CampaignShown> load_campaign_shown();
+void save_campaign_shown(const std::map<std::string, campaign::CampaignShown>& shown);
 
 class MeleeGame;
 struct MissionRecord;
@@ -53,6 +69,7 @@ class MissionMatch {
     void on_tick(int tick);
     MissionText text() const;
     void go_live() { ms_->set_bank_writes(true); }
+    bool take_save_request();
     bool seal(OrderLog& log, std::string& why) const;
     const campaign::MissionScript& script() const { return *ms_; }
     campaign::MissionScript& script() { return *ms_; }
@@ -60,11 +77,32 @@ class MissionMatch {
   private:
     MissionMatch() = default;
     void start_record(const MissionStart& start, int difficulty);
+    void wire_pointer(const std::shared_ptr<MissionMatch>& self);
+    std::uint32_t hovered_ = sim::kNoTarget;
     MeleeGame* game_ = nullptr;
     formats::PlacedObjects objects_;
     campaign::MissionScriptLoad load_;
     std::unique_ptr<campaign::MissionScript> ms_;
     std::uint64_t camera_seq_ = 0;
+    std::uint32_t anim_seq_ = 0;
+    void follow_voice();
+    void follow_sounds(int script_player, int tick);
+    const casc::Storage* store_ = nullptr;
+    std::uint64_t scene_seq_ = 0;
+
+  public:
+    const std::string& voice_playing() const { return voice_key_; }
+
+  private:
+    std::string voice_key_;
+    int voice_ = -1;
+    std::int64_t alert_seq_ = 0;
+    std::int64_t chat_seen_ = 0;
+    std::int64_t room_camera_seq_ = 0;
+    std::int64_t save_seen_ = 0;
+    std::uint32_t color_seq_ = 0;
+    std::set<std::int64_t> shown_alerts_;
+    void apply_natives(int script_player);
     std::uint64_t selection_seq_ = 0;
     std::uint64_t music_seq_ = ~std::uint64_t(0);
     bool ended_ = false;
@@ -85,7 +123,8 @@ class MissionMatch {
 class MissionOverlay {
   public:
     static std::unique_ptr<MissionOverlay> open(const casc::Storage& store, const data::Catalog& cat,
-                                                const std::string& map_path);
+                                                const std::string& map_path, const std::string& bank_dir = std::string(),
+                                                int difficulty = 0);
 
     void advance_to(std::int64_t tick);
     MissionText text() const;

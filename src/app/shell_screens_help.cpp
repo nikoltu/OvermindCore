@@ -9,6 +9,7 @@
 
 #include "omc/app/shell_retail.hpp"
 #include "omc/app/shell_screens.hpp"
+#include "omc/app/shell_scene_lease.hpp"
 #include "omc/data/catalog.hpp"
 
 namespace omc::app::shell {
@@ -1145,7 +1146,8 @@ bool screen_help(Ui& ui, ShellCtx& ctx) {
     if (!rg) return true;
     const RetailGlue::Scene* base = rg->scene("HelpMenuDialog/HelpMenuDialogGlue", ui.view_w(), ui.view_h());
     if (!base) return true;
-    RetailGlue::Scene s = *base;
+    const SceneLease lease(base);
+    RetailGlue::Scene& s = lease.scene();
     UiState& st = ui.state();
     int& page = st.num["help/page"];
     page = std::clamp(page, 0, int(kPageCount) - 1);
@@ -1248,7 +1250,8 @@ bool screen_tutorial(Ui& ui, ShellCtx& ctx) {
         ui.publish_region("tutorial/page", ui.view(), "TUTORIAL");
         return true;
     }
-    RetailGlue::Scene s = *base;
+    const SceneLease lease(base);
+    RetailGlue::Scene& s = lease.scene();
     const float f = float(ui.view_h()) / 864.0f;
     const int cx = int(ui.view_w()) / 2;
     const auto P = [f](float v) { return int(std::lround(v * f)); };
@@ -1385,7 +1388,8 @@ bool screen_hotkeys(Ui& ui, ShellCtx& ctx) {
         ui.publish_region("hotkeys/window", ui.view(), "HOTKEYS");
         return true;
     }
-    RetailGlue::Scene s = *base;
+    const SceneLease lease(base);
+    RetailGlue::Scene& s = lease.scene();
     UiState& st = ui.state();
     int& tab = st.num["hk/tab"];
     tab = std::clamp(tab, 0, 4);

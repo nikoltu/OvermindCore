@@ -1,4 +1,5 @@
 #include "omc/app/auto_rally.hpp"
+#include "omc/data/catalog.hpp"
 
 #include <optional>
 

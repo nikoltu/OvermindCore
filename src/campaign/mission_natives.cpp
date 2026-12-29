@@ -3,11 +3,14 @@
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
+#include <functional>
 #include <memory>
 #include <string>
 
 #include "omc/campaign/mission_script.hpp"
 #include "omc/data/catalog.hpp"
+#include "omc/script/script_math.hpp"
+#include "omc/sim/world.hpp"
 
 namespace omc::campaign {
 
@@ -19,7 +22,7 @@ namespace {
 std::int64_t pack_color(double r, double g, double b, double a) {
     auto c = [](double v) {
         const double k = std::clamp(v, 0.0, 100.0);
-        return std::int64_t(std::llround(k * 100.0));
+        return std::max<std::int64_t>(0, script::whole_number(k * 100.0));
     };
     return (std::int64_t(1) << 60) | (c(r) << 42) | (c(g) << 28) | (c(b) << 14) | c(a);
 }
@@ -52,18 +55,114 @@ int MissionScript::conversation_value(const std::string& key) const {
     return it == conv_values_.end() ? 0 : it->second;
 }
 
-bool MissionScript::ability_allowed(int player, const std::string& abil, int cmd) const {
-    return tech_disallowed_.count(std::to_string(player) + "|" + abil + "|" + std::to_string(cmd)) == 0;
+int MissionScript::conversation_played(const std::string& id) const {
+    auto it = conv_nodes_.find(id);
+    return it == conv_nodes_.end() ? 0 : it->second;
 }
 
-std::size_t MissionScript::revealers_enabled() const {
-    std::size_t n = 0;
-    for (const Revealer& r : revealers_)
-        if (r.enabled && !r.destroyed) ++n;
-    return n;
+void MissionScript::bind_progress() {
+    const char* old = std::getenv("OMC_STORY_PROGRESS_OLD");
+    if (old && *old && *old != '0') return;
+    script::Vm& vm = rt_.vm();
+    auto store = [this](std::int64_t h) -> BankStore* {
+        const BankObj* b = rt_.vm().as<BankObj>(h);
+        if (!b) return nullptr;
+        auto it = banks_.find(b->key);
+        return it == banks_.end() ? nullptr : &it->second;
+    };
+    auto of_state = [](const std::string& key, const std::string& state) {
+        return key == state || (key.size() > state.size() && key[state.size()] == '|' && key.compare(0, state.size(), state) == 0);
+    };
+    auto save_int = [](BankStore& b, const std::string& section, const std::string& key, int v) {
+        BankStoreValue* x = b.value(section, key, true);
+        *x = BankStoreValue{};
+        x->i = v;
+    };
+    auto saved_int = [](BankStore& b, const std::string& section, const std::string& key, int& v) {
+        const BankStoreValue* x = b.value(section, key, false);
+        if (x) v = int(x->i);
+        return x != nullptr;
+    };
+    auto drop = [](BankStore& b, const std::string& section, const std::function<bool(const std::string&)>& hit) {
+        auto* keys = b.section(section, false);
+        if (!keys) return;
+        keys->erase(std::remove_if(keys->begin(), keys->end(), [&](const auto& k) { return hit(k.first); }), keys->end());
+    };
+    vm.bind_since(script::kRunVersion, "ConversationDataSaveStateValues", [this, store, of_state, save_int, drop](NativeCall& c) {
+        BankStore* b = store(c.i(1));
+        if (!b) return Value{};
+        const std::string state = c.s(0), section = c.s(2);
+        std::map<std::string, int> values;
+        for (const auto& [k, v] : conv_values_)
+            if (of_state(k, state)) values.emplace(k, v);
+        drop(*b, section, [&](const std::string& k) { return of_state(k, state); });
+        for (const auto& [k, v] : values) save_int(*b, section, k, v);
+        return Value{};
+    });
+    vm.bind_since(script::kRunVersion, "ConversationDataLoadStateValues", [this, store, of_state](NativeCall& c) {
+        BankStore* b = store(c.i(1));
+        auto* keys = b ? b->section(c.s(2), false) : nullptr;
+        if (!keys) return Value{};
+        const std::string state = c.s(0);
+        for (const auto& [k, v] : *keys)
+            if (of_state(k, state)) conv_values_[k] = int(v.i);
+        return Value{};
+    });
+    vm.bind_since(script::kRunVersion, "ConversationDataSaveStateValue", [this, store, save_int](NativeCall& c) {
+        if (BankStore* b = store(c.i(1))) save_int(*b, c.s(2), c.s(0), conversation_value(c.s(0)));
+        return Value{};
+    });
+    vm.bind_since(script::kRunVersion, "ConversationDataLoadStateValue", [this, store, saved_int](NativeCall& c) {
+        BankStore* b = store(c.i(1));
+        int v = 0;
+        if (b && saved_int(*b, c.s(2), c.s(0), v)) conv_values_[c.s(0)] = v;
+        return Value{};
+    });
+    vm.bind_since(script::kRunVersion, "ConversationDataResetStateValues", [this, of_state](NativeCall& c) {
+        const std::string state = c.s(0);
+        for (auto it = conv_values_.begin(); it != conv_values_.end();)
+            it = of_state(it->first, state) ? conv_values_.erase(it) : std::next(it);
+        return Value{};
+    });
+    vm.bind_since(script::kRunVersion, "ConversationDataSaveNodeState", [this, store, save_int, drop](NativeCall& c) {
+        BankStore* b = store(c.i(1));
+        if (!b) return Value{};
+        const std::string key = "node:" + c.s(0), section = c.s(2);
+        if (const int n = conversation_played(c.s(0))) save_int(*b, section, key, n);
+        else drop(*b, section, [&](const std::string& k) { return k == key; });
+        return Value{};
+    });
+    vm.bind_since(script::kRunVersion, "ConversationDataLoadNodeState", [this, store, saved_int](NativeCall& c) {
+        BankStore* b = store(c.i(1));
+        int n = 0;
+        if (b && saved_int(*b, c.s(2), "node:" + c.s(0), n) && n > 0) conv_nodes_[c.s(0)] = n;
+        else conv_nodes_.erase(c.s(0));
+        return Value{};
+    });
+    vm.bind_since(script::kRunVersion, "ConversationDataResetNodeState", [this](NativeCall& c) {
+        conv_nodes_.erase(c.s(0));
+        return Value{};
+    });
+    vm.bind_since(script::kRunVersion, "SetNextMissionDifficulty", [this](NativeCall& c) {
+        next_difficulty_ = int(c.i(1));
+        rt_.log("transition", "next difficulty " + std::to_string(next_difficulty_));
+        return Value{};
+    });
+    vm.bind_since(script::kRunVersion, "BankReload", [this, store](NativeCall& c) {
+        BankStore* b = store(c.i(0));
+        if (!b) return Value{};
+        std::string xml;
+        const auto saved = saved_banks_.find(bank_file_name(b->name, b->player));
+        if (saved != saved_banks_.end()) xml = saved->second;
+        if (saved != saved_banks_.end() || read_bank(b->name, b->player, xml)) {
+            b->exists = b->from_xml(xml);
+            if (!b->exists) b->sections.clear();
+        }
+        return Value{};
+    });
 }
 
-void MissionScript::bind_data() {
+void MissionScript::bind_conversation_data() {
     script::Vm& vm = rt_.vm();
     auto text_of = [this](const std::string& key) {
         const std::string* t = rt_.external(key);
@@ -153,7 +252,10 @@ void MissionScript::bind_data() {
         return Value{};
     });
     vm.bind("ConversationDataSaveNodeState", [](NativeCall&) { return Value{}; });
+}
 
+void MissionScript::bind_tech_tree() {
+    script::Vm& vm = rt_.vm();
     auto ability_key = [this](NativeCall& c) {
         const script::AbilCmdObj* a = rt_.vm().as<script::AbilCmdObj>(c.i(1));
         return std::to_string(c.i(0)) + "|" + (a ? a->ability : std::string()) + "|" +
@@ -168,10 +270,15 @@ void MissionScript::bind_data() {
     vm.bind("TechTreeAbilityIsAllowed", [this, ability_key](NativeCall& c) {
         return Value::of_bool(tech_disallowed_.count(ability_key(c)) == 0);
     });
-    vm.bind("TechTreeAbilityCount", [this](NativeCall& c) {
+    vm.bind("TechTreeAbilityCount", [this, ability_key](NativeCall& c) {
         const script::AbilCmdObj* a = rt_.vm().as<script::AbilCmdObj>(c.i(1));
         note_unsupported("TechTreeAbilityCount " + (a ? a->ability + "," + std::to_string(a->index) : std::string("-")) +
                          " count type " + std::to_string(c.argc > 2 ? c.i(2) : 0));
+        static const bool old = [] {
+            const char* e = std::getenv("OMC_SCRIPT_ABILITY_COUNT_OLD");
+            return e && *e && *e != '0';
+        }();
+        if (!old && !rt_.vm().first_run_version()) return Value::of_int(a && tech_disallowed_.count(ability_key(c)) == 0 ? 1 : 0);
         return Value::of_int(0);
     });
     static const bool tech_unit_old = [] {
@@ -222,14 +329,20 @@ void MissionScript::bind_data() {
         });
     }
     vm.bind("TechTreeUpgradeAddLevel", [this](NativeCall& c) {
-        upgrade_levels_[std::to_string(c.i(0)) + "|" + c.s(1)] += int(c.i(2));
+        const int level = upgrade_levels_[std::to_string(c.i(0)) + "|" + c.s(1)] += int(c.i(2));
+        const int owner = world_player(int(c.i(0)));
+        static const bool old = std::getenv("OMC_SCRIPT_UPGRADE_OLD") != nullptr;
+        if (!old && level > 0 && owner >= 0 && !c.s(1).empty()) world_.grant_upgrade(owner, c.s(1));
         return Value{};
     });
     vm.bind("TechTreeUpgradeCount", [this](NativeCall& c) {
         auto it = upgrade_levels_.find(std::to_string(c.i(0)) + "|" + c.s(1));
         return Value::of_int(it == upgrade_levels_.end() ? 0 : it->second);
     });
+}
 
+void MissionScript::bind_vision() {
+    script::Vm& vm = rt_.vm();
     vm.bind("VisRevealerCreate", [this](NativeCall& c) {
         revealers_.push_back({int(c.i(0)), c.i(1), true, false});
         return Value::of_int(std::int64_t(revealers_.size()));
@@ -246,7 +359,10 @@ void MissionScript::bind_data() {
         return Value{};
     });
     vm.bind("VisRevealerUpdate", [](NativeCall&) { return Value{}; });
+}
 
+void MissionScript::bind_small_values() {
+    script::Vm& vm = rt_.vm();
     vm.bind("GameMapIsBlizzard", [this](NativeCall&) { return Value::of_bool(map_from_install_); });
 
     vm.bind("Color", [](NativeCall& c) { return Value::of_handle(pack_color(c.f(0), c.f(1), c.f(2), 0)); });
@@ -270,7 +386,10 @@ void MissionScript::bind_data() {
     vm.bind("UnitSetInfoButtonTooltip", [](NativeCall&) { return Value{}; });
     vm.bind("UnitClearInfoButtonTooltip", [](NativeCall&) { return Value{}; });
     vm.bind("StringToDateTime", [](NativeCall& c) { return Value::of_handle(parse_date_time(c.s(0))); });
+}
 
+void MissionScript::bind_regions() {
+    script::Vm& vm = rt_.vm();
     auto new_region = [this](formats::MapRegion r) {
         auto o = std::make_unique<RegionObj>();
         o->region = std::move(r);
@@ -357,7 +476,10 @@ void MissionScript::bind_data() {
         }
         return Value::of_handle(rt_.make_point(0.5 * (x0 + x1), 0.5 * (y0 + y1)));
     });
+}
 
+void MissionScript::bind_victory_panel() {
+    script::Vm& vm = rt_.vm();
     auto players_of = [this](std::int64_t pg) {
         const script::PlayerGroupObj* g = rt_.vm().as<script::PlayerGroupObj>(pg);
         return g ? g->players : std::vector<int>{};
@@ -430,14 +552,27 @@ void MissionScript::bind_data() {
     });
     vm.bind("VictoryPanelClearCustomStatisticTable", [this](NativeCall&) {
         victory_panel_.stats.clear();
+        std::fill(victory_panel_.tracked_at.begin(), victory_panel_.tracked_at.end(), 0);
         return Value{};
     });
     vm.bind("VictoryPanelAddTrackedStatistic", [this](NativeCall& c) {
         victory_panel_.tracked.push_back(c.s(0));
+        victory_panel_.tracked_at.push_back(int(victory_panel_.stats.size()));
         return Value{};
     });
     vm.bind("VictoryPanelAddAchievement", [this](NativeCall& c) {
         victory_panel_.achievements.push_back(c.s(0));
+        return Value{};
+    });
+    vm.bind("AchievementAward", [this](NativeCall& c) {
+        constexpr int kHuman = 1;
+        std::vector<std::string>& got = victory_panel_.awarded;
+        if (c.i(0) == kHuman && std::find(got.begin(), got.end(), c.s(1)) == got.end()) got.push_back(c.s(1));
+        return Value{};
+    });
+    vm.bind("AchievementErase", [this](NativeCall& c) {
+        std::vector<std::string>& got = victory_panel_.awarded;
+        got.erase(std::remove(got.begin(), got.end(), c.s(1)), got.end());
         return Value{};
     });
     vm.bind("UIFrameVisible", [this, victory_frame](NativeCall& c) {
@@ -448,6 +583,10 @@ void MissionScript::bind_data() {
         }
         return Value::of_bool(it->second);
     });
+}
+
+void MissionScript::bind_player_states() {
+    script::Vm& vm = rt_.vm();
     vm.bind("PlayerType", [this](NativeCall& c) {
         const std::int64_t p = c.i(0);
         if (p < 0 || p >= 16) return Value::of_int(0);
@@ -478,6 +617,10 @@ void MissionScript::bind_data() {
         auto it = player_states_.find(c.i(0) * 1000 + c.i(1));
         return Value::of_bool(it != player_states_.end() && it->second);
     });
+}
+
+void MissionScript::bind_unit_values() {
+    script::Vm& vm = rt_.vm();
     vm.bind("UnitSetCustomValue", [this](NativeCall& c) {
         custom_values_[{c.i(0), c.i(1)}] = c.args[2].i;
         return Value{};
@@ -493,14 +636,10 @@ void MissionScript::bind_data() {
     vm.bind("UnitTypeFromString", [this](NativeCall& c) {
         return Value::of_string(cat_ && cat_->find("CUnit", c.s(0)) ? c.s(0) : std::string());
     });
+}
 
-    vm.bind("AIAttackWaveSend", [this](NativeCall& c) {
-        ++waves_sent_;
-        rt_.log("wave", "player " + std::to_string(c.i(0)) + " in " + std::to_string(c.i(1)) + " s");
-        if (c.b(2)) c.wait_ticks(std::max<std::int64_t>(1, c.i(1) * script::Vm::kTicksPerSecond));
-        return Value::of_int(std::int64_t(waves_sent_));
-    });
-
+void MissionScript::bind_transmission_ends() {
+    script::Vm& vm = rt_.vm();
     vm.bind("TransmissionClear", [this](NativeCall& c) {
         const std::int64_t id = c.i(0);
         if (id >= 1 && id <= std::int64_t(transmissions_.size()))
@@ -516,7 +655,10 @@ void MissionScript::bind_data() {
         if (id < 1 || id > std::int64_t(transmissions_.size())) return Value::of_bool(true);
         return Value::of_bool(transmissions_[std::size_t(id - 1)].end_tick <= rt_.vm().now());
     });
+}
 
+void MissionScript::bind_unit_states() {
+    script::Vm& vm = rt_.vm();
     vm.bind("UnitSetState", [this](NativeCall& c) {
         sim::Unit* u = unit(c.i(0));
         if (!u) return Value{};
@@ -526,9 +668,18 @@ void MissionScript::bind_data() {
             if (u->hidden) hidden_.insert(c.i(0));
             else hidden_.erase(c.i(0));
         }
+        if (c.i(1) == 11) {
+            if (c.b(2)) unhighlightable_.erase(c.i(0));
+            else unhighlightable_.insert(c.i(0));
+        }
+        static const bool cursorable_old = std::getenv("OMC_STORY_CURSORABLE_OLD") != nullptr;
+        if (c.i(1) == 21 && !cursorable_old) {
+            if (c.b(2)) uncursorable_.erase(c.i(0));
+            else uncursorable_.insert(c.i(0));
+        }
         return Value{};
     });
-    vm.bind("UnitGetState", [this](NativeCall& c) {
+    const auto unit_state = [this](NativeCall& c) {
         sim::Unit* u = unit(c.i(0));
         if (!u) return Value::of_bool(false);
         switch (c.i(1)) {
@@ -536,13 +687,14 @@ void MissionScript::bind_data() {
             case 1: return Value::of_bool(u->cloaked_effective());
             case 9: return Value::of_bool(u->script_paused);
             case 10: return Value::of_bool(u->hidden);
+            case 11: return Value::of_bool(unhighlightable_.count(c.i(0)) == 0);
+            case 21: return Value::of_bool(uncursorable_.count(c.i(0)) == 0);
             case 14: return Value::of_bool(u->loaded);
             case 22: return Value::of_bool(!u->alive);
             case 17: return Value::of_bool(!u->unselectable);
             case 18:
             case 19:
             case 20:
-            case 21:
             case 29:
                 note_unsupported("UnitGetState " + std::to_string(c.i(1)) + " answered true");
                 return Value::of_bool(true);
@@ -550,7 +702,40 @@ void MissionScript::bind_data() {
                 note_unsupported("UnitGetState " + std::to_string(c.i(1)) + " answered false");
                 return Value::of_bool(false);
         }
+    };
+    vm.bind("UnitGetState", unit_state);
+    if (const char* old = std::getenv("OMC_UNIT_TEST_STATE_OLD"); !old || !*old || *old == '0') vm.bind("UnitTestState", unit_state);
+}
+
+void MissionScript::bind_data() {
+    bind_conversation_data();
+    bind_progress();
+    bind_panels();
+    bind_story_view();
+    bind_story_anims();
+    bind_talk();
+    bind_story_sounds();
+    bind_story_overlay();
+    bind_story_dialogs();
+    bind_hub_natives();
+    bind_story_panels();
+    bind_tech_tree();
+    bind_vision();
+    bind_small_values();
+    bind_regions();
+    bind_victory_panel();
+    bind_player_states();
+    bind_unit_values();
+
+    rt_.vm().bind("AIAttackWaveSend", [this](NativeCall& c) {
+        ++waves_sent_;
+        rt_.log("wave", "player " + std::to_string(c.i(0)) + " in " + std::to_string(c.i(1)) + " s");
+        if (c.b(2)) c.wait_ticks(std::max<std::int64_t>(1, c.i(1) * script::Vm::kTicksPerSecond));
+        return Value::of_int(std::int64_t(waves_sent_));
     });
+
+    bind_transmission_ends();
+    bind_unit_states();
 }
 
 }

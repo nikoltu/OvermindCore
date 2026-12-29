@@ -73,6 +73,9 @@ void blit_frame(const PaintTarget& t, int x0, int y0, int x1, int y1, const Pain
                 float tex_scale, std::uint8_t tr, std::uint8_t tg, std::uint8_t tb, float alpha, bool additive, int state = 0,
                 int state_count = 1);
 
+void blit_border(const PaintTarget& t, int x0, int y0, int x1, int y1, const PaintImage& img, bool rotated_edges, float tex_scale,
+                 std::uint8_t tr, std::uint8_t tg, std::uint8_t tb, float alpha, bool additive, int state = 0, int state_count = 1);
+
 void fill_frame(const PaintTarget& t, int x0, int y0, int x1, int y1, std::uint8_t r, std::uint8_t g, std::uint8_t b,
                 float alpha, bool additive);
 

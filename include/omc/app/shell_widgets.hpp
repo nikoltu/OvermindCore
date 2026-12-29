@@ -29,6 +29,17 @@ struct FluidSpan {
 };
 inline constexpr float kFluidMinW = 1920.0f;
 
+struct TextMark {
+    std::string text;
+    Rect drawn, box;
+    bool cut = false;
+};
+
+inline std::vector<TextMark>*& text_marks() {
+    static std::vector<TextMark>* marks = nullptr;
+    return marks;
+}
+
 enum class Pass { Input, Paint, Collect };
 enum class ButtonKind { Primary, Normal, Ghost, Menu };
 enum class State { Ok, Warn, Err };
@@ -46,6 +57,7 @@ struct Opts {
     int force = 0;
     bool bare = false;
     bool warn = false;
+    const std::vector<theme::Rgb>* swatches = nullptr;
 };
 
 struct Control {
@@ -151,16 +163,18 @@ public:
     };
     void remap(std::vector<Remap> boxes) { remaps_ = std::move(boxes); }
     const std::vector<Remap>& remaps() const { return remaps_; }
+    theme::Rgb accent() const;
     Rect band(float y, float h) const;
     Rect view() const { return Rect{0, 0, int(w_), int(h_)}; }
     Rect window() const { return window_.empty() ? view() : window_; }
-    void set_window(Rect r) { window_ = r; }
+    void set_window(Rect r) { window_ = Rect{std::max(0, r.x0), std::max(0, r.y0), std::min(int(w_), r.x1), std::min(int(h_), r.y1)}; }
     void set_zoom(float z) {
         scale_ *= z / zoom_;
         zoom_ = z;
     }
     float zoom() const { return zoom_; }
     void set_touch_row(int px) { touch_row_ = px; }
+    void set_drop_row(int px) { drop_row_ = px; }
     int touch_row(int row_px) const { return std::max(row_px, touch_row_); }
 
     bool button(const std::string& id, Rect r, const std::string& label, ButtonKind kind = ButtonKind::Normal, const Opts& o = {});
@@ -193,7 +207,6 @@ public:
     void image(Rect r, const IconAtlas::Icon* img, draw::Fit fit, const char* missing_text, float max_scale = 0.0f);
     void picture(Rect r, const IconAtlas::Icon* img, draw::Fit fit = draw::Fit::Contain, float max_scale = 0.0f);
     void stretch(Rect r, const IconAtlas::Icon* img, std::uint8_t alpha = 255);
-    void nineslice(Rect r, const IconAtlas::Icon* img, std::uint8_t alpha = 255);
     void border(Rect r, const IconAtlas::Icon* img, int corner_px, bool rotated_edges, std::uint8_t alpha = 255);
     void face_text(Rect r, const std::string& s, const render::OverlayFont* face, int em, theme::Rgb c, Align a, bool shadow, int shadow_px = 1);
     int face_text_width(const std::string& s, const render::OverlayFont* face, int em) const;
@@ -239,13 +252,13 @@ private:
     bool live() const;
     Hit interact(const std::string& id, Rect r, const Opts& o, const std::string& label, bool focusable, bool own_layer = false);
     void add_focus(const std::string& id, Rect r, const Opts& o, bool takes_lr, bool takes_ud);
+    int text_em(Rect r, const std::string& s, theme::Type role) const;
     void label_in(Rect r, const std::string& s, theme::Type role, theme::Rgb c, Align a, int dy = 0);
     Look look(const std::string& id, Rect r, const Opts& o) const;
     void focus_ring(Rect r, const Look& k);
     void badge(Rect r, char hotkey, const Look& k);
     void paint_button(Rect r, const std::string& label, ButtonKind kind, const Look& k, const Opts& o, theme::Type role);
     void publish(const std::string& id, Rect r, const Opts& o, const std::string& label);
-    bool arrow_edge(int dir) const { return arrow_[dir]; }
 
     Pass pass_;
     std::uint32_t w_, h_;
@@ -266,7 +279,9 @@ private:
     int ox_ = 0, oy_ = 0;
     Rect window_;
     int touch_row_ = 0;
+    int drop_row_ = 0;
     float zoom_ = 1.0f;
+    int text_cap_ = 0;
     double double_click_ms_ = 500.0;
     bool press_edge_ = false, release_edge_ = false;
     bool arrow_[4] = {false, false, false, false};

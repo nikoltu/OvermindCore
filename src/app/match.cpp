@@ -12,7 +12,8 @@
 #include "omc/app/match_result.hpp"
 #include "omc/app/melee_commands.hpp"
 #include "omc/core/env_once.hpp"
-#include "omc/render/frame_prof.hpp"
+#include "omc/data/catalog.hpp"
+#include "omc/core/frame_prof.hpp"
 
 namespace omc::app {
 
@@ -202,6 +203,7 @@ void Match::tick(MatchRules& rules) {
         rules.end_of_tick();
     }
     if (players_ > 2 && !defeat_per_frame_old() && !MatchResult::sole_player_rule()) world_.refresh_defeats();
+    if (watcher_) watcher_();
     if (recorder_) recorder_->set_phase(ReplayPhase::Input);
 }
 

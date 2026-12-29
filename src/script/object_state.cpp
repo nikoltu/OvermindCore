@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cstdlib>
 #include <typeinfo>
 
@@ -91,6 +92,7 @@ void save_timer(const TimerObj& o, StateWriter& w) {
     w.flag(o.real);
     w.i64(o.raw);
     w.i64(o.rem);
+    if (w.version() >= kTriggerRunVersion) w.flag(o.ai);
 }
 
 bool load_timer(TimerObj& o, StateReader& r) {
@@ -104,6 +106,7 @@ bool load_timer(TimerObj& o, StateReader& r) {
     o.real = r.flag();
     o.raw = r.i64();
     o.rem = r.i64();
+    if (r.version() >= kTriggerRunVersion) o.ai = r.flag();
     return r.ok();
 }
 
@@ -148,17 +151,62 @@ const ObjectTypes::Entry* ObjectTypes::find(const std::string& name) const {
     return it == by_name_.end() ? nullptr : &it->second;
 }
 
+bool ObjectTypes::transient(const std::string& name) {
+    for (const char* n : {"point", "player_group", "unit_group", "unit_ref", "ability_command", "unit_filter", "order",
+                          "sound_link"})
+        if (name == n) return true;
+    return false;
+}
+
+std::size_t Vm::release_unreachable(const std::vector<std::int64_t>& extra_roots) {
+    if (current_ || objects_.empty()) return 0;
+    std::vector<char> keep(objects_.size(), 0);
+    const auto mark = [&](std::int64_t id) {
+        if (id < objects_.front().id || id > objects_.back().id) return;
+        const auto it = std::lower_bound(objects_.begin(), objects_.end(), id,
+                                         [](const Held& h, std::int64_t v) { return h.id < v; });
+        if (it->id == id) keep[std::size_t(it - objects_.begin())] = 1;
+    };
+    for (std::int64_t id : extra_roots) mark(id);
+    for (const Value& v : globals_) mark(v.i);
+    for (const Value& v : pending_.args) mark(v.i);
+    for (const auto& t : threads_) {
+        for (const Value& v : t->stack) mark(v.i);
+        mark(t->result.i);
+        for (std::int64_t id : {t->ev.unit, t->ev.other_unit, t->ev.timer, t->ev.region, t->ev.target, t->ev.order})
+            mark(id);
+    }
+    std::size_t kept = 0;
+    for (std::size_t k = 0; k < objects_.size(); ++k) {
+        Held& h = objects_[k];
+        const ObjectTypes::Entry* e = keep[k] || !h.object ? nullptr : object_types_.find(*h.object);
+        if (e && e->transient) continue;
+        if (kept != k) objects_[kept] = std::move(h);
+        ++kept;
+    }
+    const std::size_t released = objects_.size() - kept;
+    objects_.resize(kept);
+    return released;
+}
+
 bool Vm::write_objects(StateWriter& w, std::string& error) const {
-    w.count(objects_.size() - 1);
-    for (std::size_t id = 1; id < objects_.size(); ++id) {
-        const Object* o = objects_[id].get();
+    const bool dense = first_run_version();
+    if (dense && std::int64_t(objects_.size()) + 1 != next_object_) {
+        error = "script state cannot be saved in the first version after objects were released";
+        return false;
+    }
+    if (!dense) w.i64(next_object_);
+    w.count(objects_.size());
+    for (const Held& h : objects_) {
+        if (!dense) w.i64(h.id);
+        const Object* o = h.object.get();
         if (!o) {
             w.text("");
             continue;
         }
         const ObjectTypes::Entry* e = object_types_.find(*o);
         if (!e) {
-            error = "script object " + std::to_string(id) + " has the unregistered type " + readable(typeid(*o));
+            error = "script object " + std::to_string(h.id) + " has the unregistered type " + readable(typeid(*o));
             return false;
         }
         w.text(e->name);
@@ -169,15 +217,21 @@ bool Vm::write_objects(StateWriter& w, std::string& error) const {
     return true;
 }
 
-bool Vm::read_objects(StateReader& r, std::vector<std::unique_ptr<Object>>& out, std::string& error) const {
-    const std::size_t n = r.count(4);
-    out.clear();
-    out.emplace_back();
+bool Vm::read_objects(StateReader& r, State& s, std::string& error) const {
+    const bool dense = r.version() == kFirstRunVersion;
+    s.next_object = dense ? 0 : r.i64();
+    const std::size_t n = r.count(dense ? 4 : 12);
+    if (dense) s.next_object = std::int64_t(n) + 1;
+    s.objects.clear();
+    std::int64_t last = 0;
     for (std::size_t k = 0; k < n && r.ok(); ++k) {
+        const std::int64_t id = dense ? last + 1 : r.i64();
+        if (id <= last || id >= s.next_object) r.reject();
+        last = id;
         const std::string name = r.text();
         if (!r.ok()) break;
         if (name.empty()) {
-            out.emplace_back();
+            s.objects.push_back({id, nullptr});
             continue;
         }
         const ObjectTypes::Entry* e = object_types_.find(name);
@@ -189,11 +243,12 @@ bool Vm::read_objects(StateReader& r, std::vector<std::unique_ptr<Object>>& out,
         const std::size_t start = r.position();
         std::unique_ptr<Object> o = e->make();
         if (!e->load(*o, r) || !r.ok() || r.position() - start != size) {
-            error = "script state is damaged: object " + std::to_string(k + 1) + " of type " + name;
+            error = "script state is damaged: object " + std::to_string(id) + " of type " + name;
             return false;
         }
-        out.push_back(std::move(o));
+        s.objects.push_back({id, std::move(o)});
     }
+    if (s.next_object < 1) r.reject();
     if (!r.ok()) error = "script state is damaged: object section";
     return r.ok();
 }

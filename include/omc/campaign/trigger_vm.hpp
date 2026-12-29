@@ -81,7 +81,6 @@ class TriggerVm {
     const std::unordered_map<std::string, Value>& globals() const { return globals_; }
 
     void set_native_host(NativeHost* host) { host_ = host; }
-    NativeHost* native_host() const { return host_; }
 
     const VmStats& stats() const { return stats_; }
 

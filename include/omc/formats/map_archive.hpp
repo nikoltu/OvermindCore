@@ -21,8 +21,8 @@
 #include "omc/formats/terrain.hpp"
 #include "omc/formats/tga.hpp"
 #include "omc/formats/terrain_grid.hpp"
-#include "omc/sim/nav.hpp"
-#include "omc/sim/terrain_map.hpp"
+#include "omc/core/nav_grid.hpp"
+#include "omc/core/terrain_map.hpp"
 
 namespace omc::formats {
 
@@ -161,6 +161,347 @@ inline float map_vertex_height(const LoadedMap& map, std::uint32_t col, std::uin
 inline bool measure_lowest_tier_height(const LoadedMap& map, float& lowest_height, float& tier_step);
 
 template <class Archive>
+inline void load_map_content(const Archive& arc, LoadedMap& out);
+
+struct AuthoredPathing {
+    LoadedMap& out;
+    const int nw = out.nav.width(), nh = out.nav.height();
+    const int fw = int(out.cell_flags.width), fh = int(out.cell_flags.height);
+    const int mw = fw < nw ? fw : nw, mh = fh < nh ? fh : nh;
+    const bool have_ramp_mask =
+        out.cliff.raw.size() ==
+        std::size_t(out.cliff.width) * std::size_t(out.cliff.height);
+    const int cw2 = int(out.cliff.width);
+    const bool halo_old = std::getenv("OMC_HALO_OLD") != nullptr;
+    std::vector<std::uint8_t> ramp_open_cluster;
+    int vw = 0, vh = 0;
+    bool heights_ok = false;
+    std::vector<std::uint8_t> was_free;
+    std::vector<int> csum, clevel, plateau;
+
+    explicit AuthoredPathing(LoadedMap& map) : out(map) {}
+
+    bool ramp_cell(int cx, int cy) const {
+        return have_ramp_mask && cx >= 0 && cy >= 0 && cx < cw2 && cy < int(out.cliff.height) &&
+               (out.cliff.raw[std::size_t(cy) * std::size_t(cw2) + std::size_t(cx)] & 63) != 0;
+    }
+    int vlevel(int vx, int vy) const { return out.sync_height.level[std::size_t(vy) * vw + vx]; }
+    int vheight(int vx, int vy) const { return int(out.sync_height.height_i16[std::size_t(vy) * vw + vx]); }
+
+    void find_open_ramps() {
+        ramp_open_cluster.assign(std::size_t(mw) * std::size_t(mh), 0);
+        std::vector<std::uint8_t> seen(std::size_t(mw) * std::size_t(mh), 0);
+        std::vector<std::pair<int, int>> stack, members;
+        for (int sy = 0; sy < mh; ++sy)
+            for (int sx = 0; sx < mw; ++sx) {
+                if (seen[std::size_t(sy) * mw + sx] || !ramp_cell(sx, sy)) continue;
+                seen[std::size_t(sy) * mw + sx] = 1;
+                stack.assign(1, {sx, sy});
+                members.clear();
+                bool any_open = false;
+                while (!stack.empty()) {
+                    const auto [cx, cy] = stack.back();
+                    stack.pop_back();
+                    members.push_back({cx, cy});
+                    if (!out.cell_flags.blocked(std::uint32_t(cx), std::uint32_t(cy))) any_open = true;
+                    const int ndx[4] = {-1, 1, 0, 0}, ndy[4] = {0, 0, -1, 1};
+                    for (int k = 0; k < 4; ++k) {
+                        const int nx = cx + ndx[k], ny = cy + ndy[k];
+                        if (nx < 0 || ny < 0 || nx >= mw || ny >= mh) continue;
+                        if (seen[std::size_t(ny) * mw + nx] || !ramp_cell(nx, ny)) continue;
+                        seen[std::size_t(ny) * mw + nx] = 1;
+                        stack.push_back({nx, ny});
+                    }
+                }
+                if (any_open)
+                    for (const auto& m : members) ramp_open_cluster[std::size_t(m.second) * mw + m.first] = 1;
+            }
+    }
+
+    bool ramp_stays_open(int x, int y) const {
+        bool rescue = true;
+        if (!halo_old && !ramp_open_cluster.empty() && ramp_open_cluster[std::size_t(y) * mw + x]) {
+            int inner = 0, cliff_side = 0;
+            const int ndx[4] = {-1, 1, 0, 0}, ndy[4] = {0, 0, -1, 1};
+            for (int k = 0; k < 4; ++k) {
+                const int nx = x + ndx[k], ny = y + ndy[k];
+                if (nx < 0 || ny < 0) continue;
+                const bool nb = out.cell_flags.blocked(std::uint32_t(nx), std::uint32_t(ny));
+                if (ramp_cell(nx, ny)) {
+                    if (!nb) ++inner;
+                } else if (nb) {
+                    ++cliff_side;
+                }
+            }
+            rescue = inner >= 1 && cliff_side <= 1;
+        }
+        return rescue;
+    }
+
+    void block_cells() {
+        for (int y = 0; y < mh; ++y) {
+            for (int x = 0; x < mw; ++x) {
+                if (!out.cell_flags.blocked(std::uint32_t(x), std::uint32_t(y))) continue;
+                if (ramp_cell(x, y) && ramp_stays_open(x, y)) {
+                    ++out.ramp_rescued;
+                    continue;
+                }
+                if (!out.nav.is_blocked_cell(x, y)) {
+                    out.nav.set_blocked(x, y, true);
+                    ++out.blocked_cells;
+                    ++out.authored_blocked;
+                }
+                out.note_block(x, y, LoadedMap::kBlockAuthored);
+                const std::uint8_t lv = out.nav.level_cell(x, y);
+                const bool wall =
+                    (x > 0 && out.nav.level_cell(x - 1, y) != lv) ||
+                    (y > 0 && out.nav.level_cell(x, y - 1) != lv) ||
+                    (x + 1 < mw && out.nav.level_cell(x + 1, y) != lv) ||
+                    (y + 1 < mh && out.nav.level_cell(x, y + 1) != lv);
+                if (wall) out.nav.mark_cliff(x, y, true);
+            }
+        }
+    }
+
+    void measure_corners() {
+        csum.assign(std::size_t(mw) * std::size_t(mh), 0);
+        clevel.assign(std::size_t(mw) * std::size_t(mh), -1);
+        for (int y = 0; y < mh && y + 1 < vh; ++y)
+            for (int x = 0; x < mw && x + 1 < vw; ++x) {
+                const std::size_t i = std::size_t(y) * mw + x;
+                csum[i] = vheight(x, y) + vheight(x + 1, y) + vheight(x, y + 1) + vheight(x + 1, y + 1);
+                const int l0 = vlevel(x, y);
+                if (vlevel(x + 1, y) == l0 && vlevel(x, y + 1) == l0 && vlevel(x + 1, y + 1) == l0) clevel[i] = l0;
+            }
+    }
+
+    bool slope_open(int x, int y, bool corner_old) const {
+        const int kFlatSpan = 192;
+        const int hs[4] = {vheight(x, y), vheight(x + 1, y), vheight(x, y + 1), vheight(x + 1, y + 1)};
+        bool open = *std::max_element(hs, hs + 4) - *std::min_element(hs, hs + 4) <= kFlatSpan;
+        if (open && !corner_old) {
+            const int ls[4] = {vlevel(x, y), vlevel(x + 1, y), vlevel(x, y + 1), vlevel(x + 1, y + 1)};
+            const int lo = *std::min_element(ls, ls + 4);
+            int high = 0;
+            for (int k = 0; k < 4; ++k) high += ls[k] > lo ? 1 : 0;
+            const bool sealed =
+                out.cell_flags.blocked(std::uint32_t(x - 1), std::uint32_t(y)) &&
+                out.cell_flags.blocked(std::uint32_t(x + 1), std::uint32_t(y)) &&
+                out.cell_flags.blocked(std::uint32_t(x), std::uint32_t(y - 1)) &&
+                out.cell_flags.blocked(std::uint32_t(x), std::uint32_t(y + 1));
+            if (high == 3 && sealed) open = false;
+        }
+        return open;
+    }
+
+    bool rim_open(int x, int y) {
+        const int kPlateauRadius = 4, kRimRiseSum = 320;
+        const std::size_t i = std::size_t(y) * mw + x;
+        const int lv = clevel[i];
+        bool edge = false;
+        for (int vy = std::max(0, y - 1); vy <= std::min(vh - 1, y + 2) && !edge; ++vy)
+            for (int vx = std::max(0, x - 1); vx <= std::min(vw - 1, x + 2) && !edge; ++vx)
+                if (vlevel(vx, vy) != lv) edge = true;
+        if (!edge) return false;
+        plateau.clear();
+        for (int py = std::max(0, y - kPlateauRadius); py <= std::min(mh - 1, y + kPlateauRadius); ++py)
+            for (int px = std::max(0, x - kPlateauRadius); px <= std::min(mw - 1, x + kPlateauRadius); ++px) {
+                const std::size_t j = std::size_t(py) * mw + px;
+                if (clevel[j] != lv) continue;
+                if (out.cell_flags.blocked(std::uint32_t(px), std::uint32_t(py))) continue;
+                if (!out.painted.empty() && out.painted.cell_unpathable(std::uint32_t(px), std::uint32_t(py))) continue;
+                plateau.push_back(csum[j]);
+            }
+        if (plateau.empty()) return false;
+        std::nth_element(plateau.begin(), plateau.begin() + plateau.size() / 2, plateau.end());
+        return csum[i] - plateau[plateau.size() / 2] <= kRimRiseSum;
+    }
+
+    void open_rims() {
+        const bool corner_old = std::getenv("OMC_HALO_CORNER_OLD") != nullptr;
+        measure_corners();
+        for (int y = 0; y < mh; ++y)
+            for (int x = 0; x < mw; ++x) {
+                if (!out.cell_flags.blocked(std::uint32_t(x), std::uint32_t(y))) continue;
+                if (!out.painted.empty() && out.painted.cell_unpathable(std::uint32_t(x), std::uint32_t(y))) continue;
+                if (!out.nav.is_blocked_cell(x, y)) continue;
+                if (ramp_cell(x, y)) continue;
+                if (out.block_source[std::size_t(y) * std::size_t(out.nav.width()) + x] & ~LoadedMap::kBlockAuthored) continue;
+                if (x + 1 >= vw || y + 1 >= vh) continue;
+                const std::size_t i = std::size_t(y) * mw + x;
+                const bool open = clevel[i] < 0 ? slope_open(x, y, corner_old) : rim_open(x, y);
+                if (!open) continue;
+                out.nav.set_blocked(x, y, false);
+                out.nav.mark_cliff(x, y, false);
+                if (out.blocked_cells > 0) --out.blocked_cells;
+                ++out.halo_reopened;
+            }
+    }
+
+    void open_flat_cells() {
+        for (int y = 0; y < mh; ++y)
+            for (int x = 0; x < mw; ++x) {
+                if (!out.cell_flags.blocked(std::uint32_t(x), std::uint32_t(y))) continue;
+                if (!out.painted.empty() && out.painted.cell_unpathable(std::uint32_t(x), std::uint32_t(y))) continue;
+                if (!out.nav.is_blocked_cell(x, y)) continue;
+                if (x + 1 >= vw || y + 1 >= vh) continue;
+                const std::uint16_t l0 = vlevel(x, y);
+                if (vlevel(x + 1, y) != l0 || vlevel(x, y + 1) != l0 || vlevel(x + 1, y + 1) != l0) continue;
+                const bool touches_free =
+                    (x > 0 && was_free[std::size_t(y) * mw + x - 1]) || (x + 1 < mw && was_free[std::size_t(y) * mw + x + 1]) ||
+                    (y > 0 && was_free[std::size_t(y - 1) * mw + x]) || (y + 1 < mh && was_free[std::size_t(y + 1) * mw + x]);
+                if (!touches_free) continue;
+                out.nav.set_blocked(x, y, false);
+                out.nav.mark_cliff(x, y, false);
+                if (out.blocked_cells > 0) --out.blocked_cells;
+                ++out.halo_reopened;
+            }
+    }
+
+    void reopen_halo() {
+        vw = int(out.sync_height.width), vh = int(out.sync_height.height);
+        was_free.assign(std::size_t(mw) * std::size_t(mh), 0);
+        for (int y = 0; y < mh; ++y)
+            for (int x = 0; x < mw; ++x) was_free[std::size_t(y) * mw + x] = out.nav.is_blocked_cell(x, y) ? 0 : 1;
+        heights_ok = out.sync_height.height_i16.size() == out.sync_height.level.size();
+        if (!halo_old && heights_ok) open_rims();
+        if (halo_old || !heights_ok) open_flat_cells();
+    }
+
+    void apply() {
+        if (!halo_old && have_ramp_mask) find_open_ramps();
+        block_cells();
+        if (!out.sync_height.empty() && out.sync_height.level.size() ==
+                                            std::size_t(out.sync_height.width) * out.sync_height.height)
+            reopen_halo();
+    }
+};
+
+inline void apply_cliff_levels(LoadedMap& out) {
+    const int nw = out.nav.width(), nh = out.nav.height();
+    const int cw = int(out.cliff.width), ch = int(out.cliff.height);
+    const int mw = cw < nw ? cw : nw, mh = ch < nh ? ch : nh;
+    for (int y = 0; y < mh; ++y)
+        for (int x = 0; x < mw; ++x)
+            out.nav.set_level(x, y, out.cliff.levels[std::size_t(y) * cw + x]);
+    if (out.cliff.raw.size() == std::size_t(out.cliff.width) * out.cliff.height) {
+        for (int y = 0; y < mh; ++y)
+            for (int x = 0; x < mw; ++x)
+                if (out.cliff.raw[std::size_t(y) * cw + x] & 63) out.nav.set_ramp(x, y, true);
+    } else {
+        out.nav.mark_ramps_from_levels();
+    }
+    out.has_cliff_levels = out.nav.has_levels();
+}
+
+inline void apply_painted_pathing(LoadedMap& out) {
+    const int nw = out.nav.width(), nh = out.nav.height();
+    const int pw = int(out.width) < nw ? int(out.width) : nw, ph = int(out.height) < nh ? int(out.height) : nh;
+    for (int y = 0; y < ph; ++y)
+        for (int x = 0; x < pw; ++x) {
+            if (!out.painted.cell_unpathable(std::uint32_t(x), std::uint32_t(y))) continue;
+            if (!out.nav.is_blocked_cell(x, y)) {
+                out.nav.set_blocked(x, y, true);
+                ++out.blocked_cells;
+                ++out.painted_blocked;
+            }
+            out.note_block(x, y, LoadedMap::kBlockPainted);
+        }
+}
+
+inline void block_outside(LoadedMap& out) {
+    const std::uint32_t cell_w = !out.cell_flags.empty() ? out.cell_flags.width : out.cliff.width;
+    const std::uint32_t cell_h = !out.cell_flags.empty() ? out.cell_flags.height : out.cliff.height;
+    const bool bounded = out.info.has_playable_area();
+    if (cell_w > 0 && cell_h > 0) {
+        for (int y = 0; y < out.nav.height(); ++y)
+            for (int x = 0; x < out.nav.width(); ++x) {
+                const bool overhang =
+                    std::uint32_t(x) >= cell_w || std::uint32_t(y) >= cell_h;
+                const bool outside =
+                    overhang || (bounded && !out.info.in_playable_area(std::uint32_t(x),
+                                                                      std::uint32_t(y)));
+                if (!outside) continue;
+                out.note_block(x, y, LoadedMap::kBlockOutside);
+                if (out.nav.is_blocked_cell(x, y)) continue;
+                out.nav.set_blocked(x, y, true);
+                ++out.blocked_cells;
+                if (!overhang) ++out.out_of_bounds_blocked;
+            }
+    }
+}
+
+inline void block_below_zero(LoadedMap& out) {
+    for (int y = 0; y < out.nav.height(); ++y)
+        for (int x = 0; x < out.nav.width(); ++x) {
+            if (out.nav.is_blocked_cell(x, y)) continue;
+            if (map_vertex_height(out, std::uint32_t(x), std::uint32_t(y)) >= 0.0f) continue;
+            out.nav.set_blocked(x, y, true);
+            out.note_block(x, y, LoadedMap::kBlockBelowZero);
+            ++out.blocked_cells;
+            ++out.below_zero_blocked;
+        }
+}
+
+inline void block_void_tier(LoadedMap& out) {
+    float lowest = 0.0f, step = 2.0f;
+    if (measure_lowest_tier_height(out, lowest, step)) {
+        const float threshold = lowest - step;
+        for (int y = 0; y < out.nav.height(); ++y)
+            for (int x = 0; x < out.nav.width(); ++x) {
+                if (out.nav.is_blocked_cell(x, y)) continue;
+                if (out.nav.level_cell(x, y) != 0) continue;
+                if (map_vertex_height(out, std::uint32_t(x), std::uint32_t(y)) >= threshold)
+                    continue;
+                out.nav.set_blocked(x, y, true);
+                out.note_block(x, y, LoadedMap::kBlockVoidTier);
+                ++out.blocked_cells;
+                ++out.void_tier_blocked;
+            }
+    }
+}
+
+template <class Archive>
+inline void read_minimap(const Archive& arc, LoadedMap& out) {
+    try {
+        TgaInfo ti;
+        std::vector<std::uint8_t> px = decode_tga(arc.read_file("Minimap.tga"), ti);
+        if (ti.width && ti.height && px.size() == std::size_t(ti.width) * ti.height * 4) {
+            out.minimap_rgba = std::move(px);
+            out.minimap_w = ti.width;
+            out.minimap_h = ti.height;
+        }
+    } catch (const std::exception&) {   }
+}
+
+void describe_terrain(const std::vector<std::uint8_t>& tx, LoadedMap& out, TerrainQuantize& q);
+
+template <class Archive>
+inline void read_terrain_description(const Archive& arc, LoadedMap& out, TerrainQuantize& q) {
+    describe_terrain(arc.read_file("t3Terrain.xml"), out, q);
+}
+
+template <class Archive>
+inline void read_cliff_levels(const Archive& arc, LoadedMap& out) {
+    try {
+        out.cliff = CliffMap::parse(arc.read_file("t3SyncCliffLevel"));
+        if (!out.cliff.empty()) apply_cliff_levels(out);
+        if (arc.contains("t3SyncHeightMap")) {
+            try { out.sync_height = SyncHeightMap::parse(arc.read_file("t3SyncHeightMap")); }
+            catch (const std::exception&) { out.sync_height = SyncHeightMap{}; }
+        }
+        if (!out.painted.empty()) apply_painted_pathing(out);
+        if (!out.cell_flags.empty()) {
+            AuthoredPathing cells(out);
+            cells.apply();
+        }
+    } catch (const std::exception&) {
+        out.cliff = CliffMap{};
+        out.has_cliff_levels = false;
+    }
+}
+
+template <class Archive>
 inline LoadedMap load_map_terrain_from(const Archive& arc) {
     if (!arc.contains("t3HeightMap"))
         throw std::runtime_error("map_archive: no t3HeightMap (not a terrain map?)");
@@ -170,30 +511,10 @@ inline LoadedMap load_map_terrain_from(const Archive& arc) {
     LoadedMap out;
     out.heightmap = HeightMap::parse(hb);
 
-    if (arc.contains("Minimap.tga")) {
-        try {
-            TgaInfo ti;
-            std::vector<std::uint8_t> px = decode_tga(arc.read_file("Minimap.tga"), ti);
-            if (ti.width && ti.height && px.size() == std::size_t(ti.width) * ti.height * 4) {
-                out.minimap_rgba = std::move(px);
-                out.minimap_w = ti.width;
-                out.minimap_h = ti.height;
-            }
-        } catch (const std::exception&) {   }
-    }
+    if (arc.contains("Minimap.tga")) read_minimap(arc, out);
 
     TerrainQuantize q;
-    if (arc.contains("t3Terrain.xml")) {
-        std::vector<std::uint8_t> tx = arc.read_file("t3Terrain.xml");
-        q = parse_terrain_quantize(tx);
-        out.tileset = parse_terrain_tileset(tx);
-        out.cliff_set = parse_terrain_cliffset(tx);
-        out.cliff_sets = parse_terrain_cliffsets(tx);
-        out.cliff_cells = parse_terrain_cliffcells(tx, out.cliff_grid_w, out.cliff_grid_h);
-        out.ramps = parse_terrain_ramps(tx);
-        out.tileset_textures = parse_terrain_textures(tx);
-        out.uv_tiling = parse_terrain_uvtiling(tx);
-    }
+    if (arc.contains("t3Terrain.xml")) read_terrain_description(arc, out, q);
 
     out.terrain = build_terrain_grid(out.heightmap, hb, q);
     out.quantize = q;
@@ -217,285 +538,23 @@ inline LoadedMap load_map_terrain_from(const Archive& arc) {
         for (int x = 0; x < out.nav.width(); ++x)
             if (out.nav.is_blocked_cell(x, y)) out.note_block(x, y, LoadedMap::kBlockSlope);
 
-    if (arc.contains("t3SyncCliffLevel")) {
-        try {
-            out.cliff = CliffMap::parse(arc.read_file("t3SyncCliffLevel"));
-            if (!out.cliff.empty()) {
-                const int nw = out.nav.width(), nh = out.nav.height();
-                const int cw = int(out.cliff.width), ch = int(out.cliff.height);
-                const int mw = cw < nw ? cw : nw, mh = ch < nh ? ch : nh;
-                for (int y = 0; y < mh; ++y)
-                    for (int x = 0; x < mw; ++x)
-                        out.nav.set_level(x, y, out.cliff.levels[std::size_t(y) * cw + x]);
-                if (out.cliff.raw.size() == std::size_t(out.cliff.width) * out.cliff.height) {
-                    for (int y = 0; y < mh; ++y)
-                        for (int x = 0; x < mw; ++x)
-                            if (out.cliff.raw[std::size_t(y) * cw + x] & 63) out.nav.set_ramp(x, y, true);
-                } else {
-                    out.nav.mark_ramps_from_levels();
-                }
-                out.has_cliff_levels = out.nav.has_levels();
-            }
-            if (arc.contains("t3SyncHeightMap")) {
-                try { out.sync_height = SyncHeightMap::parse(arc.read_file("t3SyncHeightMap")); }
-                catch (const std::exception&) { out.sync_height = SyncHeightMap{}; }
-            }
-
-            {
-                if (!out.painted.empty()) {
-                    const int nw = out.nav.width(), nh = out.nav.height();
-                    const int pw = int(out.width) < nw ? int(out.width) : nw, ph = int(out.height) < nh ? int(out.height) : nh;
-                    for (int y = 0; y < ph; ++y)
-                        for (int x = 0; x < pw; ++x) {
-                            if (!out.painted.cell_unpathable(std::uint32_t(x), std::uint32_t(y))) continue;
-                            if (!out.nav.is_blocked_cell(x, y)) {
-                                out.nav.set_blocked(x, y, true);
-                                ++out.blocked_cells;
-                                ++out.painted_blocked;
-                            }
-                            out.note_block(x, y, LoadedMap::kBlockPainted);
-                        }
-                }
-                if (!out.cell_flags.empty()) {
-                    const int nw = out.nav.width(), nh = out.nav.height();
-                    const int fw = int(out.cell_flags.width), fh = int(out.cell_flags.height);
-                    const int mw = fw < nw ? fw : nw, mh = fh < nh ? fh : nh;
-                    const bool have_ramp_mask =
-                        out.cliff.raw.size() ==
-                        std::size_t(out.cliff.width) * std::size_t(out.cliff.height);
-                    const int cw2 = int(out.cliff.width);
-                    const bool halo_old = std::getenv("OMC_HALO_OLD") != nullptr;
-                    auto ramp_cell = [&](int cx, int cy) {
-                        return have_ramp_mask && cx >= 0 && cy >= 0 && cx < cw2 && cy < int(out.cliff.height) &&
-                               (out.cliff.raw[std::size_t(cy) * std::size_t(cw2) + std::size_t(cx)] & 63) != 0;
-                    };
-                    std::vector<std::uint8_t> ramp_open_cluster;
-                    if (!halo_old && have_ramp_mask) {
-                        ramp_open_cluster.assign(std::size_t(mw) * std::size_t(mh), 0);
-                        std::vector<std::uint8_t> seen(std::size_t(mw) * std::size_t(mh), 0);
-                        std::vector<std::pair<int, int>> stack, members;
-                        for (int sy = 0; sy < mh; ++sy)
-                            for (int sx = 0; sx < mw; ++sx) {
-                                if (seen[std::size_t(sy) * mw + sx] || !ramp_cell(sx, sy)) continue;
-                                seen[std::size_t(sy) * mw + sx] = 1;
-                                stack.assign(1, {sx, sy});
-                                members.clear();
-                                bool any_open = false;
-                                while (!stack.empty()) {
-                                    const auto [cx, cy] = stack.back();
-                                    stack.pop_back();
-                                    members.push_back({cx, cy});
-                                    if (!out.cell_flags.blocked(std::uint32_t(cx), std::uint32_t(cy))) any_open = true;
-                                    const int ndx[4] = {-1, 1, 0, 0}, ndy[4] = {0, 0, -1, 1};
-                                    for (int k = 0; k < 4; ++k) {
-                                        const int nx = cx + ndx[k], ny = cy + ndy[k];
-                                        if (nx < 0 || ny < 0 || nx >= mw || ny >= mh) continue;
-                                        if (seen[std::size_t(ny) * mw + nx] || !ramp_cell(nx, ny)) continue;
-                                        seen[std::size_t(ny) * mw + nx] = 1;
-                                        stack.push_back({nx, ny});
-                                    }
-                                }
-                                if (any_open)
-                                    for (const auto& m : members) ramp_open_cluster[std::size_t(m.second) * mw + m.first] = 1;
-                            }
-                    }
-                    for (int y = 0; y < mh; ++y) {
-                        for (int x = 0; x < mw; ++x) {
-                            if (!out.cell_flags.blocked(std::uint32_t(x), std::uint32_t(y))) continue;
-                            if (ramp_cell(x, y)) {
-                                bool rescue = true;
-                                if (!halo_old && !ramp_open_cluster.empty() && ramp_open_cluster[std::size_t(y) * mw + x]) {
-                                    int inner = 0, cliff_side = 0;
-                                    const int ndx[4] = {-1, 1, 0, 0}, ndy[4] = {0, 0, -1, 1};
-                                    for (int k = 0; k < 4; ++k) {
-                                        const int nx = x + ndx[k], ny = y + ndy[k];
-                                        if (nx < 0 || ny < 0) continue;
-                                        const bool nb = out.cell_flags.blocked(std::uint32_t(nx), std::uint32_t(ny));
-                                        if (ramp_cell(nx, ny)) {
-                                            if (!nb) ++inner;
-                                        } else if (nb) {
-                                            ++cliff_side;
-                                        }
-                                    }
-                                    rescue = inner >= 1 && cliff_side <= 1;
-                                }
-                                if (rescue) {
-                                    ++out.ramp_rescued;
-                                    continue;
-                                }
-                            }
-                            if (!out.nav.is_blocked_cell(x, y)) {
-                                out.nav.set_blocked(x, y, true);
-                                ++out.blocked_cells;
-                                ++out.authored_blocked;
-                            }
-                            out.note_block(x, y, LoadedMap::kBlockAuthored);
-                            const std::uint8_t lv = out.nav.level_cell(x, y);
-                            const bool wall =
-                                (x > 0 && out.nav.level_cell(x - 1, y) != lv) ||
-                                (y > 0 && out.nav.level_cell(x, y - 1) != lv) ||
-                                (x + 1 < mw && out.nav.level_cell(x + 1, y) != lv) ||
-                                (y + 1 < mh && out.nav.level_cell(x, y + 1) != lv);
-                            if (wall) out.nav.mark_cliff(x, y, true);
-                        }
-                    }
-                    if (!out.sync_height.empty() && out.sync_height.level.size() ==
-                                                        std::size_t(out.sync_height.width) * out.sync_height.height) {
-                        const int vw = int(out.sync_height.width), vh = int(out.sync_height.height);
-                        std::vector<std::uint8_t> was_free(std::size_t(mw) * std::size_t(mh), 0);
-                        for (int y = 0; y < mh; ++y)
-                            for (int x = 0; x < mw; ++x) was_free[std::size_t(y) * mw + x] = out.nav.is_blocked_cell(x, y) ? 0 : 1;
-                        auto vlevel = [&](int vx, int vy) { return out.sync_height.level[std::size_t(vy) * vw + vx]; };
-                        auto vheight = [&](int vx, int vy) { return int(out.sync_height.height_i16[std::size_t(vy) * vw + vx]); };
-                        const bool heights_ok = out.sync_height.height_i16.size() == out.sync_height.level.size();
-                        if (!halo_old && heights_ok) {
-                            const int kPlateauRadius = 4, kRimRiseSum = 320, kFlatSpan = 192;
-                            const bool corner_old = std::getenv("OMC_HALO_CORNER_OLD") != nullptr;
-                            std::vector<int> csum(std::size_t(mw) * std::size_t(mh), 0);
-                            std::vector<int> clevel(std::size_t(mw) * std::size_t(mh), -1);
-                            for (int y = 0; y < mh && y + 1 < vh; ++y)
-                                for (int x = 0; x < mw && x + 1 < vw; ++x) {
-                                    const std::size_t i = std::size_t(y) * mw + x;
-                                    csum[i] = vheight(x, y) + vheight(x + 1, y) + vheight(x, y + 1) + vheight(x + 1, y + 1);
-                                    const int l0 = vlevel(x, y);
-                                    if (vlevel(x + 1, y) == l0 && vlevel(x, y + 1) == l0 && vlevel(x + 1, y + 1) == l0) clevel[i] = l0;
-                                }
-                            std::vector<int> plateau;
-                            for (int y = 0; y < mh; ++y)
-                                for (int x = 0; x < mw; ++x) {
-                                    if (!out.cell_flags.blocked(std::uint32_t(x), std::uint32_t(y))) continue;
-                                    if (!out.painted.empty() && out.painted.cell_unpathable(std::uint32_t(x), std::uint32_t(y))) continue;
-                                    if (!out.nav.is_blocked_cell(x, y)) continue;
-                                    if (ramp_cell(x, y)) continue;
-                                    if (out.block_source[std::size_t(y) * std::size_t(out.nav.width()) + x] & ~LoadedMap::kBlockAuthored) continue;
-                                    if (x + 1 >= vw || y + 1 >= vh) continue;
-                                    const std::size_t i = std::size_t(y) * mw + x;
-                                    bool open = false;
-                                    if (clevel[i] < 0) {
-                                        const int hs[4] = {vheight(x, y), vheight(x + 1, y), vheight(x, y + 1), vheight(x + 1, y + 1)};
-                                        open = *std::max_element(hs, hs + 4) - *std::min_element(hs, hs + 4) <= kFlatSpan;
-                                        if (open && !corner_old) {
-                                            const int ls[4] = {vlevel(x, y), vlevel(x + 1, y), vlevel(x, y + 1), vlevel(x + 1, y + 1)};
-                                            const int lo = *std::min_element(ls, ls + 4);
-                                            int high = 0;
-                                            for (int k = 0; k < 4; ++k) high += ls[k] > lo ? 1 : 0;
-                                            const bool sealed =
-                                                out.cell_flags.blocked(std::uint32_t(x - 1), std::uint32_t(y)) &&
-                                                out.cell_flags.blocked(std::uint32_t(x + 1), std::uint32_t(y)) &&
-                                                out.cell_flags.blocked(std::uint32_t(x), std::uint32_t(y - 1)) &&
-                                                out.cell_flags.blocked(std::uint32_t(x), std::uint32_t(y + 1));
-                                            if (high == 3 && sealed) open = false;
-                                        }
-                                    } else {
-                                        const int lv = clevel[i];
-                                        bool edge = false;
-                                        for (int vy = std::max(0, y - 1); vy <= std::min(vh - 1, y + 2) && !edge; ++vy)
-                                            for (int vx = std::max(0, x - 1); vx <= std::min(vw - 1, x + 2) && !edge; ++vx)
-                                                if (vlevel(vx, vy) != lv) edge = true;
-                                        if (!edge) continue;
-                                        plateau.clear();
-                                        for (int py = std::max(0, y - kPlateauRadius); py <= std::min(mh - 1, y + kPlateauRadius); ++py)
-                                            for (int px = std::max(0, x - kPlateauRadius); px <= std::min(mw - 1, x + kPlateauRadius); ++px) {
-                                                const std::size_t j = std::size_t(py) * mw + px;
-                                                if (clevel[j] != lv) continue;
-                                                if (out.cell_flags.blocked(std::uint32_t(px), std::uint32_t(py))) continue;
-                                                if (!out.painted.empty() && out.painted.cell_unpathable(std::uint32_t(px), std::uint32_t(py))) continue;
-                                                plateau.push_back(csum[j]);
-                                            }
-                                        if (plateau.empty()) continue;
-                                        std::nth_element(plateau.begin(), plateau.begin() + plateau.size() / 2, plateau.end());
-                                        open = csum[i] - plateau[plateau.size() / 2] <= kRimRiseSum;
-                                    }
-                                    if (!open) continue;
-                                    out.nav.set_blocked(x, y, false);
-                                    out.nav.mark_cliff(x, y, false);
-                                    if (out.blocked_cells > 0) --out.blocked_cells;
-                                    ++out.halo_reopened;
-                                }
-                        }
-                        for (int y = 0; y < mh && (halo_old || !heights_ok); ++y)
-                            for (int x = 0; x < mw; ++x) {
-                                if (!out.cell_flags.blocked(std::uint32_t(x), std::uint32_t(y))) continue;
-                                if (!out.painted.empty() && out.painted.cell_unpathable(std::uint32_t(x), std::uint32_t(y))) continue;
-                                if (!out.nav.is_blocked_cell(x, y)) continue;
-                                if (x + 1 >= vw || y + 1 >= vh) continue;
-                                const std::uint16_t l0 = vlevel(x, y);
-                                if (vlevel(x + 1, y) != l0 || vlevel(x, y + 1) != l0 || vlevel(x + 1, y + 1) != l0) continue;
-                                const bool touches_free =
-                                    (x > 0 && was_free[std::size_t(y) * mw + x - 1]) || (x + 1 < mw && was_free[std::size_t(y) * mw + x + 1]) ||
-                                    (y > 0 && was_free[std::size_t(y - 1) * mw + x]) || (y + 1 < mh && was_free[std::size_t(y + 1) * mw + x]);
-                                if (!touches_free) continue;
-                                out.nav.set_blocked(x, y, false);
-                                out.nav.mark_cliff(x, y, false);
-                                if (out.blocked_cells > 0) --out.blocked_cells;
-                                ++out.halo_reopened;
-                            }
-                    }
-                }
-            }
-        } catch (const std::exception&) {
-            out.cliff = CliffMap{};
-            out.has_cliff_levels = false;
-        }
-    }
+    if (arc.contains("t3SyncCliffLevel")) read_cliff_levels(arc, out);
 
     if (arc.contains("MapInfo")) {
         try { out.info = parse_map_info(arc.read_file("MapInfo")); }
         catch (const std::exception&) { out.info = MapInfoHeader{}; }
     }
 
-    {
-        const std::uint32_t cell_w = !out.cell_flags.empty() ? out.cell_flags.width : out.cliff.width;
-        const std::uint32_t cell_h = !out.cell_flags.empty() ? out.cell_flags.height : out.cliff.height;
-        const bool bounded = out.info.has_playable_area();
-        if (cell_w > 0 && cell_h > 0) {
-            for (int y = 0; y < out.nav.height(); ++y)
-                for (int x = 0; x < out.nav.width(); ++x) {
-                    const bool overhang =
-                        std::uint32_t(x) >= cell_w || std::uint32_t(y) >= cell_h;
-                    const bool outside =
-                        overhang || (bounded && !out.info.in_playable_area(std::uint32_t(x),
-                                                                          std::uint32_t(y)));
-                    if (!outside) continue;
-                    out.note_block(x, y, LoadedMap::kBlockOutside);
-                    if (out.nav.is_blocked_cell(x, y)) continue;
-                    out.nav.set_blocked(x, y, true);
-                    ++out.blocked_cells;
-                    if (!overhang) ++out.out_of_bounds_blocked;
-                }
-        }
-    }
+    block_outside(out);
+    block_below_zero(out);
+    block_void_tier(out);
 
-    {
-        for (int y = 0; y < out.nav.height(); ++y)
-            for (int x = 0; x < out.nav.width(); ++x) {
-                if (out.nav.is_blocked_cell(x, y)) continue;
-                if (map_vertex_height(out, std::uint32_t(x), std::uint32_t(y)) >= 0.0f) continue;
-                out.nav.set_blocked(x, y, true);
-                out.note_block(x, y, LoadedMap::kBlockBelowZero);
-                ++out.blocked_cells;
-                ++out.below_zero_blocked;
-            }
-    }
+    load_map_content(arc, out);
+    return out;
+}
 
-    {
-        float lowest = 0.0f, step = 2.0f;
-        if (measure_lowest_tier_height(out, lowest, step)) {
-            const float threshold = lowest - step;
-            for (int y = 0; y < out.nav.height(); ++y)
-                for (int x = 0; x < out.nav.width(); ++x) {
-                    if (out.nav.is_blocked_cell(x, y)) continue;
-                    if (out.nav.level_cell(x, y) != 0) continue;
-                    if (map_vertex_height(out, std::uint32_t(x), std::uint32_t(y)) >= threshold)
-                        continue;
-                    out.nav.set_blocked(x, y, true);
-                    out.note_block(x, y, LoadedMap::kBlockVoidTier);
-                    ++out.blocked_cells;
-                    ++out.void_tier_blocked;
-                }
-        }
-    }
-
+template <class Archive>
+inline void load_map_content(const Archive& arc, LoadedMap& out) {
     if (arc.contains("t3Water")) {
         try {
             WaterMap wm = WaterMap::parse(arc.read_file("t3Water"));
@@ -529,10 +588,13 @@ inline LoadedMap load_map_terrain_from(const Archive& arc) {
         }
     }
 
-    if (arc.contains("Objects")) out.objects = parse_placed_objects(arc.read_file("Objects"));
-    if (arc.contains("Objects") && arc.contains("MapScript.galaxy")) {
-        try { out.scripted_camera = parse_scripted_camera(arc.read_file("MapScript.galaxy"), arc.read_file("Objects")); }
-        catch (const std::exception&) { out.scripted_camera = ScriptedCamera{}; }
+    if (arc.contains("Objects")) {
+        const std::vector<std::uint8_t> placed = arc.read_file("Objects");
+        out.objects = parse_placed_objects(placed);
+        if (arc.contains("MapScript.galaxy")) {
+            try { out.scripted_camera = parse_scripted_camera(arc.read_file("MapScript.galaxy"), placed); }
+            catch (const std::exception&) { out.scripted_camera = ScriptedCamera{}; }
+        }
     }
 
     out.placement = build_terrain_map(out);
@@ -577,7 +639,6 @@ inline LoadedMap load_map_terrain_from(const Archive& arc) {
     out.has_retail_splat = !out.has_splat && !out.texture_mask.empty() &&
                            out.tileset_textures.size() >= 2 &&
                            out.texture_mask.mask_w % 8 == 0 && out.texture_mask.mask_h % 8 == 0;
-    return out;
 }
 
 inline LoadedMap load_map_terrain(std::vector<std::uint8_t> map_bytes) {
@@ -809,12 +870,6 @@ inline float air_floor_z(const LoadedMap& map) {
             floor = std::min(floor, th[L]);
         }
     return floor < 1e29f ? floor : 0.0f;
-}
-
-inline float tier_height_at(const LoadedMap& map, unsigned level) {
-    const std::vector<float> th = tier_heights(map);
-    if (th.empty()) return float(level) * 2.0f;
-    return th[level < th.size() ? level : th.size() - 1];
 }
 
 inline std::vector<std::uint8_t> ramp_mask(const CliffMap& cm) {
@@ -1261,6 +1316,10 @@ inline float engine_z_offset(const LoadedMap& map) {
     return float(mode) / 16.0f - th[best];
 }
 
+inline std::uint32_t water_cell(float v) {
+    return !(v > 0.0f) ? 0u : v >= 1073741824.0f ? 1073741824u : std::uint32_t(v);
+}
+
 inline Model build_map_water(const LoadedMap& map, float cell = 1.0f, float lift = 0.5f,
                              const std::unordered_map<std::string, float>* type_heights = nullptr) {
     if (map.water.empty()) return Model{};
@@ -1291,17 +1350,18 @@ inline Model build_map_water(const LoadedMap& map, float cell = 1.0f, float lift
         const float maxx = p.min_x < p.max_x ? p.max_x : p.min_x;
         const float miny = p.min_y < p.max_y ? p.min_y : p.max_y;
         const float maxy = p.min_y < p.max_y ? p.max_y : p.min_y;
-        const std::uint32_t x0 = std::uint32_t(minx < 0.0f ? 0.0f : minx);
-        const std::uint32_t y0 = std::uint32_t(miny < 0.0f ? 0.0f : miny);
-        const std::uint32_t x1 = std::uint32_t(maxx < 0.0f ? 0.0f : maxx);
-        const std::uint32_t y1 = std::uint32_t(maxy < 0.0f ? 0.0f : maxy);
+        const std::uint32_t x0 = water_cell(minx), y0 = water_cell(miny);
+        const std::uint32_t x1 = water_cell(maxx), y1 = water_cell(maxy);
+        const std::uint32_t last_x = hm.width ? hm.width - 1 : 0, last_y = hm.height ? hm.height - 1 : 0;
         double sum = 0.0;
-        std::uint64_t n = 0;
-        for (std::uint32_t y = y0; y <= y1; ++y)
-            for (std::uint32_t x = x0; x <= x1; ++x) {
-                sum += height_at(x, y);
-                ++n;
+        const std::uint64_t n = x1 < x0 || y1 < y0 ? 0 : std::uint64_t(x1 - x0 + 1) * (y1 - y0 + 1);
+        for (std::uint32_t y = std::min(y0, last_y); n && y <= std::min(y1, last_y); ++y) {
+            const double rows = y == last_y ? double(y1 - std::max(y0, last_y) + 1) : 1.0;
+            for (std::uint32_t x = std::min(x0, last_x); x <= std::min(x1, last_x); ++x) {
+                const double cols = x == last_x ? double(x1 - std::max(x0, last_x) + 1) : 1.0;
+                sum += double(height_at(x, y)) * rows * cols;
             }
+        }
         level.push_back((n ? float(sum / double(n)) : 0.0f) + lift);
     }
     return build_water_mesh(map.water, level, cell);

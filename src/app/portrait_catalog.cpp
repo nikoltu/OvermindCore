@@ -172,6 +172,13 @@ const IconAtlas::Icon* PortraitCatalog::texture(casc::Storage& store, const std:
     return ic.ok() ? &ic : nullptr;
 }
 
+IconAtlas::Size PortraitCatalog::measured(casc::Storage& store, const std::string& name) {
+    static const bool old = std::getenv("OMC_PORTRAIT_SCAN_OLD") != nullptr;
+    if (!old) return name.empty() ? IconAtlas::Size{} : atlas_.measure(store, name);
+    const IconAtlas::Icon* ic = texture(store, name);
+    return ic ? IconAtlas::Size{ic->w, ic->h} : IconAtlas::Size{};
+}
+
 const IconAtlas::Icon* PortraitCatalog::resolve(const data::Catalog& cat, casc::Storage& store, const PortraitRef& ref, Race race, std::string* key) {
     if (ref.kind == PortraitRef::Kind::Unit) {
         const std::string t = unit_texture(cat, ref.id);
@@ -241,14 +248,20 @@ IconAtlas::Icon PortraitCatalog::crop_square(const IconAtlas::Icon& src, const F
     return out;
 }
 
+const IconAtlas::Icon* PortraitCatalog::cropped(const std::string& key, const IconAtlas::Icon& src) {
+    const Framing f = framing_for(key, src.w, src.h);
+    static const bool old = std::getenv("OMC_ICON_SHARED_OLD") != nullptr;
+    if (!old && src.w == src.h && std::lround(f.side * float(src.w)) >= long(src.w) && src.w >= 8) return &src;
+    const IconAtlas::Icon& ic = atlas_.made("crop:" + key, [&] { return crop_square(src, f); });
+    return ic.ok() ? &ic : &src;
+}
+
 const IconAtlas::Icon* PortraitCatalog::framed(const data::Catalog& cat, casc::Storage& store, const PortraitRef& ref, Race race, std::string* key_out) {
     std::string key;
     const IconAtlas::Icon* src = resolve(cat, store, ref, race, &key);
     if (key_out) *key_out = key;
     if (!src || framing_old()) return src;
-    auto it = framed_.find(key);
-    if (it == framed_.end()) it = framed_.emplace(key, crop_square(*src, framing_for(key, src->w, src->h))).first;
-    return it->second.ok() ? &it->second : src;
+    return cropped(key, *src);
 }
 
 const IconAtlas::Icon* PortraitCatalog::framed_texture(casc::Storage& store, const std::string& texture_name) {
@@ -258,9 +271,7 @@ const IconAtlas::Icon* PortraitCatalog::framed_texture(casc::Storage& store, con
     const std::size_t slash = key.find_last_of('/');
     if (slash != std::string::npos) key = key.substr(slash + 1);
     if (key.size() > 4 && key.compare(key.size() - 4, 4, ".dds") == 0) key.resize(key.size() - 4);
-    auto it = framed_.find(key);
-    if (it == framed_.end()) it = framed_.emplace(key, crop_square(*src, framing_for(key, src->w, src->h))).first;
-    return it->second.ok() ? &it->second : src;
+    return cropped(key, *src);
 }
 
 const IconAtlas::Icon* PortraitCatalog::ai_avatar(casc::Storage& store) { return texture(store, "ai_avatar"); }
@@ -338,15 +349,15 @@ bool PortraitCatalog::scan(const data::Catalog& cat, casc::Storage& store, int b
     for (; cursor_ < todo_.size() && budget > 0; ++cursor_, --budget) {
         const Todo& t = todo_[cursor_];
         if (!t.hero) {
-            if (const IconAtlas::Icon* ic = texture(store, t.texture)) {
+            if (const IconAtlas::Size size = measured(store, t.texture); size.ok()) {
                 Entry e;
                 e.ref.kind = PortraitRef::Kind::Unit;
                 e.ref.id = t.id;
                 e.name = t.name;
                 e.race = t.race;
                 e.texture = t.texture;
-                e.w = ic->w;
-                e.h = ic->h;
+                e.w = size.w;
+                e.h = size.h;
                 units_.push_back(std::move(e));
             }
             continue;
@@ -360,15 +371,15 @@ bool PortraitCatalog::scan(const data::Catalog& cat, casc::Storage& store, int b
             start = bar + 1;
             for (const char* root : kHeroRoots) {
                 const std::string path = std::string(root) + stem + ".dds";
-                if (const IconAtlas::Icon* ic = texture(store, path)) {
+                if (const IconAtlas::Size size = measured(store, path); size.ok()) {
                     Entry e;
                     e.ref.kind = PortraitRef::Kind::Hero;
                     e.ref.id = stem;
                     e.name = t.name;
                     e.race = t.race;
                     e.texture = path;
-                    e.w = ic->w;
-                    e.h = ic->h;
+                    e.w = size.w;
+                    e.h = size.h;
                     heroes_.push_back(std::move(e));
                     found = true;
                     break;

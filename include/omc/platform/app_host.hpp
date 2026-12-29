@@ -33,8 +33,11 @@ std::string host_launch_args();
 int host_dialog(const std::string& title, const std::string& message, const std::string& yes, const std::string& no);
 std::string host_clipboard();
 std::string host_data_folder();
-void host_open_importer(const std::string& reason);
+bool host_open_importer(const std::string& reason);
 void host_loading(int percent);
+void host_loading_layer(int id, int x, int y, int w, int h, int view_w, int view_h, const unsigned char* rgba);
+void host_detach_worker();
+void host_detach_thread();
 
 struct HostInsets {
     int left = 0, top = 0, right = 0, bottom = 0;
@@ -45,12 +48,10 @@ bool host_battery_celsius(double& celsius);
 int host_thermal_status();
 double host_native_heap_mb();
 bool host_debuggable();
+bool host_mobile();
 
-#if defined(__ANDROID__)
+void host_frame_work(double work_ms);
 void host_multicast(bool on);
-#else
-inline void host_multicast(bool) {}
-#endif
 
 class MulticastHold {
 public:

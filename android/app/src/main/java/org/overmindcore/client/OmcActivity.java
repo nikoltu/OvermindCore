@@ -9,11 +9,13 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.res.ColorStateList;
 import android.graphics.Color;
+import android.graphics.Rect;
 import android.graphics.drawable.ColorDrawable;
 import android.content.IntentFilter;
 import android.content.pm.ApplicationInfo;
 import android.net.wifi.WifiManager;
 import android.os.BatteryManager;
+import android.os.Build;
 import android.os.Bundle;
 import android.view.Gravity;
 import android.view.View;
@@ -28,11 +30,14 @@ import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.TextView;
 
+import java.nio.ByteBuffer;
+
 public class OmcActivity extends NativeActivity {
     private volatile int dialogResult = -1;
     private AlertDialog dialog;
     private Dialog loading;
     private ProgressBar loadingBar;
+    private volatile SplashView splash;
     private WifiManager.MulticastLock multicast;
     private boolean multicastWanted;
     private boolean started;
@@ -47,7 +52,7 @@ public class OmcActivity extends NativeActivity {
         showLoading();
     }
 
-    private void showLoading() {
+    private View oldLoading() {
         final float dp = getResources().getDisplayMetrics().density;
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
@@ -68,6 +73,18 @@ public class OmcActivity extends NativeActivity {
         loadingBar.setProgressTintList(ColorStateList.valueOf(Color.rgb(0x2a, 0x8a, 0xff)));
         loadingBar.setIndeterminateTintList(ColorStateList.valueOf(Color.rgb(0x2a, 0x8a, 0xff)));
         box.addView(loadingBar, new LinearLayout.LayoutParams(Math.round(320 * dp), -2));
+        return box;
+    }
+
+    private static boolean splashOld() {
+        String v = System.getenv("OMC_SPLASH_OLD");
+        return v != null && !v.isEmpty() && v.charAt(0) != '0';
+    }
+
+    private void showLoading() {
+        final View box;
+        if (splashOld()) box = oldLoading();
+        else box = splash = new SplashView(this);
         loading = new Dialog(this, android.R.style.Theme_Black_NoTitleBar_Fullscreen);
         loading.setCancelable(false);
         loading.setContentView(box);
@@ -87,13 +104,19 @@ public class OmcActivity extends NativeActivity {
             if (percent < 0) {
                 loading.dismiss();
                 loading = null;
+                splash = null;
                 return;
             }
-            if (percent > 0) {
+            if (percent > 0 && loadingBar != null) {
                 loadingBar.setIndeterminate(false);
                 loadingBar.setProgress(percent);
             }
         });
+    }
+
+    public void loadingLayer(int id, int x, int y, int w, int h, int viewW, int viewH, ByteBuffer rgba) {
+        SplashView v = splash;
+        if (v != null) v.layer(id, x, y, w, h, viewW, viewH, rgba);
     }
 
     @Override
@@ -142,6 +165,7 @@ public class OmcActivity extends NativeActivity {
         dialog = null;
         if (loading != null) loading.dismiss();
         loading = null;
+        splash = null;
         super.onDestroy();
     }
 
@@ -184,6 +208,17 @@ public class OmcActivity extends NativeActivity {
     public int thermalStatus() {
         PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
         return pm == null ? -1 : pm.getCurrentThermalStatus();
+    }
+
+    public int keyboardHeight() {
+        View root = getWindow().getDecorView();
+        WindowInsets w = root.getRootWindowInsets();
+        if (w == null) return 0;
+        if (Build.VERSION.SDK_INT >= 30) return w.isVisible(WindowInsets.Type.ime()) ? w.getInsets(WindowInsets.Type.ime()).bottom : 0;
+        Rect seen = new Rect();
+        root.getWindowVisibleDisplayFrame(seen);
+        int covered = root.getHeight() - seen.bottom;
+        return covered > root.getHeight() / 8 ? covered : 0;
     }
 
     public int[] safeInsets() {

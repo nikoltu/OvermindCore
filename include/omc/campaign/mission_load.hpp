@@ -10,10 +10,6 @@ namespace omc::casc {
 class Storage;
 }
 
-namespace omc::data {
-class Catalog;
-}
-
 namespace omc::campaign {
 
 std::vector<std::string> liberty_campaign_roots();

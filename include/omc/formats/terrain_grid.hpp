@@ -5,7 +5,7 @@
 #include <vector>
 
 #include "omc/formats/terrain.hpp"
-#include "omc/sim/nav.hpp"
+#include "omc/core/nav_grid.hpp"
 
 namespace omc::formats {
 

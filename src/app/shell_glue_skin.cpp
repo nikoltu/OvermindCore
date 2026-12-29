@@ -7,7 +7,8 @@
 
 #include "omc/app/shell_retail.hpp"
 #include "omc/app/ui_repaint.hpp"
-#include "omc/render/frame_prof.hpp"
+#include "omc/core/frame_prof.hpp"
+#include "omc/render/menu_layers.hpp"
 
 namespace omc::app::shell {
 
@@ -43,6 +44,7 @@ bool GlueSkin::background(Ui& ui) {
         OMC_PROF_SCOPE("ui.backdrop");
         f = backdrop_(fw, fh);
     }
+    if (render::menu_layers().on) return true;
     ui_repaint().note_backdrop(f, f ? f->t_ms : -1.0, f ? f->w : 0, f ? f->h : 0);
     if (!f || f->w != fw || f->h != fh || out->size() < f->rgba.size()) return false;
     OMC_PROF_SCOPE("ui.backdrop_copy");
@@ -94,9 +96,10 @@ int GlueSkin::button(Ui& ui, Rect r, const std::string& label, ButtonKind kind, 
     const float k = float(ui.view_h()) / RetailGlue::kRefH * ui.zoom();
     float fit = 1.0f;
     if (kind != ButtonKind::Menu && !label.empty()) {
-        const float avail = float(r.w() - ui.px(12.0f));
+        const float avail = float(r.w() - ui.px(ui.touch_row(0) > 0 ? 32.0f : 12.0f));
         const float tw = rg_.text_width(kind == ButtonKind::Ghost ? label : upper(label), style, k) * k;
         if (tw > avail && avail > 0.0f) fit = avail / tw;
+        for (int i = 0; i < 12 && avail > 0.0f && rg_.text_width(kind == ButtonKind::Ghost ? label : upper(label), style, k * fit) * k * fit > avail; ++i) fit *= 0.95f;
     }
     const bool own = kind != ButtonKind::Menu && !label.empty() && (fit < 1.0f || ui.zoom() != 1.0f);
     const std::string text = kind == ButtonKind::Menu || own ? std::string() : label;
@@ -114,6 +117,14 @@ int GlueSkin::button(Ui& ui, Rect r, const std::string& label, ButtonKind kind, 
     return label.empty() ? 1 : 2;
 }
 
+const RetailGlue::ListGeom& GlueSkin::list_geom(const std::string& tpl) {
+    static const bool old = std::getenv("OMC_GLUE_LIST_GEOM_OLD") != nullptr;
+    const auto it = geoms_.find(tpl);
+    if (it != geoms_.end() && !old) return it->second;
+    if (geoms_.size() >= 64) geoms_.clear();
+    return geoms_[tpl] = rg_.pulldown_list(tpl);
+}
+
 bool GlueSkin::pulldown_old() {
     static const bool old = std::getenv("OMC_GLUE_PULLDOWN_OLD") != nullptr;
     return old;
@@ -125,7 +136,7 @@ bool GlueSkin::pulldown(Ui& ui, Rect r, const std::string& label, float hover, b
     std::vector<std::uint8_t>* out = ui.canvas();
     if (!out || r.empty() || pulldown_old()) return false;
     const std::string tpl = ui.pulldown_template().empty() ? std::string(kLobbyPulldown) : ui.pulldown_template();
-    const RetailGlue::ListGeom lg = rg_.pulldown_list(tpl);
+    const RetailGlue::ListGeom& lg = list_geom(tpl);
     const RetailGlue::Scene* s = rg_.scene(tpl, ui.view_w(), ui.view_h());
     const int ic = s ? rg_.find(*s, "ItemContainer") : -1;
     if (ic < 0) return false;
@@ -152,7 +163,7 @@ bool GlueSkin::pulldown(Ui& ui, Rect r, const std::string& label, float hover, b
 bool GlueSkin::pulldown_geom(Ui& ui, PulldownGeom& g) {
     if (pulldown_old()) return false;
     const std::string tpl = ui.pulldown_template().empty() ? std::string(kLobbyPulldown) : ui.pulldown_template();
-    const RetailGlue::ListGeom lg = rg_.pulldown_list(tpl);
+    const RetailGlue::ListGeom& lg = list_geom(tpl);
     if (!lg.ok) return false;
     g.tpl = tpl;
     const float k = float(ui.view_h()) / RetailGlue::kRefH;
@@ -169,7 +180,7 @@ bool GlueSkin::pulldown_geom(Ui& ui, PulldownGeom& g) {
 bool GlueSkin::pulldown_menu(Ui& ui, Rect lr, const std::vector<std::string>& rows, const PulldownGeom& g, int sel, int hot) {
     std::vector<std::uint8_t>* out = ui.canvas();
     if (!out || lr.empty() || pulldown_old()) return false;
-    const RetailGlue::ListGeom lg = rg_.pulldown_list(g.tpl.empty() ? std::string(kLobbyPulldown) : g.tpl);
+    const RetailGlue::ListGeom& lg = list_geom(g.tpl.empty() ? std::string(kLobbyPulldown) : g.tpl);
     const std::string bg = lg.background.empty() ? std::string("StandardBattlenetTemplates/BattlenetPulldownMenuBackground") : lg.background;
     const std::string sel_art = lg.selected.empty() ? std::string("StandardBattlenetTemplates/BattlenetPulldownMenuSelected") : lg.selected;
     const std::string hot_art = lg.hover.empty() ? std::string("StandardBattlenetTemplates/BattlenetPulldownMenuHover") : lg.hover;

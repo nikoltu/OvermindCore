@@ -161,8 +161,4 @@ const Location* IdxIndex::find(const EKey9& key) const {
     return it != sorted_.end() && it->first == key ? &it->second : nullptr;
 }
 
-const Location* IdxIndex::find_hex(const std::string& ekey_hex) const {
-    return find(ekey9_from_hex(ekey_hex));
-}
-
 }

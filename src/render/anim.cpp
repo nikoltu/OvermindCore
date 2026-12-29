@@ -2,10 +2,17 @@
 
 #include <algorithm>
 #include <cmath>
+#include <map>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <memory>
 #include <sstream>
 #include <string>
+
+#include "omc/render/attach_pose.hpp"
+#include "omc/render/clip_tracks.hpp"
+#include "omc/render/mat4_fast.hpp"
 
 namespace omc::render {
 
@@ -33,24 +40,13 @@ bool has_all(const std::vector<std::string>& hay,
 
 const formats::M3Track* find_track(const formats::Model& m, uint32_t seq,
                                    uint32_t anim_id) {
-    if (seq >= m.stg.size()) return nullptr;
-    for (uint32_t stc_i : m.stg[seq].stc_indices) {
-        if (stc_i >= m.stc.size()) continue;
-        const formats::M3STC& c = m.stc[stc_i];
-        for (size_t k = 0; k < c.anim_ids.size() && k < c.anim_refs.size(); ++k) {
-            if (c.anim_ids[k] != anim_id) continue;
-            uint32_t p = c.anim_refs[k];
-            uint32_t slot = p >> 16, elem = p & 0xFFFF;
-            if (slot < 13 && elem < c.sd[slot].size()) return &c.sd[slot][elem];
-        }
-    }
-    return nullptr;
+    return clip_tracks_old().load(std::memory_order_relaxed) ? find_track_slow(m, seq, anim_id) : find_track_fast(m, seq, anim_id);
 }
 
 namespace {
 
 bool sample(const formats::M3Track& tr, float t, uint16_t interp, int comps,
-            float* out) {
+            float* out, bool ordered = false) {
     size_t n = tr.keys.size();
     if (n == 0 || tr.values.size() < n * comps) return false;
     if (t <= tr.keys.front() || n == 1) {
@@ -62,7 +58,15 @@ bool sample(const formats::M3Track& tr, float t, uint16_t interp, int comps,
         return true;
     }
     size_t j = 0;
-    while (j + 1 < n && tr.keys[j + 1] <= t) ++j;
+    if (ordered) {
+        for (size_t left = n - 1; left > 0;) {
+            const size_t half = (left + 1) / 2;
+            if (tr.keys[j + half] <= t) j += half, left -= half;
+            else left = half - 1;
+        }
+    } else {
+        while (j + 1 < n && tr.keys[j + 1] <= t) ++j;
+    }
     if (interp == 0 || j + 1 >= n) {
         for (int c = 0; c < comps; ++c) out[c] = tr.values[j * comps + c];
         return true;
@@ -83,6 +87,12 @@ bool sample(const formats::M3Track& tr, float t, uint16_t interp, int comps,
     for (int c = 0; c < comps; ++c) out[c] = a[c] + f * (b[c] - a[c]);
     return true;
 }
+
+}
+
+bool sample_track(const formats::M3Track& track, float t, uint16_t interp, int comps, float* out) { return sample(track, t, interp, comps, out); }
+
+namespace {
 
 void field(const formats::Model& m, uint32_t seq, const formats::M3AnimRef& a,
            float t, int comps, float* out, const ClipLayers* global = nullptr) {
@@ -176,8 +186,9 @@ void apply_look_aims(const formats::Model& m, const LookAims& look, int yaw_bone
         std::stable_sort(parts.begin(), parts.end(), [&](const formats::M3TurretPart* a, const formats::M3TurretPart* b) {
             return bone_depth(m, a->bone) < bone_depth(m, b->bone);
         });
-        const float w = std::min(la.weight, 1.0f);
+        static const bool kChainOld = std::getenv("OMC_LOOKAT_CHAIN_OLD") != nullptr;
         for (const formats::M3TurretPart* part : parts) {
+            const float w = std::min(la.weight, 1.0f) * (kChainOld ? 1.0f : part->share);
             const size_t b = size_t(part->bone);
             const float ax = part->frame[0], ay = part->frame[1];
             const auto target_in_bone = [&](float out[3]) {
@@ -224,8 +235,132 @@ std::vector<Mat4> pose_world(const formats::Model& m, uint32_t seq, float time_m
     return pose_world(m, seq, time_ms, -1, 0.0f);
 }
 
+namespace {
+
+const char* bone_vis_trace() {
+    static const std::string kept = std::getenv("OMC_BONE_VIS_TRACE") ? std::getenv("OMC_BONE_VIS_TRACE") : "";
+    static const char* const at = std::getenv("OMC_BONE_VIS_TRACE") ? kept.c_str() : nullptr;
+    return at;
+}
+
+struct ClipAt {
+    std::shared_ptr<const ClipTracks> clip;
+    float time = 0.0f, weight = 0.0f;
+};
+
+const formats::M3Track* bone_track(const formats::Model& m, uint32_t seq, const ClipTracks* clip, size_t bone, size_t channel, const formats::M3AnimRef& a,
+                                   bool& ordered) {
+    ordered = false;
+    if (!clip) return nullptr;
+    const BoneTracks& t = clip->bones[bone];
+    if (t.anim_id[channel] != a.anim_id) return find_track(m, seq, a.anim_id);
+    ordered = (t.ordered >> channel & 1) != 0;
+    return t.track[channel];
+}
+
+void turn_mix(float* v, const float* o, float w) {
+    const float s = v[0] * o[0] + v[1] * o[1] + v[2] * o[2] + v[3] * o[3] < 0.0f ? -1.0f : 1.0f;
+    float len = 0.0f;
+    for (int c = 0; c < 4; ++c) {
+        v[c] = v[c] + w * (s * o[c] - v[c]);
+        len += v[c] * v[c];
+    }
+    len = std::sqrt(len);
+    if (len > 1e-8f)
+        for (int c = 0; c < 4; ++c) v[c] /= len;
+}
+
+void pose_world_fast(const formats::Model& m, uint32_t seq, float time_ms, int yaw_bone, float yaw_rad, const ClipLayers* global, const LookAims* look,
+                     std::vector<Mat4>& world) {
+    const size_t n = m.bones.size();
+    world.resize(n);
+    if (n == 0) return;
+    static const bool kUiKeep = std::getenv("OMC_BONE_VIS_UI_KEEP") != nullptr;
+    static const bool kBoneVis = std::getenv("OMC_NO_BONE_VISIBILITY") == nullptr;
+    const bool hides = kBoneVis && !(kUiKeep && m.name.find("\\UI\\") != std::string::npos);
+    static thread_local std::vector<Mat4> local;
+    static thread_local std::vector<ClipAt> layers;
+    local.resize(n);
+    layers.clear();
+    const auto start = [&](uint32_t s) { return s < m.sequences.size() ? float(m.sequences[s].start_ms) : 0.0f; };
+    const float t = seq < m.sequences.size() ? time_ms + start(seq) : time_ms;
+    const std::shared_ptr<const ClipTracks> base = clip_bone_tracks(m, seq);
+    if (global)
+        for (const ClipLayer& L : *global) layers.push_back({clip_bone_tracks(m, L.seq), L.time_ms + start(L.seq), L.weight});
+    static constexpr int kComps[] = {3, 4, 3, 1};
+    for (size_t b = 0; b < n; ++b) {
+        const formats::M3Bone& bone = m.bones[b];
+        const formats::M3AnimRef* const refs[] = {&bone.location, &bone.rotation, &bone.scale, &bone.visibility};
+        float v[4][4];
+        const size_t channels = hides && bone.visibility.anim_flags != 0 ? 4 : 3;
+        for (size_t c = 0; c < channels; ++c) {
+            const formats::M3AnimRef& a = *refs[c];
+            std::memcpy(v[c], a.init, sizeof(a.init));
+            if (a.anim_flags == 0 && !m.unflagged_tracks) continue;
+            bool ordered = false;
+            float at = t;
+            const formats::M3Track* tr = bone_track(m, seq, base.get(), b, c, a, ordered);
+            for (size_t l = 0; !tr && l < layers.size(); ++l) {
+                if (layers[l].weight > 0.0f) continue;
+                tr = bone_track(m, (*global)[l].seq, layers[l].clip.get(), b, c, a, ordered);
+                at = layers[l].time;
+            }
+            if (tr) sample(*tr, at, a.interp, kComps[c], v[c], ordered);
+        }
+        for (size_t l = 0; l < layers.size(); ++l) {
+            if (layers[l].weight <= 0.0f || (*global)[l].seq >= m.sequences.size()) continue;
+            const float w = std::min(layers[l].weight, 1.0f);
+            for (size_t c = 0; c < 3; ++c) {
+                const formats::M3AnimRef& a = *refs[c];
+                if (a.anim_flags == 0 && !m.unflagged_tracks) continue;
+                bool ordered = false;
+                const formats::M3Track* tr = bone_track(m, (*global)[l].seq, layers[l].clip.get(), b, c, a, ordered);
+                float o[4] = {v[c][0], v[c][1], v[c][2], c == 1 ? v[c][3] : 0.0f};
+                if (!tr || !sample(*tr, layers[l].time, a.interp, kComps[c], o, ordered)) continue;
+                if (c == 1) turn_mix(v[c], o, w);
+                else
+                    for (int k = 0; k < 3; ++k) v[c][k] = v[c][k] + w * (o[k] - v[c][k]);
+            }
+        }
+        if (channels == 4 && v[3][0] < 0.5f) v[2][0] = v[2][1] = v[2][2] = 0.0f;
+        local[b] = place4(v[0], v[1], v[2]);
+        if (int(b) == yaw_bone && yaw_rad != 0.0f) local[b] = mul4(local[b], rotation_z(yaw_rad));
+    }
+    layers.clear();
+    const std::shared_ptr<const BoneOrder> order = bone_order(m);
+    const auto compose = [&]() {
+        if (order->order.size() < n) std::copy(local.begin(), local.end(), world.begin());
+        for (const int i : order->order) {
+            const size_t b = size_t(i);
+            const int p = order->parent[b];
+            world[b] = p < 0 || size_t(p) >= n ? local[b] : mul4(world[size_t(p)], local[b]);
+        }
+    };
+    compose();
+    if (look && !look->empty()) apply_look_aims(m, *look, yaw_bone, yaw_rad, local, world, compose);
+}
+
+}
+
+void pose_world_into(const formats::Model& m, uint32_t seq, float time_ms, int yaw_bone, float yaw_rad, const ClipLayers* global, const LookAims* look,
+                     std::vector<Mat4>& world) {
+    if (clip_tracks_old().load(std::memory_order_relaxed) || bone_vis_trace()) world = pose_world(m, seq, time_ms, yaw_bone, yaw_rad, global, look);
+    else pose_world_fast(m, seq, time_ms, yaw_bone, yaw_rad, global, look, world);
+}
+
+void skin_into(const formats::Model& m, const std::vector<Mat4>& world, std::vector<Mat4>& skin) {
+    const size_t n = world.size();
+    skin.resize(n);
+    for (size_t b = 0; b < n; ++b) skin[b] = mul4(world[b], bind_matrix(m, b));
+}
+
 std::vector<Mat4> pose_world(const formats::Model& m, uint32_t seq, float time_ms, int yaw_bone, float yaw_rad,
                              const ClipLayers* global, const LookAims* look) {
+    if (!clip_tracks_old().load(std::memory_order_relaxed) && !bone_vis_trace()) {
+        std::vector<Mat4> out;
+        pose_world_fast(m, seq, time_ms, yaw_bone, yaw_rad, global, look, out);
+        return out;
+    }
     size_t n = m.bones.size();
     std::vector<Mat4> world(n);
     if (n == 0) return world;
@@ -235,8 +370,7 @@ std::vector<Mat4> pose_world(const formats::Model& m, uint32_t seq, float time_m
 
     static const bool kUiKeep = std::getenv("OMC_BONE_VIS_UI_KEEP") != nullptr;
     const bool ui_model = kUiKeep && m.name.find("\\UI\\") != std::string::npos;
-    static const std::string kBoneVisTraceValue = std::getenv("OMC_BONE_VIS_TRACE") ? std::getenv("OMC_BONE_VIS_TRACE") : "";
-    static const char* const kBoneVisTrace = std::getenv("OMC_BONE_VIS_TRACE") ? kBoneVisTraceValue.c_str() : nullptr;
+    static const char* const kBoneVisTrace = bone_vis_trace();
     std::vector<Mat4> local(n);
     for (size_t b = 0; b < n; ++b) {
         const formats::M3Bone& bone = m.bones[b];
@@ -283,8 +417,18 @@ std::vector<Mat4> pose_world(const formats::Model& m, uint32_t seq, float time_m
             float V[1] = {bone.visibility.init[0]};
             field(m, seq, bone.visibility, t, 1, V, global);
             if (kBoneVisTrace) {
+                static std::map<std::string, std::string> last;
                 static int told = 0;
-                if (std::string(kBoneVisTrace) == "1" ? told++ < 400 : bone.name.find(kBoneVisTrace) != std::string::npos && told++ < 6) std::fprintf(stderr, "[bonevis] %s flags %x model %s seq %u t %.0f init %.0f now %.3f\n", bone.name.c_str(), unsigned(bone.flags), m.name.c_str(), unsigned(seq), double(t), double(bone.visibility.init[0]), double(V[0]));
+                if (told < 400 && (std::string(kBoneVisTrace) == "1" || bone.name.find(kBoneVisTrace) != std::string::npos)) {
+                    const std::string clip = seq < m.sequences.size() ? m.sequences[seq].name : std::string("none");
+                    const std::string now = clip + (V[0] < 0.5f ? " hidden" : " shown");
+                    std::string& was = last[m.name + "/" + bone.name];
+                    if (was != now) {
+                        was = now;
+                        ++told;
+                        std::fprintf(stderr, "[bonevis] %s model %s seq %u %s t %.0f place %.3f %.3f %.3f layers %zu\n", bone.name.c_str(), m.name.c_str(), unsigned(seq), now.c_str(), double(t), double(T[0]), double(T[1]), double(T[2]), global ? global->size() : std::size_t(0));
+                    }
+                }
             }
             if (V[0] < 0.5f) S[0] = S[1] = S[2] = 0.0f;
         }
@@ -367,6 +511,11 @@ std::vector<Mat4> pose(const formats::Model& m, uint32_t seq, float time_ms) {
 std::vector<Mat4> pose(const formats::Model& m, uint32_t seq, float time_ms, int yaw_bone, float yaw_rad,
                        const ClipLayers* global, const LookAims* look) {
     std::vector<Mat4> world = pose_world(m, seq, time_ms, yaw_bone, yaw_rad, global, look);
+    if (!clip_tracks_old().load(std::memory_order_relaxed)) {
+        std::vector<Mat4> out;
+        skin_into(m, world, out);
+        return out;
+    }
     size_t n = world.size();
     std::vector<Mat4> skin(n, Mat4::identity());
     for (size_t b = 0; b < n; ++b) skin[b] = world[b] * bind_matrix(m, b);
@@ -539,6 +688,8 @@ void collect_events(const formats::Model& m, uint32_t seq, float t0, float t1,
 }
 
 int attachment_index(const formats::Model& m, const std::string& name) {
+    static const bool kQueryOld = std::getenv("OMC_ATTACH_QUERY_OLD") != nullptr;
+    if (!kQueryOld) return data::find_attach(m.attachments, name);
     auto lower = [](std::string s) {
         for (char& c : s)
             if (c >= 'A' && c <= 'Z') c = char(c + 32);
@@ -556,6 +707,14 @@ bool attachment_transform(const formats::Model& m, const std::string& name, uint
                           float time_ms, Mat4& out) {
     int ai = attachment_index(m, name);
     if (ai < 0) return false;
+    static const bool kWholePose = std::getenv("OMC_ATTACH_QUERY_OLD") != nullptr;
+    if (!kWholePose) {
+        HostPose host;
+        host.model = &m;
+        host.seq = int(seq);
+        host.time_ms = time_ms;
+        return point_transform(host, ai, out);
+    }
     uint32_t bone = m.attachments[size_t(ai)].bone;
     std::vector<Mat4> world = pose_world(m, seq, time_ms);
     if (bone >= world.size()) return false;

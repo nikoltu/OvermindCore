@@ -2,8 +2,12 @@
 
 #include <cstdint>
 
-#include "omc/sim/fixed.hpp"
-#include "omc/sim/world.hpp"
+#include "omc/core/fixed.hpp"
+#include "omc/sim/types.hpp"
+
+namespace omc::sim {
+class World;
+}
 
 namespace omc::app {
 

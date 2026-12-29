@@ -1,4 +1,6 @@
 #include "omc/data/requirements.hpp"
+#include "omc/core/xml.hpp"
+#include "omc/data/catalog.hpp"
 
 #include <cstdlib>
 

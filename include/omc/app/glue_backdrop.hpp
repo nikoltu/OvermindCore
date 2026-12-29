@@ -3,11 +3,12 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <memory>
 #include <set>
 #include <string>
 #include <vector>
 
-#include "omc/app/cutscene_render.hpp"
+#include "omc/render/cutscene_render.hpp"
 #include "omc/data/environment.hpp"
 #include "omc/render/scene.hpp"
 
@@ -16,6 +17,10 @@ class Storage;
 }
 namespace omc::formats {
 struct Model;
+}
+
+namespace omc::render {
+struct LayerImage;
 }
 
 namespace omc::app {
@@ -35,6 +40,7 @@ struct GlueCutscene {
             float start_ms = 0.0f, duration_ms = 0.0f, time_scale = 1.0f;
             float weight = 1.0f, blend_out_ms = 0.0f;
             int priority = 0;
+            bool looping = false;
         };
         std::vector<AnimElem> anim_elems;
         float life_start_ms = 0.0f, life_end_ms = -1.0f;
@@ -99,13 +105,19 @@ render::Mat4 cutscene_model_world(const GlueCutscene::Actor& a);
 inline constexpr float kCutsceneRefAspect = 16.0f / 9.0f;
 
 float cutscene_fovy(const GlueCutscene::TargetCamera& t, float aspect);
+float cutscene_wide_fovy(const std::string& path, float fovy, float aspect);
 render::Vec3 cutscene_camera_up(const GlueCutscene::TargetCamera& t);
 
 GlueCutscene read_glue_cutscene(casc::Storage& store, const std::string& cutscene_path);
 
-float cutscene_timeline_ms(const GlueCutscene& c, double since_open_ms);
+struct CutsceneRewind {
+    float start_ms = 0.0f, end_ms = 0.0f;
+    double by_ms = 0.0;
+};
 
-std::vector<CutsceneActorPose::Overlay> cutscene_anim_stack(const GlueCutscene::Actor& a, float now_ms);
+float cutscene_timeline_ms(const GlueCutscene& c, double since_open_ms, CutsceneRewind* rewind = nullptr);
+
+std::vector<CutsceneActorPose::Overlay> cutscene_anim_stack(const GlueCutscene::Actor& a, float now_ms, const CutsceneRewind& rewind = {});
 
 GlueCutscene::TargetCamera cutscene_camera_at(const GlueCutscene::TargetCamera& t, float now_ms);
 
@@ -114,6 +126,7 @@ bool cutscene_alive(float life_start_ms, float life_end_ms, float now_ms);
 std::vector<std::uint8_t> box_downsample(const std::vector<std::uint8_t>& big, std::uint32_t w, std::uint32_t h, std::uint32_t ss);
 std::vector<std::uint8_t> box_downsample_old(const std::vector<std::uint8_t>& big, std::uint32_t w, std::uint32_t h, std::uint32_t ss);
 bool box_downsample_switched_old();
+std::uint32_t portrait_supersample(std::uint32_t w, std::uint32_t h, bool phone);
 
 class GlueBackdrop {
 public:
@@ -126,6 +139,7 @@ public:
     GlueBackdrop(casc::Storage& store, MeleeModels& models, Renderer renderer) : store_(store), models_(models), renderer_(std::move(renderer)) {}
 
     static bool switched_off();
+    bool uses_scene(const std::string& cutscene_path);
     static bool actors_old();
     static bool anim_old();
     static bool timeline_old();
@@ -143,6 +157,8 @@ public:
     const Frame* black(std::uint32_t w, std::uint32_t h);
     const Frame* foreground_layer(const std::string& cutscene_path, std::uint32_t w, std::uint32_t h) const;
     const GlueCutscene& cutscene(const std::string& cutscene_path);
+    bool layers(const std::string& cutscene_path, std::uint32_t w, std::uint32_t h, double t_ms, std::shared_ptr<render::LayerImage>& back,
+                std::shared_ptr<render::LayerImage>& over);
 
 private:
     casc::Storage& store_;

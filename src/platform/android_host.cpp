@@ -8,6 +8,7 @@
 #include <android/log.h>
 #include <android/native_window.h>
 #include <android_native_app_glue.h>
+#include <dlfcn.h>
 #include <jni.h>
 #include <malloc.h>
 #include <poll.h>
@@ -16,11 +17,14 @@
 #include <algorithm>
 #include <atomic>
 #include <climits>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <thread>
 
 namespace omc::platform {
+
+const ControlMode kDefaultControlMode = ControlMode::Touch;
 
 namespace {
 
@@ -31,6 +35,7 @@ bool g_quit = false;
 std::function<void()> g_surface_lost;
 TouchGestures g_gestures;
 bool g_touch_on = false;
+std::atomic<bool> g_typing{false};
 float g_px_per_mm = 0;
 TouchLayout g_layout = TouchLayout::DoubleTap;
 constexpr int32_t kToolPalm = 5;
@@ -377,7 +382,21 @@ bool host_quit_requested() { return g_quit; }
 bool host_paused() { return g_paused.load(); }
 void host_on_surface_lost(std::function<void()> fn) { g_surface_lost = std::move(fn); }
 
+void read_screen_cover(double now_ms) {
+    static double at = -1.0e9;
+    static bool typing = false;
+    if (now_ms - at < (typing ? 50.0 : 500.0) || !g_window) return;
+    at = now_ms;
+    const float w = float(ANativeWindow_getWidth(g_window)), h = float(ANativeWindow_getHeight(g_window));
+    if (w <= 0.0f || h <= 0.0f) return;
+    const HostInsets in = host_safe_insets();
+    set_screen_cover({float(in.left) / w, float(in.top) / h, float(in.right) / w, float(in.bottom) / h});
+    typing = g_typing.load();
+    set_screen_keyboard(typing ? float(call_int("keyboardHeight", 0)) / h : 0.0f);
+}
+
 TouchFrame host_touch_frame(double now_ms) {
+    read_screen_cover(now_ms);
     if (g_window) g_gestures.set_view(float(ANativeWindow_getWidth(g_window)), float(ANativeWindow_getHeight(g_window)));
     sync_touch_mode(now_ms);
     const TouchFrame frame = g_gestures.next_frame(now_ms);
@@ -405,8 +424,14 @@ std::vector<HostKey> host_take_keys() {
 std::string host_internal_dir() { return g_app->activity->internalDataPath ? g_app->activity->internalDataPath : ""; }
 std::string host_external_dir() { return g_app->activity->externalDataPath ? g_app->activity->externalDataPath : host_internal_dir(); }
 std::string host_launch_args() { return call_string("launchArgs"); }
-void text_input_show() { call_void("showTextInput"); }
-void text_input_hide() { call_void("hideTextInput"); }
+void text_input_show() {
+    g_typing = true;
+    call_void("showTextInput");
+}
+void text_input_hide() {
+    g_typing = false;
+    call_void("hideTextInput");
+}
 std::string text_input_take() { return call_string("takeTypedText"); }
 std::string host_clipboard() { return call_string("clipboardText"); }
 std::string host_data_folder() { return call_string("dataFolder"); }
@@ -417,6 +442,19 @@ void host_loading(int percent) {
     jclass cls = env->GetObjectClass(act);
     jmethodID m = env->GetMethodID(cls, "setLoading", "(I)V");
     env->CallVoidMethod(act, m, jint(percent));
+    env->DeleteLocalRef(cls);
+}
+
+void host_loading_layer(int id, int x, int y, int w, int h, int view_w, int view_h, const unsigned char* rgba) {
+    JNIEnv* env = g_app ? jni() : nullptr;
+    if (!env) return;
+    jobject act = g_app->activity->clazz;
+    jclass cls = env->GetObjectClass(act);
+    jmethodID m = env->GetMethodID(cls, "loadingLayer", "(IIIIIIILjava/nio/ByteBuffer;)V");
+    jobject px = m ? env->NewDirectByteBuffer(const_cast<unsigned char*>(rgba), jlong(w) * h * 4) : nullptr;
+    if (px) env->CallVoidMethod(act, m, jint(id), jint(x), jint(y), jint(w), jint(h), jint(view_w), jint(view_h), px);
+    if (env->ExceptionCheck()) env->ExceptionClear();
+    if (px) env->DeleteLocalRef(px);
     env->DeleteLocalRef(cls);
 }
 
@@ -448,13 +486,47 @@ bool host_battery_celsius(double& celsius) {
     return true;
 }
 
+namespace {
+
+struct WorkHint {
+    using Manager = void* (*)();
+    using Create = void* (*)(void*, const std::int32_t*, std::size_t, std::int64_t);
+    using Report = int (*)(void*, std::int64_t);
+    void* session = nullptr;
+    Report report = nullptr;
+
+    WorkHint() {
+        if (std::getenv("OMC_NO_WORK_HINT")) return;
+        void* lib = dlopen("libandroid.so", RTLD_NOW | RTLD_LOCAL);
+        if (!lib) return;
+        const auto manager = reinterpret_cast<Manager>(dlsym(lib, "APerformanceHint_getManager"));
+        const auto create = reinterpret_cast<Create>(dlsym(lib, "APerformanceHint_createSession"));
+        report = reinterpret_cast<Report>(dlsym(lib, "APerformanceHint_reportActualWorkDuration"));
+        void* m = manager && create && report ? manager() : nullptr;
+        const std::int32_t tid = gettid();
+        if (m) session = create(m, &tid, 1, kTargetNs);
+        __android_log_print(ANDROID_LOG_INFO, "overmindcore", "work hint %s", session ? "on" : "not available");
+    }
+
+    static constexpr std::int64_t kTargetNs = 12000000;
+};
+
+}
+
+void host_frame_work(double work_ms) {
+    static WorkHint hint;
+    if (hint.session && work_ms > 0.0) hint.report(hint.session, std::int64_t(work_ms * 1e6));
+}
+
 int host_thermal_status() { return call_int("thermalStatus", -1); }
 
 double host_native_heap_mb() { return double(std::size_t(mallinfo().uordblks)) / 1048576.0; }
 
+bool host_mobile() { return true; }
+
 bool host_debuggable() { return call_int("debuggable", 0) == 1; }
 
-void host_open_importer(const std::string& reason) {
+bool host_open_importer(const std::string& reason) {
     JNIEnv* env = jni();
     jobject act = g_app->activity->clazz;
     jclass cls = env->GetObjectClass(act);
@@ -463,6 +535,7 @@ void host_open_importer(const std::string& reason) {
     env->CallVoidMethod(act, m, jr);
     env->DeleteLocalRef(jr);
     env->DeleteLocalRef(cls);
+    return true;
 }
 
 void host_multicast(bool on) {
@@ -499,6 +572,10 @@ int host_dialog(const std::string& title, const std::string& message, const std:
     if (jn) env->DeleteLocalRef(jn);
     env->DeleteLocalRef(cls);
     return result < 0 ? 0 : result;
+}
+
+void host_detach_worker() {
+    if (g_app) g_app->activity->vm->DetachCurrentThread();
 }
 
 void host_detach_thread() {

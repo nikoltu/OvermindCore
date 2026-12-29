@@ -74,6 +74,7 @@ const FlowEdge kEdges[] = {
     {S::GlueRoot,          "Credits entry",                                   S::Credits,        K::Replace, false, false},
     {S::Campaign,          "select mission",                                  S::CampaignDifficulty, K::Replace, false, false},
     {S::Campaign,          "Load Game",                                       S::LoadGame,       K::Replace, false, false},
+    {S::Campaign,          "Continue to story",                               S::Loading,        K::Replace, true,  false},
     {S::Campaign,          "BackButton",                                      S::GlueRoot,       K::Pop,     false, true},
     {S::CampaignDifficulty,"Play / Start Mission",                            S::Loading,        K::Replace, false, false},
     {S::VersusAI,          "queue / Find Match vs AI",                        S::Lobby,          K::Replace, false, false},
@@ -97,6 +98,9 @@ const FlowEdge kEdges[] = {
     {S::GameResult,        "Options",                                         S::Options,        K::Push,    true,  false},
     {S::GameResult,        "Return to Game",                                  S::InGame,         K::Replace, true,  false},
     {S::GameResult,        "Return to campaign",                              S::Campaign,       K::Replace, true,  false},
+    {S::GameResult,        "Continue to story",                               S::Loading,        K::Replace, true,  false},
+    {S::InGame,            "story map leads on",                              S::Loading,        K::Replace, true,  false},
+    {S::InGame,            "story map closed",                                S::Campaign,       K::Replace, true,  false},
     {S::Score,             "Save Replay",                                     S::SaveReplay,     K::Push,    false, false},
     {S::Score,             "Continue / Done",                                 S::GlueRoot,       K::Pop,     false, true},
     {S::ReplayBrowse,      "Watch replay",                                    S::Loading,        K::Replace, false, false},
@@ -152,6 +156,8 @@ const FlowEdge kEdges[] = {
     {S::ReplayBrowse,      "ReplaysChangeFolderButton",                       S::Options,        K::Push,    true,  false},
     {S::PauseMenu,         "SavesButton",                                     S::LoadGame,       K::Push,    true,  false},
     {S::LoadGame,          "SavesCloseButton",                                S::PauseMenu,      K::Close,   true,  false},
+    {S::PauseMenu,         "AchievementsButton",                              S::Achievements,   K::Push,    true,  false},
+    {S::Achievements,      "AchievementsCloseButton",                         S::PauseMenu,      K::Close,   true,  false},
 };
 
 const char* const kLayoutBoot[] = {nullptr};

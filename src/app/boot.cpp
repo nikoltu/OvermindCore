@@ -11,14 +11,53 @@
 
 namespace omc::app {
 
+namespace {
+
+struct StageText {
+    const char* key;
+    const char* text;
+    const char* old;
+};
+
+constexpr const char* kStageStore = "store";
+constexpr const char* kStageUnits = "units";
+
+const StageText kStageTexts[] = {
+    {kStageStore, "Opening the game files", "Opening game data"},
+    {kStageUnits, "Reading unit data", "Loading unit catalog"},
+    {"AbilData.xml", "Reading abilities", nullptr},
+    {"RequirementData.xml", "Reading build requirements", nullptr},
+    {"RequirementNodeData.xml", "Reading build requirements", nullptr},
+    {"LightData.xml", "Reading light settings", nullptr},
+    {"TerrainData.xml", "Reading terrain", nullptr},
+    {"TerrainTexData.xml", "Reading ground textures", nullptr},
+    {"CommandCenter", "Loading buildings", nullptr},
+    {"SCV", "Loading units", nullptr},
+    {"Barracks", "Loading buildings", nullptr},
+    {"Marine", "Loading units", nullptr},
+    {"MineralField", "Loading resources", nullptr},
+    {"VespeneGeyser", "Loading resources", nullptr},
+    {kStageMenu, "Preparing the menu", "Preparing menu"},
+};
+
+}
+
+std::string stage_text(const std::string& key) {
+    const char* env = std::getenv("OMC_STAGE_TEXT_OLD");
+    const bool old = env && *env && *env != '0';
+    for (const StageText& t : kStageTexts)
+        if (key == t.key) return !old ? t.text : (t.old ? t.old : "Loading " + key);
+    return old ? "Loading " + key : "Reading the game files";
+}
+
 std::vector<StartupStep> plan_startup(const std::vector<std::string>& extra_files) {
     std::vector<StartupStep> plan;
-    plan.push_back({StartupStep::Kind::OpenStore, {}, "Opening game data"});
-    plan.push_back({StartupStep::Kind::MeleeCatalog, {}, "Loading unit catalog"});
+    plan.push_back({StartupStep::Kind::OpenStore, {}, stage_text(kStageStore)});
+    plan.push_back({StartupStep::Kind::MeleeCatalog, {}, stage_text(kStageUnits)});
     for (const std::string& f : extra_files)
-        plan.push_back({StartupStep::Kind::CatalogFile, f, "Loading " + f});
+        plan.push_back({StartupStep::Kind::CatalogFile, f, stage_text(f)});
     for (const std::string& tok : MeleeModels::type_tokens())
-        plan.push_back({StartupStep::Kind::Model, tok, "Loading " + tok});
+        plan.push_back({StartupStep::Kind::Model, tok, stage_text(tok)});
     return plan;
 }
 

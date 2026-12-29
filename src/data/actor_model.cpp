@@ -1,4 +1,5 @@
 #include "omc/data/actor_model.hpp"
+#include "omc/data/catalog.hpp"
 
 #include <cstdlib>
 #include <map>

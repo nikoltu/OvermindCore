@@ -6,7 +6,7 @@
 #include <map>
 #include <sstream>
 
-#include "omc/app/install_ids.hpp"
+#include "omc/core/install_ids.hpp"
 #include "omc/platform/file.hpp"
 
 namespace fs = std::filesystem;

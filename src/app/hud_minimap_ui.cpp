@@ -24,7 +24,7 @@ bool MeleeGame::hud_minimap_on_button(const HudPress& p) {
     }
     if (p.id == HudButtonId::MinimapPing) {
         hud_ui_.minimap.ping_armed = !hud_ui_.minimap.ping_armed;
-        if (hud_ui_.minimap.ping_armed) pending_attack_ = pending_patrol_ = pending_move_ = false;
+        if (hud_ui_.minimap.ping_armed) armed_.clear_moves();
         return true;
     }
     return false;
@@ -87,16 +87,16 @@ void MeleeGame::hud_minimap_apply(HudContent& content, MinimapBackdrop& backdrop
         ping.r = ping.g = ping.b = 255;
         content.pings.push_back(ping);
     }
-    mission_marks_.clear();
-    if (mission_text_) mission_marks_ = mission_text_(world_.tick()).marks;
-    content.marks = mission_marks_;
+    mission_view_.marks.clear();
+    if (mission_view_.text) mission_view_.marks = mission_view_.text(world_.tick()).marks;
+    content.marks = mission_view_.marks;
 }
 
 void MeleeGame::mission_marks_draw(std::uint32_t view_w, std::uint32_t view_h, std::vector<std::uint8_t>& out) {
-    const Control ctrl = make_control(camctl_.view_proj(float(view_w) / float(view_h)), view_w, view_h, cfg_.human_player);
+    const Control ctrl = make_control(camera_.control.view_proj(float(view_w) / float(view_h)), view_w, view_h, cfg_.human_player);
     const HudRect view{0, 0, int(view_w), int(view_h)};
     const float reach = float(view_w) + float(view_h);
-    for (const MissionMark& m : mission_marks_) {
+    for (const MissionMark& m : mission_view_.marks) {
         float x = 0.0f, y = 0.0f;
         if (!ctrl.project_on_ground(m.x, m.y, x, y) || !(std::fabs(x) < reach) || !(std::fabs(y) < reach)) continue;
         objective_mark_draw(out, view_w, view_h, view, int(x + 0.5f), int(y + 0.5f), m);

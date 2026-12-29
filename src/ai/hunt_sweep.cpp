@@ -3,8 +3,9 @@
 #include <algorithm>
 
 #include "omc/ai/assess.hpp"
+#include "omc/ai/hunt_gather.hpp"
 #include "omc/sim/nav.hpp"
-#include "omc/sim/terrain_map.hpp"
+#include "omc/core/terrain_map.hpp"
 
 namespace omc::ai {
 
@@ -168,8 +169,14 @@ bool HuntSweep::goal_open(const Squad& s) const {
     return !covered_at(s.x, s.y);
 }
 
-bool HuntSweep::pick_goal(const sim::World& w, std::size_t squad, const std::vector<std::int32_t>& regions) {
+bool HuntSweep::pick_goal(const sim::World& w, std::size_t squad, const std::vector<std::int32_t>& regions,
+                          const HuntGather* gather, bool& put_off) {
     Squad& s = squads_[squad];
+    auto barred = [&](Fixed x, Fixed y) {
+        const bool b = gather && gather->barred(x, y);
+        put_off = put_off || b;
+        return b;
+    };
     const sim::NavGrid& nav = w.nav();
     std::uint32_t lead = s.units.front();
     std::int32_t region = -1;
@@ -217,6 +224,7 @@ bool HuntSweep::pick_goal(const sim::World& w, std::size_t squad, const std::vec
             }
             const std::int64_t d2 = raw_d2(p.x, p.y, u.x, u.y);
             if (best >= 0 && d2 >= best) continue;
+            if (barred(p.x, p.y)) continue;
             best = d2;
             s.site = int(i);
             s.x = p.x;
@@ -231,7 +239,7 @@ bool HuntSweep::pick_goal(const sim::World& w, std::size_t squad, const std::vec
                     const std::int64_t d2 = raw_d2(x, y, u.x, u.y);
                     if (best >= 0 && d2 >= best) continue;
                     if (bound && region_of(nav, regions, x, y) != region) continue;
-                    if (shared(x, y)) continue;
+                    if (shared(x, y) || barred(x, y)) continue;
                     best = d2;
                     s.site = -1;
                     s.x = x;
@@ -247,10 +255,16 @@ bool HuntSweep::pick_goal(const sim::World& w, std::size_t squad, const std::vec
     return false;
 }
 
-void HuntSweep::command(sim::World& w, const std::vector<std::uint32_t>& units, const std::vector<std::int32_t>& regions) {
+void HuntSweep::command(sim::World& w, const std::vector<std::uint32_t>& units, const std::vector<std::int32_t>& regions,
+                        const HuntGather* gather) {
     if (units.empty()) return;
     enlist(units);
+    auto busy = [&](const Squad& s) {
+        return gather && std::all_of(s.units.begin(), s.units.end(), [&](std::uint32_t id) { return gather->held(id); });
+    };
+    if (gather && std::all_of(squads_.begin(), squads_.end(), busy)) return;
     for (Squad& s : squads_) {
+        if (s.has_goal && gather && (busy(s) || gather->barred(s.x, s.y))) s.has_goal = false;
         if (s.has_goal && goal_open(s) && w.tick() >= s.deadline) {
             if (s.site >= 0) sites_[std::size_t(s.site)].done = true;
             if (!covered_.empty()) cover(s.x, s.y, std::max(s.reach, Fixed::from_int(1)));
@@ -258,17 +272,18 @@ void HuntSweep::command(sim::World& w, const std::vector<std::uint32_t>& units, 
         if (!goal_open(s)) s.has_goal = false;
     }
     for (int attempt = 0; attempt < 2; ++attempt) {
-        bool any = false;
+        bool any = false, put_off = false;
         for (std::size_t k = 0; k < squads_.size(); ++k) {
-            if (squads_[k].units.empty()) continue;
-            if (squads_[k].has_goal || pick_goal(w, k, regions)) any = true;
+            if (squads_[k].units.empty() || busy(squads_[k])) continue;
+            if (squads_[k].has_goal || pick_goal(w, k, regions, gather, put_off)) any = true;
         }
-        if (any) break;
+        if (any || put_off) break;
         if (attempt == 0) restart(w);
     }
     for (const Squad& s : squads_)
         if (s.has_goal)
-            for (std::uint32_t id : s.units) issue_unless_same(w, id, Order{OrderType::AttackMove, s.x, s.y, sim::kNoTarget});
+            for (std::uint32_t id : s.units)
+                if (!gather || !gather->held(id)) issue_unless_same(w, id, Order{OrderType::AttackMove, s.x, s.y, sim::kNoTarget});
 }
 
 }

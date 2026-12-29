@@ -20,5 +20,6 @@ const BankFile* find_bank_file(const BankFiles& files, const std::string& file);
 inline constexpr std::size_t kNewerBanksKept = 5;
 bool keep_newer_bank(const std::string& dir, const std::string& file, const std::vector<std::string>& known);
 bool write_bank_file(const std::string& dir, const std::string& file, const std::string& text);
+bool delete_bank_file(const std::string& dir, const std::string& file);
 
 }

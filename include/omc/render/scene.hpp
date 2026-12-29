@@ -56,6 +56,7 @@ struct InstanceFX {
     float cloak_env_f[4] = {0, 0, 0, 0};
     float uv_clamp[4] = {0, 0, 0, 0};
     float cloak_e_f[4] = {0, 0, 0, 0};
+    float mask2_o[4] = {0, 0, 0, 0};
     float uv_src = 0.0f;
     bool is_default() const {
         return kind == FxKind::None && uv_angle == 0.0f && uv_tiling[0] == 1.0f && uv_tiling[1] == 1.0f &&
@@ -94,6 +95,7 @@ struct FxRecord {
     float cloak_env_f[4];
     float uv_clamp[4];
     float cloak_e_f[4];
+    float mask2_o[4];
 };
 inline FxRecord fx_record_of(const InstanceFX& f) {
     FxRecord r{};
@@ -108,7 +110,7 @@ inline FxRecord fx_record_of(const InstanceFX& f) {
     for (int k = 0; k < 4; ++k) { r.fres_d[k] = f.fres_d[k]; r.fres_m[k] = f.fres_m[k]; r.fres_m2[k] = f.fres_m2[k]; }
     for (int k = 0; k < 4; ++k) { r.fres_s[k] = f.fres_s[k]; r.fres_e[k] = f.fres_e[k]; r.fres_em[k] = f.fres_em[k]; }
     for (int k = 0; k < 4; ++k) { r.mask_o[k] = f.mask_o[k]; r.emis2[k] = f.emis2[k]; r.emis2_t[k] = f.emis2_t[k]; r.emis_uv[k] = f.emis_uv[k]; r.cloak[k] = f.cloak[k]; r.fres_e2[k] = f.fres_e2[k]; r.cloak_e[k] = f.cloak_e[k]; r.cloak_m[k] = f.cloak_m[k]; r.cloak_uv[k] = f.cloak_uv[k]; }
-    for (int k = 0; k < 4; ++k) { r.cloak_b[k] = f.cloak_b[k]; r.cloak_buv[k] = f.cloak_buv[k]; r.cloak_a[k] = f.cloak_a[k]; r.cloak_auv[k] = f.cloak_auv[k]; r.cloak_env[k] = f.cloak_env[k]; r.cloak_env_f[k] = f.cloak_env_f[k]; r.cloak_e_f[k] = f.cloak_e_f[k]; r.uv_clamp[k] = f.uv_clamp[k]; }
+    for (int k = 0; k < 4; ++k) { r.cloak_b[k] = f.cloak_b[k]; r.cloak_buv[k] = f.cloak_buv[k]; r.cloak_a[k] = f.cloak_a[k]; r.cloak_auv[k] = f.cloak_auv[k]; r.cloak_env[k] = f.cloak_env[k]; r.cloak_env_f[k] = f.cloak_env_f[k]; r.cloak_e_f[k] = f.cloak_e_f[k]; r.uv_clamp[k] = f.uv_clamp[k]; r.mask2_o[k] = f.mask2_o[k]; }
     r.uv[0] = f.uv_tiling[0];
     r.uv[1] = f.uv_tiling[1];
     return r;
@@ -168,7 +170,7 @@ struct ExtraLight {
     float spec_scale = 0.0f;
 };
 inline std::vector<ExtraLight>& scene_extra_lights() {
-    static std::vector<ExtraLight> lights;
+    static thread_local std::vector<ExtraLight> lights;
     return lights;
 }
 
@@ -185,6 +187,7 @@ struct Camera {
     float ortho_half_h = 1.0f;
     float ortho_half_w = 0.0f;
     bool transparent_clear = false;
+    bool clear_black = false;
     float dof_focus = 0.0f, dof_start = 0.0f, dof_end = 0.0f, dof_amount = 0.0f, dof_radius_px = 0.0f;
 
     Mat4 view_proj(float aspect) const {

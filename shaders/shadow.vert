@@ -1,11 +1,6 @@
 #version 450
 layout(push_constant) uniform PC { mat4 world; vec4 team; vec4 mask; } pc;
 layout(set = 1, binding = 0) readonly buffer Bones { mat4 bone[]; };
-layout(set = 2, binding = 0) uniform Globals {
-    mat4 viewProj;
-    mat4 lightVP;
-    vec4 shadowParams;
-} g;
 layout(location = 0) in vec3 inPos;
 layout(location = 1) in vec3 inNormal;
 layout(location = 2) in vec2 inUV;
@@ -25,5 +20,5 @@ void main() {
     } else {
         p = vec4(inPos, 1.0);
     }
-    gl_Position = g.lightVP * (pc.world * p);
+    gl_Position = pc.world * p;
 }

@@ -17,6 +17,12 @@ struct AnimArgs {
     std::vector<std::string> props;
     bool looping = true;
     bool loop_flagged = false;
+    float blend_in_ms = -1.0f;
+    float blend_out_ms = -1.0f;
+    float duration_ms = 0.0f;
+    float time_scale = 0.0f;
+    bool random_start = false;
+    bool full_match = false;
 };
 AnimArgs anim_args_of(const std::vector<std::string>& args);
 

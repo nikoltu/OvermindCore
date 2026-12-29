@@ -4,6 +4,10 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
+#include <map>
+#include <set>
+#include <string>
+#include <utility>
 #include <vector>
 
 #include "omc/app/melee_models.hpp"
@@ -147,11 +151,35 @@ inline std::size_t append_terrain_material_doodads(formats::Model& ground, casc:
         const formats::Model* pm = models.doodad_terrain(store, d.type, d.variation);
         if (pm) append(pm, d.x, d.y, d.rotation, d.sx, d.sy, d.sz);
     }
+    const bool in_turn = std::getenv("OMC_UNIT_TERRAIN_SERIAL_OLD") != nullptr;
+    std::map<std::pair<std::string, int>, const formats::Model*> known;
+    if (!in_turn && !std::getenv("OMC_NO_UNIT_TERRAIN_REGIONS")) {
+        const bool plain_only = std::getenv("OMC_UNIT_TERRAIN_VARIATION_00") != nullptr;
+        const std::set<std::string> before = models.held_names();
+        const auto with_terrain = [](const formats::Model* m) { return m && !m->terrain_regions.empty() ? m : nullptr; };
+        std::vector<std::pair<std::string, int>> plain;
+        for (const formats::PlacedUnit& u : map.objects.units) {
+            const auto [it, fresh] = known.try_emplace({u.unit_type, u.variation}, nullptr);
+            if (!fresh) continue;
+            const formats::Model* pm = (!plain_only && u.variation >= 0) ? models.ensure_variation(store, u.unit_type, unsigned(u.variation)) : nullptr;
+            it->second = with_terrain(pm);
+            if (!pm) plain.push_back(it->first);
+            if (models.over_limit()) models.drop_without_terrain(before);
+        }
+        constexpr std::size_t kBatch = 8;
+        for (std::size_t i = 0; i < plain.size(); i += kBatch) {
+            std::vector<std::string> types;
+            for (std::size_t k = i; k < std::min(plain.size(), i + kBatch); ++k) types.push_back(plain[k].first);
+            models.ensure_all(store, types);
+            for (std::size_t k = i; k < std::min(plain.size(), i + kBatch); ++k) known[plain[k]] = with_terrain(models.model_for(plain[k].first));
+            if (models.over_limit()) models.drop_without_terrain(before);
+        }
+    }
     if (!std::getenv("OMC_NO_UNIT_TERRAIN_REGIONS"))
         for (const formats::PlacedUnit& u : map.objects.units) {
             static const bool kVar00 = std::getenv("OMC_UNIT_TERRAIN_VARIATION_00") != nullptr;
-            const formats::Model* pm = (!kVar00 && u.variation >= 0) ? models.ensure_variation(store, u.unit_type, unsigned(u.variation)) : nullptr;
-            if (!pm) pm = models.ensure(store, u.unit_type);
+            const formats::Model* pm = !in_turn ? known[{u.unit_type, u.variation}] : (!kVar00 && u.variation >= 0) ? models.ensure_variation(store, u.unit_type, unsigned(u.variation)) : nullptr;
+            if (!pm && in_turn) pm = models.ensure(store, u.unit_type);
             if (pm && !pm->terrain_regions.empty()) {
                 static const float kRotAdd = std::getenv("OMC_UNIT_TERRAIN_ROT_ADD") ? float(std::atof(std::getenv("OMC_UNIT_TERRAIN_ROT_ADD"))) : 0.0f;
                 static const float kMirror = std::getenv("OMC_UNIT_TERRAIN_MIRROR_Y") ? -1.0f : 1.0f;

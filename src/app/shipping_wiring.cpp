@@ -6,7 +6,7 @@
 #include <utility>
 
 #include "omc/ai/micro.hpp"
-#include "omc/app/ability.hpp"
+#include "omc/rules/ability.hpp"
 #include "omc/app/melee_game.hpp"
 #include "omc/app/melee_research.hpp"
 #include "omc/data/catalog.hpp"

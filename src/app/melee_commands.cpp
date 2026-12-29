@@ -1,4 +1,5 @@
 #include "omc/app/melee_commands.hpp"
+#include "omc/sim/world.hpp"
 
 namespace omc::app {
 

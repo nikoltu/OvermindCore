@@ -85,6 +85,13 @@ void hero_cells_draw(std::vector<std::uint8_t>& out, std::uint32_t view_w, std::
     }
 }
 
+static std::optional<std::string> hero_icon_name(const data::Catalog& cat, const std::string& unit) {
+    static const bool old = hud_switch_set("OMC_HERO_ICON_OLD");
+    if (!old)
+        if (auto own = cat.unit_hero_icon(unit)) return own;
+    return cat.button_icon(unit);
+}
+
 bool MeleeGame::unit_is_hero(const sim::Unit& u) {
     if (const auto it = hero_types_.find(u.catalog_id); it != hero_types_.end()) return it->second;
     if (!cat_ || !cat_->find("CUnit", u.catalog_id)) return false;
@@ -114,7 +121,7 @@ bool MeleeGame::select_hero(std::size_t index) {
     set_selection({id});
     if (take_double_tap(kHeroTapSlot + int(id))) {
         const float x = float(u.x.to_double()), y = float(u.y.to_double());
-        camctl_.focus = {x, y, ground_z_at(x, y)};
+        camera_.control.focus = {x, y, ground_z_at(x, y)};
     }
     return true;
 }
@@ -132,12 +139,12 @@ void MeleeGame::hero_buttons_refresh(std::uint32_t view_w, std::uint32_t view_h)
                                          }),
                           hud_heroes_.end());
     }
-    if (presentation_.console_hidden) return;
+    if (mission_view_.presentation.console_hidden || mission_view_.presentation.hides(UiFrame::Heroes)) return;
     for (std::size_t i = 0; i < hud_heroes_.size(); ++i) {
         HudButton b;
         b.id = HudButtonId(int(HudButtonId::Hero0) + int(i));
         b.rect = hero_button_rect(view_w, view_h, int(i));
-        if (touch_on_) b.hit = hero_button_touch_rect(view_w, view_h, b.rect);
+        if (pointer_.touch_on) b.hit = hero_button_touch_rect(view_w, view_h, b.rect);
         hud_buttons_.add(b);
     }
 }
@@ -149,7 +156,7 @@ void MeleeGame::hero_buttons_draw(std::uint32_t view_w, std::uint32_t view_h, st
         const sim::Unit& u = world_.unit(hud_heroes_[i]);
         const IconAtlas::Icon* icon = nullptr;
         if (cat_ && ui_store_)
-            if (const auto name = cat_->button_icon(u.catalog_id); name && !name->empty()) icon = &icons_.get(*ui_store_, name->c_str());
+            if (const auto name = hero_icon_name(*cat_, u.catalog_id); name && !name->empty()) icon = &icons_.get(*ui_store_, name->c_str());
         const float life = u.hp_max.raw() > 0 ? float(u.hp.to_double() / u.hp_max.to_double()) : 1.0f;
         hero_button_draw(out, view_w, view_h, b->rect, icon, hero_key(i).c_str(), life, hud_buttons_.look(*b) != HudLook::Normal);
     }

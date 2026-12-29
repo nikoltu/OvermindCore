@@ -1,7 +1,9 @@
 #include "omc/app/build_effects.hpp"
 
-#include "omc/app/ability.hpp"
+#include "omc/rules/ability.hpp"
 #include "omc/core/env_once.hpp"
+#include "omc/data/catalog.hpp"
+#include "omc/sim/world.hpp"
 
 namespace omc::app {
 

@@ -1,4 +1,5 @@
 #include "omc/app/shell_settings_touch.hpp"
+#include "omc/app/shell_retail.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -170,7 +171,7 @@ Tab gameplay_tab(ShellCtx& ctx) {
                             [&st](int v) { return st.set(ShellSettings::kAiDifficultyKey, std::to_string(v + 1)); }));
     t.rows.push_back(choice("life_bars", "Unit life bars", "When the bars over units show.", bars, int(st.unit_status_mode()),
                             [&st](int v) { return st.set(ShellSettings::kUnitStatusKey, std::to_string(v)); }));
-    t.rows.push_back(on_off(st, "badges", "Key badges on buttons", "Shows the hotkey letter on the menu buttons.", ShellSettings::kHotkeyBadgesKey, st.hotkey_badges()));
+    t.rows.push_back(on_off(st, "badges", "Key badges on buttons", "Hotkey letters in the menus.", ShellSettings::kHotkeyBadgesKey, st.hotkey_badges()));
     return t;
 }
 
@@ -233,7 +234,7 @@ Tab data_tab(ShellCtx& ctx) {
 
 void draw_row(Ui& ui, ShellCtx& ctx, const TouchRow& r, Rect at) {
     const int pad = ui.px(24.0f), split = at.x0 + at.w() * 32 / 100, mid = (at.y0 + at.y1) / 2;
-    const Rect control{split, at.y0, at.x1, at.y1};
+    const Rect control{split, at.y0, at.x1 - (r.slide ? pad : 0), at.y1};
     ui.publish_region("settings/row/" + r.id, at, r.name);
     ui.fill(at, v2::kSurface1);
     ui.text(Rect{at.x0 + pad, at.y0, split - pad, mid + ui.px(6.0f)}, r.name, v2::kBody, v2::kTextHi);
@@ -265,13 +266,31 @@ void draw_row(Ui& ui, ShellCtx& ctx, const TouchRow& r, Rect at) {
 }
 
 bool control_mode_choice(Ui& ui, ShellCtx& ctx, Rect r) {
+    static const bool row_old = std::getenv("OMC_CONTROL_MODE_ROW_OLD") != nullptr;
     const int split = r.x0 + r.w() * 32 / 100;
     ui.publish_region("settings/row/control_mode", r, "Control mode");
-    ui.text(Rect{r.x0, r.y0, split, r.y1}, "Control mode", v2::kBody, v2::kTextHi);
     int v = int(ctx.settings.control_mode());
     Opts o;
     o.hint = "What gives the orders in a match.";
-    if (!ui.segmented("set/control_mode", Rect{split, r.y0, r.x1, r.y1}, names_of(ShellSettings::control_mode_levels()), v, o)) return false;
+    RetailGlue* rg = row_old ? nullptr : ctx.retail();
+    if (rg) {
+        const float k = float(ui.view_h()) / RetailGlue::kRefH;
+        static const bool low = std::getenv("OMC_CONTROL_MODE_LOW_OLD") != nullptr;
+        const int finger = low ? 0 : std::min(r.h(), omc::platform::finger_px(float(ui.view_h())));
+        const int h = std::max(int(std::lround(42.0f * k)), finger), y = (r.y0 + r.y1 - h) / 2;
+        if (std::vector<std::uint8_t>* out = ui.canvas())
+            rg->draw_label(*out, ui.view_w(), ui.view_h(), r.x0, y, split, y + h, "Control mode:", "@@OptionsLabelLeft", k, ui::FrameLook{}, 1.0f);
+        const std::string prev = ui.pulldown_template();
+        ui.set_pulldown_template("StandardTemplates/StandardPulldownTemplate");
+        ui.set_drop_row(finger);
+        const bool picked = ui.dropdown("set/control_mode", Rect{split, y, split + int(std::lround(245.0f * k)), y + h}, names_of(ShellSettings::control_mode_levels()), v, o);
+        ui.set_drop_row(0);
+        ui.set_pulldown_template(prev);
+        if (!picked) return false;
+    } else {
+        ui.text(Rect{r.x0, r.y0, split, r.y1}, "Control mode", v2::kBody, v2::kTextHi);
+        if (!ui.segmented("set/control_mode", Rect{split, r.y0, r.x1, r.y1}, names_of(ShellSettings::control_mode_levels()), v, o)) return false;
+    }
     settings_saved(ctx, ctx.settings.set_control_mode(ControlMode(v)));
     ctx.apply_settings();
     return true;
@@ -306,7 +325,7 @@ bool settings_touch(Ui& ui, ShellCtx& ctx) {
             tab = i;
             page = 0;
         }
-        if (i == shown) ui.edge(r, v2::kAccent, 4.0f);
+        if (i == shown) ui.edge(r, ui.accent(), 4.0f);
     }
     if (hotkeys) {
         Opts o;

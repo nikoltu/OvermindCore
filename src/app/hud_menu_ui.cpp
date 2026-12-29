@@ -1,3 +1,4 @@
+#include "omc/app/help_frames.hpp"
 #include "omc/app/melee_game.hpp"
 
 #include "omc/app/overlay_draw.hpp"
@@ -30,7 +31,6 @@ constexpr char kHelpTemplate[] = "HelpMenuDialog/HelpMenuDialogGame";
 constexpr char kSocialTemplate[] = "GameSocialPanel/SocialPanelTemplate";
 constexpr char kChatPanelTemplate[] = "GameChatPanel/ChatPanelTemplate";
 constexpr float kSocialW = 422.0f, kSocialH = 550.0f, kChatPanelW = 800.0f, kChatPanelH = 550.0f;
-const float kMenuBarTop = 1200.0f - 267.0f - 56.0f;
 
 }
 
@@ -84,7 +84,7 @@ void MeleeGame::hud_menu_hotkeys(const render::InputState& in) {
         return;
     }
     hud_ui_.menu.paused_by_key = !hud_ui_.menu.paused_by_key;
-    clock_.set_paused(hud_ui_.menu.paused_by_key);
+    ctx_.clock.set_paused(hud_ui_.menu.paused_by_key);
 }
 
 void MeleeGame::hud_help_draw(std::uint32_t view_w, std::uint32_t view_h, std::vector<std::uint8_t>& out) {
@@ -99,8 +99,9 @@ void MeleeGame::hud_help_draw(std::uint32_t view_w, std::uint32_t view_h, std::v
     if (m.help_open) {
         const RetailGlue::Scene* s = help_glue_->scene(kHelpTemplate, view_w, view_h);
         if (!s) return;
+        const std::vector<char> gone = help_frames_off(s->frames, !mission_view_.hooks.tips.empty());
         last_help_painted_ = help_glue_->paint(*s, out, view_w, view_h, nullptr,
-                                               [](const ui::SolvedFrame& f) { return f.name == "TipAlertMovingFrame"; });
+                                               [&](const ui::SolvedFrame& f) { return bool(gone[std::size_t(&f - s->frames.data())]); });
         const int close = help_glue_->find(*s, "CloseButton");
         if (close >= 0) {
             const ui::Rect r = help_glue_->px_rect(*s, close);
@@ -109,11 +110,12 @@ void MeleeGame::hud_help_draw(std::uint32_t view_w, std::uint32_t view_h, std::v
             help_close_px_[2] = int(r.x + r.w);
             help_close_px_[3] = int(r.y + r.h);
         }
+        tip_page_draw(view_w, view_h, out);
     }
     const float k = float(view_h) / ref_height();
     const ui::FrameLook look{};
     if (m.social_open) {
-        const float x1 = float(view_w), y1 = (kMenuBarTop + 7.0f) * k;
+        const float x1 = float(view_w), y1 = (menu_bar_top() + 7.0f) * k;
         const ui::Rect box{x1 - kSocialW * k, y1 - kSocialH * k, kSocialW * k, kSocialH * k};
         std::vector<std::pair<std::string, std::string>> texts;
         texts.emplace_back("SocialLabel", chat_sender_name(cfg_.human_player));

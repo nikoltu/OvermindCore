@@ -5,7 +5,7 @@
 
 #include "omc/formats/m3.hpp"
 #include "omc/render/mat4.hpp"
-#include "omc/sim/nav.hpp"
+#include "omc/core/nav_grid.hpp"
 
 namespace omc::app {
 

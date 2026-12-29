@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <vector>
 
 #include "omc/app/overlay_draw.hpp"
 #include "omc/app/shell_retail.hpp"
@@ -18,6 +19,11 @@ namespace {
 
 bool loading_details_old() {
     static const bool old = std::getenv("OMC_LOADING_DETAILS_OLD") != nullptr;
+    return old;
+}
+
+bool loading_panels_old() {
+    static const bool old = std::getenv("OMC_LOADING_PANELS_OLD") != nullptr;
     return old;
 }
 
@@ -46,6 +52,89 @@ std::string loading_tip(RetailGlue& rg, const std::string& map) {
     return std::string();
 }
 
+std::string without_size(std::string name) {
+    const std::size_t open = name.rfind(" (");
+    if (open != std::string::npos && name.back() == ')' && name.find_first_not_of("0123456789x", open + 2) == name.size() - 1) name.resize(open);
+    return name;
+}
+
+void blit_map(std::vector<std::uint8_t>& out, std::uint32_t w, std::uint32_t h, const Rect& box, const std::vector<std::uint8_t>& rgba, int pw, int ph) {
+    int x0 = pw, y0 = ph, x1 = 0, y1 = 0;
+    for (int y = 0; y < ph; ++y)
+        for (int x = 0; x < pw; ++x) {
+            const std::uint8_t* p = &rgba[(std::size_t(y) * std::size_t(pw) + std::size_t(x)) * 4];
+            if (p[3] < 8 || std::max({p[0], p[1], p[2]}) < 8) continue;
+            x0 = std::min(x0, x);
+            y0 = std::min(y0, y);
+            x1 = std::max(x1, x + 1);
+            y1 = std::max(y1, y + 1);
+        }
+    if (x1 <= x0 || y1 <= y0) return;
+    std::vector<std::uint8_t> cut;
+    cut.reserve(std::size_t(x1 - x0) * std::size_t(y1 - y0) * 4);
+    for (int y = y0; y < y1; ++y) {
+        const auto row = rgba.begin() + std::ptrdiff_t((std::size_t(y) * std::size_t(pw) + std::size_t(x0)) * 4);
+        cut.insert(cut.end(), row, row + std::ptrdiff_t(x1 - x0) * 4);
+    }
+    draw::blit_fit(out, w, h, box.x0, box.y0, box.x1, box.y1, cut.data(), x1 - x0, y1 - y0, draw::Fit::Contain, 0.0f);
+}
+
+void player_card(ShellCtx& ctx, RetailGlue& rg, std::vector<std::uint8_t>& out, std::uint32_t w, std::uint32_t h, const MeleeSlot& slot, int index, bool right,
+                 float top, float done) {
+    const float k = float(h) / RetailGlue::kRefH, centre = float(w) * 0.5f;
+    const auto box = [&](float x0, float y0, float x1, float y1) {
+        const float a = right ? -x1 : x0, b = right ? -x0 : x1;
+        return ui::Rect{centre + a * k, (top + y0) * k, (b - a) * k, (y1 - y0) * k};
+    };
+    ui::PaintTarget target;
+    target.rgba = &out;
+    target.w = w;
+    target.h = h;
+    const auto art = [&](const std::string& ref, const ui::Rect& r, bool mirror, int cr, int cg, int cb) {
+        const ui::PaintImage im = rg.image(ref);
+        if (!im.ok()) return false;
+        std::vector<std::uint8_t> pic(im.rgba->begin(), im.rgba->begin() + std::ptrdiff_t(std::size_t(im.w) * im.h * 4));
+        for (std::size_t y = 0; mirror && y < std::size_t(im.h); ++y)
+            for (std::size_t x = 0; x < std::size_t(im.w) / 2; ++x)
+                for (std::size_t c = 0; c < 4; ++c) std::swap(pic[(y * im.w + x) * 4 + c], pic[(y * im.w + (im.w - 1 - x)) * 4 + c]);
+        ui::PaintImage flipped = im;
+        flipped.rgba = &pic;
+        ui::blit_frame(target, int(std::lround(r.x)), int(std::lround(r.y)), int(std::lround(r.x + r.w)), int(std::lround(r.y + r.h)), flipped,
+                       ui::SliceKind::Stretch, false, k, cr, cg, cb, 1.0f, false);
+        return true;
+    };
+    theme::Rgb team{255, 255, 255};
+    ctx.player_color(index, team);
+    const bool human = slot.controller == MeleeSlot::Controller::Human;
+    art("@UI/MultiplayerLoadingPanelPlayerFrameBorderNormal", box(-876.0f, -87.0f, -424.0f, 22.0f), right, 255, 255, 255);
+    const ui::Rect track = box(-784.0f, 22.0f, -424.0f, 27.0f);
+    draw::fill_a(out, w, h, int(track.x), int(track.y), int(track.x + track.w), int(track.y + track.h), 76, 86, 110, 255);
+    const float reach = -784.0f + 360.0f * std::clamp(done, 0.0f, 1.0f);
+    const ui::Rect filled = box(-784.0f, 22.0f, reach, 27.0f);
+    draw::fill_a(out, w, h, int(filled.x), int(filled.y), int(filled.x + filled.w), int(filled.y + filled.h), human ? 222 : 120, human ? 240 : 135, human ? 255 : 165, 255);
+    art("Assets/Textures/sc2_ui_loadingscreen_playercard_detailsbackground.dds", box(-876.0f, 27.0f, -424.0f, 88.0f), right, 255, 255, 255);
+    art("Assets/Textures/sc2_ui_loadingscreen_playercard_colorindicator.dds", box(-444.0f, 27.0f, -424.0f, 88.0f), right, team.r, team.g, team.b);
+    art("Assets/Textures/sc2_ui_loadingscreen_playercard_colorborder.dds", box(-444.0f, 27.0f, -424.0f, 88.0f), right, 255, 255, 255);
+    const char* race = slot.race == Race::Protoss ? "protoss" : (slot.race == Race::Zerg ? "zerg" : "terran");
+    art(std::string("Assets/Textures/sc2_ui_loadingscreen_playercard_raceindicator_") + race + ".dds", box(-494.0f, 32.0f, -446.0f, 84.0f), false, 105, 132, 189);
+    const ui::Rect face = box(-874.0f, 14.0f, -804.0f, 84.0f);
+    bool drawn = false;
+    if (const IconAtlas::Icon* pic = human ? ctx.player_portrait() : nullptr; pic && pic->ok()) {
+        draw::blit_fit(out, w, h, int(face.x), int(face.y), int(face.x + face.w), int(face.y + face.h), pic->rgba.data(), pic->w, pic->h, draw::Fit::Cover, 0.0f);
+        drawn = true;
+    }
+    if (!drawn && !human) art("Assets/Textures/ai_avatar_loading.dds", face, false, 255, 255, 255);
+    art("@UI/MultiplayerLoadingPanelPlayerFrameLeagueBorder_Unranked", box(-882.0f, 6.0f, -796.0f, 92.0f), false, 255, 255, 255);
+    const std::string name = human ? ctx.seat_name(index) : std::string("Computer");
+    const std::string team_text = "Team " + std::to_string(slot.team >= 0 ? slot.team + 1 : index + 1);
+    const ui::Rect name_box = box(-781.0f, 31.0f, -500.0f, 57.0f), team_box = box(-781.0f, 55.0f, -500.0f, 80.0f);
+    rg.draw_label(out, w, h, int(name_box.x), int(name_box.y), int(name_box.x + name_box.w), int(name_box.y + name_box.h), name,
+                  right ? "LoadingPlayerCardNameRight" : "LoadingPlayerCardName", k, ui::FrameLook{}, 1.0f);
+    const float team_w = rg.text_width(team_text, "LoadingPlayerCardTeam", k) * k;
+    const int tx = right ? int(team_box.x + team_box.w - team_w) : int(team_box.x);
+    rg.draw_label(out, w, h, tx, int(team_box.y), int(tx + team_w) + 2, int(team_box.y + team_box.h), team_text, "LoadingPlayerCardTeam", k, ui::FrameLook{}, 1.0f);
+}
+
 }
 
 bool screen_loading_glue(Ui& ui, ShellCtx& ctx) {
@@ -56,12 +145,12 @@ bool screen_loading_glue(Ui& ui, ShellCtx& ctx) {
     std::string title = v.map;
     if (v.map_index > 0 && !loading_details_old()) {
         const std::string t = ctx.map_display_name(v.map_index);
-        if (!t.empty()) title = t;
+        if (!t.empty()) title = loading_panels_old() ? t : without_size(t);
     }
     const RetailGlue::Scene* base = rg->scene("ScreenLoading/ScreenLoading", ui.view_w(), ui.view_h());
     if (!base) return false;
     RetailGlue::Scene s = *base;
-    const std::string bar_name = std::string("LoadingBar_") + skin_of(v.race[0]);
+    const std::string bar_name = loading_panels_old() ? std::string("LoadingBar_") + skin_of(v.race[0]) : std::string("LoadingBar");
     const int bar = rg->find(s, bar_name, "ScreenLoading");
     const int help = rg->find(s, "LoadingHelpLabel", "ScreenLoading");
     const int mm_bg = [&] {
@@ -131,7 +220,7 @@ bool screen_loading_glue(Ui& ui, ShellCtx& ctx) {
     }
     if (const int c = rg->find(s, "MinimapContainer"); c >= 0) {
         const ui::Rect cr0 = s.frames[std::size_t(c)].rect;
-        const float dx = (s.canvas_w / 2.0f - 28.0f - cr0.w / 2.0f) - cr0.x, dy = 247.0f - cr0.y;
+        const float dx = (s.canvas_w / 2.0f - (loading_panels_old() ? 28.0f : 0.0f) - cr0.w / 2.0f) - cr0.x, dy = 247.0f - cr0.y;
         for (std::size_t j = std::size_t(c); j < s.frames.size() && (int(j) == c || under(s, j, c)); ++j) {
             s.frames[j].rect.x += dx;
             s.frames[j].rect.y += dy;
@@ -156,6 +245,7 @@ bool screen_loading_glue(Ui& ui, ShellCtx& ctx) {
         ui.publish_region("loading/bar", to_rect(fp));
         ui.publish_region("loading/bar_fill", fill_px);
     }
+    if (!loading_panels_old()) ui.publish_region("loading/panels", Rect{0, 0, int(ui.view_w()), int(ui.view_h())});
     Rect mm{0, 0, 0, 0};
     if (mm_bg >= 0) {
         mm = to_rect(rg->px_rect(s, mm_bg));
@@ -175,6 +265,7 @@ bool screen_loading_glue(Ui& ui, ShellCtx& ctx) {
         }
     }
     if (std::vector<std::uint8_t>* out = ui.canvas()) {
+        ui::probe_raw_paint();
         std::fill(out->begin(), out->end(), std::uint8_t(0));
         for (std::size_t i = 3; i < out->size(); i += 4) (*out)[i] = 255;
         const ui::PaintImage bg = rg->image("@UI/DefaultLoadingImage");
@@ -183,7 +274,7 @@ bool screen_loading_glue(Ui& ui, ShellCtx& ctx) {
                            64.0f);
         rg->paint(s, *out, ui.view_w(), ui.view_h(), nullptr, [](const ui::SolvedFrame& f) {
             return f.name == "CampaignPanel" || f.name == "CustomLoadingPanel" || f.name == "LoadingStartupLabel" ||
-                   f.name.rfind("LoadingLegal", 0) == 0 || f.name == "LoadingBar" || f.name == "LoadingImage" || (f.name == "BackgroundImage" && f.parent == "ScreenLoading") ||
+                   f.name.rfind("LoadingLegal", 0) == 0 || (f.name == "LoadingBar" && loading_panels_old()) || f.name == "LoadingImage" || (f.name == "BackgroundImage" && f.parent == "ScreenLoading") ||
                    (f.name == "ScreenDarken" && loading_details_old());
         });
         for (std::size_t i = 0; i < tip_lines.size(); ++i) {
@@ -194,11 +285,24 @@ bool screen_loading_glue(Ui& ui, ShellCtx& ctx) {
         }
         if (mm.x1 > mm.x0) {
             const IconAtlas::Icon* pv = v.map_index > 0 ? ctx.map_preview(v.map_index) : nullptr;
-            if (pv && pv->ok())
+            if (pv && pv->ok() && !loading_panels_old())
+                blit_map(*out, ui.view_w(), ui.view_h(), mm, pv->rgba, int(pv->w), int(pv->h));
+            else if (pv && pv->ok())
                 draw::blit_fit(*out, ui.view_w(), ui.view_h(), mm.x0, mm.y0, mm.x1, mm.y1, pv->rgba.data(), pv->w, pv->h, draw::Fit::Contain, 64.0f);
             const float k = s.scale();
             const int ny0 = mm.y1 + int(std::lround(60.0f * k)), ny1 = ny0 + int(std::lround(40.0f * k));
             rg->draw_label(*out, ui.view_w(), ui.view_h(), mm.x0 - mm.w(), ny0, mm.x1 + mm.w(), ny1, title, "MultiplayerLoadingPanelMapName", k, ui::FrameLook{}, 1.0f);
+        }
+        if (!loading_panels_old()) {
+            const float centre_y = mm.x1 > mm.x0 ? float(mm.y0 + mm.y1) * 0.5f / s.scale() : 479.0f;
+            int shown = 0;
+            for (std::size_t i = 0; i < v.players.size(); ++i) {
+                if (v.players[i].controller == MeleeSlot::Controller::Closed) continue;
+                const bool right = shown % 2 != 0;
+                const float done = v.players[i].controller == MeleeSlot::Controller::Human ? frac : 1.0f;
+                player_card(ctx, *rg, *out, ui.view_w(), ui.view_h(), v.players[i], int(i), right, centre_y - 19.0f + 190.0f * float(shown / 2), done);
+                ++shown;
+            }
         }
     }
     return true;

@@ -7,9 +7,12 @@
 #include <utility>
 #include <vector>
 
-#include "omc/app/replay.hpp"
+#include "omc/session/replay.hpp"
 #include "omc/net/turn_scheduler.hpp"
-#include "omc/sim/world.hpp"
+
+namespace omc::sim {
+class World;
+}
 
 namespace omc::net {
 

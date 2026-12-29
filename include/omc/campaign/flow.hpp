@@ -30,6 +30,13 @@ struct MissionNode {
     std::vector<std::string> unmodelled;
 };
 
+struct LoadingText {
+    std::string text;
+    int x = 0, y = 0, w = 0, h = 0;
+    int anchor = 0;
+    bool placed() const { return !text.empty() && w > 0 && h > 0; }
+};
+
 struct MissionInfo {
     MissionId id;
     std::string map_name;
@@ -40,6 +47,8 @@ struct MissionInfo {
     std::string loading_image;
     std::string defeat_image;
     std::string report_image;
+    LoadingText loading_text;
+    int loading_scale = -1;
     bool mission = false;
 };
 

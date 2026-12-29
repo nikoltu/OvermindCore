@@ -6,8 +6,6 @@
 #include <unordered_map>
 #include <vector>
 
-#include "omc/core/xml.hpp"
-
 namespace omc::casc {
 class Storage;
 }
@@ -24,6 +22,7 @@ class SoundLengths {
 
     std::vector<std::string> files(const std::string& sound) const;
     double seconds(const std::string& sound, int index);
+    std::vector<std::uint8_t> bytes(const std::string& sound, int index) const;
 
     std::string attr(const std::string& sound, const std::string& name) const {
         const std::string* v = token(sound, name, 0);

@@ -12,7 +12,6 @@ namespace omc::script {
 namespace {
 
 constexpr std::uint8_t kMagic[4] = {'O', 'M', 'C', 'S'};
-constexpr std::uint32_t kVersion = 3;
 constexpr std::size_t kDigestSize = 32;
 constexpr std::size_t kPrefixSize = 9;
 constexpr std::size_t kHeaderSize = kPrefixSize + kDigestSize;
@@ -131,7 +130,7 @@ void StateWriter::close_block(std::size_t at) {
 
 std::vector<std::uint8_t> StateWriter::finish(StateKind kind, const ProgramHash& program) const {
     std::vector<std::uint8_t> out(std::begin(kMagic), std::end(kMagic));
-    put_u32(out, kVersion);
+    put_u32(out, version_);
     out.push_back(std::uint8_t(kind));
     out.insert(out.end(), program.begin(), program.end());
     put_u32(out, std::uint32_t(texts_.size()));
@@ -160,10 +159,10 @@ bool StateReader::open(const std::vector<std::uint8_t>& buffer, StateKind kind, 
     end_ = buffer.size() - kDigestSize;
     ok_ = true;
     pos_ = sizeof kMagic;
-    const std::uint32_t version = u32();
-    if (version != kVersion) {
-        error = "script state version " + std::to_string(version) + " is not supported, expected " +
-                std::to_string(kVersion);
+    version_ = u32();
+    if (version_ < kFirstRunVersion || version_ > kRunVersion) {
+        error = "script state version " + std::to_string(version_) + " is not supported, expected " +
+                std::to_string(kFirstRunVersion) + " to " + std::to_string(kRunVersion);
         ok_ = false;
         return false;
     }
@@ -354,6 +353,10 @@ void write_thread(StateWriter& w, const Thread& t) {
         w.flag(f.discard);
         w.i64(f.trigger);
     }
+    if (w.version() >= kTriggerRunVersion) {
+        w.u32(t.waits_for);
+        w.flag(t.ai_time);
+    }
 }
 
 bool frames_fit(const Thread& t, const Program& p) {
@@ -389,6 +392,10 @@ std::unique_ptr<Thread> read_thread(StateReader& r, const Program& p) {
         f.discard = r.flag();
         f.trigger = r.i64();
     }
+    if (r.version() >= kTriggerRunVersion) {
+        t->waits_for = r.u32();
+        t->ai_time = r.flag();
+    }
     const bool live = t->state != ThreadState::Done && t->state != ThreadState::Failed;
     if (r.ok() && ((live && t->frames.empty()) || !frames_fit(*t, p))) r.reject();
     return t;
@@ -401,8 +408,9 @@ bool Vm::write_state(StateWriter& w, std::string& error) const {
         error = "script state cannot be saved while a script thread is running";
         return false;
     }
+    w.set_version(run_version_);
     w.count(natives_.size());
-    for (const NativeFn& fn : natives_) w.flag(bool(fn));
+    for (std::size_t k = 0; k < natives_.size(); ++k) w.flag(native(k, run_version_) != nullptr);
     w.i64(now_);
     w.u32(next_thread_);
     w.u64(next_seq_);
@@ -427,10 +435,11 @@ bool Vm::read_state(StateReader& r, State& s, std::string& error) const {
         error = "script state cannot be restored while a script thread is running";
         return false;
     }
+    s.run_version = r.version();
     if (r.count(1) != natives_.size()) r.reject();
     for (std::size_t k = 0; k < natives_.size() && r.ok(); ++k) {
         const bool was_bound = r.flag();
-        if (r.ok() && was_bound != bool(natives_[k])) {
+        if (r.ok() && was_bound != (native(k, s.run_version) != nullptr)) {
             error = "script state needs the native " + prog_->natives[k].name + (was_bound ? " bound" : " unbound");
             return false;
         }
@@ -441,7 +450,7 @@ bool Vm::read_state(StateReader& r, State& s, std::string& error) const {
     s.op_budget = r.u64();
     s.globals = read_values(r);
     if (s.globals.size() != globals_.size()) r.reject();
-    if (r.ok() && !read_objects(r, s.objects, error)) return false;
+    if (r.ok() && !read_objects(r, s, error)) return false;
     const std::size_t threads = r.count(1);
     std::set<std::uint32_t> ids;
     for (std::size_t k = 0; k < threads && r.ok(); ++k) {
@@ -449,6 +458,8 @@ bool Vm::read_state(StateReader& r, State& s, std::string& error) const {
         const Thread& t = *s.threads.back();
         if (t.id == 0 || t.id >= s.next_thread || t.seq >= s.next_seq || !ids.insert(t.id).second) r.reject();
     }
+    for (const auto& t : s.threads)
+        if (t->waits_for != 0 && (t->state != ThreadState::Blocked || t->waits_for <= t->id || !ids.count(t->waits_for))) r.reject();
     s.pending.active = r.flag();
     if (s.pending.active) {
         s.pending.fn = r.i32();
@@ -463,9 +474,12 @@ bool Vm::read_state(StateReader& r, State& s, std::string& error) const {
 }
 
 void Vm::adopt(State&& s) {
+    run_version_ = s.run_version;
     globals_ = std::move(s.globals);
     objects_ = std::move(s.objects);
+    next_object_ = s.next_object;
     threads_ = std::move(s.threads);
+    link_threads();
     next_thread_ = s.next_thread;
     next_seq_ = s.next_seq;
     now_ = s.now;

@@ -218,16 +218,4 @@ inline const formats::M3Layer* layer_ptr_of(const formats::Model& m, int mat,
     return nullptr;
 }
 
-inline std::string diffuse_of(const formats::Model& m, int mat) {
-    return layer_of(m, mat, "Diffuse");
-}
-
-inline std::string normal_of(const formats::Model& m, int mat) {
-    return layer_of(m, mat, "Normal");
-}
-
-inline std::string emissive_of(const formats::Model& m, int mat) {
-    return layer_of(m, mat, "Emissive");
-}
-
 }

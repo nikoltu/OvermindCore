@@ -13,7 +13,9 @@
 #include <unordered_map>
 #include <vector>
 
+#include "omc/formats/dds.hpp"
 #include "omc/formats/m3.hpp"
+#include "omc/render/terrain_tex.hpp"
 
 namespace omc::casc {
 class Storage;
@@ -24,6 +26,10 @@ namespace omc::render {
 struct DecodedTexture {
     std::uint32_t w = 0, h = 0;
     std::vector<std::uint8_t> rgba;
+    std::vector<std::uint8_t> file;
+    formats::BlockPicture blocks;
+    std::uint32_t first = 0;
+    NormalChannels channels = NormalChannels::Stored;
     bool ok = false;
     bool sphere = false;
     std::shared_ptr<formats::M3> m3;
@@ -37,6 +43,15 @@ std::vector<std::string> texture_roots_env(const std::string& texture_root);
 DecodedTexture decode_texture_2d(const casc::Storage& store, const std::string& texture_root, const std::string& path, bool normal,
                                  bool triplanar, std::uint32_t max_dim = 0);
 DecodedTexture decode_texture_env(const casc::Storage& store, const std::string& texture_root, const std::string& path);
+
+inline std::atomic<bool>& block_textures_on() {
+    static std::atomic<bool> on{false};
+    return on;
+}
+formats::BlockPicture usable_blocks(const std::vector<std::uint8_t>& file, bool normal = false);
+NormalChannels block_normal_channels(const std::vector<std::uint8_t>& file, const formats::BlockPicture& blocks, bool& keeps);
+std::vector<std::uint8_t> unpack_decoded(const DecodedTexture& t);
+bool normal_blocks_old();
 
 std::string texture_key_2d(const std::string& path, bool normal, bool triplanar, std::uint32_t max_dim);
 std::string texture_key_env(const std::string& path);

@@ -5,7 +5,7 @@
 
 #include "omc/app/melee_commands.hpp"
 #include "omc/app/melee_game.hpp"
-#include "omc/app/spawn.hpp"
+#include "omc/rules/spawn.hpp"
 #include "omc/data/economy.hpp"
 #include "omc/data/upgrades.hpp"
 
@@ -81,14 +81,14 @@ bool MeleeGame::localize_train(std::int32_t player, TimedOrder& t) const {
     if (unit.empty() || t.unit_id >= world_.units().size()) return false;
     const sim::Unit& p = world_.units()[t.unit_id];
     const std::int32_t owner = p.player;
-    if (!p.alive || !match_.controls(player, t.unit_id) || morph_blocks_queue(t.unit_id)) return false;
+    if (!p.alive || !ctx_.match.controls(player, t.unit_id) || morph_blocks_queue(t.unit_id)) return false;
     for (const data::Catalog::TrainProduct& tp : cat_->unit_train_products(p.catalog_id)) {
         if (tp.unit != unit) continue;
         if (unpowered_offer_blocked(t.unit_id, tp.ability)) return false;
-        if (!production_.can_produce(*cat_, tp.ability, unit, tech_state_of(owner, t.unit_id))) return false;
+        if (!order_rules_.production.can_produce(*cat_, tp.ability, unit, tech_state_of(owner, t.unit_id))) return false;
         double seconds = tp.time;
-        if (research_)
-            if (const data::UpgradeCatalog* up = research_->upgrades())
+        if (ctx_.research)
+            if (const data::UpgradeCatalog* up = ctx_.research->upgrades())
                 seconds = data::fold_upgrade_field(*up, world_.researched(owner), "Abil", tp.ability,
                                                    "InfoArray[" + tp.command + "].Time", seconds);
         int count = 1;
@@ -113,11 +113,11 @@ bool MeleeGame::localize_build(std::int32_t player, TimedOrder& t) const {
     if (unit.empty() || t.unit_id >= world_.units().size()) return false;
     const sim::Unit& w = world_.units()[t.unit_id];
     const std::int32_t owner = w.player;
-    if (!w.alive || !match_.controls(player, t.unit_id) || !w.is_worker) return false;
+    if (!w.alive || !ctx_.match.controls(player, t.unit_id) || !w.is_worker) return false;
     for (const data::Catalog::BuildProduct& bp : cat_->unit_build_products(w.catalog_id)) {
         if (bp.unit != unit) continue;
         if (bp.instant_placement || bp.is_gas) return false;
-        if (!production_.can_produce(*cat_, bp.ability, unit, tech_state_of(owner, t.unit_id))) return false;
+        if (!order_rules_.production.can_produce(*cat_, bp.ability, unit, tech_state_of(owner, t.unit_id))) return false;
         const data::UnitCost cost = data::build_charge(*cat_, unit, w.catalog_id, bp.ability);
         sim::Command c;
         c.kind = sim::CommandKind::WorkerBuild;
@@ -140,13 +140,13 @@ bool MeleeGame::execute_charged_build(std::int32_t player, const TimedOrder& t) 
     const std::string unit = t.command.proto.catalog_id;
     const sim::Unit& w = world_.units()[t.unit_id];
     const std::int32_t owner = w.player;
-    if (unit.empty() || !w.alive || !match_.controls(player, t.unit_id)) return false;
+    if (unit.empty() || !w.alive || !ctx_.match.controls(player, t.unit_id)) return false;
     const bool remote = w.build_charges < 0 && w.speed.raw() == 0;
     if (!remote && !world_.build_charge_ready(t.unit_id)) return false;
     for (const data::Catalog::BuildProduct& bp : cat_->unit_build_products(w.catalog_id)) {
         if (bp.unit != unit) continue;
         if (bp.instant_placement || bp.is_gas) return false;
-        if (!production_.can_produce(*cat_, bp.ability, unit, tech_state_of(owner, t.unit_id))) return false;
+        if (!order_rules_.production.can_produce(*cat_, bp.ability, unit, tech_state_of(owner, t.unit_id))) return false;
         sim::Unit proto = make_unit(*cat_, unit, owner);
         proto.speed = sim::Fixed();
         const sim::Fixed x = t.command.x, y = t.command.y;
@@ -160,16 +160,16 @@ bool MeleeGame::execute_charged_build(std::int32_t player, const TimedOrder& t) 
         const data::UnitCost cost = data::build_charge(*cat_, unit, w.catalog_id, bp.ability);
         const bool transfers = !remote && cat_->ability_transfers_selection(bp.ability);
         const int was_player = std::exchange(cfg_.human_player, int(owner));
-        std::swap(build_proto_, proto);
-        const int was_cost = std::exchange(build_cost_, cost.minerals);
-        const int was_gas = std::exchange(build_gas_cost_, cost.gas);
-        const sim::Fixed was_time = std::exchange(build_time_, authored_time(bp.time));
+        std::swap(armed_.proto, proto);
+        const int was_cost = std::exchange(armed_.cost, cost.minerals);
+        const int was_gas = std::exchange(armed_.gas_cost, cost.gas);
+        const sim::Fixed was_time = std::exchange(armed_.time, authored_time(bp.time));
         const std::uint32_t founded = place_charged_build(t.unit_id, x, y);
         cfg_.human_player = was_player;
-        std::swap(build_proto_, proto);
-        build_cost_ = was_cost;
-        build_gas_cost_ = was_gas;
-        build_time_ = was_time;
+        std::swap(armed_.proto, proto);
+        armed_.cost = was_cost;
+        armed_.gas_cost = was_gas;
+        armed_.time = was_time;
         if (founded == sim::kNoTarget) return false;
         if (transfers && player == cfg_.human_player && !std::getenv("OMC_TUMOR_SPREAD_OLD")) {
             for (std::uint32_t& s : selection_)

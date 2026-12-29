@@ -34,9 +34,7 @@ public:
     bool connecting() const { return socket_.pending(); }
     bool greeted() const { return greeted_; }
     const std::string& reason() const { return reason_; }
-    double rtt_ms() const { return rtt_ms_; }
     bool flushed() const { return out_.empty(); }
-    uint64_t bytes_out() const { return bytes_out_; }
 
 private:
     platform::TcpSocket socket_;

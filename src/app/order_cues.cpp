@@ -514,11 +514,11 @@ void MeleeGame::cue_cursor_point(bool have_point, float x, float y) {
     OrderCueState& st = cues();
     OrderCueState::Cursor& c = st.cursor;
     c.active = false;
-    if (kOld || !have_point || pending_cast_abil_.empty() || !cat_ || !models_ || !ui_store_) return;
-    auto it = st.cursor_assets.find(pending_cast_abil_);
+    if (kOld || !have_point || armed_.cast_abil.empty() || !cat_ || !models_ || !ui_store_) return;
+    auto it = st.cursor_assets.find(armed_.cast_abil);
     if (it == st.cursor_assets.end()) {
         OrderCueState::CursorAsset a;
-        a.spec = ability_cursor_splat(*cat_, st.splat_actor_by_abil, pending_cast_abil_);
+        a.spec = ability_cursor_splat(*cat_, st.splat_actor_by_abil, armed_.cast_abil);
         if (a.spec.found) {
             const float extent = float(a.spec.radius) * 2.0f;
             if (const formats::Model* splat = models_->actor_splat(*ui_store_, a.spec.actor)) {
@@ -531,12 +531,12 @@ void MeleeGame::cue_cursor_point(bool have_point, float x, float y) {
                 a.mesh_scale = ext > 1e-4f ? float(a.spec.radius) / ext : 1.0f;
             }
         }
-        it = st.cursor_assets.emplace(pending_cast_abil_, std::move(a)).first;
+        it = st.cursor_assets.emplace(armed_.cast_abil, std::move(a)).first;
     }
     const OrderCueState::CursorAsset& a = it->second;
     if (!a.spec.found || (!a.has_quad && !a.mesh)) return;
     c.active = true;
-    if (c.abil != pending_cast_abil_) c.abil = pending_cast_abil_;
+    if (c.abil != armed_.cast_abil) c.abil = armed_.cast_abil;
     c.x = x;
     c.y = y;
     c.radius = a.spec.radius;
@@ -633,7 +633,7 @@ void MeleeGame::emit_order_cues(std::vector<render::SceneInstance>& scene) {
     }
 
     st.cursor_drawn = 0;
-    if (!kCursorOld && st.cursor.active && st.cursor.model && st.cursor.abil == pending_cast_abil_) {
+    if (!kCursorOld && st.cursor.active && st.cursor.model && st.cursor.abil == armed_.cast_abil) {
         const float cx = st.cursor.x, cy = st.cursor.y, r = float(st.cursor.radius);
         float cz = ground_z_at(cx, cy);
         cz = std::max(cz, ground_z_at(cx + r, cy));
@@ -715,7 +715,7 @@ void MeleeGame::emit_order_cues(std::vector<render::SceneInstance>& scene) {
             if (p.worker < world_.units().size() && world_.units()[p.worker].player == cfg_.human_player) ghost(p.unit_id, p.x, p.y);
             ++i;
         }
-        for (const QueuedBuild& q : build_queue_) {
+        for (const QueuedBuild& q : order_rules_.build_queue) {
             if (q.worker >= world_.units().size() || !world_.units()[q.worker].alive ||
                 world_.units()[q.worker].player != cfg_.human_player)
                 continue;
@@ -789,7 +789,7 @@ void MeleeGame::draw_order_paths(std::uint32_t view_w, std::uint32_t view_h, std
     if (tex && !tex->ok()) tex = nullptr;
     constexpr float kLineStrength = 0.6f;
     static const bool kChevronOld = std::getenv("OMC_WAYPOINT_CHEVRON_OLD") != nullptr;
-    const render::Vec3 right = camctl_.ground_right();
+    const render::Vec3 right = camera_.control.ground_right();
     auto px_per_world = [&](float x, float y) -> float {
         float ax = 0, ay = 0, bx = 0, by = 0;
         if (!ctrl.project_on_ground(x, y, ax, ay) || !ctrl.project_on_ground(x + right.x, y + right.y, bx, by)) return 0.0f;

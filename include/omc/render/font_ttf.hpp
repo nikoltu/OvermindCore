@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -39,6 +40,9 @@ public:
     int ascent_px(int pixel_height) const;
     int line_height_px(int pixel_height) const;
 
+    std::size_t raster_bytes() const { return raster_bytes_; }
+    std::size_t raster_count() const { return raster_cache_.size(); }
+
     int units_per_em() const { return units_per_em_; }
     int raw_advance_units(char ch) const;
 
@@ -64,7 +68,16 @@ private:
     std::unordered_map<std::uint32_t, std::uint16_t> cmap_;
 
     mutable std::unordered_map<int, Outline> outline_cache_;
-    mutable std::map<std::pair<int, int>, GlyphBitmap> raster_cache_;
+    struct Raster {
+        GlyphBitmap bmp;
+        std::uint64_t used = 0;
+    };
+    mutable std::map<std::pair<int, int>, Raster> raster_cache_;
+    mutable std::uint64_t raster_clock_ = 0;
+    mutable std::size_t raster_bytes_ = 0, raster_trim_at_ = 0;
+
+    GlyphBitmap rasterize(int key_ch, int pixel_height) const;
+    void trim_rasters() const;
 
     std::uint16_t glyph_id(std::uint32_t cp) const;
     std::uint16_t advance_units(int gid) const;

@@ -7,8 +7,8 @@
 #include <string>
 #include <vector>
 
-#include "omc/app/race.hpp"
-#include "omc/app/session_identity.hpp"
+#include "omc/session/race.hpp"
+#include "omc/session/session_identity.hpp"
 #include "omc/net/wire.hpp"
 
 namespace omc::net {
@@ -209,7 +209,6 @@ public:
     LobbyRefusal kick(uint8_t slot);
     LobbyRefusal set_map(const std::string& name, const core::Sha256Digest& sha256);
     LobbyRefusal set_speed(uint8_t speed);
-    LobbyRefusal set_turn(const TurnSettings& turn);
     LobbyRefusal chat(const std::string& text);
     LobbyRefusal start(double now_ms, int64_t start_time);
     void cancel_start();

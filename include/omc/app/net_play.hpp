@@ -5,10 +5,13 @@
 #include <string>
 #include <vector>
 
-#include "omc/app/race.hpp"
-#include "omc/app/replay.hpp"
+#include "omc/session/race.hpp"
+#include "omc/session/replay.hpp"
 #include "omc/core/sha256.hpp"
-#include "omc/sim/world.hpp"
+
+namespace omc::sim {
+class World;
+}
 
 namespace omc::app {
 
@@ -33,6 +36,7 @@ struct NetSlotRow {
     LobbyRace race = LobbyRace::Random;
     int team = -1;
     int difficulty = 0;
+    int colour = -1;
     bool ready = false;
     NetMapState map = NetMapState::Unknown;
 };
@@ -60,6 +64,7 @@ struct NetPlayer {
     LobbyRace race = LobbyRace::Random;
     int team = -1;
     int difficulty = 0;
+    int colour = -1;
 };
 
 struct NetStart {
@@ -75,6 +80,20 @@ struct NetStart {
 struct NetLagRow {
     int player = -1;
     double ms = 0.0;
+    bool away = false;
+    bool returning = false;
+    double hold_ms = 0.0;
+};
+
+struct NetVoteRow {
+    int player = -1;
+    double ms = 0.0;
+    int in_favour = 0;
+    int needed = 0;
+    bool open = false;
+    bool can_vote = false;
+    bool voted_drop = false;
+    bool voted_wait = false;
 };
 
 struct NetStatus {
@@ -83,6 +102,8 @@ struct NetStatus {
     bool desync = false;
     bool lost = false;
     bool decided = false;
+    bool returning = false;
+    int return_percent = 0;
     bool can_drop = false;
     int pause_player = -1;
     int pauses_used = 0;
@@ -91,6 +112,13 @@ struct NetStatus {
     bool can_resume = false;
     double resume_wait_ms = 0.0;
     std::vector<NetLagRow> lag;
+    std::vector<NetVoteRow> votes;
+};
+
+struct NetReturnOffer {
+    bool available = false;
+    std::string address;
+    std::string map_name;
 };
 
 class NetGame {
@@ -122,6 +150,9 @@ public:
     virtual std::vector<NetGameRow> games() const = 0;
     virtual bool host(const NetHostSetup& setup) = 0;
     virtual bool join(const std::string& address, std::uint16_t port) = 0;
+    virtual NetReturnOffer return_offer() const { return {}; }
+    virtual bool return_to_match() { return false; }
+    virtual void forget_match() {}
     virtual void set_map_lookup(MapLookup lookup) = 0;
 
     virtual NetLobbyView lobby() const = 0;
@@ -141,10 +172,12 @@ public:
 
     virtual NetStatus status() const = 0;
     virtual void send_order(const TimedOrder& t) = 0;
+    virtual bool takes_orders() const { return true; }
     virtual void request_pause(bool on) = 0;
     virtual void surrender() = 0;
     virtual void leave() = 0;
     virtual void drop_lagging() = 0;
+    virtual void vote_drop(int player, bool drop) { (void)player; (void)drop; }
     virtual int advance(NetGame& game, double dt_ms) = 0;
     virtual double tick_phase_ms() const = 0;
 };

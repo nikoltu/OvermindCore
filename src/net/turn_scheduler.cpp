@@ -111,6 +111,11 @@ void TurnHost::resume_at(uint32_t turn, bool paused, int32_t slot, uint32_t next
     it->second.next_seq = next_seq;
 }
 
+void TurnHost::wait_for(int32_t slot, bool on) {
+    auto it = slots_.find(slot);
+    if (it != slots_.end()) it->second.awaited = on;
+}
+
 bool TurnHost::waiting_for(int32_t slot) const {
     auto it = slots_.find(slot);
     return it != slots_.end() && it->second.playing && it->second.ack < int64_t(next_turn_) - 1;
@@ -124,6 +129,17 @@ bool TurnHost::held_up_by(int32_t slot) const {
 int64_t TurnHost::last_ack(int32_t slot) const {
     auto it = slots_.find(slot);
     return it == slots_.end() ? -1 : it->second.ack;
+}
+
+uint32_t TurnHost::next_seq(int32_t slot) const {
+    auto it = slots_.find(slot);
+    return it == slots_.end() ? 0 : it->second.next_seq;
+}
+
+bool TurnHost::ending(int32_t slot) const {
+    return std::any_of(incoming_.begin(), incoming_.end(), [&](const NetCommand& c) {
+        return c.slot == slot && (c.kind == NetCommandKind::Leave || c.kind == NetCommandKind::Surrender);
+    });
 }
 
 bool TurnHost::playing(int32_t slot) const {
@@ -145,14 +161,14 @@ void TurnHost::settle_hashes() {
 
 bool TurnHost::can_release(uint32_t n) const {
     for (const auto& [id, s] : slots_)
-        if (s.playing && s.ack < int64_t(n) - cfg_.sync_limit) return false;
+        if (s.playing && s.awaited && s.ack < int64_t(n) - cfg_.sync_limit) return false;
     return true;
 }
 
 std::vector<int32_t> TurnHost::laggards() const {
     std::vector<int32_t> out;
     for (const auto& [id, s] : slots_)
-        if (s.playing && s.ack < int64_t(next_turn_) - cfg_.sync_limit) out.push_back(id);
+        if (s.playing && s.awaited && s.ack < int64_t(next_turn_) - cfg_.sync_limit) out.push_back(id);
     return out;
 }
 

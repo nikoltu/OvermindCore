@@ -3,7 +3,7 @@
 #include <cstdint>
 #include <cstdlib>
 
-#include "omc/sim/fixed.hpp"
+#include "omc/core/fixed.hpp"
 
 namespace omc::sim {
 

@@ -1,13 +1,12 @@
 #pragma once
 
 #include <functional>
+#include <map>
+#include <string>
 
 #include "omc/app/glue_backdrop.hpp"
+#include "omc/app/shell_retail.hpp"
 #include "omc/app/shell_widgets.hpp"
-
-namespace omc::app {
-class RetailGlue;
-}
 
 namespace omc::app::shell {
 
@@ -28,6 +27,8 @@ public:
     static bool pulldown_old();
 
 private:
+    const RetailGlue::ListGeom& list_geom(const std::string& tpl);
+    std::map<std::string, RetailGlue::ListGeom> geoms_;
     RetailGlue& rg_;
     BackdropFn backdrop_;
 };

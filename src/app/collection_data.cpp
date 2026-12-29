@@ -160,20 +160,39 @@ char race_word(const std::string& s) {
 
 std::string race_name_lower(char r) { return r == 'T' ? "terran" : r == 'Z' ? "zerg" : r == 'P' ? "protoss" : "neutral"; }
 
-}  // namespace
+std::string text(const data::StringTable& strings, const std::string& key, const std::string& fallback) {
+    const std::string* v = strings.find(key);
+    return v && !v->empty() ? *v : fallback;
+}
 
-void CollectionCatalog::load(const casc::Storage& store) {
-    if (loaded_) return;
-    loaded_ = true;
-    data::StringTable strings;
-    for (const char* root : kRoots) {
-        const std::vector<std::uint8_t> s = try_read(store, std::string(root) + "/enus.sc2data/LocalizedData/GameStrings.txt");
-        if (!s.empty()) strings.load(s);
+struct SkinUnits {
+    std::map<std::string, char> race;
+    std::set<std::string> buildings;
+};
+
+SkinUnits skin_units(const std::map<std::string, Entry>& all, const std::vector<std::string>& ord) {
+    SkinUnits out;
+    for (const std::string& id : ord) {
+        const Entry& e = all.at(id);
+        std::string unit = e.unit;
+        if (unit.empty() && e.attrs.count("default") && ends_with(id, "Base")) unit = id.substr(0, id.size() - 4);
+        if (unit.empty()) continue;
+        std::string chain = e.parent;
+        const Entry* cur = &e;
+        for (int i = 0; cur && i < 10; ++i) {
+            const auto it = all.find(cur->parent);
+            cur = it == all.end() ? nullptr : &it->second;
+            if (cur) chain += cur->parent;
+        }
+        if (chain.find("Building") != std::string::npos) out.buildings.insert(unit);
+        if (const char r = race_word(chain)) out.race.emplace(unit, r);
     }
-    const auto text = [&](const std::string& key, const std::string& fallback) {
-        const std::string* v = strings.find(key);
-        return v && !v->empty() ? *v : fallback;
-    };
+    return out;
+}
+
+}
+
+void CollectionCatalog::load_rewards(const casc::Storage& store, const data::StringTable& strings) {
     std::map<std::string, Entry> rewards;
     std::vector<std::string> order;
     read_entries(store, "RewardData.xml", "CRewardSpray", rewards, order);
@@ -185,7 +204,7 @@ void CollectionCatalog::load(const casc::Storage& store) {
         if (!strings.find("Reward/Name/" + id)) continue;
         CollectionItem it;
         it.id = id;
-        it.name = text("Reward/Name/" + id, spaced(id));
+        it.name = text(strings, "Reward/Name/" + id, spaced(id));
         it.owned = !collection_free_only() || e.attrs.count("default") || flag(rewards, e, "Default");
         CollectionKind k = CollectionKind::Sprays;
         if (e.cls == "CRewardRaceBanner" || e.cls == "CRewardDecal") {
@@ -200,237 +219,248 @@ void CollectionCatalog::load(const casc::Storage& store) {
         }
         lists_[int(k)].push_back(std::move(it));
     }
-    const auto packs = [&](const char* file, const char* cls, CollectionKind k, const char* name_key) {
-        std::map<std::string, Entry> all;
-        std::vector<std::string> ord;
-        read_entries(store, file, cls, all, ord);
-        for (const std::string& id : ord) {
-            if (id == "Dflt") continue;
-            const Entry& e = all[id];
-            CollectionItem it;
-            it.id = id;
-            std::string fallback = spaced(id);
-            if (k == CollectionKind::Announcers) fallback = text("Character/Name/" + id + "Announcer", fallback);
-            it.name = text(std::string(name_key) + id, fallback);
-            const bool dflt = e.attrs.count("default") || (e.vals.count("Default") && e.vals.at("Default") != "0") || ends_with(id, "_Default");
-            it.owned = collection_free_only() ? dflt && !e.store_only : !e.store_only;
-            if (!it.owned) it.note = collection_free_only() ? collection_unavailable_text() : "Sold in the store";
-            lists_[int(k)].push_back(std::move(it));
-        }
-    };
-    packs("VoicePackData.xml", "CVoicePack", CollectionKind::Announcers, "VoicePack/Name/");
-    packs("EmoticonPackData.xml", "CEmoticonPack", CollectionKind::Emoticons, "EmoticonPack/Name/");
-    packs("ConsoleSkinData.xml", "CConsoleSkin", CollectionKind::Consoles, "ConsoleSkin/Name/");
-    {
-        std::map<std::string, Entry> all;
-        std::vector<std::string> ord;
-        read_entries(store, "SkinData.xml", "CSkin", all, ord);
-        for (const std::string& id : ord) {
-            if (all[id].unit.empty() || !strings.find("Skin/Name/" + id) || text("Skin/Name/" + id, "").find("Collection") == 0) continue;
-            CollectionItem it;
-            it.id = id;
-            it.name = text("Skin/Name/" + id, spaced(id));
-            it.owned = !collection_free_only();
-            lists_[int(CollectionKind::Skins)].push_back(std::move(it));
-        }
+}
+
+void CollectionCatalog::load_packs(const casc::Storage& store, const data::StringTable& strings, const char* file, const char* cls, CollectionKind k, const char* name_key) {
+    std::map<std::string, Entry> all;
+    std::vector<std::string> ord;
+    read_entries(store, file, cls, all, ord);
+    for (const std::string& id : ord) {
+        if (id == "Dflt") continue;
+        const Entry& e = all[id];
+        CollectionItem it;
+        it.id = id;
+        std::string fallback = spaced(id);
+        if (k == CollectionKind::Announcers) fallback = text(strings, "Character/Name/" + id + "Announcer", fallback);
+        it.name = text(strings, std::string(name_key) + id, fallback);
+        const bool dflt = e.attrs.count("default") || (e.vals.count("Default") && e.vals.at("Default") != "0") || ends_with(id, "_Default");
+        it.owned = collection_free_only() ? dflt && !e.store_only : !e.store_only;
+        if (!it.owned) it.note = collection_free_only() ? collection_unavailable_text() : "Sold in the store";
+        lists_[int(k)].push_back(std::move(it));
     }
-    {
-        std::map<std::string, Entry> all;
-        std::vector<std::string> ord;
-        read_entries(store, "CommanderData.xml", "CCommander", all, ord);
-        for (const std::string& id : ord) {
-            CollectionItem it;
-            it.id = id;
-            std::string store_name = text("Commander/StoreName/" + id, id);
-            if (store_name.compare(0, 11, "Commander: ") == 0) store_name = store_name.substr(11);
-            it.name = text("Commander/Name/" + id, store_name);
-            it.note = text("Commander/Description/" + id, "");
-            it.owned = !collection_free_only() || !all[id].store_only;
-            lists_[int(CollectionKind::CoopCommanders)].push_back(std::move(it));
-        }
-        std::vector<std::string> keys = strings.keys_with_prefix("Map/Name/AC_");
-        std::sort(keys.begin(), keys.end());
-        for (const std::string& k : keys) {
-            CollectionItem it;
-            it.id = k.substr(9);
-            it.name = text(k, it.id);
-            lists_[int(CollectionKind::CoopMissions)].push_back(std::move(it));
-        }
+}
+
+void CollectionCatalog::load_skins(const casc::Storage& store, const data::StringTable& strings) {
+    std::map<std::string, Entry> all;
+    std::vector<std::string> ord;
+    read_entries(store, "SkinData.xml", "CSkin", all, ord);
+    for (const std::string& id : ord) {
+        if (all[id].unit.empty() || !strings.find("Skin/Name/" + id) || text(strings, "Skin/Name/" + id, "").find("Collection") == 0) continue;
+        CollectionItem it;
+        it.id = id;
+        it.name = text(strings, "Skin/Name/" + id, spaced(id));
+        it.owned = !collection_free_only();
+        lists_[int(CollectionKind::Skins)].push_back(std::move(it));
     }
-    // Page rows with the extra fields the Collection and Co-op tab layouts draw.
-    {
-        std::map<std::string, Entry> all;
-        std::vector<std::string> ord;
-        read_entries(store, "SkinData.xml", "CSkin", all, ord);
-        std::map<std::string, char> race_of;
-        std::set<std::string> building_of;  // structures have skins too, but the page lists units
-        for (const std::string& id : ord) {
-            const Entry& e = all[id];
-            std::string unit = e.unit;
-            if (unit.empty() && e.attrs.count("default") && ends_with(id, "Base")) unit = id.substr(0, id.size() - 4);
-            if (unit.empty()) continue;
-            std::string chain = e.parent;
-            const Entry* cur = &e;
-            for (int i = 0; cur && i < 10; ++i) {
-                const auto it = all.find(cur->parent);
-                cur = it == all.end() ? nullptr : &it->second;
-                if (cur) chain += cur->parent;
-            }
-            if (chain.find("Building") != std::string::npos) building_of.insert(unit);
-            if (const char r = race_word(chain)) race_of.emplace(unit, r);
-        }
-        for (const std::string& id : ord) {
-            const Entry& e = all[id];
-            if (e.attrs.count("default")) continue;
-            std::string unit = e.unit;
-            if (unit.empty() && ends_with(e.parent, "Base")) unit = e.parent.substr(0, e.parent.size() - 4);
-            if (unit.empty()) continue;
-            const std::string* nm = strings.find("Skin/Name/" + id);
-            if (!nm || nm->empty() || nm->compare(0, 10, "Collection") == 0) continue;
-            const auto rit = race_of.find(unit);
-            if (rit == race_of.end() || building_of.count(unit)) continue;
-            PageItem it;
-            it.id = id;
-            it.name = *nm;
-            it.unit = unit;
-            it.sub = text("Unit/Name/" + unit, spaced(unit));
-            it.race = rit->second;
-            it.info = text("Skin/Info/" + id, "");
-            it.is_default = e.attrs.find("collection") == e.attrs.end();
-            it.owned = collection_free_only() ? it.is_default && !e.store_only : !e.store_only;
-            std::string icon = chain_val(all, e, "VariationIcon");
-            replace_all(icon, "##unit##", lowered(unit));
-            replace_all(icon, "##race##", race_name_lower(it.race));
-            replace_all(icon, "##collection##", lowered(chain_attr(all, e, "collection")));
-            it.icon = base_name(icon);
-            pages_[int(PageKind::Skins)].push_back(std::move(it));
-        }
+}
+
+void CollectionCatalog::load_commanders(const casc::Storage& store, const data::StringTable& strings) {
+    std::map<std::string, Entry> all;
+    std::vector<std::string> ord;
+    read_entries(store, "CommanderData.xml", "CCommander", all, ord);
+    for (const std::string& id : ord) {
+        CollectionItem it;
+        it.id = id;
+        std::string store_name = text(strings, "Commander/StoreName/" + id, id);
+        if (store_name.compare(0, 11, "Commander: ") == 0) store_name = store_name.substr(11);
+        it.name = text(strings, "Commander/Name/" + id, store_name);
+        it.note = text(strings, "Commander/Description/" + id, "");
+        it.owned = !collection_free_only() || !all[id].store_only;
+        lists_[int(CollectionKind::CoopCommanders)].push_back(std::move(it));
     }
-    {
-        std::map<std::string, Entry> all;
-        std::vector<std::string> ord;
-        read_entries(store, "VoicePackData.xml", "CVoicePack", all, ord);
-        std::vector<PageItem> list;
-        for (const std::string& id : ord) {
-            const Entry& e = all[id];
-            PageItem it;
-            it.id = id;
-            it.is_default = id == "Default" || id == "Dflt";
-            it.name = it.is_default ? "Default" : text("Character/Name/" + id + "Announcer", spaced(id));
-            it.owned = collection_free_only() ? it.is_default && !e.store_only : !e.store_only;
-            const std::string low = lowered(id);
-            it.thumb = "sc2_ui_collection_announcers_thumb_" + (it.is_default ? std::string("standard") : low) + ".dds";
-            const auto img = e.vals.find("ImageTexture");
-            it.large = img != e.vals.end() ? base_name(img->second) : "sc2_ui_collection_announcers_large_" + (it.is_default ? std::string("standard") : low) + ".dds";
-            it.info = text("VoicePack/Description/" + id, "");
-            it.rows = {{"Terran", ""}, {"Zerg", ""}, {"Protoss", ""}, {"Phrase", ""}};
-            list.push_back(std::move(it));
-        }
-        // Newest first: the file lists the oldest pack first. The default pack stays on top.
-        std::stable_sort(list.begin(), list.end(), [](const PageItem& a, const PageItem& b) { return a.is_default && !b.is_default; });
-        const std::size_t first = list.size() && list.front().is_default ? 1 : 0;
-        std::reverse(list.begin() + std::ptrdiff_t(first), list.end());
-        pages_[int(PageKind::Announcers)] = std::move(list);
+}
+
+void CollectionCatalog::load_coop_missions(const data::StringTable& strings) {
+    std::vector<std::string> keys = strings.keys_with_prefix("Map/Name/AC_");
+    std::sort(keys.begin(), keys.end());
+    for (const std::string& k : keys) {
+        CollectionItem it;
+        it.id = k.substr(9);
+        it.name = text(strings, k, it.id);
+        lists_[int(CollectionKind::CoopMissions)].push_back(std::move(it));
     }
-    {
-        static const struct {
-            const char* id;
-            const char* cmd;
-        } kCmd[] = {{"happy", ":)"}, {"sad", ":("}, {"angry", ":@"}, {"surprised", ":O"}, {"cool", "B-)"}, {"inlove", ":]"}, {"speechless", ":|"},
-                    {"rofl", ":D"}, {"silly", ":P"}, {"zipped", ":x"}, {"scared", ":S"}, {"sleepy", "|-)"}, {"thinking", ":-?"}, {"kiss", "(kiss)"}};
-        std::map<std::string, Entry> all;
-        std::vector<std::string> ord;
-        read_entries(store, "EmoticonPackData.xml", "CEmoticonPack", all, ord);
-        std::vector<PageItem> list;
-        for (const std::string& id : ord) {
-            const Entry& e = all[id];
-            if (e.attrs.count("default") && id != "Default") continue;
-            PageItem it;
-            it.id = id;
-            it.is_default = id == "Default";
-            it.name = it.is_default ? text("EmoticonPack/Name/Dflt", "Starter pack") : text("EmoticonPack/Name/" + id, spaced(id));
-            it.owned = collection_free_only() ? it.is_default && !e.store_only : !e.store_only;
-            it.info = text("EmoticonPack/Description/" + id, "");
-            for (const std::string& em : e.emoticons) {
-                std::string label = em;
-                if (!label.empty()) label[0] = char(std::toupper(static_cast<unsigned char>(label[0])));
-                std::string cmd = "(" + em + ")";
-                for (const auto& k : kCmd)
-                    if (em == k.id) cmd = k.cmd;
-                it.rows.emplace_back(label, cmd);
-            }
-            list.push_back(std::move(it));
-        }
-        std::reverse(list.begin() + std::ptrdiff_t(list.size() && list.front().is_default ? 1 : 0), list.end());
-        pages_[int(PageKind::Emoticons)] = std::move(list);
+}
+
+void CollectionCatalog::load_skin_pages(const casc::Storage& store, const data::StringTable& strings) {
+    std::map<std::string, Entry> all;
+    std::vector<std::string> ord;
+    read_entries(store, "SkinData.xml", "CSkin", all, ord);
+    const SkinUnits units = skin_units(all, ord);
+    for (const std::string& id : ord) {
+        const Entry& e = all[id];
+        if (e.attrs.count("default")) continue;
+        std::string unit = e.unit;
+        if (unit.empty() && ends_with(e.parent, "Base")) unit = e.parent.substr(0, e.parent.size() - 4);
+        if (unit.empty()) continue;
+        const std::string* nm = strings.find("Skin/Name/" + id);
+        if (!nm || nm->empty() || nm->compare(0, 10, "Collection") == 0) continue;
+        const auto rit = units.race.find(unit);
+        if (rit == units.race.end() || units.buildings.count(unit)) continue;
+        PageItem it;
+        it.id = id;
+        it.name = *nm;
+        it.unit = unit;
+        it.sub = text(strings, "Unit/Name/" + unit, spaced(unit));
+        it.race = rit->second;
+        it.info = text(strings, "Skin/Info/" + id, "");
+        it.is_default = e.attrs.find("collection") == e.attrs.end();
+        it.owned = collection_free_only() ? it.is_default && !e.store_only : !e.store_only;
+        std::string icon = chain_val(all, e, "VariationIcon");
+        replace_all(icon, "##unit##", lowered(unit));
+        replace_all(icon, "##race##", race_name_lower(it.race));
+        replace_all(icon, "##collection##", lowered(chain_attr(all, e, "collection")));
+        it.icon = base_name(icon);
+        pages_[int(PageKind::Skins)].push_back(std::move(it));
     }
-    {
-        std::map<std::string, Entry> all;
-        std::vector<std::string> ord;
-        read_entries(store, "ConsoleSkinData.xml", "CConsoleSkin", all, ord);
-        std::vector<PageItem> list;
-        for (const std::string& id : ord) {
-            const Entry& e = all[id];
-            if (e.attrs.count("default") || id == "Dflt") continue;
-            const std::string asset = chain_attr(all, e, "assetname");
-            std::string preview = chain_attr(all, e, "preview");
-            if (preview.empty() || preview == "Bogus") preview = asset.empty() || asset == "Bogus" ? id : asset;
-            const auto sub = [&](std::string v) {
-                replace_all(v, "##id##", id);
-                replace_all(v, "##assetname##", asset);
-                replace_all(v, "##preview##", preview);
-                return v;
-            };
-            PageItem it;
-            it.id = id;
-            const std::string race_attr = chain_attr(all, e, "race");
-            it.race = race_attr.empty() ? race_word(id) : race_attr[0];
-            if (!it.race) it.race = 'G';
-            const std::string name_key = sub(chain_val(all, e, "Name"));
-            const std::string* nm = name_key.empty() ? nullptr : strings.find(name_key);
-            if (!nm) nm = strings.find("ConsoleSkin/Name/" + id);
-            if (!nm && !asset.empty()) nm = strings.find("ConsoleSkin/Name/" + asset);
-            it.name = nm ? *nm : spaced(id);
-            it.is_default = ends_with(id, "_Default");
-            it.owned = collection_free_only() ? it.is_default && !e.store_only : !e.store_only;
-            const std::string* ds = strings.find(sub(chain_val(all, e, "Description")));
-            if (!ds) ds = strings.find("ConsoleSkin/Description/" + id);
-            it.info = ds ? *ds : "";
-            it.thumb = base_name(sub(chain_val(all, e, "ThumbnailImage")));
-            it.large = base_name(sub(chain_val(all, e, "FeaturedImage")));
-            it.icon = "sc2_ui_collection_huds_thumb_" + lowered(id) + ".dds";
-            list.push_back(std::move(it));
-        }
-        std::stable_sort(list.begin(), list.end(), [](const PageItem& a, const PageItem& b) { return a.is_default && !b.is_default; });
-        pages_[int(PageKind::Consoles)] = std::move(list);
+}
+
+void CollectionCatalog::load_announcer_pages(const casc::Storage& store, const data::StringTable& strings) {
+    std::map<std::string, Entry> all;
+    std::vector<std::string> ord;
+    read_entries(store, "VoicePackData.xml", "CVoicePack", all, ord);
+    std::vector<PageItem> list;
+    for (const std::string& id : ord) {
+        const Entry& e = all[id];
+        PageItem it;
+        it.id = id;
+        it.is_default = id == "Default" || id == "Dflt";
+        it.name = it.is_default ? "Default" : text(strings, "Character/Name/" + id + "Announcer", spaced(id));
+        it.owned = collection_free_only() ? it.is_default && !e.store_only : !e.store_only;
+        const std::string low = lowered(id);
+        it.thumb = "sc2_ui_collection_announcers_thumb_" + (it.is_default ? std::string("standard") : low) + ".dds";
+        const auto img = e.vals.find("ImageTexture");
+        it.large = img != e.vals.end() ? base_name(img->second) : "sc2_ui_collection_announcers_large_" + (it.is_default ? std::string("standard") : low) + ".dds";
+        it.info = text(strings, "VoicePack/Description/" + id, "");
+        it.rows = {{"Terran", ""}, {"Zerg", ""}, {"Protoss", ""}, {"Phrase", ""}};
+        list.push_back(std::move(it));
     }
-    {
-        // The order the commanders are listed in by the game's Co-op screen.
-        static const char* const kOrder[] = {"Raynor", "Kerrigan", "Artanis", "Swann", "Zagara", "Vorazun", "Karax", "Abathur", "Alarak",
-                                             "Nova", "Stukov", "Fenix", "Dehaka", "Horner", "Tychus", "Zeratul", "Stetmann", "Mengsk"};
-        std::map<std::string, Entry> all;
-        std::vector<std::string> ord;
-        read_entries(store, "CommanderData.xml", "CCommander", all, ord);
-        for (const char* id : kOrder) {
-            const auto f = all.find(id);
-            if (f == all.end()) continue;
-            const Entry& e = f->second;
-            PageItem it;
-            it.id = id;
-            std::string store_name = text(std::string("Commander/StoreName/") + id, id);
-            if (store_name.compare(0, 11, "Commander: ") == 0) store_name = store_name.substr(11);
-            it.name = text(std::string("Commander/Name/") + id, store_name);
-            const std::string race = chain_val(all, e, "Race");
-            it.race = race.compare(0, 4, "Terr") == 0 ? 'T' : race.compare(0, 4, "Zerg") == 0 ? 'Z' : race.compare(0, 4, "Prot") == 0 ? 'P' : 0;
-            it.sub = text(std::string("Commander/Description/") + id, "");
-            it.info = text(std::string("Commander/Details/") + id, "");
-            for (const std::string& u : e.units) it.units.push_back(text("Unit/Name/" + u, spaced(u)));
-            it.talents = e.talents;
-            it.owned = !collection_free_only() || !e.store_only;
-            it.icon = "btn-commander-" + lowered(id) + ".dds";
-            pages_[int(PageKind::Commanders)].push_back(std::move(it));
+    std::stable_sort(list.begin(), list.end(), [](const PageItem& a, const PageItem& b) { return a.is_default && !b.is_default; });
+    const std::size_t first = list.size() && list.front().is_default ? 1 : 0;
+    std::reverse(list.begin() + std::ptrdiff_t(first), list.end());
+    pages_[int(PageKind::Announcers)] = std::move(list);
+}
+
+void CollectionCatalog::load_emoticon_pages(const casc::Storage& store, const data::StringTable& strings) {
+    static const struct {
+        const char* id;
+        const char* cmd;
+    } kCmd[] = {{"happy", ":)"}, {"sad", ":("}, {"angry", ":@"}, {"surprised", ":O"}, {"cool", "B-)"}, {"inlove", ":]"}, {"speechless", ":|"},
+                {"rofl", ":D"}, {"silly", ":P"}, {"zipped", ":x"}, {"scared", ":S"}, {"sleepy", "|-)"}, {"thinking", ":-?"}, {"kiss", "(kiss)"}};
+    std::map<std::string, Entry> all;
+    std::vector<std::string> ord;
+    read_entries(store, "EmoticonPackData.xml", "CEmoticonPack", all, ord);
+    std::vector<PageItem> list;
+    for (const std::string& id : ord) {
+        const Entry& e = all[id];
+        if (e.attrs.count("default") && id != "Default") continue;
+        PageItem it;
+        it.id = id;
+        it.is_default = id == "Default";
+        it.name = it.is_default ? text(strings, "EmoticonPack/Name/Dflt", "Starter pack") : text(strings, "EmoticonPack/Name/" + id, spaced(id));
+        it.owned = collection_free_only() ? it.is_default && !e.store_only : !e.store_only;
+        it.info = text(strings, "EmoticonPack/Description/" + id, "");
+        for (const std::string& em : e.emoticons) {
+            std::string label = em;
+            if (!label.empty()) label[0] = char(std::toupper(static_cast<unsigned char>(label[0])));
+            std::string cmd = "(" + em + ")";
+            for (const auto& k : kCmd)
+                if (em == k.id) cmd = k.cmd;
+            it.rows.emplace_back(label, cmd);
         }
+        list.push_back(std::move(it));
     }
+    std::reverse(list.begin() + std::ptrdiff_t(list.size() && list.front().is_default ? 1 : 0), list.end());
+    pages_[int(PageKind::Emoticons)] = std::move(list);
+}
+
+void CollectionCatalog::load_console_pages(const casc::Storage& store, const data::StringTable& strings) {
+    std::map<std::string, Entry> all;
+    std::vector<std::string> ord;
+    read_entries(store, "ConsoleSkinData.xml", "CConsoleSkin", all, ord);
+    std::vector<PageItem> list;
+    for (const std::string& id : ord) {
+        const Entry& e = all[id];
+        if (e.attrs.count("default") || id == "Dflt") continue;
+        const std::string asset = chain_attr(all, e, "assetname");
+        std::string preview = chain_attr(all, e, "preview");
+        if (preview.empty() || preview == "Bogus") preview = asset.empty() || asset == "Bogus" ? id : asset;
+        const auto sub = [&](std::string v) {
+            replace_all(v, "##id##", id);
+            replace_all(v, "##assetname##", asset);
+            replace_all(v, "##preview##", preview);
+            return v;
+        };
+        PageItem it;
+        it.id = id;
+        const std::string race_attr = chain_attr(all, e, "race");
+        it.race = race_attr.empty() ? race_word(id) : race_attr[0];
+        if (!it.race) it.race = 'G';
+        const std::string name_key = sub(chain_val(all, e, "Name"));
+        const std::string* nm = name_key.empty() ? nullptr : strings.find(name_key);
+        if (!nm) nm = strings.find("ConsoleSkin/Name/" + id);
+        if (!nm && !asset.empty()) nm = strings.find("ConsoleSkin/Name/" + asset);
+        it.name = nm ? *nm : spaced(id);
+        it.is_default = ends_with(id, "_Default");
+        it.owned = collection_free_only() ? it.is_default && !e.store_only : !e.store_only;
+        const std::string* ds = strings.find(sub(chain_val(all, e, "Description")));
+        if (!ds) ds = strings.find("ConsoleSkin/Description/" + id);
+        it.info = ds ? *ds : "";
+        it.thumb = base_name(sub(chain_val(all, e, "ThumbnailImage")));
+        it.large = base_name(sub(chain_val(all, e, "FeaturedImage")));
+        it.icon = "sc2_ui_collection_huds_thumb_" + lowered(id) + ".dds";
+        list.push_back(std::move(it));
+    }
+    std::stable_sort(list.begin(), list.end(), [](const PageItem& a, const PageItem& b) { return a.is_default && !b.is_default; });
+    pages_[int(PageKind::Consoles)] = std::move(list);
+}
+
+void CollectionCatalog::load_commander_pages(const casc::Storage& store, const data::StringTable& strings) {
+    static const char* const kOrder[] = {"Raynor", "Kerrigan", "Artanis", "Swann", "Zagara", "Vorazun", "Karax", "Abathur", "Alarak",
+                                         "Nova", "Stukov", "Fenix", "Dehaka", "Horner", "Tychus", "Zeratul", "Stetmann", "Mengsk"};
+    std::map<std::string, Entry> all;
+    std::vector<std::string> ord;
+    read_entries(store, "CommanderData.xml", "CCommander", all, ord);
+    for (const char* id : kOrder) {
+        const auto f = all.find(id);
+        if (f == all.end()) continue;
+        const Entry& e = f->second;
+        PageItem it;
+        it.id = id;
+        std::string store_name = text(strings, std::string("Commander/StoreName/") + id, id);
+        if (store_name.compare(0, 11, "Commander: ") == 0) store_name = store_name.substr(11);
+        it.name = text(strings, std::string("Commander/Name/") + id, store_name);
+        const std::string race = chain_val(all, e, "Race");
+        it.race = race.compare(0, 4, "Terr") == 0 ? 'T' : race.compare(0, 4, "Zerg") == 0 ? 'Z' : race.compare(0, 4, "Prot") == 0 ? 'P' : 0;
+        it.sub = text(strings, std::string("Commander/Description/") + id, "");
+        it.info = text(strings, std::string("Commander/Details/") + id, "");
+        for (const std::string& u : e.units) it.units.push_back(text(strings, "Unit/Name/" + u, spaced(u)));
+        it.talents = e.talents;
+        it.owned = !collection_free_only() || !e.store_only;
+        it.icon = "btn-commander-" + lowered(id) + ".dds";
+        pages_[int(PageKind::Commanders)].push_back(std::move(it));
+    }
+}
+
+void CollectionCatalog::load(const casc::Storage& store) {
+    if (loaded_) return;
+    loaded_ = true;
+    data::StringTable strings;
+    for (const char* root : kRoots) {
+        const std::vector<std::uint8_t> s = try_read(store, std::string(root) + "/enus.sc2data/LocalizedData/GameStrings.txt");
+        if (!s.empty()) strings.load(s);
+    }
+    load_rewards(store, strings);
+    load_packs(store, strings, "VoicePackData.xml", "CVoicePack", CollectionKind::Announcers, "VoicePack/Name/");
+    load_packs(store, strings, "EmoticonPackData.xml", "CEmoticonPack", CollectionKind::Emoticons, "EmoticonPack/Name/");
+    load_packs(store, strings, "ConsoleSkinData.xml", "CConsoleSkin", CollectionKind::Consoles, "ConsoleSkin/Name/");
+    load_skins(store, strings);
+    load_commanders(store, strings);
+    load_coop_missions(strings);
+    load_skin_pages(store, strings);
+    load_announcer_pages(store, strings);
+    load_emoticon_pages(store, strings);
+    load_console_pages(store, strings);
+    load_commander_pages(store, strings);
 }
 
 }  // namespace omc::app

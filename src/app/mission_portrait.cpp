@@ -2,7 +2,7 @@
 #include <cstdlib>
 #include <exception>
 
-#include "omc/app/console_panel.hpp"
+#include "omc/render/console_panel.hpp"
 #include "omc/app/hud_mission_ui.hpp"
 #include "omc/app/melee_game.hpp"
 
@@ -28,12 +28,12 @@ struct PortraitScope {
 MissionPortraitImage MeleeGame::mission_portrait_image(const MissionCaption& speaker, int w, int h) {
     MissionPortraitImage image;
     if (!speaker.has_portrait() || w <= 0 || h <= 0) return image;
-    if (mission_portrait_) return mission_portrait_(speaker, w, h);
+    if (mission_view_.portrait) return mission_view_.portrait(speaker, w, h);
     if (!portrait_renderer_ || !models_ || !ui_store_) return image;
     const bool later = portrait_async_ && !warming_;
-    const MeleeModels::Portrait* p = speaker.model.empty() ? nullptr : models_->camera_model(*ui_store_, speaker.model, speaker.model);
-    if (!p && !speaker.unit.empty() && (!later || models_->prefetch_portrait(*ui_store_, speaker.unit)))
-        p = models_->portrait(*ui_store_, speaker.unit);
+    const MeleeModels::Portrait* p = nullptr;
+    if (!speaker.model.empty() || speaker.unit.empty() || !later || models_->prefetch_portrait(*ui_store_, speaker.unit))
+        p = models_->speaker_portrait(*ui_store_, speaker.unit, speaker.model);
     if (!p) return image;
 
     const std::string key = p->path + "|" + speaker.animation + "|" + std::to_string(speaker.start_tick);
@@ -55,6 +55,12 @@ MissionPortraitImage MeleeGame::mission_portrait_image(const MissionCaption& spe
         dof.end = p->dof_end;
         dof.amount = p->dof_amount;
         portrait_sequence() = speaker.animation;
+        if (speaker.animation.empty() && !std::getenv("OMC_STORY_PORTRAIT_OLD"))
+            for (const formats::M3Sequence& s : p->model.sequences)
+                if (s.name.compare(0, 4, "Talk") == 0) {
+                    portrait_sequence() = s.name;
+                    break;
+                }
         portrait_load_mode() = later ? 1 : 0;
         try {
             image.rgba = portrait_renderer_(*ui_store_, p->model, p->fov_rad, p->cam_bone, p->znear, p->zfar, std::uint32_t(w), std::uint32_t(h),

@@ -12,6 +12,8 @@ namespace v2 = theme::v2;
 namespace {
 
 constexpr layout::R kNotice{64, 128, 2005, 72};
+constexpr layout::R kReturn{1757, 134, 300, 60};
+constexpr layout::R kForget{1537, 134, 204, 60};
 constexpr layout::R kGames{64, 232, 1349, 880};
 constexpr float kColGame = 88.0f, kColMap = 560.0f, kColPlayers = 1100.0f, kHeadY = 296.0f;
 constexpr layout::R kGameRows{88, 340, 1301, 560};
@@ -31,6 +33,16 @@ constexpr float kColPlayer = 88.0f, kColRace = 520.0f, kColTeam = 760.0f, kColSt
 constexpr layout::R kChat{1445, 232, 624, 640};
 constexpr float kChatTop = 304.0f, kChatPitch = 32.0f;
 constexpr int kChatRows = 15;
+
+std::string shown_map(ShellCtx& ctx, const std::string& file) {
+    static const bool old = std::getenv("OMC_LAN_MAP_FILE_OLD") != nullptr;
+    const std::vector<platform::MapEntry>& maps = ctx.maps();
+    for (std::size_t i = 0; !old && !file.empty() && i < maps.size(); ++i) {
+        const std::string& p = maps[i].path;
+        if (p.substr(p.find_last_of("/\\") + 1) == file) return ctx.map_title(int(i));
+    }
+    return file;
+}
 constexpr layout::R kSay{1469, 800, 576, 56};
 constexpr layout::R kGo{1445, 896, 624, 96};
 constexpr layout::R kLeave{1445, 1016, 624, 72};
@@ -89,8 +101,26 @@ void browser(Ui& ui, ShellCtx& ctx, NetPlay& net) {
         line = net.message();
         tone = State::Err;
     }
+    const NetReturnOffer offer = net.return_offer();
+    const bool offered = offer.available && blocked.empty() && !joining;
+    if (offered && net.message().empty()) {
+        head = "Match still running";
+        line = "You can return to your seat on " + shown_map(ctx, offer.map_name) + " at " + offer.address + ".";
+        tone = State::Warn;
+    }
     ui.banner(ui.at(kNotice), tone, head, line);
     ui.publish_region("lan/notice", ui.at(kNotice), line);
+
+    if (offered) {
+        Opts o;
+        o.hint = "Connect to the host again and catch up with the match.";
+        if (ui.button("lan/return", ui.at(kReturn), "Return to match", ButtonKind::Primary, o)) {
+            fe.net_browse(false);
+            net.return_to_match();
+            return;
+        }
+        if (ui.button("lan/forget", ui.at(kForget), "Forget it", ButtonKind::Normal)) net.forget_match();
+    }
 
     ui.panel(ui.at(kGames), "Games on this network");
     ui.text(ui.at(kColGame, kHeadY, kColMap - kColGame - 16.0f, 24.0f), "GAME", v2::kLabel, v2::kTextMuted);
@@ -122,7 +152,7 @@ void browser(Ui& ui, ShellCtx& ctx, NetPlay& net) {
             const int pad = ui.px(16.0f);
             const auto cell = [&](float x, float w) { const Rect c = ui.at(x, 0.0f, w, 1.0f); return Rect{std::max(c.x0, r.x0 + pad), r.y0, std::min(c.x1, r.x1 - pad), r.y1}; };
             ui.text(cell(kColGame + 16.0f, kColMap - kColGame - 32.0f), g.host_name, v2::kBody, g.same_build ? v2::kTextHi : v2::kTextFaint);
-            ui.text(cell(kColMap, kColPlayers - kColMap - 16.0f), g.map_name, v2::kBody, g.same_build ? v2::kTextBody : v2::kTextFaint);
+            ui.text(cell(kColMap, kColPlayers - kColMap - 16.0f), shown_map(ctx, g.map_name), v2::kBody, g.same_build ? v2::kTextBody : v2::kTextFaint);
             ui.text(cell(kColPlayers, 280.0f), std::to_string(g.used) + " / " + std::to_string(g.total) + (g.same_build ? "" : "  Other version"), v2::kBody,
                     g.same_build ? v2::kTextBody : v2::kWarn);
         }
@@ -219,7 +249,7 @@ void lobby(Ui& ui, ShellCtx& ctx, NetPlay& net) {
         if (s.kind == NetSlotKind::Human || s.kind == NetSlotKind::Computer) ++seated;
         if (s.kind == NetSlotKind::Human && i != (v.host ? v.slot : 0)) all_ready = all_ready && s.ready && s.map == NetMapState::Ready;
     }
-    const std::string line = counting ? "The match starts in " + std::to_string(v.countdown) : "Map: " + v.map_name + "    Speed: " + ShellSettings::speed_name(GameClock::Speed(std::max(0, std::min(4, v.speed)))) +
+    const std::string line = counting ? "The match starts in " + std::to_string(v.countdown) : "Map: " + shown_map(ctx, v.map_name) + "    Speed: " + ShellSettings::speed_name(GameClock::Speed(std::max(0, std::min(4, v.speed)))) +
                                  (v.host ? "    Port: " + std::to_string(v.port) : std::string());
     ui.banner(ui.at(kNotice), counting ? State::Warn : State::Ok, counting ? "Get ready" : (v.host ? "Hosting" : "Joined"), line);
     ui.publish_region("lan/notice", ui.at(kNotice), line);
@@ -241,7 +271,8 @@ void lobby(Ui& ui, ShellCtx& ctx, NetPlay& net) {
         const bool human = s.kind == NetSlotKind::Human, ai = s.kind == NetSlotKind::Computer;
         const bool mine = i == v.slot, edit = !counting && (mine || (v.host && ai));
         theme::Rgb tc{};
-        if ((human || ai) && ctx.team_color(player++, tc)) ui.fill(ui.at(kColPlayer - 16.0f, y + 8.0f, 8.0f, kSlotH - 16.0f), tc);
+        if ((human || ai) && ctx.team_color(s.colour >= 0 ? s.colour : player, tc)) ui.fill(ui.at(kColPlayer - 16.0f, y + 8.0f, 8.0f, kSlotH - 16.0f), tc);
+        if (human || ai) ++player;
         const Rect who = ui.at(kColPlayer, y, kColRace - kColPlayer - 16.0f, kSlotH);
         if (v.host && !human) {
             int pick = s.kind == NetSlotKind::Open ? 0 : s.kind == NetSlotKind::Closed ? 1 : std::max(1, std::min(7, s.difficulty)) + 1;
@@ -343,6 +374,8 @@ bool screen_lan(Ui& ui, ShellCtx& ctx) {
         browser(ui, ctx, *net);
         if (ui.input()) {
             std::string sig = net->message() + std::to_string(int(net->stage()));
+            const NetReturnOffer offer = net->return_offer();
+            if (offer.available) sig += "|" + offer.map_name + offer.address;
             for (const NetGameRow& g : net->games())
                 sig += "|" + g.host_name + g.address + std::to_string(g.port) + g.map_name + std::to_string(g.used) + "/" + std::to_string(g.total) + (g.same_build ? "" : "x");
             ui.state().str["lan/shown"] = std::move(sig);

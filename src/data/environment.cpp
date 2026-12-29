@@ -1,4 +1,6 @@
 #include "omc/data/environment.hpp"
+#include "omc/core/xml.hpp"
+#include "omc/data/catalog.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -120,6 +122,30 @@ EnvLight resolve_environment_light(const Catalog& cat, const std::string& tilese
     if (!frame) return out;
 
     apply_light_frame(*frame, out);
+    return out;
+}
+
+std::vector<EnvLight> environment_day_frames(const Catalog& cat, const std::string& light_id) {
+    std::map<int, const XmlNode*> frames;
+    if (cat.find("CLight", light_id))
+        for (const XmlNode& c : cat.resolved("CLight", light_id)) {
+            if (c.name != "ToDInfoArray") continue;
+            bool populated = !c.children.empty();
+            for (const auto& kv : c.attrs)
+                if (kv.first != "index") populated = true;
+            const int index = std::atoi(c.attr_or("index", "0").c_str());
+            if (populated && index >= 0) frames[index] = &c;
+        }
+    std::vector<EnvLight> out;
+    if (frames.empty()) return out;
+    EnvLight first;
+    first.found = true;
+    first.light_id = light_id;
+    apply_light_frame(*frames.begin()->second, first);
+    for (const auto& [index, frame] : frames) {
+        out.push_back(first);
+        apply_light_frame(*frame, out.back());
+    }
     return out;
 }
 

@@ -4,8 +4,8 @@
 #include <string>
 #include <vector>
 
-#include "omc/app/map_world.hpp"
-#include "omc/app/spawn.hpp"
+#include "omc/rules/map_world.hpp"
+#include "omc/rules/spawn.hpp"
 #include "omc/data/catalog.hpp"
 
 namespace omc::campaign {

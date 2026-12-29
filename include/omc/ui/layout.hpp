@@ -4,10 +4,14 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
-#include "omc/core/xml.hpp"
+namespace omc::core {
+struct XmlNode;
+}
 
 namespace omc::ui {
 
@@ -78,6 +82,19 @@ private:
     std::map<std::string, std::string> consts_;
     std::map<std::string, std::string> font_groups_;
     std::map<std::string, Raw> styles_;
+    FontStyle resolve_now(const std::string& name) const;
+    struct Memo {
+        std::mutex lock;
+        std::unordered_map<std::string, FontStyle> seen;
+        Memo() = default;
+        Memo(const Memo&) {}
+        Memo& operator=(const Memo&) {
+            const std::lock_guard<std::mutex> hold(lock);
+            seen.clear();
+            return *this;
+        }
+    };
+    mutable Memo memo_;
 };
 
 struct LayoutSet {
@@ -101,12 +118,15 @@ struct LayoutSet {
     const std::string* constant(const std::string& name) const;
     std::string resolve(const std::string& value) const;
     void set_const_scope(const ConstScope& s) { scope = s; }
-    const ConstScope& const_scope() const { return scope; }
     ConstScope scope;
 
     const Frame* find_template(const std::string& path) const;
 
     Frame instantiate(const Frame& f) const;
+
+private:
+    std::unordered_map<std::string, std::pair<std::size_t, std::size_t>> constant_at_;
+    std::size_t indexed_ = 0;
 };
 
 struct Rect {

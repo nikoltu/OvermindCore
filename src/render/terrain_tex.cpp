@@ -6,6 +6,7 @@
 #include "omc/render/terrain_tex.hpp"
 
 #include "omc/render/creep_layer.hpp"
+#include "omc/render/texture_decode.hpp"
 
 #include <cmath>
 #include <exception>
@@ -65,9 +66,8 @@ bool diffuse_decodes(const casc::Storage& store, const std::string& rel) {
     for (const char* root : kTexRoots) {
         try {
             std::vector<uint8_t> bytes = store.read_by_name(std::string(root) + rel);
-            formats::DdsInfo info;
-            std::vector<uint8_t> rgba = formats::dds_decode_rgba(bytes, info);
-            if (!rgba.empty() && info.width && info.height) return true;
+            const formats::DdsInfo info = formats::dds_measure(bytes);
+            if (info.width && info.height) return true;
         } catch (const std::exception&) {
         }
     }
@@ -95,6 +95,71 @@ bool decode_asset(const casc::Storage& store, const std::string& rel, uint32_t& 
 
 }
 
+std::vector<uint8_t> unpack_ground_normal(const std::vector<uint8_t>& file, uint32_t& w, uint32_t& h) {
+    formats::DdsInfo info;
+    std::vector<uint8_t> rgba = formats::dds_decode_rgba(file, info);
+    dxt5nm_to_rgb(rgba);
+    for (size_t p = 0; p + 3 < rgba.size(); p += 4) rgba[p + 1] = uint8_t(255 - rgba[p + 1]);
+    w = info.width;
+    h = info.height;
+    return rgba;
+}
+
+static bool load_ground_normals(const casc::Storage& store, const std::vector<ResolvedLayer>& layers, std::vector<formats::Model::SplatLayerImage>& out, uint32_t& kind) {
+    const bool trace = std::getenv("OMC_TEX_BLOCKS_TRACE") != nullptr;
+    const auto stay = [&](const std::string& path, const char* why) {
+        if (trace) std::fprintf(stderr, "[texblocks] ground normal maps unpacked: %s (%s)\n", path.c_str(), why);
+        return false;
+    };
+    if (!block_textures_on() || normal_blocks_old() || std::getenv("OMC_TERRAIN_NFLIP") || std::getenv("OMC_HEIGHT_BLEND")) return stay("all", "switched off");
+    std::vector<formats::Model::SplatLayerImage> got(out.size());
+    NormalChannels all = NormalChannels::Stored;
+    formats::BlockForm form = formats::BlockForm::None;
+    for (size_t i = 0; i < got.size(); ++i) {
+        if (layers[i].normal.empty()) continue;
+        for (const char* root : kTexRoots) try {
+                std::vector<uint8_t> bytes = store.read_by_name(std::string(root) + layers[i].normal);
+                const formats::DdsInfo info = formats::dds_measure(bytes);
+                if (!info.width || !info.height) continue;
+                const formats::BlockPicture p = usable_blocks(bytes, true);
+                if (p.form == formats::BlockForm::None) return stay(layers[i].normal, "no blocks or not all levels");
+                bool keeps = false;
+                const NormalChannels c = block_normal_channels(bytes, p, keeps);
+                if (c == NormalChannels::Stored) return stay(layers[i].normal, "third channel stored, second turned round on the processor");
+                if (all != NormalChannels::Stored && (c != all || p.form != form)) return stay(layers[i].normal, "layers of different kinds");
+                all = c;
+                form = p.form;
+                got[i].w = info.width;
+                got[i].h = info.height;
+                got[i].file = std::move(bytes);
+                break;
+            } catch (const std::exception&) {
+            }
+    }
+    if (all == NormalChannels::Stored) return false;
+    kind = uint32_t(all);
+    out = std::move(got);
+    if (trace) std::fprintf(stderr, "[texblocks] ground normal maps kept\n");
+    return true;
+}
+
+static bool load_ground_layer(const casc::Storage& store, const std::string& rel, formats::Model::SplatLayerImage& out) {
+    if (block_textures_on() && !std::getenv("OMC_TERRAIN_FLAT_GREY"))
+        for (const char* root : kTexRoots) try {
+                std::vector<uint8_t> bytes = store.read_by_name(std::string(root) + rel);
+                const formats::BlockPicture p = usable_blocks(bytes);
+                const formats::DdsInfo info = formats::dds_measure(bytes);
+                if (!info.width || !info.height) continue;
+                if (p.form == formats::BlockForm::None || p.form == formats::BlockForm::Bc4) break;
+                out.w = info.width;
+                out.h = info.height;
+                out.file = std::move(bytes);
+                return true;
+            } catch (const std::exception&) {
+            }
+    return decode_asset(store, rel, out.w, out.h, out.rgba);
+}
+
 const std::vector<std::string>& tileset_diffuse_candidates() {
     static const std::vector<std::string> kCandidates = {
         "Assets/Textures/shakuras_dirt_cracked.dds",
@@ -116,9 +181,8 @@ std::string resolve_tileset_diffuse(const casc::Storage& store) {
         for (const char* root : kRoots) {
             try {
                 std::vector<uint8_t> bytes = store.read_by_name(std::string(root) + rel);
-                formats::DdsInfo info;
-                std::vector<uint8_t> rgba = formats::dds_decode_rgba(bytes, info);
-                if (!rgba.empty() && info.width && info.height) return rel;
+                const formats::DdsInfo info = formats::dds_measure(bytes);
+                if (info.width && info.height) return rel;
             } catch (const std::exception&) {
             }
         }
@@ -229,7 +293,7 @@ void set_terrain_diffuse(formats::Model& m, const std::string& diffuse_path) {
 
 GroundImage composite_ground_images(const formats::TextureInfo& info,
                                     const formats::TextureMask& mask,
-                                    const std::vector<LayerImage>& images, uint32_t uv_tiles) {
+                                    const std::vector<GroundLayerImage>& images, uint32_t uv_tiles) {
     GroundImage out;
     if (mask.empty() || !mask.planar_ok() || images.empty() || uv_tiles == 0) return out;
     if (!info.empty() &&
@@ -249,7 +313,7 @@ GroundImage composite_ground_images(const formats::TextureInfo& info,
     out.h = H;
     out.rgba.assign(size_t(W) * H * 4, 255);
 
-    auto sample = [](const LayerImage& im, double u, double v, uint8_t* rgb) {
+    auto sample = [](const GroundLayerImage& im, double u, double v, uint8_t* rgb) {
         uint32_t sx = uint32_t(u * im.w);
         uint32_t sy = uint32_t(v * im.h);
         if (sx >= im.w) sx = im.w - 1;
@@ -297,7 +361,7 @@ GroundImage composite_ground_images(const formats::TextureInfo& info,
 GroundImage composite_map_ground(const casc::Storage& store, const formats::TextureInfo& info,
                                  const formats::TextureMask& mask,
                                  const std::vector<ResolvedLayer>& layers, uint32_t uv_tiles) {
-    std::vector<LayerImage> imgs(layers.size());
+    std::vector<GroundLayerImage> imgs(layers.size());
     for (size_t i = 0; i < layers.size(); ++i)
         if (!layers[i].diffuse.empty())
             decode_asset(store, layers[i].diffuse, imgs[i].w, imgs[i].h, imgs[i].rgba);
@@ -315,11 +379,12 @@ bool set_terrain_splat_gpu(formats::Model& m, const casc::Storage& store,
     bool any = false;
     for (size_t i = 0; i < imgs.size(); ++i)
         if (!layers[i].diffuse.empty() &&
-            decode_asset(store, layers[i].diffuse, imgs[i].w, imgs[i].h, imgs[i].rgba))
+            load_ground_layer(store, layers[i].diffuse, imgs[i]))
             any = true;
     if (!any) return false;
     std::vector<formats::Model::SplatLayerImage> nrm(imgs.size());
-    for (size_t i = 0; i < nrm.size(); ++i)
+    m.splat_normal_kind = 0;
+    if (!load_ground_normals(store, layers, nrm, m.splat_normal_kind)) for (size_t i = 0; i < nrm.size(); ++i)
         if (!layers[i].normal.empty() && decode_asset(store, layers[i].normal, nrm[i].w, nrm[i].h, nrm[i].rgba))
             dxt5nm_to_rgb(nrm[i].rgba);
     const char* nflip = std::getenv("OMC_TERRAIN_NFLIP");

@@ -6,11 +6,12 @@
 #include <cstdlib>
 #include <iterator>
 
-#include "omc/app/ability.hpp"
+#include "omc/rules/ability.hpp"
 #include "omc/data/actor_model.hpp"
 #include "omc/data/catalog.hpp"
 #include "omc/render/anim.hpp"
 #include "omc/render/quality.hpp"
+#include "omc/sim/world.hpp"
 
 namespace omc::app {
 
@@ -519,6 +520,7 @@ bool EffectActorHost::resolve_model(EffectActor& a, const std::string& cmodel_ov
     if (mid.empty()) mid = cat_->scalar(a.family, a.actor, "Model").value_or("");
     if (mid.empty() || mid.find("##") != std::string::npos) mid = a.actor;
     a.cmodel = mid;
+    a.inst.model_link = mid;
     a.model = models_ ? models_(mid) : nullptr;
     {
         const float r = float(std::atof(cat_->scalar("CModel", mid, "Radius").value_or("0.5").c_str()));
@@ -555,6 +557,21 @@ bool EffectActorHost::resolve_model(EffectActor& a, const std::string& cmodel_ov
     return a.model != nullptr;
 }
 
+std::shared_ptr<const data::SiteOps> EffectActorHost::site_ops_of(const std::string& family, const std::string& actor) {
+    std::shared_ptr<const data::SiteOps>& kept = site_ops_[family + "/" + actor];
+    if (!kept) {
+        kept = std::make_shared<const data::SiteOps>(data::read_site_ops(*cat_, family, actor));
+        if (std::getenv("OMC_SITE_OPS_TRACE"))
+            for (const data::SiteOp& op : kept->list) {
+                if (op.kind == data::SiteOpKind::Unread) std::fprintf(stderr, "[siteop] %s: %s is not read\n", actor.c_str(), op.id.c_str());
+                for (const data::AttachMethod& m : op.query.chain)
+                    if (m.kind == data::AttachMethodKind::Unread)
+                        std::fprintf(stderr, "[siteop] %s: %s asks for %s, not read\n", actor.c_str(), op.id.c_str(), m.keys.front().c_str());
+            }
+    }
+    return kept;
+}
+
 void EffectActorHost::create(const sim::World& w, const Edge& e, const std::string& actor, const std::string& family,
                              const std::string& site) {
     EffectActor a;
@@ -566,6 +583,9 @@ void EffectActorHost::create(const sim::World& w, const Edge& e, const std::stri
     a.instance = e.instance;
     a.player = e.player;
     a.site_op = field_attr(*cat_, family, actor, "HostSiteOps", "Ops");
+    a.site_run.ops = site_ops_of(family, actor);
+    static const bool kInheritOld = std::getenv("OMC_HOST_INHERIT_OLD") != nullptr;
+    if (!kInheritOld) a.site_run.tie.inherits = data::read_inherits(*cat_, family, actor);
     a.caster = e.caster;
     a.target = e.target;
     a.tx = e.tx;
@@ -605,7 +625,10 @@ void EffectActorHost::create(const sim::World& w, const Edge& e, const std::stri
         a.x = e.tx;
         a.y = e.ty;
     }
-    a.stationary = unit == sim::kNoTarget || a.site_op.find("Stationary") != std::string::npos;
+    static const bool kSiteOld = std::getenv("OMC_SITE_OPS_OLD") != nullptr;
+    const bool host_left = unit != sim::kNoTarget && std::hypot(float(w.units()[unit].x.to_double()) - a.x, float(w.units()[unit].y.to_double()) - a.y) > 0.05f;
+    a.stationary = unit == sim::kNoTarget ||
+                   (a.site_op.find("Stationary") != std::string::npos && (kSiteOld || host_left || !a.site_run.ops->holds()));
     if (visuals_ && unit != sim::kNoTarget && field_attr(*cat_, family, actor, "HostSiteOps", "HoldPosition") == "1") {
         a.stationary = true;
         a.held = true;
@@ -861,13 +884,50 @@ void EffectActorHost::model_events(EffectActor& a, int seq_before, float t_befor
     }
 }
 
-void EffectActorHost::observe(const sim::World& w, float dt_ms, bool ticked) {
-    sounds_.clear();
-    if (!cat_) return;
-    if (!w.presentation_log()) {
-        actors_.clear();
-        return;
+float projector_fade_ms(const formats::Model* model) {
+    float hold = 0.0f, decay = 0.0f;
+    if (model)
+        for (const formats::M3Projector& pj : model->projectors)
+            if (pj.type == 1 && pj.life_hold + pj.life_decay > 0.0f) {
+                hold = std::max(hold, pj.life_hold * 1000.0f);
+                decay = std::max(decay, pj.life_decay * 1000.0f);
+            }
+    return hold + decay;
+}
+
+void EffectActorHost::step_fading(const sim::World& w, float dt_ms) {
+    std::size_t keep = 0;
+    for (std::size_t i = 0; i < fading_.size(); ++i) {
+        EffectActor& a = fading_[i];
+        a.age_ms += dt_ms;
+        if (!(a.age_ms - a.end_ms < projector_fade_ms(a.model))) continue;
+        if (!a.stationary && unit_ok(w, a.unit)) {
+            a.x = float(w.units()[a.unit].x.to_double());
+            a.y = float(w.units()[a.unit].y.to_double());
+        }
+        if (keep != i) fading_[keep] = std::move(a);
+        ++keep;
     }
+    fading_.erase(fading_.begin() + long(keep), fading_.end());
+}
+
+void EffectActorHost::start_over(const sim::World& w) {
+    actors_.clear();
+    fading_.clear();
+    held_.clear();
+    fields_.clear();
+    body_life_.clear();
+    jumps_.clear();
+    looks_.clear();
+    last_xy_.clear();
+    reactions_.clear();
+    sounds_.clear();
+    birth_seen_.clear();
+    birth_primed_ = false;
+    last_seq_ = w.presentation_events().empty() ? 0 : w.presentation_events().back().seq;
+}
+
+void EffectActorHost::play_presentation(const sim::World& w) {
     for (const sim::PresentationEvent& pe : w.presentation_events()) {
         if (pe.seq <= last_seq_) continue;
         last_seq_ = pe.seq;
@@ -906,205 +966,240 @@ void EffectActorHost::observe(const sim::World& w, float dt_ms, bool ticked) {
         e.player = pe.player;
         edge(w, e);
     }
-    static const bool kUnitBirthOld = std::getenv("OMC_HOST_UNIT_BIRTH_OLD") != nullptr;
-    if (ticked && visuals_ && !kUnitBirthOld) {
-        const bool primed = birth_primed_;
-        birth_primed_ = true;
-        if (birth_seen_.size() < w.units().size()) birth_seen_.resize(w.units().size(), 0);
-        for (const sim::Unit& u : w.units()) {
-            if (!u.alive || birth_seen_[u.id]) continue;
-            birth_seen_[u.id] = 1;
-            if (!primed || u.constructing || w.tick() <= 0 || u.catalog_id.empty()) continue;
-            Edge e;
-            e.head = "UnitBirth";
-            e.subject = u.catalog_id;
-            e.sub = "Normal";
-            e.on_unit = e.caster = e.target = u.id;
-            e.src_x = e.tx = float(u.x.to_double());
-            e.src_y = e.ty = float(u.y.to_double());
-            e.player = u.player;
-            const std::vector<render::ActorEventRule>& rules = unit_rules(u.catalog_id);
-            bool hit = false;
-            for (const render::ActorEventRule& r : rules)
-                hit = hit || (r.head == "UnitBirth" && r.sub.empty() && r.verb == "Create" && !r.args.empty() && r.target.empty());
-            if (!hit) continue;
-            UnitLook& L = looks_[u.id];
-            if (L.bus.event_rules.empty()) {
-                L.bus.host_owned = true;
-                L.bus.route_sends = 2;
-                L.bus.bind_event_rules(rules);
-            }
-            L.bus.raise(e.head, e.subject, std::string(), {{"ExactSub", "1"}});
-            L.bus.pump(0.0f);
-            std::vector<render::ActorEventRule> out;
-            for (render::ActorEventRule& r : looks_[u.id].bus.outbox)
-                if (r.verb == "Create" && !r.args.empty() && r.target.empty() && family_of(r.args[0]) == "CActorModel")
-                    out.push_back(std::move(r));
-            looks_[u.id].bus.outbox.clear();
-            if (!out.empty()) deliver(w, e, u.id, std::string(), std::string(), std::move(out));
+}
+
+void EffectActorHost::watch_births(const sim::World& w) {
+    const bool primed = birth_primed_;
+    birth_primed_ = true;
+    if (birth_seen_.size() < w.units().size()) birth_seen_.resize(w.units().size(), 0);
+    for (const sim::Unit& u : w.units()) {
+        if (!u.alive || birth_seen_[u.id]) continue;
+        birth_seen_[u.id] = 1;
+        if (!primed || u.constructing || w.tick() <= 0 || u.catalog_id.empty()) continue;
+        Edge e;
+        e.head = "UnitBirth";
+        e.subject = u.catalog_id;
+        e.sub = "Normal";
+        e.on_unit = e.caster = e.target = u.id;
+        e.src_x = e.tx = float(u.x.to_double());
+        e.src_y = e.ty = float(u.y.to_double());
+        e.player = u.player;
+        const std::vector<render::ActorEventRule>& rules = unit_rules(u.catalog_id);
+        bool hit = false;
+        for (const render::ActorEventRule& r : rules)
+            hit = hit || (r.head == "UnitBirth" && r.sub.empty() && r.verb == "Create" && !r.args.empty() && r.target.empty());
+        if (!hit) continue;
+        UnitLook& L = looks_[u.id];
+        if (L.bus.event_rules.empty()) {
+            L.bus.host_owned = true;
+            L.bus.route_sends = 2;
+            L.bus.bind_event_rules(rules);
+        }
+        L.bus.raise(e.head, e.subject, std::string(), {{"ExactSub", "1"}});
+        L.bus.pump(0.0f);
+        std::vector<render::ActorEventRule> out;
+        for (render::ActorEventRule& r : looks_[u.id].bus.outbox)
+            if (r.verb == "Create" && !r.args.empty() && r.target.empty() && family_of(r.args[0]) == "CActorModel")
+                out.push_back(std::move(r));
+        looks_[u.id].bus.outbox.clear();
+        if (!out.empty()) deliver(w, e, u.id, std::string(), std::string(), std::move(out));
+    }
+}
+
+void EffectActorHost::watch_behaviors(const sim::World& w) {
+    static const bool kEnableEdgeOld = std::getenv("OMC_BEHAVIOR_ENABLE_EDGE_OLD") != nullptr;
+    std::map<std::uint32_t, std::set<std::uint32_t>> now;
+    for (const sim::Unit& u : w.units()) {
+        if (!u.alive) continue;
+        if (!kEnableEdgeOld && u.barrier_beh_tag != 0 && u.barrier.raw() > 0) now[u.id].insert(u.barrier_beh_tag);
+        if (u.behaviors.empty()) continue;
+        for (const sim::BehaviorInstance& b : u.behaviors) {
+            if (b.innate) continue;
+            const std::uint32_t tag = b.src != 0 ? b.src : b.present_src;
+            if (tag != 0) now[u.id].insert(tag);
         }
     }
-    if (ticked) {
-        static const bool kEnableEdgeOld = std::getenv("OMC_BEHAVIOR_ENABLE_EDGE_OLD") != nullptr;
-        std::map<std::uint32_t, std::set<std::uint32_t>> now;
-        for (const sim::Unit& u : w.units()) {
-            if (!u.alive) continue;
-            if (!kEnableEdgeOld && u.barrier_beh_tag != 0 && u.barrier.raw() > 0) now[u.id].insert(u.barrier_beh_tag);
-            if (u.behaviors.empty()) continue;
-            for (const sim::BehaviorInstance& b : u.behaviors) {
-                if (b.innate) continue;
-                const std::uint32_t tag = b.src != 0 ? b.src : b.present_src;
-                if (tag != 0) now[u.id].insert(tag);
-            }
+    auto beh_edge = [&](std::uint32_t unit, std::uint32_t tag, const char* sub, std::uint32_t caster) {
+        const std::string& id = name_of(behavior_names_, "CBehavior", tag);
+        if (id.empty()) return;
+        Edge e;
+        e.head = "Behavior";
+        e.subject = id;
+        e.sub = sub;
+        e.on_unit = unit;
+        e.caster = caster;
+        e.target = unit;
+        if (unit < w.units().size()) {
+            e.src_x = e.tx = float(w.units()[unit].x.to_double());
+            e.src_y = e.ty = float(w.units()[unit].y.to_double());
+            e.player = w.units()[unit].player;
         }
-        auto beh_edge = [&](std::uint32_t unit, std::uint32_t tag, const char* sub, std::uint32_t caster) {
-            const std::string& id = name_of(behavior_names_, "CBehavior", tag);
-            if (id.empty()) return;
-            Edge e;
-            e.head = "Behavior";
-            e.subject = id;
-            e.sub = sub;
-            e.on_unit = unit;
-            e.caster = caster;
-            e.target = unit;
-            if (unit < w.units().size()) {
-                e.src_x = e.tx = float(w.units()[unit].x.to_double());
-                e.src_y = e.ty = float(w.units()[unit].y.to_double());
-                e.player = w.units()[unit].player;
-            }
-            edge(w, e);
-        };
-        for (const auto& [unit, tags] : held_) {
-            auto nit = now.find(unit);
-            for (std::uint32_t t : tags)
-                if (nit == now.end() || !nit->second.count(t)) beh_edge(unit, t, "Off", sim::kNoTarget);
-        }
-        for (const auto& [unit, tags] : now) {
-            auto pit = held_.find(unit);
-            for (std::uint32_t t : tags)
-                if (pit == held_.end() || !pit->second.count(t)) {
-                    std::uint32_t caster = sim::kNoTarget;
-                    for (const sim::BehaviorInstance& b : w.units()[unit].behaviors)
-                        if ((b.src != 0 ? b.src : b.present_src) == t) { caster = b.caster; break; }
-                    beh_edge(unit, t, "On", caster);
-                    if (!kEnableEdgeOld) beh_edge(unit, t, "Enable", caster);
-                }
-        }
-        held_ = std::move(now);
-        std::map<std::uint64_t, bool> seen;
-        for (const sim::ForceFieldInstance& ff : w.force_fields()) {
-            if (ff.unit_tag == 0) continue;
-            const std::uint64_t k = field_key_of(ff);
-            seen[k] = true;
-            if (!fields_.count(k)) create_field_actor(w, ff, k);
-            if (!field_life_) continue;
-            const float elapsed = float((ff.duration - ff.timer).to_double());
-            for (EffectActor& a : actors_)
-                if (a.from_field && !a.dying && a.field_key == k && a.field_on_s >= 0.0f && elapsed >= a.field_on_s) {
-                    a.field_on_s = -1.0f;
-                    a.inst.raise("Behavior", a.field_on_behavior, "On");
-                    a.inst.pump(0.0f);
-                    if (!a.inst.bus_model_swap.empty() && a.inst.bus_model_swap != a.cmodel)
-                        resolve_model(a, a.inst.bus_model_swap);
-                    for (const render::ActorChild& c : a.inst.children) cue_sound_actor(c.name);
-                }
-            auto bit = body_life_.find(k);
-            if (bit == body_life_.end()) {
-                const std::string& unit = name_of(unit_names_, "CUnit", ff.unit_tag);
-                BodyLife bl;
-                if (!unit.empty())
-                    for (const sim::Unit& u : w.units())
-                        if (u.alive && u.catalog_id == unit && u.x == ff.x && u.y == ff.y) {
-                            bl.unit = u.id;
-                            break;
-                        }
-                if (bl.unit == sim::kNoTarget) continue;
-                EffectActor probe;
-                probe.actor = data::unit_actor_id(*cat_, unit);
-                probe.family = "CActorUnit";
-                field_life_rules(probe, unit);
-                bl.on_s = probe.field_on_s;
-                bl.behavior = probe.field_on_behavior;
-                bit = body_life_.emplace(k, std::move(bl)).first;
-            }
-            BodyLife& bl = bit->second;
-            if (bl.on_s >= 0.0f && elapsed >= bl.on_s && unit_ok(w, bl.unit)) {
-                bl.on_s = -1.0f;
-                const sim::Unit& u = w.units()[bl.unit];
-                Edge e;
-                e.head = "Behavior";
-                e.subject = bl.behavior;
-                e.sub = "On";
-                e.on_unit = e.caster = e.target = bl.unit;
-                e.src_x = e.tx = float(u.x.to_double());
-                e.src_y = e.ty = float(u.y.to_double());
-                e.player = u.player;
-                edge(w, e);
-            }
-        }
-        for (auto bit = body_life_.begin(); bit != body_life_.end();)
-            bit = seen.count(bit->first) ? std::next(bit) : body_life_.erase(bit);
-        for (EffectActor& a : actors_)
-            if (a.from_field && !a.dying && !seen.count(a.field_key)) {
-                a.dying = true;
-                if (field_life_ && !a.death_model.empty() && a.death_model != a.cmodel) resolve_model(a, a.death_model);
-                a.inst.trigger(render::AnimState::Death);
-            }
-        fields_ = std::move(seen);
+        edge(w, e);
+    };
+    for (const auto& [unit, tags] : held_) {
+        auto nit = now.find(unit);
+        for (std::uint32_t t : tags)
+            if (nit == now.end() || !nit->second.count(t)) beh_edge(unit, t, "Off", sim::kNoTarget);
     }
+    for (const auto& [unit, tags] : now) {
+        auto pit = held_.find(unit);
+        for (std::uint32_t t : tags)
+            if (pit == held_.end() || !pit->second.count(t)) {
+                std::uint32_t caster = sim::kNoTarget;
+                for (const sim::BehaviorInstance& b : w.units()[unit].behaviors)
+                    if ((b.src != 0 ? b.src : b.present_src) == t) { caster = b.caster; break; }
+                beh_edge(unit, t, "On", caster);
+                if (!kEnableEdgeOld) beh_edge(unit, t, "Enable", caster);
+            }
+    }
+    held_ = std::move(now);
+}
+
+void EffectActorHost::field_actors_on(std::uint64_t k, float elapsed) {
+    for (EffectActor& a : actors_)
+        if (a.from_field && !a.dying && a.field_key == k && a.field_on_s >= 0.0f && elapsed >= a.field_on_s) {
+            a.field_on_s = -1.0f;
+            a.inst.raise("Behavior", a.field_on_behavior, "On");
+            a.inst.pump(0.0f);
+            if (!a.inst.bus_model_swap.empty() && a.inst.bus_model_swap != a.cmodel)
+                resolve_model(a, a.inst.bus_model_swap);
+            for (const render::ActorChild& c : a.inst.children) cue_sound_actor(c.name);
+        }
+}
+
+void EffectActorHost::field_body_on(const sim::World& w, const sim::ForceFieldInstance& ff, std::uint64_t k, float elapsed) {
+    auto bit = body_life_.find(k);
+    if (bit == body_life_.end()) {
+        const std::string& unit = name_of(unit_names_, "CUnit", ff.unit_tag);
+        BodyLife bl;
+        if (!unit.empty())
+            for (const sim::Unit& u : w.units())
+                if (u.alive && u.catalog_id == unit && u.x == ff.x && u.y == ff.y) {
+                    bl.unit = u.id;
+                    break;
+                }
+        if (bl.unit == sim::kNoTarget) return;
+        EffectActor probe;
+        probe.actor = data::unit_actor_id(*cat_, unit);
+        probe.family = "CActorUnit";
+        field_life_rules(probe, unit);
+        bl.on_s = probe.field_on_s;
+        bl.behavior = probe.field_on_behavior;
+        bit = body_life_.emplace(k, std::move(bl)).first;
+    }
+    BodyLife& bl = bit->second;
+    if (bl.on_s >= 0.0f && elapsed >= bl.on_s && unit_ok(w, bl.unit)) {
+        bl.on_s = -1.0f;
+        const sim::Unit& u = w.units()[bl.unit];
+        Edge e;
+        e.head = "Behavior";
+        e.subject = bl.behavior;
+        e.sub = "On";
+        e.on_unit = e.caster = e.target = bl.unit;
+        e.src_x = e.tx = float(u.x.to_double());
+        e.src_y = e.ty = float(u.y.to_double());
+        e.player = u.player;
+        edge(w, e);
+    }
+}
+
+void EffectActorHost::watch_fields(const sim::World& w) {
+    std::map<std::uint64_t, bool> seen;
+    for (const sim::ForceFieldInstance& ff : w.force_fields()) {
+        if (ff.unit_tag == 0) continue;
+        const std::uint64_t k = field_key_of(ff);
+        seen[k] = true;
+        if (!fields_.count(k)) create_field_actor(w, ff, k);
+        if (!field_life_) continue;
+        const float elapsed = float((ff.duration - ff.timer).to_double());
+        field_actors_on(k, elapsed);
+        field_body_on(w, ff, k, elapsed);
+    }
+    for (auto bit = body_life_.begin(); bit != body_life_.end();)
+        bit = seen.count(bit->first) ? std::next(bit) : body_life_.erase(bit);
+    for (EffectActor& a : actors_)
+        if (a.from_field && !a.dying && !seen.count(a.field_key)) {
+            a.dying = true;
+            if (field_life_ && !a.death_model.empty() && a.death_model != a.cmodel) resolve_model(a, a.death_model);
+            a.inst.trigger(render::AnimState::Death);
+        }
+    fields_ = std::move(seen);
+}
+
+void EffectActorHost::advance_actor(const sim::World& w, EffectActor& a, float dt_ms) {
+    if (a.unit != sim::kNoTarget) {
+        if (!unit_ok(w, a.unit)) {
+            if (a.orphan_ms < 0.0f) {
+                a.orphan_ms = 0.0f;
+                a.inst.raise("ActorOrphan");
+            }
+        } else if (!a.stationary) {
+            a.x = float(w.units()[a.unit].x.to_double());
+            a.y = float(w.units()[a.unit].y.to_double());
+        }
+    }
+    const int s0 = a.inst.current_sequence();
+    const float t0 = a.inst.current_time();
+    a.inst.advance(dt_ms * a.anim_speed);
+    model_events(a, s0, t0);
+    std::vector<std::string> before;
+    for (const render::ActorChild& c : a.inst.children) before.push_back(c.name);
+    a.inst.pump(dt_ms);
+    for (const render::ActorChild& c : a.inst.children)
+        if (std::find(before.begin(), before.end(), c.name) == before.end()) cue_sound_actor(c.name);
+    if (a.inst.bus_scale_set)
+        for (int k = 0; k < 3; ++k) a.scale[k] = a.base_scale[k] * a.inst.bus_scale;
+}
+
+void EffectActorHost::send_messages(const sim::World& w, std::size_t i) {
+    EffectActor& a = actors_[i];
+    if (a.inst.outbox.empty()) return;
+    std::vector<render::ActorEventRule> sends = std::move(a.inst.outbox);
+    a.inst.outbox.clear();
+    const std::string from = a.actor, from_model = a.cmodel;
+    deliver(w, Edge{}, a.unit, from, from_model, std::move(sends));
+}
+
+bool EffectActorHost::age_actor(EffectActor& a, float dt_ms) {
+    a.age_ms += dt_ms;
+    bool gone = a.inst.self_destroyed;
+    if (a.orphan_ms >= 0.0f && (a.orphan_ms += dt_ms) > kOrphanMs) gone = true;
+    if (a.family == "CActorAction" && !a.model && a.age_ms > kOrphanMs) gone = true;
+    if (a.dying) {
+        const int ds = a.inst.sequence_of(render::AnimState::Death);
+        const float len = (a.model && ds >= 0) ? float(a.model->sequences[std::size_t(ds)].length_ms()) : 0.0f;
+        if (len <= 0.0f || a.inst.clock >= len) gone = true;
+    }
+    return gone;
+}
+
+void EffectActorHost::retire_actor(const sim::World& w, EffectActor& a) {
+    static const bool kFadeOld = std::getenv("OMC_RING_FADE_OLD") != nullptr;
+    ++destroyed_total_;
+    note_dropped(a.actor, a.inst.dropped_verbs);
+    if (const char* tr = std::getenv("OMC_FX_ACTOR_TRACE"); tr && fx_trace_match(tr, a.actor))
+        std::fprintf(stderr, "[fxactor] tick %d gone %s age %.0f ms seq %d clock %.0f\n", w.tick(), a.actor.c_str(), double(a.age_ms), a.seq, double(a.inst.clock));
+    if (auto lit = looks_.find(a.unit); lit != looks_.end()) {
+        std::vector<UnitGlaze>& gl = lit->second.glazes;
+        const std::string& owner = a.actor;
+        gl.erase(std::remove_if(gl.begin(), gl.end(), [&](const UnitGlaze& g) { return g.owner == owner; }), gl.end());
+    }
+    if (!kFadeOld && a.model && !a.beam() && !a.overlay() && a.seq >= 0 && a.age_ms - a.end_ms < projector_fade_ms(a.model)) {
+        if (fading_.size() >= kMostFading) fading_.erase(fading_.begin());
+        a.fade_id = ++next_fade_;
+        fading_.push_back(std::move(a));
+    }
+}
+
+void EffectActorHost::step_actors(const sim::World& w, float dt_ms) {
     for (std::size_t i = 0; i < actors_.size();) {
+        advance_actor(w, actors_[i], dt_ms);
+        send_messages(w, i);
         EffectActor& a = actors_[i];
-        bool gone = false;
-        if (a.unit != sim::kNoTarget) {
-            if (!unit_ok(w, a.unit)) {
-                if (a.orphan_ms < 0.0f) {
-                    a.orphan_ms = 0.0f;
-                    a.inst.raise("ActorOrphan");
-                }
-            } else if (!a.stationary) {
-                a.x = float(w.units()[a.unit].x.to_double());
-                a.y = float(w.units()[a.unit].y.to_double());
-            }
-        }
-        if (!gone) {
-            const int s0 = a.inst.current_sequence();
-            const float t0 = a.inst.current_time();
-            a.inst.advance(dt_ms * a.anim_speed);
-            model_events(a, s0, t0);
-            std::vector<std::string> before;
-            for (const render::ActorChild& c : a.inst.children) before.push_back(c.name);
-            a.inst.pump(dt_ms);
-            for (const render::ActorChild& c : a.inst.children)
-                if (std::find(before.begin(), before.end(), c.name) == before.end()) cue_sound_actor(c.name);
-            if (a.inst.bus_scale_set)
-                for (int k = 0; k < 3; ++k) a.scale[k] = a.base_scale[k] * a.inst.bus_scale;
-            if (!a.inst.outbox.empty()) {
-                std::vector<render::ActorEventRule> sends = std::move(a.inst.outbox);
-                a.inst.outbox.clear();
-                const std::string from = a.actor, from_model = a.cmodel;
-                Edge none;
-                deliver(w, none, a.unit, from, from_model, std::move(sends));
-            }
-            a.age_ms += dt_ms;
-            if (a.inst.self_destroyed) gone = true;
-            if (a.orphan_ms >= 0.0f && (a.orphan_ms += dt_ms) > kOrphanMs) gone = true;
-            if (a.family == "CActorAction" && !a.model && a.age_ms > kOrphanMs) gone = true;
-            if (a.dying) {
-                const int ds = a.inst.sequence_of(render::AnimState::Death);
-                const float len = (a.model && ds >= 0) ? float(a.model->sequences[std::size_t(ds)].length_ms()) : 0.0f;
-                if (len <= 0.0f || a.inst.clock >= len) gone = true;
-            }
-        }
+        const bool gone = age_actor(a, dt_ms);
+        if (a.end_ms < 0.0f && (gone || a.dying || a.closing())) a.end_ms = a.age_ms;
         if (gone) {
-            ++destroyed_total_;
-            note_dropped(a.actor, a.inst.dropped_verbs);
-            if (const char* tr = std::getenv("OMC_FX_ACTOR_TRACE"); tr && fx_trace_match(tr, a.actor))
-                std::fprintf(stderr, "[fxactor] tick %d gone %s age %.0f ms seq %d clock %.0f\n", w.tick(), a.actor.c_str(), double(a.age_ms), a.seq, double(a.inst.clock));
-            if (auto lit = looks_.find(a.unit); lit != looks_.end()) {
-                std::vector<UnitGlaze>& gl = lit->second.glazes;
-                const std::string& owner = a.actor;
-                gl.erase(std::remove_if(gl.begin(), gl.end(), [&](const UnitGlaze& g) { return g.owner == owner; }), gl.end());
-            }
+            retire_actor(w, a);
             actors_.erase(actors_.begin() + long(i));
         } else {
             a.seq = a.inst.current_sequence();
@@ -1112,6 +1207,38 @@ void EffectActorHost::observe(const sim::World& w, float dt_ms, bool ticked) {
             ++i;
         }
     }
+}
+
+void EffectActorHost::step_looks(const sim::World& w, float dt_ms) {
+    for (auto it = looks_.begin(); it != looks_.end();) {
+        if (!unit_ok(w, it->first)) {
+            if (it->first < w.units().size()) note_dropped(w.units()[it->first].catalog_id, it->second.bus.dropped_verbs);
+            it = looks_.erase(it);
+            continue;
+        }
+        it->second.bus.pump(dt_ms);
+        ++it;
+    }
+    sync_glazes();
+}
+
+void EffectActorHost::observe(const sim::World& w, float dt_ms, bool ticked) {
+    sounds_.clear();
+    if (!cat_) return;
+    if (!w.presentation_log()) {
+        actors_.clear();
+        fading_.clear();
+        return;
+    }
+    play_presentation(w);
+    static const bool kUnitBirthOld = std::getenv("OMC_HOST_UNIT_BIRTH_OLD") != nullptr;
+    if (ticked && visuals_ && !kUnitBirthOld) watch_births(w);
+    if (ticked) {
+        watch_behaviors(w);
+        watch_fields(w);
+    }
+    step_fading(w, dt_ms);
+    step_actors(w, dt_ms);
     if (visuals_ && ticked && jump_look_) watch_jumps(w);
     if (visuals_ && ticked) {
         last_xy_.resize(w.units().size() * 2);
@@ -1120,18 +1247,7 @@ void EffectActorHost::observe(const sim::World& w, float dt_ms, bool ticked) {
             last_xy_[std::size_t(u.id) * 2 + 1] = float(u.y.to_double());
         }
     }
-    if (!looks_.empty()) {
-        for (auto it = looks_.begin(); it != looks_.end();) {
-            if (!unit_ok(w, it->first)) {
-                if (it->first < w.units().size()) note_dropped(w.units()[it->first].catalog_id, it->second.bus.dropped_verbs);
-                it = looks_.erase(it);
-                continue;
-            }
-            it->second.bus.pump(dt_ms);
-            ++it;
-        }
-        sync_glazes();
-    }
+    if (!looks_.empty()) step_looks(w, dt_ms);
 }
 
 std::uint64_t EffectActorHost::script_model_create(const std::string& cmodel) {

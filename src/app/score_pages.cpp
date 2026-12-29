@@ -17,13 +17,14 @@ const ScorePageInfo& score_page_info(ScorePage p) {
     return kPages[std::clamp(int(p), 0, int(ScorePage::Count) - 1)];
 }
 
-std::map<std::string, UnitTally> tally_units(const sim::World& w) {
+std::map<std::string, UnitTally> tally_units(const sim::World& w, int own, int rival) {
     std::map<std::string, UnitTally> out;
     for (const sim::Unit& u : w.units()) {
-        if (u.player < 0 || u.player > 1 || u.catalog_id.empty()) continue;
+        if (u.player < 0 || (u.player != own && u.player != rival) || u.catalog_id.empty()) continue;
         UnitTally& t = out[u.catalog_id];
-        ++t.made[u.player];
-        if (!u.alive) ++t.lost[u.player];
+        const int side = u.player == own ? 0 : 1;
+        ++t.made[side];
+        if (!u.alive) ++t.lost[side];
     }
     return out;
 }
@@ -53,24 +54,24 @@ bool rename_recording(std::string& path, const std::string& name) {
 
 bool FrontEnd::rename_last_replay(const std::string& name) {
     ShellSettings::LastMatch last = settings_.last_match();
-    std::string path = watched_match_ ? watched_match_->replay : last.replay;
+    std::string path = recordings_.watched_match ? recordings_.watched_match->replay : last.replay;
     const std::string before = path;
     if (!rename_recording(path, name)) return false;
-    if (watched_match_) watched_match_->replay = path;
-    if (last_recorded_replay_ == before) last_recorded_replay_ = path;
+    if (recordings_.watched_match) recordings_.watched_match->replay = path;
+    if (recordings_.last_recorded_replay == before) recordings_.last_recorded_replay = path;
     if (last.valid() && last.replay == before) {
         last.replay = path;
         settings_.set_last_match(last);
     }
-    replays_scanned_ = false;
+    recordings_.replays_scanned = false;
     return true;
 }
 
 namespace shell {
 
-ScorePage ShellCtx::score_page() const { return fe.score_page_; }
-void ShellCtx::set_score_page(ScorePage p) { fe.score_page_ = p; }
-const std::map<std::string, UnitTally>& ShellCtx::score_units() const { return fe.last_units_; }
+ScorePage ShellCtx::score_page() const { return fe.host_.score_page; }
+void ShellCtx::set_score_page(ScorePage p) { fe.host_.score_page = p; }
+const std::map<std::string, UnitTally>& ShellCtx::score_units() const { return fe.host_.last_units; }
 bool ShellCtx::rename_last_replay(const std::string& name) { return fe.rename_last_replay(name); }
 std::string ShellCtx::unit_name(const std::string& id) const {
     const std::string* s = fe.cat_.strings().find("Unit/Name/" + id);

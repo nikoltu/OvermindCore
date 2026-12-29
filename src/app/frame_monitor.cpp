@@ -10,7 +10,7 @@
 #include <thread>
 
 #include "omc/platform/file.hpp"
-#include "omc/render/frame_prof.hpp"
+#include "omc/core/frame_prof.hpp"
 
 namespace omc::app {
 

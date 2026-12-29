@@ -13,7 +13,7 @@ std::uint32_t MeleeGame::group_train_taker(std::uint32_t lead, const std::string
     if (group_card_old() || !cat_ || !card_unit_allowed(unit)) return sim::kNoTarget;
     for (const std::uint32_t id : producers_by_queue(lead))
         if (!morph_blocks_queue(id) && !unpowered_offer_blocked(id, ability) &&
-            production_.can_produce(*cat_, ability, unit, human_tech_state(id)))
+            order_rules_.production.can_produce(*cat_, ability, unit, human_tech_state(id)))
             return id;
     return sim::kNoTarget;
 }
@@ -22,20 +22,20 @@ std::uint32_t MeleeGame::group_warp_taker(std::uint32_t lead, const std::string&
     if (group_card_old() || !cat_ || !card_unit_allowed(unit)) return sim::kNoTarget;
     for (const std::uint32_t id : producers_by_queue(lead))
         if (world_.warp_ready(id) && !unpowered_offer_blocked(id, ability) &&
-            production_.can_produce(*cat_, ability, unit, human_tech_state(id)))
+            order_rules_.production.can_produce(*cat_, ability, unit, human_tech_state(id)))
             return id;
     return sim::kNoTarget;
 }
 
 std::uint32_t MeleeGame::armed_warp_gate() const {
-    if (group_card_old() || !cat_ || pending_warp_gate_ >= world_.units().size() || world_.warp_ready(pending_warp_gate_))
-        return pending_warp_gate_;
-    for (const data::Catalog::TrainProduct& wp : cat_->unit_warp_products(world_.units()[pending_warp_gate_].catalog_id))
-        if (wp.unit == pending_warp_unit_) {
-            const std::uint32_t id = group_warp_taker(pending_warp_gate_, wp.ability, wp.unit);
-            return id == sim::kNoTarget ? pending_warp_gate_ : id;
+    if (group_card_old() || !cat_ || armed_.warp_gate >= world_.units().size() || world_.warp_ready(armed_.warp_gate))
+        return armed_.warp_gate;
+    for (const data::Catalog::TrainProduct& wp : cat_->unit_warp_products(world_.units()[armed_.warp_gate].catalog_id))
+        if (wp.unit == armed_.warp_unit) {
+            const std::uint32_t id = group_warp_taker(armed_.warp_gate, wp.ability, wp.unit);
+            return id == sim::kNoTarget ? armed_.warp_gate : id;
         }
-    return pending_warp_gate_;
+    return armed_.warp_gate;
 }
 
 bool MeleeGame::research_unpowered(std::uint32_t id, const std::string& ability) const {

@@ -7,11 +7,95 @@ OvermindCore ships no game content. Game data, text, models, textures, sounds, f
 | s2protocol (replay type schema) | `src/formats/replay_schema_97563.inc` | Replay type tables transcribed from the published protocol specification for build 97563 | MIT, Copyright (c) 2013, 2017 Blizzard Entertainment |
 | Protocol Buffers runtime and generated code | linked library, build-time `protoc`, only when built with `OMC_API=ON` | Serialisation for the optional API server | BSD-3-Clause, Copyright 2008 Google Inc. |
 | Abseil | linked library (protobuf dependency), only with `OMC_API=ON` | Support library of protobuf | Apache-2.0 |
+| libogg 1.3.6, libtheora 1.2.0 (decoder part) | `third_party/xiph/` | Vendored container and film decoder sources, statically linked | BSD-3-Clause, Copyright (c) 2002-2009 Xiph.org Foundation |
 | Vulkan headers | build-time headers (Vulkan SDK) | Vulkan API declarations; the loader `vulkan-1.dll` is the system's and is not distributed | Apache-2.0, Copyright The Khronos Group Inc. |
 | MinGW-w64 runtime and winpthreads | statically linked (MSYS2 UCRT64 toolchain) | C runtime and threads | MinGW-w64 runtime licence, MIT, BSD-style |
 | GCC runtime (libgcc, libstdc++) | statically linked | C++ runtime | GPL-3.0 with the GCC Runtime Library Exception 3.1 |
 | 5x7 bitmap font | `include/omc/ui/font.hpp` | Fallback glyphs for the layout rasteriser | Original work of this project (added 2026-07-28 in commit f90c09c, drawn for this repository; no external source) under GPL-3.0-or-later |
 | OvermindCore artwork | `assets/icons2.jpg` (source sheet), `assets/emblem.dds`, `assets/emblem_sm.dds`, `assets/overmindcore.ico` | Client emblem and application icon; the derived files are converted from the source by `assets/make_icons.py` | Original artwork made for this project by its owner, under GPL-3.0-or-later |
+
+## libogg
+```text
+Copyright (c) 2002, Xiph.org Foundation
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions
+are met:
+
+- Redistributions of source code must retain the above copyright
+notice, this list of conditions and the following disclaimer.
+
+- Redistributions in binary form must reproduce the above copyright
+notice, this list of conditions and the following disclaimer in the
+documentation and/or other materials provided with the distribution.
+
+- Neither the name of the Xiph.org Foundation nor the names of its
+contributors may be used to endorse or promote products derived from
+this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+``AS IS'' AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+A PARTICULAR PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL THE FOUNDATION
+OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+```
+
+## libtheora
+```text
+Copyright (C) 2002-2009 Xiph.org Foundation
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions
+are met:
+
+- Redistributions of source code must retain the above copyright
+notice, this list of conditions and the following disclaimer.
+
+- Redistributions in binary form must reproduce the above copyright
+notice, this list of conditions and the following disclaimer in the
+documentation and/or other materials provided with the distribution.
+
+- Neither the name of the Xiph.org Foundation nor the names of its
+contributors may be used to endorse or promote products derived from
+this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+``AS IS'' AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+A PARTICULAR PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL THE FOUNDATION
+OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+Please see the file COPYING for the copyright license for this software.
+
+In addition to and irrespective of the copyright license associated
+with this software, On2 Technologies, Inc. makes the following statement
+regarding technology used in this software:
+
+  On2 represents and warrants that it shall not assert any rights
+  relating to infringement of On2's registered patents, nor initiate
+  any litigation asserting such rights, against any person who, or
+  entity which utilizes the On2 VP3 Codec Software, including any
+  use, distribution, and sale of said Software; which make changes,
+  modifications, and improvements in said Software; and to use,
+  distribute, and sell said changes as well as applications for other
+  fields of use.
+
+This reference implementation is originally derived from the On2 VP3
+Codec Software, and the Theora video format is essentially compatible
+with the VP3 video format, consisting of a backward-compatible superset.
+```
 
 ## s2client-proto
 ```text

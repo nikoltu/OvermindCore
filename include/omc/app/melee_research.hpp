@@ -5,11 +5,14 @@
 #include <vector>
 
 #include "omc/ai/melee_ai.hpp"
-#include "omc/app/ability.hpp"
-#include "omc/data/catalog.hpp"
+#include "omc/rules/ability.hpp"
 #include "omc/data/upgrades.hpp"
-#include "omc/sim/fixed.hpp"
+#include "omc/core/fixed.hpp"
 #include "omc/sim/world.hpp"
+
+namespace omc::data {
+class Catalog;
+}
 
 namespace omc::app {
 

@@ -19,22 +19,35 @@ bool mission_loading_layout(Ui& ui, ShellCtx& ctx, const ShellCtx::LoadView& v, 
     const campaign::MissionInfo& m = *v.mission;
     chrome(ui, ctx, "", kChromeBare, "");
     const Rect full = ui.view();
-    mission_loading_picture(ui, full, ctx.data_image(m.loading_image));
+    mission_loading_picture(ui, full, ctx.data_image(m.loading_image), m.loading_scale);
     ui.publish_region("loading/mission_image", full, m.loading_image);
     const float frac = v.total ? float(v.done) / float(v.total) : 0.0f;
-    const std::map<std::string, std::string> text = {{"CampaignTitleLabel", m.title},
+    const bool placed = m.loading_text.placed();
+    const std::map<std::string, std::string> text = {{"CampaignTitleLabel", placed ? std::string() : m.title},
                                                      {"CampaignSubtitleLabel", plain_text(m.subtitle)},
-                                                     {"CampaignTextLabel", m.summary},
-                                                     {"LoadingBarLabel", v.total ? v.stage : std::string("Preparing")}};
+                                                     {"CampaignTextLabel", placed ? std::string() : m.summary},
+                                                     {"LoadingBarLabel", placed ? std::string() : v.total ? v.stage : std::string("Preparing")}};
     std::vector<std::string> skip = {"LoadingImage", "BackgroundImage", "MeleePanel", "CustomLoadingPanel", "LoadingHelpLabel",
                                      "LoadingHelpBackgroundImage", "LoadingLegalLabelKRNGL", "LoadingLegalBackgroundImageKRNGL",
                                      "LoadingStartupLabel", "LoadingBarCancelButton", "LoadingBarDownloadingFrame", "LoadingBarImage"};
     for (const auto& t : text) skip.push_back(t.first);
     paint_campaign_scene(ui, rg, sc, skip);
     campaign_labels(ui, rg, sc, text);
+    if (placed) {
+        const campaign::LoadingText& t = m.loading_text;
+        const float k = sc.scale();
+        const Rect at = frame_rect(loading_text_rect(t, float(ui.view_w()), float(ui.view_h()), k));
+        placed_text(ui, rg, at, t.text);
+        ui.publish_region("loading/placed_text", at, plain_text(t.text));
+    }
     if (const int ti = rg.find(sc, "CampaignTitleLabel"); ti >= 0) ui.publish_region("loading/mission_title", frame_rect(rg.px_rect(sc, ti)), m.title);
     if (const int si = rg.find(sc, "CampaignTextLabel"); si >= 0)
         ui.publish_region("loading/mission_summary", frame_rect(rg.px_rect(sc, si)), plain_text(m.summary));
+    if (const int hi = v.help.empty() ? -1 : rg.find(sc, "LoadingHelpLabel"); hi >= 0) {
+        const Rect at = frame_rect(rg.px_rect(sc, hi));
+        retail_text(ui, rg, at, v.help, sc.props[std::size_t(hi)].style, true);
+        ui.publish_region("loading/restart_help", at, plain_text(v.help));
+    }
     const int fi = rg.find(sc, "LoadingBarFrameImage", "LoadingBar_Terr");
     const int bi = rg.find(sc, "LoadingBarImage", "LoadingBar_Terr");
     if (fi >= 0) {
@@ -73,7 +86,7 @@ bool mission_loading(Ui& ui, ShellCtx& ctx, const ShellCtx::LoadView& v) {
     chrome(ui, ctx, "", kChromeBare, "");
     const Rect full = ui.view();
     ui.fill(full, v2::kBgBase);
-    ui.image(full, ctx.data_image(m.loading_image), draw::Fit::Cover, "");
+    ui.image(full, ctx.data_image(m.loading_image), loading_fit(m.loading_scale), "");
     ui.publish_region("loading/mission_image", full, m.loading_image);
     const Rect band = ui.at(0.0f, 760.0f, layout::kCanvasW, 440.0f);
     ui.fill(Rect{full.x0, band.y0, full.x1, full.y1}, v2::kBgBase, 200);
@@ -119,9 +132,8 @@ bool screen_loading(Ui& ui, ShellCtx& ctx) {
         for (const auto& c : cols) deepest = std::max(deepest, c.size());
         const float col_w = (x1 - x0 - gap * float(cols.size() - 1)) / float(cols.size());
         const float card_h = (h - 12.0f * float(deepest - 1)) / float(deepest);
-        int you = -1;
-        for (std::size_t p = 0; p < v.players.size(); ++p)
-            if (v.players[p].controller == MeleeSlot::Controller::Human && you < 0) you = int(p);
+        const int seat = ctx.own_seat();
+        const int you = std::size_t(seat) < v.players.size() && v.players[std::size_t(seat)].controller == MeleeSlot::Controller::Human ? seat : -1;
         for (std::size_t c = 0; c < cols.size(); ++c) {
             const float cx = x0 + (col_w + gap) * float(c);
             if (c > 0) ui.text(ui.at(cx - gap, y0 + h / 2.0f - 20.0f, gap, 40.0f), "VS", v2::kLabel, v2::kTextFaint, Align::Centre);
@@ -132,9 +144,9 @@ bool screen_loading(Ui& ui, ShellCtx& ctx) {
                 ui.panel(card);
                 ui.publish_region("loading/player" + std::to_string(p), card);
                 theme::Rgb tc{};
-                if (ctx.team_color(p, tc)) ui.fill(Rect{card.x0, card.y0, card.x0 + ui.px(8.0f), card.y1}, tc);
-                std::string name = p == you ? ctx.player_name() : std::string("A.I.");
-                if (p != you && !v.replay)
+                if (ctx.player_color(p, tc)) ui.fill(Rect{card.x0, card.y0, card.x0 + ui.px(8.0f), card.y1}, tc);
+                std::string name = ctx.seat_name(p);
+                if (p != you && !v.replay && s.controller != MeleeSlot::Controller::Human)
                     name += std::string(" - ") + ShellSettings::difficulty_name(s.difficulty > 0 ? s.difficulty : ctx.settings.ai_difficulty());
                 const int pad = ui.px(24.0f), mark = std::min(ui.px(48.0f), std::max(1, card.h() / 3));
                 ui.text(Rect{card.x0 + pad, card.y0 + ui.px(12.0f), card.x1 - ui.px(12.0f), card.y0 + ui.px(48.0f)}, name, v2::kH3, v2::kTextHi);
@@ -149,11 +161,11 @@ bool screen_loading(Ui& ui, ShellCtx& ctx) {
     if (v.players.size() <= 2) {
         ui.panel(ui.at(L::kPlayerCard));
         theme::Rgb tc{};
-        const bool have_tc = ctx.team_color(0, tc);
+        const bool have_tc = ctx.player_color(ctx.own_seat(), tc);
         const Rect frame = ui.at(L::kPortraitFrame170x258);
         ui.portrait(frame, ctx.player_portrait());
         ui.publish_region("loading/you_portrait", frame);
-        ui.text(ui.at(L::kName), ctx.player_name(), v2::kH3, v2::kTextHi);
+        ui.text(ui.at(L::kName), ctx.seat_name(ctx.own_seat()), v2::kH3, v2::kTextHi);
         const Rect mark = ui.at(L::kRaceMark);
         const IconAtlas::Icon* icon = ctx.race_mark(as_lobby(v.race[0]));
         ui.picture(mark, icon);
@@ -166,12 +178,14 @@ bool screen_loading(Ui& ui, ShellCtx& ctx) {
         const Rect card = ui.at(L::kPlayerCard2);
         ui.panel(card);
         theme::Rgb tc{};
-        const bool have_tc = ctx.team_color(1, tc);
+        const bool have_tc = ctx.player_color(ctx.rival_seat(), tc);
         const Rect frame = ui.at(L::kAIAvatarFrame);
         ui.image(frame, ctx.ai_avatar(), draw::Fit::Contain, "A.I.", 1.0f);
         ui.publish_region("loading/ai_portrait", frame);
-        std::string name = "A.I.";
-        if (!v.replay) name += std::string(" - ") + ShellSettings::difficulty_name(ctx.settings.ai_difficulty());
+        std::string name = ctx.seat_name(ctx.rival_seat());
+        const std::size_t rival = std::size_t(ctx.rival_seat());
+        const bool computer = rival >= v.players.size() || v.players[rival].controller != MeleeSlot::Controller::Human;
+        if (!v.replay && computer) name += std::string(" - ") + ShellSettings::difficulty_name(ctx.settings.ai_difficulty());
         ui.text(ui.at(L::kAI), name, v2::kH3, v2::kTextHi, Align::Right);
         const Rect nr = ui.at(L::kAI);
         const int mark_side = ui.px(48.0f);

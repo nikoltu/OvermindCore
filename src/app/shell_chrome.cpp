@@ -11,7 +11,8 @@
 #include "omc/app/shell_retail.hpp"
 #include "omc/app/ui_repaint.hpp"
 #include "omc/core/client_identity.hpp"
-#include "omc/render/frame_prof.hpp"
+#include "omc/core/frame_prof.hpp"
+#include "omc/render/menu_layers.hpp"
 
 namespace omc::app::shell {
 
@@ -216,7 +217,9 @@ bool retail_top(Ui& ui, ShellCtx& ctx, RetailGlue& rg, unsigned flags, bool& bac
     RetailGlue::Scene moving;
     if (!ui::loop_anim_old() && std::any_of(nav->props.begin(), nav->props.end(), [](const ui::PaintProps& p) { return !p.loops.empty(); })) {
         moving = *nav;
-        if (ui::animate_loops(moving.frames, moving.props, ctx.fe.glue_clock_ms())) shown = &moving;
+        const double exact = ctx.fe.glue_clock_ms();
+        const double clock = render::menu_layers().on ? std::floor(exact / GlueBackdrop::kFrameStepMs) * GlueBackdrop::kFrameStepMs : exact;
+        if (ui::animate_loops(moving.frames, moving.props, clock)) shown = &moving;
         const float k = nav->scale();
         for (std::size_t i = 0; i < nav->props.size() && i < nav->frames.size(); ++i) {
             if (nav->props[i].loops.empty()) continue;
@@ -489,14 +492,14 @@ const MenuRow kMenuRows[] = {
     {"CloseButton", "", "Close the menu (Esc)."},
 };
 
-void chat_bar(Ui& ui, RetailGlue& rg, const RetailGlue::Scene& fg) {
+void chat_bar(Ui& ui, RetailGlue& rg, const RetailGlue::Scene& fg, bool publish = true) {
     std::vector<std::uint8_t>* out = ui.canvas();
     const int box = rg.find(fg, "ChatEditBoxFrame");
-    if (box >= 0) ui.publish_region("chrome/chat", to_rect(rg.px_rect(fg, box)));
+    if (box >= 0 && publish) ui.publish_region("chrome/chat", to_rect(rg.px_rect(fg, box)));
     const int social = rg.find(fg, "SocialButton");
-    if (social >= 0) ui.publish_region("chrome/social", to_rect(rg.px_rect(fg, social)));
+    if (social >= 0 && publish) ui.publish_region("chrome/social", to_rect(rg.px_rect(fg, social)));
     const int clubs = rg.find(fg, "ClubListButton");
-    if (clubs >= 0) ui.publish_region("chrome/clubs", to_rect(rg.px_rect(fg, clubs)));
+    if (clubs >= 0 && publish) ui.publish_region("chrome/clubs", to_rect(rg.px_rect(fg, clubs)));
     if (!out) return;
     const auto none = [](const std::string&) { return ui::FrameLook{}; };
     const auto skip = [](const ui::SolvedFrame& f) {
@@ -596,6 +599,13 @@ int retail_bottom(Ui& ui, ShellCtx& ctx, RetailGlue& rg, int right_edge, bool ch
 }
 
 void chrome_front(Ui& ui, ShellCtx& ctx) { portrait_on_top(ui, ctx); }
+
+void chrome_chat_front(Ui& ui, ShellCtx& ctx) {
+    RetailGlue* rg = ctx.retail();
+    if (!rg || !ui.canvas()) return;
+    const RetailGlue::Scene* fg = rg->scene("ScreenForegroundSC2/ScreenForegroundSC2", ui.view_w(), ui.view_h());
+    if (fg) chat_bar(ui, *rg, *fg, false);
+}
 
 void chrome_clock_on_top(Ui& ui, ShellCtx& ctx) {
     RetailGlue* rg = ctx.retail();
@@ -847,9 +857,12 @@ Confirm confirm(Ui& ui, const std::string& id, const std::string& title, const s
     namespace M = layout::m01_confirm;
     const bool was_open = ui.state().modal == id;
     const std::vector<FluidSpan> body_spans = ui.fluid_spans();
+    const std::vector<Ui::Remap> body_boxes = ui.remaps();
+    ui.remap({});
     ui.fluid_centred(M::kDialog640x320.x, M::kDialog640x320.x + M::kDialog640x320.w);
     if (!ui.modal_begin(id, ui.at(M::kDialog640x320), title)) {
         ui.fluid(body_spans);
+        ui.remap(body_boxes);
         return was_open ? Confirm::No : Confirm::None;
     }
     Confirm out = Confirm::None;
@@ -871,6 +884,7 @@ Confirm confirm(Ui& ui, const std::string& id, const std::string& title, const s
     if (ui.button(id + "/yes", ui.at(M::kConfirm), yes_label, danger ? ButtonKind::Normal : ButtonKind::Primary, yes)) out = Confirm::Yes;
     ui.modal_end();
     ui.fluid(body_spans);
+    ui.remap(body_boxes);
     if (out != Confirm::None) ui.close_modal();
     return out;
 }

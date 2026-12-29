@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -23,8 +24,9 @@ struct PlayerFile {
     bool old_build = false;
 };
 
-// Newest first. The result is read once per run.
 const std::vector<PlayerFile>& player_files(bool saves);
+std::uint32_t player_files_changes();
+void wait_player_files(bool saves);
 
 void rescan_player_files();
 void rescan_player_files(bool saves);

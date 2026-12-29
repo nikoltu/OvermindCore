@@ -158,6 +158,15 @@ vec4 layer_at(sampler2DArray s, float layer, vec2 dx, vec2 dy, float bias) {
     return textureGrad(s, vec3(vUV, layer), dx * k, dy * k);
 }
 
+vec4 normal_of(vec4 s) {
+    if (s.z == 0.0) {
+        s.y = 1.0 - s.y;
+        const vec2 xy = s.xy * 2.0 - 1.0;
+        s.z = sqrt(max(1.0 - dot(xy, xy), 0.0)) * 0.5 + 0.5;
+    }
+    return s;
+}
+
 void main() {
     const vec2 uvDx = dFdx(vUV), uvDy = dFdy(vUV);
     vec2 maskUV = g.terrainExtent.xy != vec2(0.0)
@@ -188,7 +197,7 @@ void main() {
     for (int L = 0; L < 8; ++L) {
         nrmHave[L] = false;
         if (heightBlend && lw[L] > 0.0 && g.terrainHeight[L].z > 0.5) {
-            nrm[L] = layer_at(layerNormal, float(L), uvDx, uvDy, kLodBias);
+            nrm[L] = normal_of(layer_at(layerNormal, float(L), uvDx, uvDy, kLodBias));
             nrmHave[L] = true;
             lw[L] *= max(nrm[L].a * g.terrainHeight[L].x + g.terrainHeight[L].y, 0.0);
         }
@@ -227,7 +236,7 @@ void main() {
         acc += w * (g.keySpec.w > 0.5 ? to_gamma(ld.rgb) : ld.rgb);
         sacc += w * ld.a;
 #if TQ != 2
-        const vec3 ln = (nrmReuse && nrmHave[L]) ? nrm[L].xyz : layer_at(layerNormal, float(L), uvDx, uvDy, kLodBias + g.terrainColorize2.w).xyz;
+        const vec3 ln = (nrmReuse && nrmHave[L]) ? nrm[L].xyz : normal_of(layer_at(layerNormal, float(L), uvDx, uvDy, kLodBias + g.terrainColorize2.w)).xyz;
         nacc += w * (ln * 2.0 - 1.0);
 #endif
         wsum += w;

@@ -32,7 +32,6 @@ public:
     void build(const std::string& data_dir);
 
     const Location* find(const EKey9& key) const;
-    const Location* find_hex(const std::string& ekey_hex) const;
 
     size_t size() const { return map_.empty() ? sorted_.size() : map_.size(); }
     size_t memory_bytes() const { return sorted_.capacity() * sizeof(sorted_[0]) + map_.size() * (sizeof(EKey9) + sizeof(Location) + 24); }

@@ -28,9 +28,11 @@ std::string resolve_map_tileset_diffuse(const casc::Storage& store,
                                         const std::string& tileset,
                                         const std::vector<std::string>& preferred_ids = {});
 
-inline bool dxt5nm_to_rgb(std::vector<std::uint8_t>& rgba) {
+enum class NormalChannels : std::uint8_t { Stored, AlphaGreen, GreyAlpha, RedGreen };
+
+inline NormalChannels normal_channels(const std::vector<std::uint8_t>& rgba) {
     const std::size_t n = rgba.size() / 4;
-    if (n == 0) return false;
+    if (n == 0) return NormalChannels::Stored;
     const std::size_t step = n > 4096 ? n / 4096 : 1;
     bool blue_zero = true, grey = true;
     int a_lo = 255, a_hi = 0;
@@ -42,8 +44,17 @@ inline bool dxt5nm_to_rgb(std::vector<std::uint8_t>& rgba) {
         a_hi = a > a_hi ? a : a_hi;
     }
     const bool grey_alpha = !blue_zero && grey && a_hi - a_lo > 8 && !std::getenv("OMC_NO_GREY_NORMALS");
-    if (!blue_zero && !grey_alpha) return false;
-    if (grey_alpha) {
+    return grey_alpha ? NormalChannels::GreyAlpha : blue_zero ? NormalChannels::AlphaGreen : NormalChannels::Stored;
+}
+
+inline bool dxt5nm_to_rgb(std::vector<std::uint8_t>& rgba) {
+    const std::size_t n = rgba.size() / 4;
+    const NormalChannels channels = normal_channels(rgba);
+    if (channels == NormalChannels::Stored) {
+        for (std::size_t i = 2; i < rgba.size(); i += 4) rgba[i] = rgba[i] ? rgba[i] : 1;
+        return false;
+    }
+    if (channels == NormalChannels::GreyAlpha) {
         for (std::size_t i = 0; i < n; ++i) {
             const float x = float(rgba[i * 4 + 3]) / 255.0f * 2.0f - 1.0f;
             const float y = float(rgba[i * 4 + 1]) / 255.0f * 2.0f - 1.0f;
@@ -90,7 +101,7 @@ struct GroundImage {
     bool empty() const { return w == 0 || h == 0 || rgba.empty(); }
 };
 
-struct LayerImage {
+struct GroundLayerImage {
     uint32_t w = 0, h = 0;
     std::vector<uint8_t> rgba;
     bool ok() const { return w != 0 && h != 0 && rgba.size() >= size_t(w) * h * 4; }
@@ -98,11 +109,13 @@ struct LayerImage {
 
 GroundImage composite_ground_images(const formats::TextureInfo& info,
                                     const formats::TextureMask& mask,
-                                    const std::vector<LayerImage>& images, uint32_t uv_tiles = 9);
+                                    const std::vector<GroundLayerImage>& images, uint32_t uv_tiles = 9);
 
 GroundImage composite_map_ground(const casc::Storage& store, const formats::TextureInfo& info,
                                  const formats::TextureMask& mask,
                                  const std::vector<ResolvedLayer>& layers, uint32_t uv_tiles = 9);
+
+std::vector<std::uint8_t> unpack_ground_normal(const std::vector<std::uint8_t>& file, std::uint32_t& w, std::uint32_t& h);
 
 bool set_terrain_splat_gpu(formats::Model& m, const casc::Storage& store,
                            const std::vector<std::string>& layer_names,

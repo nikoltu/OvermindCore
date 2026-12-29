@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <string>
@@ -35,6 +36,14 @@ inline PageBox page_box(std::uint32_t view_w, std::uint32_t view_h) {
         return PageBox{0, int(view_h - h) / 2, view_w, h};
     }
     return whole;
+}
+
+inline Rect centred_box(const layout::R& src, const Rect& dst) {
+    static const bool old = std::getenv("OMC_LOBBY_CENTRE_OLD") != nullptr;
+    if (old || src.w <= 0.0f || src.h <= 0.0f) return dst;
+    const float k = std::min(float(dst.w()) / src.w, float(dst.h()) / src.h);
+    const int side = int(std::lround((float(dst.w()) - src.w * k) * 0.5f));
+    return Rect{dst.x0 + side, dst.y0, dst.x1 - side, dst.y1};
 }
 
 inline Px window_px(const Ui& ui) {

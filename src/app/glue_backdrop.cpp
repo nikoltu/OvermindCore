@@ -8,14 +8,15 @@
 #include <exception>
 #include <functional>
 
-#include "omc/app/console_panel.hpp"
+#include "omc/render/console_panel.hpp"
 #include "omc/app/melee_models.hpp"
 #include "omc/casc/storage.hpp"
 #include "omc/app/ui_repaint.hpp"
 #include "omc/core/par_rows.hpp"
+#include "omc/render/menu_layers.hpp"
 #include "omc/render/scene_kept.hpp"
 #include "omc/core/xml.hpp"
-#include "omc/render/frame_prof.hpp"
+#include "omc/core/frame_prof.hpp"
 #include "omc/render/mat4.hpp"
 
 namespace omc::app {
@@ -152,6 +153,7 @@ void walk(const core::XmlNode& n, GlueCutscene& c, std::map<std::string, GlueCut
                             e.priority = int(num(x, "priority", 0.0f));
                             e.weight = num(x, "weight", 1.0f);
                             e.blend_out_ms = num(x, "blendOutTime", 0.0f);
+                            e.looping = num(x, "looping", 0.0f) != 0.0f;
                             a.anim_elems.push_back(e);
                         }
                     for (const core::XmlNode& y : x.children) grab(y);
@@ -273,8 +275,9 @@ GlueCutscene read_glue_cutscene(casc::Storage& store, const std::string& cutscen
             walk(doc, c, cams, active, false);
             if (auto it = cams.find(c.camera_guid); it != cams.end()) c.camera = it->second;
             static const bool birth_old = std::getenv("OMC_CUTSCENE_BIRTH_OLD") != nullptr;
+            static const bool opening_old = std::getenv("OMC_SCENE_OPENING_OLD") != nullptr;
             for (const GlueCutscene::Bookmark& e : c.bookmarks)
-                if (!birth_old && e.name == "CharacterBirthStart") c.birth_ms = e.start_ms;
+                if (!birth_old && (e.name == "CharacterBirthStart" || (!opening_old && e.name == "BirthStart"))) c.birth_ms = e.start_ms;
             for (const GlueCutscene::Bookmark& e : c.bookmarks) {
                 if (e.jump.empty() || GlueBackdrop::timeline_old()) continue;
                 for (const GlueCutscene::Bookmark& t : c.bookmarks)
@@ -292,9 +295,14 @@ GlueCutscene read_glue_cutscene(casc::Storage& store, const std::string& cutscen
     return c;
 }
 
-float cutscene_timeline_ms(const GlueCutscene& c, double since_open_ms) {
+float cutscene_timeline_ms(const GlueCutscene& c, double since_open_ms, CutsceneRewind* rewind) {
     const float loop_len = c.loop_end_ms - c.loop_start_ms;
-    if (c.birth_ms < 0.0f) return loop_len > 0.0f ? c.loop_start_ms + std::fmod(float(std::max(since_open_ms, 0.0)), loop_len) : float(since_open_ms);
+    if (c.birth_ms < 0.0f) {
+        if (loop_len <= 0.0f) return float(since_open_ms);
+        const double since = std::max(since_open_ms, 0.0), in = std::fmod(since, double(loop_len));
+        if (rewind) *rewind = {c.loop_start_ms, c.loop_end_ms, since - in};
+        return c.loop_start_ms + float(in);
+    }
     float pos = c.birth_ms;
     double left = std::max(since_open_ms, 0.0);
     for (int guard = 0; guard < 16; ++guard) {
@@ -309,7 +317,9 @@ float cutscene_timeline_ms(const GlueCutscene& c, double since_open_ms) {
         left -= double(hit->start_ms - pos);
         if (to->start_ms < hit->start_ms) {
             const double len = double(hit->start_ms - to->start_ms);
-            return to->start_ms + float(std::fmod(left, len));
+            const double in = std::fmod(left, len);
+            if (rewind) *rewind = {to->start_ms, hit->start_ms, len + left - in};
+            return to->start_ms + float(in);
         }
         pos = to->start_ms;
     }
@@ -344,7 +354,7 @@ bool cutscene_alive(float life_start_ms, float life_end_ms, float now) {
     return now >= life_start_ms && (life_end_ms < 0.0f || now < life_end_ms);
 }
 
-std::vector<CutsceneActorPose::Overlay> cutscene_anim_stack(const GlueCutscene::Actor& a, float now) {
+std::vector<CutsceneActorPose::Overlay> cutscene_anim_stack(const GlueCutscene::Actor& a, float now, const CutsceneRewind& rewind) {
     struct Live {
         const GlueCutscene::Actor::AnimElem* e;
         float weight;
@@ -373,7 +383,10 @@ std::vector<CutsceneActorPose::Overlay> cutscene_anim_stack(const GlueCutscene::
         const GlueCutscene::Actor::AnimElem& e = *live[i].e;
         CutsceneActorPose::Overlay o;
         o.anim = e.name;
-        o.time_ms = (std::min(now, e.start_ms + e.duration_ms) - e.start_ms) * e.time_scale;
+        double local = std::min(now, e.start_ms + e.duration_ms) - e.start_ms;
+        static const bool rewound_old = std::getenv("OMC_CUTSCENE_REWOUND_OLD") != nullptr;
+        if (!rewound_old && e.looping && e.start_ms <= rewind.start_ms && e.start_ms + e.duration_ms >= rewind.end_ms) local += rewind.by_ms;
+        o.time_ms = float(local * double(e.time_scale));
         o.weight = i == 0 ? 1.0f : live[i].weight;
         out.push_back(o);
     }
@@ -439,6 +452,14 @@ float cutscene_fovy(const GlueCutscene::TargetCamera& t, float aspect) {
     return 2.0f * std::atan(std::tan(f * 0.5f) * kCutsceneRefAspect / aspect);
 }
 
+float cutscene_wide_fovy(const std::string& path, float fovy, float aspect) {
+    static const bool old = std::getenv("OMC_CUTSCENE_WIDE_OLD") != nullptr;
+    constexpr float kMadeFor = 16.0f / 9.0f;
+    const bool figures = path.find("CampaignMode") != std::string::npos || path.find("oreground") != std::string::npos || path.find("oreGround") != std::string::npos;
+    if (old || figures || aspect <= kMadeFor * 1.01f) return fovy;
+    return 2.0f * std::atan(std::tan(fovy * 0.5f) * kMadeFor / aspect);
+}
+
 render::Vec3 cutscene_camera_up(const GlueCutscene::TargetCamera& t) {
     static const bool roll_old = std::getenv("OMC_CUTSCENE_ROLL_OLD") != nullptr;
     const render::Vec3 up{0.0f, 0.0f, 1.0f};
@@ -479,15 +500,16 @@ const GlueBackdrop::Frame* GlueBackdrop::scene_frame(const std::string& cutscene
     std::vector<CutsceneActorPose> poses;
     const data::EnvLight* env = nullptr;
     float scene_now = float(t_ms);
+    CutsceneRewind rewind;
     if (c.birth_ms >= 0.0f) {
         std::pair<double, double> seen;
         if (const auto it = opened_.find(cutscene_path); it != opened_.end()) seen = it->second;
         std::pair<double, double>& op = ahead ? seen : opened_[cutscene_path];
         if (op.second <= 0.0 || t_ms < op.second || t_ms - op.second > 1000.0) op.first = t_ms;
         op.second = std::max(t_ms, 1e-3);
-        scene_now = cutscene_timeline_ms(c, t_ms - op.first);
+        scene_now = cutscene_timeline_ms(c, t_ms - op.first, &rewind);
     } else if (c.loop_end_ms > c.loop_start_ms)
-        scene_now = c.loop_start_ms + std::fmod(float(t_ms), c.loop_end_ms - c.loop_start_ms);
+        scene_now = cutscene_timeline_ms(c, t_ms, &rewind);
     const bool timed = !timeline_old();
     bool unborn = false;
     for (const GlueCutscene::Actor& a : c.actors) {
@@ -505,12 +527,15 @@ const GlueBackdrop::Frame* GlueBackdrop::scene_frame(const std::string& cutscene
             pose.world = pose.world * render::scaling(p->model_scale[0], p->model_scale[1], p->model_scale[2]);
         pose.tint = {a.tint[0], a.tint[1], a.tint[2]};
         pose.opacity = a.opacity;
+        static const bool holo_old = std::getenv("OMC_CAMPAIGN_DETAILS_OLD") != nullptr;
+        static const bool holo_fit = std::getenv("OMC_ADD_DEPTH_FIRST_OLD") != nullptr;
+        if (holo_fit && !holo_old && a.model.find("PrePurchase") != std::string::npos) pose.tint = {a.tint[0] * 0.9f, a.tint[1] * 0.35f, a.tint[2] * 0.42f};
         pose.time_ms = float(t_ms);
         if (!a.anim_elems.empty()) {
             float now = float(t_ms) + kVersusSampleMs;
             if (timed) now = scene_now;
             if (timed) {
-                std::vector<CutsceneActorPose::Overlay> stack = cutscene_anim_stack(a, now);
+                std::vector<CutsceneActorPose::Overlay> stack = cutscene_anim_stack(a, now, rewind);
                 if (!stack.empty()) {
                     pose.anim = stack.front().anim;
                     pose.time_ms = stack.front().time_ms;
@@ -534,7 +559,7 @@ const GlueBackdrop::Frame* GlueBackdrop::scene_frame(const std::string& cutscene
     if (poses.empty() && ahead) return nullptr;
     if (poses.empty()) {
         Frame& empty = frames_[overlay ? cutscene_path + "!over" : cutscene_path];
-        empty.rgba.assign(std::size_t(w) * h * 4, 0);
+        empty.rgba.assign(render::layer_sink() ? 0 : std::size_t(w) * h * 4, 0);
         if (!overlay)
             for (std::size_t i = 3; i < empty.rgba.size(); i += 4) empty.rgba[i] = 255;
         empty.w = w;
@@ -548,7 +573,9 @@ const GlueBackdrop::Frame* GlueBackdrop::scene_frame(const std::string& cutscene
     cam.center = {tc.target[0], tc.target[1], tc.target[2]};
     cam.up = cutscene_camera_up(tc);
     cam.transparent_clear = overlay;
-    cam.fovy = cutscene_fovy(tc, float(w) / float(h));
+    static const bool wash_old = std::getenv("OMC_CAMPAIGN_PAGE_ART_OLD") != nullptr;
+    cam.clear_black = !wash_old && cutscene_path.find("UI_Screens_CampaignMode") != std::string::npos;
+    cam.fovy = cutscene_wide_fovy(cutscene_path, cutscene_fovy(tc, float(w) / float(h)), float(w) / float(h));
     cam.znear = tc.znear > 0.0f ? tc.znear : 0.1f;
     cam.zfar = tc.zfar > cam.znear ? tc.zfar : 1000.0f;
     std::vector<render::ExtraLight>& extra = render::scene_extra_lights();
@@ -597,12 +624,17 @@ const GlueBackdrop::Frame* GlueBackdrop::scene_frame(const std::string& cutscene
     {
         OMC_PROF_SCOPE("bd.render");
         render::kept_scene_tag() = overlay ? cutscene_path + "!over" : cutscene_path;
-        ++ui_repaint().scene_renders;
+        if (!render::layer_sink()) ++ui_repaint().scene_renders;
         img = scene_renderer_(store_, poses, cam, w, h, env);
         render::kept_scene_tag().clear();
     }
     extra.clear();
-    if (img.size() != std::size_t(w) * h * 4) return nullptr;
+    if (const render::LayerSink* sink = render::layer_sink()) {
+        if (!sink->got) return nullptr;
+        img.clear();
+    } else if (img.size() != std::size_t(w) * h * 4) {
+        return nullptr;
+    }
     if (!overlay)
         for (std::size_t i = 3; i < img.size(); i += 4) img[i] = 255;
     Frame& slot = frames_[overlay ? cutscene_path + "!over" : cutscene_path];
@@ -616,6 +648,11 @@ const GlueBackdrop::Frame* GlueBackdrop::scene_frame(const std::string& cutscene
 bool GlueBackdrop::switched_off() {
     static const bool off = std::getenv("OMC_GLUE_BACKDROP_OLD") != nullptr;
     return off;
+}
+
+bool GlueBackdrop::uses_scene(const std::string& cutscene_path) {
+    const GlueCutscene& c = cutscene(cutscene_path);
+    return c.ok && c.camera.found && scene_renderer_ && !actors_old();
 }
 
 const GlueCutscene& GlueBackdrop::cutscene(const std::string& cutscene_path) {
@@ -691,7 +728,7 @@ void GlueBackdrop::ahead(const std::string& cutscene_path, std::uint32_t w, std:
     portrait_time_ms() = float(t_next);
     render::scene_ahead() = true;
     try {
-        renderer_(store_, p->model, p->fov_rad, p->cam_bone, p->znear, p->zfar, w, h, p->light.found ? &p->light : nullptr);
+        renderer_(store_, p->model, cutscene_wide_fovy(cutscene_path, p->fov_rad, float(w) / float(h)), p->cam_bone, p->znear, p->zfar, w, h, p->light.found ? &p->light : nullptr);
     } catch (...) {
     }
     render::scene_ahead() = false;
@@ -740,7 +777,7 @@ const GlueBackdrop::Frame* GlueBackdrop::frame_now(const std::string& cutscene_p
     }
     const float keep = portrait_time_ms();
     portrait_time_ms() = float(t);
-    std::vector<std::uint8_t> img = renderer_(store_, p->model, p->fov_rad, p->cam_bone, p->znear, p->zfar, w, h, p->light.found ? &p->light : nullptr);
+    std::vector<std::uint8_t> img = renderer_(store_, p->model, cutscene_wide_fovy(cutscene_path, p->fov_rad, float(w) / float(h)), p->cam_bone, p->znear, p->zfar, w, h, p->light.found ? &p->light : nullptr);
     portrait_time_ms() = keep;
     if (img.size() != std::size_t(w) * h * 4) {
         if (!slot.rgba.empty() && slot.w == w && slot.h == h) return &slot;
@@ -753,6 +790,58 @@ const GlueBackdrop::Frame* GlueBackdrop::frame_now(const std::string& cutscene_p
     slot.h = h;
     slot.t_ms = t;
     return &slot;
+}
+
+bool GlueBackdrop::layers(const std::string& cutscene_path, std::uint32_t w, std::uint32_t h, double t_ms, std::shared_ptr<render::LayerImage>& back,
+                          std::shared_ptr<render::LayerImage>& over) {
+    back.reset();
+    over.reset();
+    if (!w || !h || !renderer_ || failed_.count(cutscene_path)) return false;
+    const double t = anim_old() || t_ms <= 0.0 ? 0.0 : std::floor(t_ms / kFrameStepMs) * kFrameStepMs;
+    struct Sunk {
+        render::LayerSink sink;
+        Sunk(std::uint32_t sw, std::uint32_t sh, bool so) {
+            sink.w = sw;
+            sink.h = sh;
+            sink.over = so;
+            render::layer_sink() = &sink;
+        }
+        ~Sunk() { render::layer_sink() = nullptr; }
+        Sunk(const Sunk&) = delete;
+        Sunk& operator=(const Sunk&) = delete;
+    };
+    const auto one = [&](const std::string& path, bool overlay, std::shared_ptr<render::LayerImage>& to) {
+        const GlueCutscene& c = cutscene(path);
+        if (!c.ok) return false;
+        Sunk s(w, h, overlay);
+        if (c.camera.found && scene_renderer_ && !actors_old()) {
+            const bool drawn = scene_frame(path, c, w, h, overlay && over_step_old() ? t_ms : t, overlay) != nullptr;
+            to = s.sink.got;
+            return drawn;
+        }
+        if (overlay) return false;
+        const MeleeModels::Portrait* p = models_.camera_model(store_, c.model, c.light);
+        if (!p) return false;
+        const float keep = portrait_time_ms();
+        portrait_time_ms() = float(t);
+        renderer_(store_, p->model, cutscene_wide_fovy(cutscene_path, p->fov_rad, float(w) / float(h)), p->cam_bone, p->znear, p->zfar, w, h, p->light.found ? &p->light : nullptr);
+        portrait_time_ms() = keep;
+        to = s.sink.got;
+        return to != nullptr;
+    };
+    const std::size_t bar = cutscene_path.find('|');
+    if (!one(cutscene_path.substr(0, bar), false, back)) {
+        failed_.insert(cutscene_path);
+        return false;
+    }
+    if (bar != std::string::npos) one(cutscene_path.substr(bar + 1), true, over);
+    return true;
+}
+
+std::uint32_t portrait_supersample(std::uint32_t w, std::uint32_t h, bool phone) {
+    static const char* const set = std::getenv("OMC_PORTRAIT_SS");
+    if (set) return std::uint32_t(std::clamp(std::atoi(set), 1, 4));
+    return phone && std::uint64_t(w) * h > 640u * 360u ? 1u : 2u;
 }
 
 bool box_downsample_switched_old() {

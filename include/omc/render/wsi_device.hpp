@@ -1,27 +1,5 @@
 #pragma once
 
-#if defined(__ANDROID__)
-#include <android/native_window.h>
-#ifndef VK_USE_PLATFORM_ANDROID_KHR
-#define VK_USE_PLATFORM_ANDROID_KHR
-#endif
-#else
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef UNICODE
-#define UNICODE
-#endif
-#ifndef _UNICODE
-#define _UNICODE
-#endif
-#include <windows.h>
-
-#define VK_USE_PLATFORM_WIN32_KHR
-#endif
 #include <vulkan/vulkan.h>
 
 #include <cstdint>
@@ -31,6 +9,8 @@
 #include <string>
 #include <vector>
 
+#include "omc/platform/window_surface.hpp"
+#include "omc/render/block_texture.hpp"
 #include "omc/render/vk_helpers.hpp"
 #include "omc/render/vk_raii.hpp"
 #include "omc/render/window.hpp"
@@ -76,43 +56,14 @@ struct WsiDevice {
     VkQueue side_queue = VK_NULL_HANDLE;
 };
 
-#if defined(__ANDROID__)
-struct NativeSurface {
-    ANativeWindow* window = nullptr;
-};
-inline const char* const kNativeSurfaceExtension = VK_KHR_ANDROID_SURFACE_EXTENSION_NAME;
-inline VkSurfaceKHR create_native_surface(VkInstance inst, const NativeSurface& ns) {
-    VkAndroidSurfaceCreateInfoKHR sci{};
-    sci.sType = VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR;
-    sci.window = ns.window;
-    VkSurfaceKHR s = VK_NULL_HANDLE;
-    if (vkCreateAndroidSurfaceKHR(inst, &sci, nullptr, &s) != VK_SUCCESS) return VK_NULL_HANDLE;
-    return s;
-}
-#else
-struct NativeSurface {
-    HINSTANCE hinst = nullptr;
-    HWND hwnd = nullptr;
-};
-inline const char* const kNativeSurfaceExtension = VK_KHR_WIN32_SURFACE_EXTENSION_NAME;
-inline VkSurfaceKHR create_native_surface(VkInstance inst, const NativeSurface& ns) {
-    VkWin32SurfaceCreateInfoKHR wsci{};
-    wsci.sType = VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR;
-    wsci.hinstance = ns.hinst;
-    wsci.hwnd = ns.hwnd;
-    VkSurfaceKHR s = VK_NULL_HANDLE;
-    if (vkCreateWin32SurfaceKHR(inst, &wsci, nullptr, &s) != VK_SUCCESS) return VK_NULL_HANDLE;
-    return s;
-}
-#endif
-
-inline WsiDevice create_wsi_device(const NativeSurface& native, const char* ctx,
+inline WsiDevice create_wsi_device(const platform::NativeHandle& native, const char* ctx,
                                    uint32_t* val_errors) {
     auto fail = [ctx](const char* what) {
         throw WindowUnavailable(std::string(ctx) + what);
     };
 
     WsiDevice w;
+    const char* const surface_extension = platform::host_surface_extension();
 
     uint32_t nlayers = 0;
     vkEnumerateInstanceLayerProperties(&nlayers, nullptr);
@@ -124,11 +75,11 @@ inline WsiDevice create_wsi_device(const NativeSurface& native, const char* ctx,
     if (niexts) vkEnumerateInstanceExtensionProperties(nullptr, &niexts, iexts.data());
 
     if (!wsi::has_ext(iexts, VK_KHR_SURFACE_EXTENSION_NAME) ||
-        !wsi::has_ext(iexts, kNativeSurfaceExtension))
+        !wsi::has_ext(iexts, surface_extension))
         fail("native surface instance extensions unavailable");
 
     std::vector<const char*> want_ext = {VK_KHR_SURFACE_EXTENSION_NAME,
-                                         kNativeSurfaceExtension};
+                                         surface_extension};
     std::vector<const char*> want_layer;
     const char* want_validation = std::getenv("OMC_VK_VALIDATION");
     const bool validation = want_validation && *want_validation && *want_validation != '0' &&
@@ -179,7 +130,7 @@ inline WsiDevice create_wsi_device(const NativeSurface& native, const char* ctx,
         }
     }
 
-    VkSurfaceKHR rawSurf = create_native_surface(rawInst, native);
+    VkSurfaceKHR rawSurf = platform::host_create_surface(rawInst, native);
     if (rawSurf == VK_NULL_HANDLE)
         fail("native surface creation failed");
     w.surface = Unique<VkSurfaceKHR>(
@@ -204,6 +155,7 @@ inline WsiDevice create_wsi_device(const NativeSurface& native, const char* ctx,
     vkGetPhysicalDeviceFeatures(w.pd, &have);
     VkPhysicalDeviceFeatures want{};
     want.samplerAnisotropy = have.samplerAnisotropy;
+    enable_block_textures(w.pd, have, want);
     VkDeviceCreateInfo dci{};
     dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
     dci.queueCreateInfoCount = 1;

@@ -58,6 +58,8 @@ public:
     LoadingScreen& operator=(const LoadingScreen&) = delete;
 
     void progress(float frac, const std::string& label);
+    bool holds() const;
+    void hold(float frac, const std::string& label);
     void close();
 
 private:

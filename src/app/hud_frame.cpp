@@ -3,7 +3,7 @@
 #include <cstring>
 
 #include "omc/app/overlay_draw.hpp"
-#include "omc/app/ui_canvas.hpp"
+#include "omc/ui/ui_canvas.hpp"
 #include "omc/core/env_once.hpp"
 #include "omc/sim/world.hpp"
 
@@ -130,7 +130,7 @@ void HudFrame::join_spans() {
 void hud_frame_key(HudFrameKey& key, const HudContent& content, const sim::World& world, float map_w,
                    float map_h, std::uint32_t out_w, std::uint32_t out_h, const CameraFootprint* cam,
                    const MinimapBackdrop* backdrop, const ConsolePanel* console) {
-    const auto& [minerals, gas, supply_used, supply_max, game_seconds, resources_hidden, supply_hidden,
+    const auto& [minerals, gas, supply_used, supply_max, game_seconds, resources_hidden, supply_hidden, minimap_off,
                  widget_art, idle_workers, army_units, warp_gates_ready, equipment, lead_kills,
                  selection_count, selection_owned, selection_summary, lead_unit, lead_wireframe, messages,
                  pings, marks, minimap_icons, resource_rgb, frustum_rgb, border_rgb, border_px, error_style,
@@ -157,7 +157,8 @@ void hud_frame_key(HudFrameKey& key, const HudContent& content, const sim::World
     }
     key.base_end = key.bytes.size();
 
-    const HudRect mm = hud_minimap_rect(out_w, out_h, console);
+    const HudRect mm = minimap_off ? HudRect{} : hud_minimap_rect(out_w, out_h, console);
+    key.put(minimap_off);
     key.put(mm.x0);
     key.put(mm.y0);
     key.put(mm.x1);

@@ -60,7 +60,28 @@ bool anim_arg_is_flags(const std::string& arg) {
     return true;
 }
 
+static void read_anim_timing(const std::vector<std::string>& args, std::size_t at, AnimArgs& out) {
+    static const bool kOld = std::getenv("OMC_ANIM_PLAY_ARGS_OLD") != nullptr;
+    if (kOld || at != 2 || at >= args.size()) return;
+    for (const std::string& p : split_props(args[at]))
+        if (p == "RandomStartOffset") out.random_start = true;
+    const auto number = [&](std::size_t i, float& v) {
+        if (i >= args.size() || !is_number(args[i])) return false;
+        v = float(std::atof(args[i].c_str()));
+        return true;
+    };
+    float v = 0.0f;
+    if (!number(at + 1, v)) return;
+    if (v >= 0.0f) out.blend_in_ms = v * 1000.0f;
+    if (!number(at + 2, v)) return;
+    if (v >= 0.0f) out.blend_out_ms = v * 1000.0f;
+    if (at + 4 >= args.size() || !number(at + 3, v) || v <= 0.0f) return;
+    if (args[at + 4] == "AsDuration") out.duration_ms = v * 1000.0f;
+    if (args[at + 4] == "AsTimeScale") out.time_scale = v;
+}
+
 AnimArgs anim_args_of(const std::vector<std::string>& args) {
+    static const bool kMissingOld = std::getenv("OMC_ANIM_MISSING_OLD") != nullptr;
     AnimArgs out;
     if (args.size() < 2) return out;
     std::size_t end = args.size();
@@ -71,12 +92,14 @@ AnimArgs anim_args_of(const std::vector<std::string>& args) {
         if (anim_arg_is_flags(a))
             for (const std::string& p : split_props(a)) {
                 if (p == "NonLooping") non_looping = true;
+                if (p == "FullMatch") out.full_match = !kMissingOld;
                 if (p == "Looping" || p == "PlayForever") looping = true;
             }
         --end;
     }
     out.looping = non_looping ? false : (looping ? true : true);
     out.loop_flagged = non_looping || looping;
+    read_anim_timing(args, end, out);
     for (std::size_t i = 1; i < end; ++i) {
         for (std::string& p : split_props(args[i])) out.props.push_back(std::move(p));
     }

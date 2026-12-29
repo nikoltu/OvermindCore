@@ -3,8 +3,11 @@
 #include <array>
 #include <cstdint>
 
-#include "omc/app/replay.hpp"
-#include "omc/sim/world.hpp"
+#include "omc/session/replay.hpp"
+
+namespace omc::sim {
+class World;
+}
 
 namespace omc::app {
 

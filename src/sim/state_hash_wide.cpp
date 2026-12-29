@@ -53,6 +53,7 @@ struct WideHash {
         put(c.missile);
         put(c.marker);
         put(c.virtual_unit);
+        put(c.period_index);
     }
     void order_flags(const Order& o) {
         put((o.exact_arrival ? 1 : 0) | (o.on_point ? 2 : 0) | (o.lone ? 4 : 0) | (o.contact ? 8 : 0) | (o.walk_in ? 16 : 0) |
@@ -119,9 +120,9 @@ std::uint64_t World::state_hash_state(std::uint64_t h) const {
     if (stance_any_)
         for (const Stance s : stance_) w.put(int(s));
     w.begin(2);
-    w.put(marker_seq_);
+    w.put(effect_state_.marker_seq);
     w.put(last_progress_tick_);
-    for (const ScanSweep::Scan& s : scan_sweep_.all()) {
+    for (const ScanSweep::Scan& s : map_.scan_sweep.all()) {
         w.item(3, std::uint32_t(s.player));
         w.put(s.x);
         w.put(s.y);
@@ -130,7 +131,7 @@ std::uint64_t World::state_hash_state(std::uint64_t h) const {
         w.put(s.detect);
         w.put(s.follow, kNoTarget);
     }
-    for (const DeathReveal::Reveal& r : death_reveal_.all()) {
+    for (const DeathReveal::Reveal& r : map_.death_reveal.all()) {
         w.item(4, std::uint32_t(r.player));
         w.put(r.x);
         w.put(r.y);
@@ -145,48 +146,48 @@ std::uint64_t World::state_hash_state(std::uint64_t h) const {
     }
     w.begin(6);
     for (const Fixed c : supply_ceiling_) w.put(c, Fixed::from_int(200));
-    for (const auto& [key, m] : behavior_upgrade_mods_) {
+    for (const auto& [key, m] : effect_state_.behavior_upgrade_mods) {
         w.item(7, (std::uint64_t(std::uint32_t(key.first)) << 32) | key.second);
         w.put(m.move_speed_mult);
         w.put(m.accel_mult);
     }
-    for (const Watchtower& t : watchtowers_) {
+    for (const Watchtower& t : map_.watchtowers) {
         w.item(8, t.tower_id);
         w.put(t.owner, -1);
     }
-    for (const Destructible& d : destructibles_) {
+    for (const Destructible& d : map_.destructibles) {
         w.item(9, d.id);
         w.put(d.cleared);
     }
-    for (std::size_t i = 0; i < conjoined_.size(); ++i) {
+    for (std::size_t i = 0; i < map_.conjoined.size(); ++i) {
         w.item(10, i);
-        w.put(conjoined_[i].collapsed);
+        w.put(map_.conjoined[i].collapsed);
     }
 
-    for (std::size_t i = 0; i < knockbacks_.size(); ++i) {
+    for (std::size_t i = 0; i < combat_.knockbacks.size(); ++i) {
         w.item(11, i);
-        w.put(knockbacks_[i].dx);
-        w.put(knockbacks_[i].dy);
-        w.put(knockbacks_[i].speed);
+        w.put(combat_.knockbacks[i].dx);
+        w.put(combat_.knockbacks[i].dy);
+        w.put(combat_.knockbacks[i].speed);
     }
-    for (std::size_t i = 0; i < force_fields_.size(); ++i) {
+    for (std::size_t i = 0; i < combat_.force_fields.size(); ++i) {
         w.item(12, i);
-        w.put(force_fields_[i].radius);
-        w.put(force_fields_[i].unit_tag);
+        w.put(combat_.force_fields[i].radius);
+        w.put(combat_.force_fields[i].unit_tag);
     }
-    for (std::size_t i = 0; i < charge_pools_.size(); ++i) {
+    for (std::size_t i = 0; i < effect_state_.charge_pools.size(); ++i) {
         w.item(13, i);
-        w.put(charge_pools_[i].max);
-        w.put(charge_pools_[i].use_ticks);
+        w.put(effect_state_.charge_pools[i].max);
+        w.put(effect_state_.charge_pools[i].use_ticks);
     }
-    for (const Carrier& c : carriers_) {
+    for (const Carrier& c : production_.carriers) {
         w.item(14, c.carrier);
         w.put(c.launch_idx);
         w.put(c.launch_timer);
         w.put(c.auto_build);
     }
-    for (std::size_t i = 0; i < novas_.size(); ++i) {
-        const Nova& n = novas_[i];
+    for (std::size_t i = 0; i < production_.novas.size(); ++i) {
+        const Nova& n = production_.novas[i];
         if (!n.active) continue;
         w.item(15, i);
         w.put(n.tx);
@@ -197,12 +198,12 @@ std::uint64_t World::state_hash_state(std::uint64_t h) const {
         w.put(n.duration);
         w.put(n.caster, kNoTarget);
     }
-    for (const PendingResearch& p : research_pending_) {
+    for (const PendingResearch& p : production_.research_pending) {
         w.item(16, p.producer);
         w.put(p.minerals);
         w.put(p.gas);
     }
-    for (const Pending& p : pending_) {
+    for (const Pending& p : production_.pending) {
         w.item(17, p.producer);
         w.put(p.proto.player);
         w.put(p.mineral_cost);
@@ -211,15 +212,15 @@ std::uint64_t World::state_hash_state(std::uint64_t h) const {
         w.put(p.rally_from, kNoTarget);
         w.put(p.egg, kNoTarget);
     }
-    for (const WorkerBuild& b : worker_builds_) {
+    for (const WorkerBuild& b : production_.worker_builds) {
         w.item(18, b.builder);
         w.put(b.proto.player);
         w.put(b.mineral_cost);
         w.put(b.gas_cost);
     }
 
-    for (std::size_t i = 0; i < persistents_.size(); ++i) {
-        const PersistentInstance& p = persistents_[i];
+    for (std::size_t i = 0; i < effect_state_.persistents.size(); ++i) {
+        const PersistentInstance& p = effect_state_.persistents[i];
         w.item(19, i);
         w.put(p.radius);
         w.put(p.period);
@@ -244,27 +245,29 @@ std::uint64_t World::state_hash_state(std::uint64_t h) const {
         w.put(p.missile);
         w.put(p.channeled);
         w.put(p.marker);
+        w.put(p.radius_bonus);
+        w.put(p.first_index, -1);
         for (const EffectFrame& f : p.frames) w.frame(f);
         w.behavior(p.on_hit);
     }
-    for (std::size_t i = 0; i < healers_.size(); ++i) {
+    for (std::size_t i = 0; i < effect_state_.healers.size(); ++i) {
         w.item(20, i);
-        w.put(healers_[i].heal_rate);
-        w.put(healers_[i].drain_factor);
-        w.put(healers_[i].range);
+        w.put(effect_state_.healers[i].heal_rate);
+        w.put(effect_state_.healers[i].drain_factor);
+        w.put(effect_state_.healers[i].range);
     }
-    for (std::size_t i = 0; i < pending_hits_.size(); ++i) {
+    for (std::size_t i = 0; i < combat_.pending_hits.size(); ++i) {
         w.item(21, i);
-        w.put(pending_hits_[i].slot);
-        w.put(pending_hits_[i].born);
-        w.put(pending_hits_[i].launch_x);
-        w.put(pending_hits_[i].launch_y);
+        w.put(combat_.pending_hits[i].slot);
+        w.put(combat_.pending_hits[i].born);
+        w.put(combat_.pending_hits[i].launch_x);
+        w.put(combat_.pending_hits[i].launch_y);
     }
-    for (const TurretAim& a : turret_aims_) {
+    for (const TurretAim& a : combat_.turret_aims) {
         w.item(22, a.unit);
         w.context(a.ctx);
     }
-    for (const PendingEffect& e : pending_effects_) {
+    for (const PendingEffect& e : combat_.pending_effects) {
         w.item(23, e.id);
         w.put(e.lx);
         w.put(e.ly);
@@ -272,14 +275,14 @@ std::uint64_t World::state_hash_state(std::uint64_t h) const {
         w.put(e.born);
         w.context(e.ctx);
     }
-    for (const PendingStrike& s : pending_strikes_) {
+    for (const PendingStrike& s : combat_.pending_strikes) {
         w.item(24, s.attacker);
         w.put(s.bamt);
         w.put(s.ar, one);
         w.put(s.battr);
         w.put(s.slot);
     }
-    for (const std::vector<PendingSpawn>* list : {&pending_spawns_, &delayed_spawns_})
+    for (const std::vector<PendingSpawn>* list : {&effect_state_.pending_spawns, &effect_state_.delayed_spawns})
         for (std::size_t i = 0; i < list->size(); ++i) {
             const PendingSpawn& s = (*list)[i];
             w.item(25, i);
@@ -302,7 +305,7 @@ std::uint64_t World::state_hash_state(std::uint64_t h) const {
             w.put(s.face_source);
             w.put(s.facing);
         }
-    for (const BehaviorFx& f : behavior_fx_) {
+    for (const BehaviorFx& f : effect_state_.behavior_fx) {
         w.item(26, f.holder);
         w.put(f.ref, kNoEffect);
         w.put(f.caster, kNoTarget);

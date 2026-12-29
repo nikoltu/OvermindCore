@@ -1,4 +1,6 @@
 #include "omc/app/platform.hpp"
+#include "omc/app/shell_emblem.hpp"
+#include "omc/app/splash_painter.hpp"
 #include "omc/core/client_identity.hpp"
 #include "omc/platform/app_host.hpp"
 
@@ -6,6 +8,7 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -13,12 +16,16 @@
 #include <atomic>
 #include <cctype>
 #include <cerrno>
+#include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <mutex>
+#include <thread>
 
 namespace fs = std::filesystem;
 
@@ -202,15 +209,82 @@ std::unique_ptr<Listener> listen_tcp(int port, std::string& error) {
 struct LoadingScreen::Impl {
     std::string title;
     float frac = 0.0f;
+    std::string stage;
+    bool stop = false;
+    int w = 0, h = 0;
+    SplashInsets safe;
+    std::mutex mu;
+    std::condition_variable wake;
+    std::thread painter;
+
+    void run() {
+        ::setpriority(PRIO_PROCESS, id_t(::gettid()), 10);
+        try {
+            paint();
+        } catch (const std::exception& e) {
+            __android_log_print(ANDROID_LOG_WARN, identity::kSlug, "loading screen stopped: %s", e.what());
+        }
+        omc::platform::host_detach_worker();
+    }
+
+    void paint() {
+        const auto start = std::chrono::steady_clock::now();
+        const IconAtlas::Icon& mark = shell_emblem(false);
+        SplashPainter art(w, h, safe, identity::kWordmark, SplashImage{mark.rgba.data(), int(mark.w), int(mark.h)});
+        auto send = [&](int id, const SplashLayer& l) {
+            if (l.changed) omc::platform::host_loading_layer(id, l.x, l.y, l.w, l.h, art.width(), art.height(), l.rgba.data());
+        };
+        send(0, art.base());
+        for (;;) {
+            float now_frac = 0.0f;
+            std::string now_stage;
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                if (stop) return;
+                now_frac = frac;
+                now_stage = stage;
+            }
+            if (!omc::platform::host_paused()) {
+                art.update(std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count(), now_frac, now_stage);
+                for (int i = 0; i < int(art.overlays().size()); ++i) send(i + 1, art.overlays()[std::size_t(i)]);
+            }
+            std::unique_lock<std::mutex> lk(mu);
+            if (wake.wait_for(lk, std::chrono::milliseconds(SplashPainter::kFrameMs), [this] { return stop; })) return;
+        }
+    }
 };
 
-LoadingScreen::LoadingScreen(const std::string& title) : impl_(std::make_unique<Impl>()) { impl_->title = title; }
+LoadingScreen::LoadingScreen(const std::string& title) : impl_(std::make_unique<Impl>()) {
+    impl_->title = title;
+    const char* old = std::getenv("OMC_SPLASH_OLD");
+    if (old && *old && *old != '0') return;
+    omc::platform::host_window_size(impl_->w, impl_->h);
+    if (impl_->w <= 0 || impl_->h <= 0) {
+        impl_->w = 1920;
+        impl_->h = 1080;
+    }
+    const omc::platform::HostInsets in = omc::platform::host_safe_insets();
+    impl_->safe = SplashInsets{in.left, in.top, in.right, in.bottom};
+    impl_->painter = std::thread([self = impl_.get()] { self->run(); });
+}
 
 LoadingScreen::~LoadingScreen() { close(); }
 
+bool LoadingScreen::holds() const {
+    const char* old = std::getenv("OMC_SPLASH_GAP_OLD");
+    return impl_ && impl_->painter.joinable() && !(old && *old && *old != '0');
+}
+
+void LoadingScreen::hold(float frac, const std::string& label) {
+    if (!impl_) return;
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    impl_->frac = frac;
+    impl_->stage = label;
+}
+
 void LoadingScreen::progress(float frac, const std::string& label) {
     if (!impl_) return;
-    impl_->frac = frac;
+    hold(frac, label);
     __android_log_print(ANDROID_LOG_INFO, identity::kSlug, "%s %3d%% %s", impl_->title.c_str(), int(frac * 100.0f), label.c_str());
     omc::platform::host_loading(std::clamp(int(frac * 100.0f), 0, 100));
     static const bool old = std::getenv("OMC_LOADING_PUMP_OLD") != nullptr;
@@ -218,7 +292,16 @@ void LoadingScreen::progress(float frac, const std::string& label) {
 }
 
 void LoadingScreen::close() {
-    if (impl_) omc::platform::host_loading(-1);
+    if (!impl_) return;
+    if (impl_->painter.joinable()) {
+        {
+            std::lock_guard<std::mutex> lk(impl_->mu);
+            impl_->stop = true;
+        }
+        impl_->wake.notify_all();
+        impl_->painter.join();
+    }
+    omc::platform::host_loading(-1);
     impl_.reset();
 }
 

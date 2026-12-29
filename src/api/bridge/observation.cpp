@@ -7,7 +7,7 @@
 #include "omc/api/bridge.hpp"
 #include "omc/api/orders.hpp"
 #include "omc/api/truth_pack.hpp"
-#include "omc/app/ability.hpp"
+#include "omc/rules/ability.hpp"
 #include "omc/app/melee_game.hpp"
 #include "omc/sim/world.hpp"
 

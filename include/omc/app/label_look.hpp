@@ -43,6 +43,5 @@ struct FaceScope {
     FaceScope(const FaceScope&) = delete;
     FaceScope& operator=(const FaceScope&) = delete;
 };
-LabelLook resolve_label_style(const ui::StyleSet* styles, const std::string& authored, int race);
 
 }

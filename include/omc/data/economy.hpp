@@ -2,12 +2,13 @@
 
 #include <string>
 
-#include "omc/data/catalog.hpp"
 #include "omc/data/production.hpp"
 #include "omc/data/requirements.hpp"
-#include "omc/sim/fixed.hpp"
+#include "omc/core/fixed.hpp"
 
 namespace omc::data {
+
+class Catalog;
 
 struct UnitCost {
     int minerals = 0;

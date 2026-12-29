@@ -1,4 +1,5 @@
 #include "omc/campaign/conversation_state.hpp"
+#include "omc/core/xml.hpp"
 
 #include <cstdlib>
 
@@ -58,7 +59,7 @@ void apply_index(ConversationIndex& x, const core::XmlNode& n) {
     if (const std::string* v = field(n, "MoviePath")) x.movie_path = *v;
     if (const std::string* v = field(n, "ImageAttach")) x.attach_point = *v;
     if (const std::string* v = field(n, "Color")) x.color = *v;
-    if (const std::string* v = field(n, "ImageEdge")) x.image_edge = std::atoi(v->c_str());
+    if (const std::string* v = field(n, "ImageEdge")) x.image_edge = *v == "Top" ? 0 : *v == "Left" ? 1 : *v == "Bottom" ? 2 : *v == "Right" ? 3 : std::atoi(v->c_str());
     for (const core::XmlNode& c : n.children) {
         if (c.name == "InfoText") {
             apply_entry(x.text, c, [](std::string& t, const core::XmlNode& e) {

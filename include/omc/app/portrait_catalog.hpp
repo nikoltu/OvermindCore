@@ -1,13 +1,10 @@
 #pragma once
-#include <map>
 #include <string>
 #include <vector>
 
 #include "omc/app/melee_game.hpp"
-#include "omc/app/race.hpp"
-#include "omc/render/input.hpp"
+#include "omc/session/race.hpp"
 #include "omc/render/scene.hpp"
-#include "omc/sim/world.hpp"
 #include "omc/app/ui_icons.hpp"
 #include "omc/data/strings.hpp"
 
@@ -58,6 +55,7 @@ public:
     const IconAtlas::Icon* texture(casc::Storage& store, const std::string& name);
 
     bool scan(const data::Catalog& cat, casc::Storage& store, int budget);
+    std::size_t picture_bytes() const { return atlas_.bytes(); }
     bool scanned() const { return scan_done_; }
     int scan_done() const { return int(cursor_); }
     int scan_total() const { return int(todo_.size()); }
@@ -71,9 +69,10 @@ private:
         char race = 'N';
     };
     void plan(const data::Catalog& cat);
+    const IconAtlas::Icon* cropped(const std::string& key, const IconAtlas::Icon& src);
+    IconAtlas::Size measured(casc::Storage& store, const std::string& name);
     const IconAtlas::Icon* resolve(const data::Catalog& cat, casc::Storage& store, const PortraitRef& ref, Race race, std::string* key);
     IconAtlas atlas_;
-    std::map<std::string, IconAtlas::Icon> framed_;
     data::StringTable hero_text_;
     std::vector<Entry> units_, heroes_;
     std::vector<Todo> todo_;

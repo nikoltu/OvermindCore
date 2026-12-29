@@ -6,12 +6,14 @@
 #include <cmath>
 #include <cstdlib>
 #include <functional>
+#include <mutex>
 #include <queue>
 #include <stdexcept>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
 
+#include "omc/core/xml.hpp"
 #include "omc/ui/font.hpp"
 
 namespace omc::ui {
@@ -203,6 +205,10 @@ std::vector<std::string> LayoutSet::parse_includes(const std::string& xml) {
 
 void LayoutSet::add(const std::string& path, Layout layout) {
     docs.push_back({desc_name_of(path), path, std::move(layout)});
+    if (indexed_ + 1 != docs.size()) return;
+    const auto& all = docs.back().layout.constants;
+    for (std::size_t i = all.size(); i-- > 0;) constant_at_[all[i].first] = {indexed_, i};
+    ++indexed_;
 }
 
 void LayoutSet::add_xml(const std::string& path, const std::string& xml) {
@@ -210,6 +216,11 @@ void LayoutSet::add_xml(const std::string& path, const std::string& xml) {
 }
 
 const std::string* LayoutSet::constant(const std::string& name) const {
+    static const bool kSearch = std::getenv("OMC_LAYOUT_CONST_OLD") != nullptr;
+    if (!kSearch && indexed_ == docs.size()) {
+        const auto it = constant_at_.find(name);
+        return it == constant_at_.end() ? nullptr : &docs[it->second.first].layout.constants[it->second.second].second;
+    }
     for (auto it = docs.rbegin(); it != docs.rend(); ++it)
         if (const std::string* v = it->layout.constant(name)) return v;
     return nullptr;
@@ -220,6 +231,13 @@ std::string LayoutSet::resolve(const std::string& value) const {
     if (h == 0 || value.size() <= std::size_t(h)) return value;
     return scoped_constant(value.substr(std::size_t(h)), h, scope,
                            [this](const std::string& n) { return constant(n); }, value);
+}
+
+namespace {
+std::mutex& frames_lock() {
+    static std::mutex m;
+    return m;
+}
 }
 
 void LayoutSet::drop_frames(Doc& d) const {
@@ -234,12 +252,15 @@ const Frame* LayoutSet::find_template(const std::string& path) const {
     const Layout* doc = nullptr;
     for (auto it = docs.rbegin(); it != docs.rend(); ++it)
         if (it->name == seg[0]) {
-            if (it->frames_dropped && reader) {
-                try {
-                    it->layout.frames = parse_layout(reader(it->path)).frames;
-                } catch (const std::exception&) {
+            if (reader && __atomic_load_n(&it->frames_dropped, __ATOMIC_ACQUIRE)) {
+                std::lock_guard<std::mutex> lk(frames_lock());
+                if (it->frames_dropped) {
+                    try {
+                        it->layout.frames = parse_layout(reader(it->path)).frames;
+                    } catch (const std::exception&) {
+                    }
+                    __atomic_store_n(&it->frames_dropped, false, __ATOMIC_RELEASE);
                 }
-                it->frames_dropped = false;
             }
             doc = &it->layout;
             break;
@@ -1517,6 +1538,10 @@ std::string StyleSet::expand(std::string v) const {
 }
 
 void StyleSet::ingest(const std::string& xml) {
+    {
+        const std::lock_guard<std::mutex> hold(memo_.lock);
+        memo_.seen.clear();
+    }
     core::XmlNode root;
     try {
         root = core::xml_parse(xml);
@@ -1560,6 +1585,17 @@ void StyleSet::ingest(const std::string& xml) {
 }
 
 FontStyle StyleSet::resolve(const std::string& name) const {
+    static const bool old = std::getenv("OMC_STYLE_MEMO_OLD") != nullptr;
+    if (old) return resolve_now(name);
+    constexpr std::size_t cap = 2048;
+    const std::lock_guard<std::mutex> hold(memo_.lock);
+    const auto it = memo_.seen.find(name);
+    if (it != memo_.seen.end()) return it->second;
+    if (memo_.seen.size() >= cap) memo_.seen.clear();
+    return memo_.seen.emplace(name, resolve_now(name)).first->second;
+}
+
+FontStyle StyleSet::resolve_now(const std::string& name) const {
     FontStyle out;
     out.name = name;
     std::vector<std::pair<std::string, std::string>> merged;

@@ -283,6 +283,10 @@ struct M3Layer {
     std::uint32_t layr_version = 0;
     struct AnimRefs {
         float color[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+        std::uint16_t color_interp = 0, color_flags = 0;
+        std::uint32_t color_id = 0;
+        std::uint32_t color_moves = 0;
+        float color_first[4] = {0.0f, 0.0f, 0.0f, 1.0f};
         std::uint16_t bright_mult_interp = 0, bright_mult_flags = 0;
         std::uint32_t bright_mult_id = 0;
         float bright_mult = 1.0f;
@@ -339,7 +343,14 @@ enum M3Blend : std::uint32_t {
     kBlendAlphaBlend = 1,
     kBlendAdd = 2,
     kBlendAlphaAdd = 3,
+    kBlendMod = 4,
+    kBlendMod2x = 5,
 };
+
+inline bool material_is_modulate(const M3Material& m) {
+    static const bool kOld = std::getenv("OMC_MODULATE_BLEND_OLD") != nullptr;
+    return !kOld && (m.blend_mode == kBlendMod || m.blend_mode == kBlendMod2x);
+}
 
 inline bool material_is_additive(const M3Material& m) {
     return m.blend_mode == kBlendAdd || m.blend_mode == kBlendAlphaAdd;
@@ -512,6 +523,7 @@ struct M3TurretPart {
     float frame[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
     float yaw_min = 0.0f, yaw_max = 0.0f, pitch_min = 0.0f, pitch_max = 0.0f;
     float pivot[3] = {0.0f, 0.0f, 0.0f};
+    float share = 1.0f;
 };
 
 struct M3TurretGroup {
@@ -595,9 +607,12 @@ struct Model {
     struct SplatLayerImage {
         uint32_t w = 0, h = 0;
         std::vector<uint8_t> rgba;
+        std::vector<uint8_t> file;
+        bool whole() const { return w && h && (!file.empty() || rgba.size() >= size_t(w) * h * 4); }
     };
     std::vector<SplatLayerImage> splat_layers;
     std::vector<SplatLayerImage> splat_normals;
+    uint32_t splat_normal_kind = 0;
     std::vector<std::array<float, 3>> splat_height;
     uint32_t splat_w = 0, splat_h = 0;
     std::vector<uint8_t> splat_weights;
@@ -617,6 +632,7 @@ struct Model {
 };
 
 std::string m3_tag(uint32_t tag);
+void settle_layer_colours(Model& m);
 
 constexpr int kUntexturedRegion = -2;
 

@@ -1,11 +1,13 @@
 #pragma once
 
+#include <cstdint>
 #include <map>
 #include <string>
-
-#include "omc/data/catalog.hpp"
+#include <vector>
 
 namespace omc::data {
+
+class Catalog;
 
 struct EnvDirLight {
     bool present = false;
@@ -42,6 +44,7 @@ struct EnvLight {
 };
 
 EnvLight resolve_environment_light(const Catalog& cat, const std::string& tileset);
+std::vector<EnvLight> environment_day_frames(const Catalog& cat, const std::string& light_id);
 EnvLight resolve_map_environment(const Catalog& cat, const std::string& tileset);
 void overlay_map_light(EnvLight& env, const std::vector<uint8_t>& light_xml);
 void overlay_map_terrain(EnvLight& env, const std::vector<uint8_t>& terrain_xml, const std::string& tileset);

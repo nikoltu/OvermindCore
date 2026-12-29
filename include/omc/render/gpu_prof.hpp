@@ -8,7 +8,7 @@
 #include <string>
 #include <vector>
 
-#include "omc/render/frame_prof.hpp"
+#include "omc/core/frame_prof.hpp"
 #include "omc/render/scene.hpp"
 #include "omc/render/vk_raii.hpp"
 

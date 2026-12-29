@@ -3,8 +3,9 @@
 #include <string>
 #include <vector>
 
-#include "omc/app/ability.hpp"
-#include "omc/app/spawn.hpp"
+#include "omc/rules/ability.hpp"
+#include "omc/rules/spawn.hpp"
+#include "omc/data/catalog.hpp"
 
 namespace omc::app {
 

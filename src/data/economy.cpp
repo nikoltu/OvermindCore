@@ -1,4 +1,6 @@
 #include "omc/data/economy.hpp"
+#include "omc/core/xml.hpp"
+#include "omc/data/catalog.hpp"
 
 #include <algorithm>
 #include <cstdlib>

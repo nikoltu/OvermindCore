@@ -11,6 +11,8 @@ class StringTable {
 public:
     void load(const std::vector<uint8_t>& bytes);
     void load_text(const std::string& text);
+    std::vector<std::string> load_missing(const std::vector<uint8_t>& bytes);
+    void drop(const std::vector<std::string>& keys);
 
     std::string resolve(const std::string& ref) const;
 

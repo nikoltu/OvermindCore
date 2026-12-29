@@ -103,6 +103,9 @@ struct PerfOverlayPlace {
 };
 
 PerfOverlayPlace perf_overlay_place(std::uint32_t view_h, float ui_scale, float px_per_dp, int safe_left, int safe_top, int below);
+std::vector<std::string> perf_overlay_strip(const std::vector<std::string>& lines);
+void perf_overlay_fit(PerfOverlayPlace& at, const std::string& line, int room);
+PerfOverlayPlace perf_overlay_at_foot(PerfOverlayPlace at, std::uint32_t view_h, std::size_t lines);
 void perf_overlay_draw(std::vector<std::uint8_t>& out, std::uint32_t view_w, std::uint32_t view_h, const std::vector<std::string>& lines,
                        const PerfOverlayPlace& at);
 

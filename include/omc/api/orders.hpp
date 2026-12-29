@@ -1,11 +1,9 @@
 #pragma once
 
 #include <cstdint>
-#include <string>
 
 #include "omc/api/truth_pack.hpp"
 #include "omc/app/melee_game.hpp"
-#include "omc/sim/world.hpp"
 
 namespace SC2APIProtocol {
 class Unit;

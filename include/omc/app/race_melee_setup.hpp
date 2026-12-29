@@ -10,15 +10,15 @@
 
 #include "omc/ai/build_orders.hpp"
 #include "omc/ai/hd_builds.hpp"
+#include "omc/app/expansion_sites.hpp"
 #include "omc/app/map_melee_setup.hpp"
-#include "omc/app/map_world.hpp"
+#include "omc/rules/map_world.hpp"
 #include "omc/app/morph_plan.hpp"
 #include "omc/app/melee_game.hpp"
-#include "omc/app/race.hpp"
-#include "omc/render/input.hpp"
+#include "omc/session/race.hpp"
 #include "omc/render/scene.hpp"
-#include "omc/sim/world.hpp"
 #include "omc/sim/weapon.hpp"
+#include "omc/sim/ruleset.hpp"
 
 namespace omc::app {
 
@@ -54,7 +54,7 @@ inline MeleeProtos race_protos(const data::Catalog& cat, Race r) {
         pr.food_ceiling = cat.race_food_ceiling(*race_id);
         const int workers = cat.race_starting_unit_count(*race_id, u.worker);
         if (workers > 0) pr.worker_count = workers;
-        for (const data::Catalog::StartSlot& sl : cat.race_start_roster(*race_id)) {
+        for (const data::StartSlot& sl : cat.race_start_roster(*race_id)) {
             if (sl.unit.empty() || sl.unit == u.hall) continue;
             if (sl.unit == u.worker) {
                 pr.worker_offsets = sl.offsets;
@@ -352,7 +352,8 @@ inline std::vector<int> melee_slot_difficulties(const std::vector<MeleeSlot>& sl
 
 inline MeleeSetup melee_setup_for_map(const formats::LoadedMap& map, const data::Catalog& cat,
                                       const std::vector<MeleeSlot>& slots, int worker_count = -1, int patches = 8,
-                                      std::uint64_t start_seed = 0, bool any_pair = true) {
+                                      std::uint64_t start_seed = 0, bool any_pair = true,
+                                      std::uint32_t revision = sim::kSimulationRevision) {
     const std::vector<MeleeSlot> act = melee_active_slots(slots);
     if (act.size() < 2) throw std::invalid_argument("melee_setup_for_map: a melee needs two active slots or more");
     std::vector<int> teams;
@@ -435,7 +436,27 @@ inline MeleeSetup melee_setup_for_map(const formats::LoadedMap& map, const data:
             s.neutrals.push_back(std::move(n));
         }
     }
-    {
+    static const bool kExpansionSiteOld = std::getenv("OMC_EXPANSION_SITE_OLD") != nullptr;
+    if (!kExpansionSiteOld && revision >= sim::kRevisionWholeSites) {
+        std::vector<FixedPoint> patches_left, first_patches;
+        for (std::size_t ui = 0; ui < map.objects.units.size(); ++ui) {
+            const auto& u = map.objects.units[ui];
+            if (consumed[ui] || u.player > 0) continue;
+            const bool gas = u.unit_type.find("Geyser") != std::string::npos ||
+                             u.unit_type.find("Vespene") != std::string::npos;
+            if (gas || u.unit_type.find("Mineral") == std::string::npos) continue;
+            patches_left.emplace_back(sim::Fixed::from_double(u.x), sim::Fixed::from_double(u.y));
+        }
+        sim::Fixed stand = sim::Fixed::from_int(6);
+        if (!s.players.empty()) {
+            for (const MeleePos& m : s.players[0].mineral_positions) first_patches.emplace_back(m.x, m.y);
+            stand = expansion_stand({s.players[0].start.x, s.players[0].start.y}, first_patches);
+        }
+        for (const FixedPoint& at : expansion_sites(patches_left, stand, [&map](sim::Fixed x, sim::Fixed y) {
+                 return map.nav.is_blocked(x, y);
+             }))
+            s.expansion_sites.push_back({at.first, at.second});
+    } else {
         std::vector<std::array<double, 3>> cl;
         for (std::size_t ui = 0; ui < map.objects.units.size(); ++ui) {
             const auto& u = map.objects.units[ui];
@@ -502,11 +523,12 @@ inline MeleeSetup melee_setup_for_map(const formats::LoadedMap& map, const data:
 
 inline MeleeSetup melee_setup_for_map(const formats::LoadedMap& map, const data::Catalog& cat,
                                       Race r0, Race r1, int worker_count = -1, int patches = 8,
-                                      std::uint64_t start_seed = 0, bool any_pair = true) {
+                                      std::uint64_t start_seed = 0, bool any_pair = true,
+                                      std::uint32_t revision = sim::kSimulationRevision) {
     std::vector<MeleeSlot> slots(2);
     slots[0].race = r0;
     slots[1].race = r1;
-    return melee_setup_for_map(map, cat, slots, worker_count, patches, start_seed, any_pair);
+    return melee_setup_for_map(map, cat, slots, worker_count, patches, start_seed, any_pair, revision);
 }
 
 inline MeleeSetup mission_setup_for_map(const formats::LoadedMap& map, const data::Catalog& cat) {
@@ -523,7 +545,7 @@ inline MeleeSetup mission_setup_for_map(const formats::LoadedMap& map, const dat
         int n = 0;
         for (const auto& pu : map.objects.units)
             if (pu.player == p && placed_unit_spawns(pu)) { sx += pu.x; sy += pu.y; ++n; }
-        const int ax = n > 0 ? int(sx / n) : cx, ay = n > 0 ? int(sy / n) : cy;
+        const int ax = n > 0 ? whole_or_lowest(sx / n) : cx, ay = n > 0 ? whole_or_lowest(sy / n) : cy;
         MeleePlayerSetup ps = map_melee_player(pr, ax, ay, cx, cy, 0, 0);
         ps.mineral_positions.clear();
         ps.mineral_protos.clear();
@@ -557,8 +579,8 @@ inline MeleeSetup mission_setup_for_map(const formats::LoadedMap& map, const dat
             n.speed = Fixed();
             if (n.resource_left <= 0) n.resource_left = gas ? 2250 : 1500;
         }
-        n.x = Fixed::from_ratio(int(pu.x * 64.0f), 64);
-        n.y = Fixed::from_ratio(int(pu.y * 64.0f), 64);
+        n.x = Fixed::from_ratio(whole_or_lowest(pu.x * 64.0f), 64);
+        n.y = Fixed::from_ratio(whole_or_lowest(pu.y * 64.0f), 64);
         n.player = resource ? -1 : owner;
         n.alive = true;
         n.hidden = pu.hidden && !placed_hidden_old();

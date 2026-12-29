@@ -13,7 +13,7 @@ const char* hud_button_name(HudButtonId id) {
         "None", "MenuHelp", "MenuChat", "MenuSocial", "MenuMenu", "MinimapPing", "MinimapTerrain", "MinimapColor",
         "Alliance", "Idle", "Army", "Warp", "Group0", "Group1", "Group2", "Group3", "Group4", "Group5", "Group6",
         "Group7", "Group8", "Group9", "Clock", "Resource0", "Resource1", "Supply", "Wireframe", "Portrait", "Progress",
-        "Hero0", "Hero1", "Hero2", "Hero3", "Hero4", "Hero5", "Hero6", "Hero7"};
+        "Hero0", "Hero1", "Hero2", "Hero3", "Hero4", "Hero5", "Hero6", "Hero7", "Tip0", "Tip1", "Tip2", "Tip3", "Tip4", "Tip5"};
     const std::size_t i = std::size_t(id);
     return i < sizeof kNames / sizeof kNames[0] ? kNames[i] : "?";
 }
@@ -112,6 +112,7 @@ void MeleeGame::refresh_hud_buttons(std::uint32_t view_w, std::uint32_t view_h) 
     hud_buttons_.begin_frame();
     hud_buttons_.set_pointer(mouse_x_, mouse_y_);
     if (cfg_.human_player < 0 || !view_w || !view_h) return;
+    if (room_view()) return refresh_room_buttons(view_w, view_h);
     const ConsolePanel console = console_view();
     const ConsolePanel* cp = console_tex_.ok() ? &console : nullptr;
     const double sc = double(view_h) / double(ref_height());
@@ -137,31 +138,36 @@ void MeleeGame::refresh_hud_buttons(std::uint32_t view_w, std::uint32_t view_h) 
             return HudRect{px(std::min(i.x0, l.x0)), px(std::min(i.y0, l.y0)), px(std::max(i.x1, l.x1)), px(std::max(i.y1, l.y1))};
         };
         const int hr = human_race();
-        if (!presentation_.resources_hidden) {
+        if (!mission_view_.presentation.resources_hidden) {
             add(HudButtonId::Resource0, span(a.resource_icon[0], a.resource_label[0]), "UI/ResourceToolTip0", "", true, false, true);
             add(HudButtonId::Resource1, span(a.resource_icon[1], a.resource_label[1]), "UI/ResourceToolTip1", "", true, false, true);
         }
-        if (!presentation_.supply_hidden)
+        if (!mission_view_.presentation.supply_hidden)
             add(HudButtonId::Supply, span(a.supply_icon, a.supply_label),
                 hr == 1 ? "UI/ResourceSupplyToolTip_Prot" : hr == 2 ? "UI/ResourceSupplyToolTip_Zerg" : "UI/ResourceSupplyToolTip_Terr", "", true,
                 false, true);
     }
-    if (art) {
+    if (art && !mission_view_.presentation.hides(UiFrame::Clock)) {
         add(HudButtonId::Clock, rect(290.0, 1200.0 - 302.0 - 44.0, 200.0, 44.0), "UI/MissionTimeTooltip", "", true, false, true);
     }
-    add(HudButtonId::Idle, hud_idle_button_rect(view_w, view_h, cp), "UI/Hotkey/Tooltip/IdleWorker", "", idle_worker_count() > 0);
-    add(HudButtonId::Army, hud_army_button_rect(view_w, view_h, cp), "UI/Hotkey/Tooltip/ArmySelect", "", army_unit_count() > 0);
-    if (ready_warp_gate_count() > 0)
+    if (!mission_view_.presentation.hides(UiFrame::IdleWorkers))
+        add(HudButtonId::Idle, hud_idle_button_rect(view_w, view_h, cp), "UI/Hotkey/Tooltip/IdleWorker", "", idle_worker_count() > 0);
+    if (!mission_view_.presentation.hides(UiFrame::ArmySelect))
+        add(HudButtonId::Army, hud_army_button_rect(view_w, view_h, cp), "UI/Hotkey/Tooltip/ArmySelect", "", army_unit_count() > 0);
+    if (ready_warp_gate_count() > 0 && !mission_view_.presentation.hides(UiFrame::WarpIn))
         add(HudButtonId::Warp, hud_warp_button_rect(view_w, view_h, cp), "UI/Hotkey/Tooltip/WarpIn");
-    if (art) {
+    if (art && !mission_view_.presentation.hides(UiFrame::Minimap)) {
         const double bx = 395.0 - 9.0 - 42.0;
         add(HudButtonId::MinimapPing, rect(bx, 1200.0 - 229.0 - 42.0, 42.0, 42.0), "UI/PingTip", "MinimapPing");
         add(HudButtonId::MinimapTerrain, rect(bx, 1200.0 - 178.0 - 42.0, 42.0, 42.0), "UI/ToggleTerrainTip", "MinimapTerrain");
         add(HudButtonId::MinimapColor, rect(bx, 1200.0 - 127.0 - 42.0, 42.0, 42.0),
             hud_ui_.minimap.alliance_colors ? "UI/ColorByAllianceTip" : "UI/ColorByPlayerTip", "MinimapColors", true,
             hud_ui_.minimap.alliance_colors);
+    }
+    if (art && !mission_view_.presentation.hides(UiFrame::Alliance))
         add(HudButtonId::Alliance, rect(canvas_w - 5.0 - 36.0, 5.0, 36.0, 36.0), "UI/Tooltip/AllianceButton", "", true,
             hud_ui_.topbar.alliance_open);
+    if (art && !mission_view_.presentation.hides(UiFrame::MenuBar)) {
         const double bx0 = canvas_w - 241.0, by0 = 1200.0 - 267.0 - 56.0 + 9.0;
         add(HudButtonId::MenuHelp, rect(bx0 + 9.0, by0, 36.0, 36.0), "UI/HelpButtonToolTip", "MenuHelp");
         add(HudButtonId::MenuChat, rect(bx0 + 59.0, by0, 36.0, 36.0), "", "");
@@ -169,6 +175,11 @@ void MeleeGame::refresh_hud_buttons(std::uint32_t view_w, std::uint32_t view_h) 
         add(HudButtonId::MenuMenu, rect(canvas_w - 10.0 - 70.0, by0, 70.0, 36.0), "UI/GameMenuButtonTooltip", "MenuGame");
     }
     hero_buttons_refresh(view_w, view_h);
+    tip_buttons_refresh(view_w, view_h);
+    if (mission_view_.presentation.hides(UiFrame::ControlGroups)) {
+        hud_group_buttons_.clear();
+        hud_empty_group_tab_ = HudRect{};
+    }
     add(HudButtonId::Group1, hud_empty_group_tab_, "UI/ControlGroupButtonEmptyToolTip");
     for (const HudGroupButton& g : hud_group_buttons_) {
         if (g.slot < 0 || g.slot > 9) continue;
@@ -180,7 +191,7 @@ void MeleeGame::refresh_hud_buttons(std::uint32_t view_w, std::uint32_t view_h) 
 
 void MeleeGame::open_pause_menu() {
     pause_menu_open_ = true;
-    if (!net_) clock_.set_paused(true);
+    if (!net_) ctx_.clock.set_paused(true);
 }
 
 bool MeleeGame::on_hud_button(const HudPress& p) {
@@ -215,7 +226,7 @@ bool MeleeGame::on_hud_button(const HudPress& p) {
         open_pause_menu();
         return true;
     }
-    return hud_menu_on_button(p) || hud_minimap_on_button(p) || hud_selection_on_button(p) || hud_topbar_on_button(p) ||
+    return tip_on_button(p) || hud_menu_on_button(p) || hud_minimap_on_button(p) || hud_selection_on_button(p) || hud_topbar_on_button(p) ||
            hud_chat_on_button(p);
 }
 
@@ -232,6 +243,7 @@ void MeleeGame::hud_dispatch_hotkeys(const render::InputState& in) {
         p.left = true;
         on_hud_button(p);
     }
+    if (mission_view_.presentation.hides(UiFrame::MenuBar) && ui_hotkey_fires(hk, "MenuGame", in)) open_pause_menu();
     render::InputState bare = in;
     bare.key_ctrl = false;
     if (in.key_ctrl && idle_worker_count() > 0 && ui_hotkey_fires(hk, "IdleWorker", bare)) set_selection(idle_workers());

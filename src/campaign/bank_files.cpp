@@ -120,7 +120,7 @@ bool keep_newer_bank(const std::string& dir, const std::string& file, const std:
     for (const std::string& k : kept)
         if (k.compare(0, today.size(), today) == 0) number = std::atoi(k.c_str() + today.size()) + 1;
     if (number > 999) return false;
-    char tail[16];
+    char tail[24];
     std::snprintf(tail, sizeof tail, "%03d.kept", number);
     if (!fs::copy_file(path, platform::u8path(dir + "/" + today + tail), ec) || ec) return false;
     for (std::size_t i = 0; i + kNewerBanksKept < kept.size() + 1; ++i) fs::remove(platform::u8path(dir + "/" + kept[i]), ec);
@@ -153,6 +153,15 @@ bool write_bank_file(const std::string& dir, const std::string& file, const std:
     if (!ec) return true;
     fs::remove(tmp, ec);
     return false;
+}
+
+bool delete_bank_file(const std::string& dir, const std::string& file) {
+    const fs::path path = platform::u8path(dir + "/" + file);
+    std::error_code ec;
+    const fs::file_status found = fs::symlink_status(path, ec);
+    if (found.type() == fs::file_type::not_found) return true;
+    if (ec || found.type() != fs::file_type::regular || path.extension() != kBankSuffix) return false;
+    return keep_newer_bank(dir, file, {}) && fs::remove(path, ec) && !ec;
 }
 
 }

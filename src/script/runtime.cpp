@@ -1,5 +1,7 @@
 #include "omc/script/runtime.hpp"
 
+#include "omc/script/script_math.hpp"
+
 #include <algorithm>
 #include <cctype>
 #include <cmath>
@@ -9,8 +11,6 @@
 namespace omc::script {
 
 namespace {
-
-constexpr double kPi = 3.14159265358979323846;
 
 std::int64_t seconds_to_ticks(std::int64_t fixed_raw) {
     if (fixed_raw <= 0) return 0;
@@ -25,8 +25,41 @@ bool wait_time_type_old() {
     return v;
 }
 
-constexpr std::int64_t kTimeReal = 1;
+bool trigger_count_old() {
+    static const bool v = [] {
+        const char* e = std::getenv("OMC_TRIGGER_COUNT_OLD");
+        return e && *e && *e != '0';
+    }();
+    return v;
+}
 
+constexpr std::int64_t kTimeReal = 1;
+constexpr std::int64_t kTimeAi = 2;
+constexpr std::int64_t kReleaseTicks = 10 * Vm::kTicksPerSecond;
+
+Value fx(double v) { return Value::of_fixed(v); }
+
+std::string lower(std::string s) {
+    for (char& ch : s) ch = char(std::tolower(static_cast<unsigned char>(ch)));
+    return s;
+}
+
+}
+
+bool script_lifetime_old() {
+    static const bool v = [] {
+        const char* e = std::getenv("OMC_SCRIPT_LIFETIME_OLD");
+        return e && *e && *e != '0';
+    }();
+    return v;
+}
+
+bool trigger_rules_old() {
+    static const bool v = [] {
+        const char* e = std::getenv("OMC_TRIGGER_RULES_OLD");
+        return e && *e && *e != '0';
+    }();
+    return v;
 }
 
 double ScriptRuntime::speed_multiplier() const {
@@ -90,9 +123,29 @@ void ScriptRuntime::rescale_real_time(int old_index, int new_index) {
     }
 }
 
+void ScriptRuntime::hold_ai_time() {
+    const std::int64_t now = vm_.now();
+    ++ai_held_;
+    for (const std::unique_ptr<Thread>& t : vm_.threads_)
+        if (t->state == ThreadState::Waiting && t->ai_time && t->wake_tick >= now) ++t->wake_tick;
+    for (EventReg& r : regs_) {
+        if (r.done || r.due_tick < now || r.args.size() < 3 || r.args[2].i != kTimeAi) continue;
+        if (r.event == "TimeElapsed" || r.event == "TimePeriodic") ++r.due_tick;
+    }
+    for (std::int64_t id : timers_) {
+        TimerObj* t = vm_.as<TimerObj>(id);
+        if (!t || !t->ai || !t->running || t->paused_at >= 0) continue;
+        ++t->due_tick;
+        ++t->start_tick;
+    }
+}
+
 ScriptRuntime::ScriptRuntime(std::shared_ptr<const Program> program, std::uint64_t seed)
     : vm_(std::move(program)), rng_(seed ? seed : 1) {
+    vm_.set_begin_hook([this](Thread& t) { return on_thread_begin(t); });
     vm_.set_done_hook([this](Thread& t) { on_thread_done(t); });
+    vm_.set_end_hook([this](Thread& t) { on_thread_end(t); });
+    if (!trigger_count_old()) vm_.set_actions_hook([this](Thread& t) { count_run(t.id); });
     register_script_objects(vm_.object_types());
     bind_core();
 }
@@ -127,12 +180,47 @@ std::int64_t ScriptRuntime::resolve_unitref(std::int64_t ref) const {
     return r->unit;
 }
 
+bool ScriptRuntime::counts_at_start() const { return vm_.trigger_rules() && !trigger_count_old(); }
+
+bool ScriptRuntime::on_thread_begin(Thread& t) {
+    if (!vm_.trigger_rules()) return true;
+    const Frame& f = t.frames.front();
+    TriggerObj* tr = trigger(f.trigger);
+    if (!tr || tr->function != f.fn) return true;
+    if (vm_.begun_threads() >= kMostLiveThreads) {
+        if (!threads_logged_) log("limit", "too many live threads, not started: " + tr->function_name);
+        threads_logged_ = true;
+        return false;
+    }
+    if (trigger_count_old()) return true;
+    thread_trigger_[t.id] = f.trigger;
+    if (f.base < t.stack.size() && t.stack[f.base].i != 0) ++tr->eval_count;
+    return true;
+}
+
+bool ScriptRuntime::nesting_left() {
+    if (!vm_.trigger_rules() || nested_ < kMostNestedStarts) return true;
+    if (!nesting_logged_) log("limit", "too many nested trigger starts");
+    nesting_logged_ = true;
+    return false;
+}
+
 void ScriptRuntime::on_thread_done(Thread& t) {
     local_tables_.erase(t.id);
-    auto it = thread_trigger_.find(t.id);
+    if (t.result.i != 0) count_run(t.id);
+    thread_trigger_.erase(t.id);
+}
+
+void ScriptRuntime::on_thread_end(Thread& t) {
+    if (!vm_.trigger_rules()) return;
+    local_tables_.erase(t.id);
+    thread_trigger_.erase(t.id);
+}
+
+void ScriptRuntime::count_run(std::uint32_t thread) {
+    auto it = thread_trigger_.find(thread);
     if (it == thread_trigger_.end()) return;
-    if (t.result.i != 0)
-        if (TriggerObj* tr = trigger(it->second)) ++tr->exec_count;
+    if (TriggerObj* tr = trigger(it->second)) ++tr->exec_count;
     thread_trigger_.erase(it);
 }
 
@@ -157,20 +245,52 @@ std::vector<std::uint32_t> ScriptRuntime::trigger_threads(std::int64_t trig) con
 void ScriptRuntime::run_trigger_thread(std::int64_t trig, const EventContext& ev, bool test_conds) {
     TriggerObj* tr = trigger(trig);
     if (!tr || tr->function < 0) return;
-    ++tr->eval_count;
+    if (!counts_at_start()) ++tr->eval_count;
     const std::uint32_t id =
         vm_.spawn(tr->function, {Value::of_bool(test_conds), Value::of_bool(true)}, ev, trig);
     thread_trigger_[id] = trig;
     log("run", tr->function_name);
 }
 
+bool ScriptRuntime::same_filter(const EventReg& a, const EventReg& b) const {
+    if (a.trigger != b.trigger || a.event != b.event || a.args.size() != b.args.size()) return false;
+    const Program& p = vm_.program();
+    const auto it = p.native_index.find("TriggerAddEvent" + a.event);
+    if (it == p.native_index.end()) return false;
+    const std::vector<int>& params = p.natives[std::size_t(it->second)].params;
+    for (std::size_t k = 1; k < a.args.size(); ++k) {
+        const Value &x = a.args[k], &y = b.args[k];
+        if (x.str() != y.str()) return false;
+        if (x.i == y.i) continue;
+        if (k >= params.size() || p.type(params[k]).kind != TypeKind::Handle) return false;
+        const UnitRefObj *ru = vm_.as<UnitRefObj>(x.i), *su = vm_.as<UnitRefObj>(y.i);
+        if (ru && su && ru->unit == su->unit && ru->variable == su->variable) continue;
+        const AbilCmdObj *rc = vm_.as<AbilCmdObj>(x.i), *sc = vm_.as<AbilCmdObj>(y.i);
+        if (rc && sc && rc->ability == sc->ability && rc->index == sc->index) continue;
+        return false;
+    }
+    return true;
+}
+
+bool ScriptRuntime::repeats_earlier(std::size_t index) const {
+    for (std::size_t k = 0; k < index; ++k)
+        if (same_filter(regs_[k], regs_[index])) return true;
+    return false;
+}
+
+void ScriptRuntime::move_to_end(std::int64_t trig) {
+    if (!vm_.trigger_rules()) return;
+    std::stable_partition(order_.begin(), order_.end(), [&](std::uint32_t k) { return regs_[k].trigger != trig; });
+}
+
 std::size_t ScriptRuntime::fire(const std::string& event, const std::function<bool(const EventReg&)>& match,
                                 const EventContext& ev) {
     std::size_t n = 0;
-    const std::size_t count = regs_.size();
+    const std::size_t count = order_.size();
     for (std::size_t i = 0; i < count; ++i) {
-        const EventReg reg = regs_[i];
-        if (reg.event != event || reg.done) continue;
+        const EventReg& listed = regs_[order_[i]];
+        if (listed.done || listed.event != event || (listed.repeat && vm_.trigger_rules())) continue;
+        const EventReg reg = listed;
         TriggerObj* tr = trigger(reg.trigger);
         if (!tr || tr->destroyed || !tr->enabled) continue;
         if (match && !match(reg)) continue;
@@ -182,6 +302,7 @@ std::size_t ScriptRuntime::fire(const std::string& event, const std::function<bo
 
 bool ScriptRuntime::fire_registration(std::size_t index, const EventContext& ev) {
     if (index >= regs_.size() || regs_[index].done) return false;
+    if (regs_[index].repeat && vm_.trigger_rules()) return false;
     const std::int64_t trig = regs_[index].trigger;
     TriggerObj* tr = trigger(trig);
     if (!tr || tr->destroyed || !tr->enabled) return false;
@@ -210,8 +331,9 @@ bool ScriptRuntime::start(const std::string& entry) {
 void ScriptRuntime::step_to(std::int64_t tick) {
     for (std::int64_t k = vm_.now() + 1; k <= tick; ++k) {
         vm_.set_now(k);
-        for (std::size_t i = 0; i < regs_.size(); ++i) {
-            EventReg& r = regs_[i];
+        if (ai_paused_ && vm_.trigger_rules()) hold_ai_time();
+        for (std::size_t i = 0; i < order_.size(); ++i) {
+            EventReg& r = regs_[order_[i]];
             if (r.done || r.due_tick < 0 || r.due_tick > k) continue;
             const std::string ev = r.event;
             const std::int64_t trig = r.trigger;
@@ -235,7 +357,7 @@ void ScriptRuntime::step_to(std::int64_t tick) {
             if (!t || !t->running || t->paused_at >= 0 || t->due_tick > k) continue;
             if (t->periodic) {
                 if (!t->real) {
-                    t->due_tick += std::max<std::int64_t>(1, std::llround(t->duration * Vm::kTicksPerSecond));
+                    t->due_tick += std::max<std::int64_t>(1, whole_number(t->duration * Vm::kTicksPerSecond));
                 } else {
                     const std::int64_t den = 5 * kFixedOne;
                     t->rem += t->raw * Vm::kTicksPerSecond * (speed_index_ + 3);
@@ -255,12 +377,38 @@ void ScriptRuntime::step_to(std::int64_t tick) {
             advance_queue();
         }
         vm_.run_ready();
+        if (k % kReleaseTicks == 0 && !vm_.first_run_version()) release_objects();
     }
+}
+
+void ScriptRuntime::release_objects() {
+    if (vm_.current()) return;
+    for (auto it = local_tables_.begin(); it != local_tables_.end();) {
+        if (it->first != 0 && !vm_.thread(it->first)) it = local_tables_.erase(it);
+        else ++it;
+    }
+    std::vector<std::int64_t> roots;
+    if (object_roots_) object_roots_(roots);
+    for (const EventReg& r : regs_)
+        for (const Value& v : r.args) roots.push_back(v.i);
+    for (const auto& e : global_table_) roots.push_back(e.second.i);
+    for (const auto& t : local_tables_)
+        for (const auto& e : t.second) roots.push_back(e.second.i);
+    vm_.release_unreachable(roots);
 }
 
 bool ScriptRuntime::queue_owner_live() {
     const Thread* t = queue_owner_ ? vm_.thread(queue_owner_) : nullptr;
     return t && t->state != ThreadState::Done && t->state != ThreadState::Failed;
+}
+
+bool ScriptRuntime::holds_queue(const Thread& thread) {
+    if (queue_owner_ == 0) return false;
+    if (queue_owner_ == thread.id) return true;
+    if (!vm_.trigger_rules() || !queue_owner_live()) return false;
+    for (const Thread* t = thread.waited_by ? vm_.thread(thread.waited_by) : nullptr; t; t = t->waited_by ? vm_.thread(t->waited_by) : nullptr)
+        if (t->id == queue_owner_) return true;
+    return false;
 }
 
 bool ScriptRuntime::unwind(std::uint32_t thread, std::size_t depth) {
@@ -288,10 +436,10 @@ std::vector<std::pair<std::string, Value>>& ScriptRuntime::data_table(NativeCall
     return local_tables_[c.th.id];
 }
 
-void ScriptRuntime::bind_core() {
-    Vm& vm = vm_;
-    auto fx = [](double v) { return Value::of_fixed(v); };
+bool ScriptRuntime::old_math() const { return script_math_old() || vm_.first_run_version(); }
 
+void ScriptRuntime::bind_event_adders() {
+    Vm& vm = vm_;
     for (const NativeInfo& n : vm.program().natives) {
         if (n.name.rfind("TriggerAddEvent", 0) != 0) continue;
         const std::string ev = n.name.substr(15);
@@ -306,17 +454,22 @@ void ScriptRuntime::bind_core() {
                 vm_.note_error(std::string("TriggerAddEvent") + ev + ": invalid time type " + std::to_string(tt));
                 return Value{};
             }
-            if (ev == "TimeElapsed" && c.argc > 1) r.due_tick = time_to_ticks(c.i(1), tt);
+            if (ev == "TimeElapsed" && c.argc > 1) r.due_tick = time_to_ticks(c.i(1), tt) + (tt == kTimeAi ? ai_held_ : 0);
             if (ev == "TimePeriodic" && c.argc > 1) {
                 r.due_tick = vm_.now() + std::max<std::int64_t>(1, time_to_ticks(c.i(1), tt));
                 if (tt == kTimeReal && !wait_time_type_old())
                     r.rem = vm_.now() * 5 * kFixedOne + c.i(1) * Vm::kTicksPerSecond * (speed_index_ + 3);
             }
+            order_.push_back(std::uint32_t(regs_.size()));
             regs_.push_back(std::move(r));
+            regs_.back().repeat = repeats_earlier(regs_.size() - 1);
             return Value{};
         });
     }
+}
 
+void ScriptRuntime::bind_data_tables() {
+    Vm& vm = vm_;
     for (const NativeInfo& n : vm.program().natives) {
         const bool set = n.name.rfind("DataTableSet", 0) == 0;
         const bool get = n.name.rfind("DataTableGet", 0) == 0;
@@ -358,7 +511,10 @@ void ScriptRuntime::bind_core() {
         tbl.erase(std::remove_if(tbl.begin(), tbl.end(), [&](const auto& e) { return e.first == c.s(1); }), tbl.end());
         return Value{};
     });
+}
 
+void ScriptRuntime::bind_triggers() {
+    Vm& vm = vm_;
     vm.bind("TriggerCreate", [this](NativeCall& c) {
         auto t = std::make_unique<TriggerObj>();
         t->function_name = c.s(0);
@@ -380,6 +536,7 @@ void ScriptRuntime::bind_core() {
     vm.bind("TriggerEnable", [this](NativeCall& c) {
         if (TriggerObj* t = trigger(c.i(0))) {
             if (t->enabled != c.b(1)) log(c.b(1) ? "enable" : "disable", t->function_name);
+            if (!t->enabled && c.b(1)) move_to_end(c.i(0));
             t->enabled = c.b(1);
         }
         return Value{};
@@ -412,36 +569,57 @@ void ScriptRuntime::bind_core() {
         for (std::uint32_t id : trigger_threads(c.i(0))) vm_.kill(id);
         return Value{};
     });
-    vm.bind("TriggerExecute", [this](NativeCall& c) {
+    auto child_event = [this](const NativeCall& c) {
+        static const bool old = [] {
+            const char* e = std::getenv("OMC_SCRIPT_CHILD_EVENT_OLD");
+            return e && *e && *e != '0';
+        }();
+        return old || vm_.first_run_version() ? EventContext{} : c.th.ev;
+    };
+    vm.bind("TriggerExecute", [this, child_event](NativeCall& c) {
         TriggerObj* t = trigger(c.i(0));
-        if (!t || t->function < 0) return Value{};
-        ++t->exec_count;
+        if (!t || t->function < 0 || !nesting_left()) return Value{};
+        const bool own_thread = !c.b(2) || vm_.trigger_rules();
+        const bool at_start = !trigger_count_old() && own_thread;
+        if (!at_start) ++t->exec_count;
+        if (!trigger_count_old() && !counts_at_start() && c.b(1)) ++t->eval_count;
         log("execute", t->function_name);
-        if (c.b(2)) {
+        if (!own_thread) {
             c.call_function(t->function, {Value::of_bool(c.b(1)), Value::of_bool(true)}, c.i(0), true);
         } else {
             const std::uint32_t id = vm_.spawn(t->function, {Value::of_bool(c.b(1)), Value::of_bool(true)},
-                                               EventContext{}, c.i(0));
+                                               child_event(c), c.i(0));
+            if (at_start) thread_trigger_[id] = c.i(0);
+            if (Thread* inner = c.b(2) ? vm_.thread(id) : nullptr) inner->waited_by = c.th.id;
             static const bool defer_old = [] {
                 const char* e = std::getenv("OMC_TRIGGER_EXECUTE_DEFER_OLD");
                 return e && *e && *e != '0';
             }();
-            if (!defer_old) vm_.run_thread_now(id);
+            ++nested_;
+            if (!defer_old || c.b(2)) vm_.run_thread_now(id);
+            --nested_;
+            if (c.b(2)) vm_.wait_for(c.th, id);
         }
         return Value{};
     });
-    vm.bind("TriggerEvaluate", [this](NativeCall& c) {
+    vm.bind("TriggerEvaluate", [this, child_event](NativeCall& c) {
         TriggerObj* t = trigger(c.i(0));
-        if (!t || t->function < 0) return Value::of_bool(false);
+        if (!t || t->function < 0 || !nesting_left()) return Value::of_bool(false);
         ++t->eval_count;
+        ++nested_;
         Value r;
-        vm_.run_now(t->function, {Value::of_bool(true), Value::of_bool(false)}, &r);
+        vm_.run_now(t->function, {Value::of_bool(true), Value::of_bool(false)}, &r, child_event(c));
+        --nested_;
         return Value::of_bool(r.i != 0);
     });
+}
+
+void ScriptRuntime::bind_trigger_queue() {
+    Vm& vm = vm_;
     vm.bind("TriggerQueueEnter", [this](NativeCall& c) {
         const std::uint32_t self = c.th.id;
         const bool owner_live = queue_owner_live();
-        if (queue_owner_ == self) return Value{};
+        if (holds_queue(c.th)) return Value{};
         if (!owner_live && queue_.empty() && !queue_paused_) {
             queue_owner_ = self;
             queue_owner_frames_ = c.th.frames.size();
@@ -455,7 +633,7 @@ void ScriptRuntime::bind_core() {
         return Value{};
     });
     vm.bind("TriggerQueueExit", [this](NativeCall& c) {
-        if (queue_owner_ != c.th.id) return Value{};
+        if (!holds_queue(c.th)) return Value{};
         queue_owner_ = 0;
         if (!queue_paused_) advance_queue();
         return Value{};
@@ -500,6 +678,10 @@ void ScriptRuntime::bind_core() {
     vm.bind("TriggerQueueIsEmpty", [this](NativeCall&) {
         return Value::of_bool(!queue_owner_live() && queue_.empty());
     });
+}
+
+void ScriptRuntime::bind_waits() {
+    Vm& vm = vm_;
     vm.bind("Wait", [this](NativeCall& c) {
         const std::int64_t tt = c.argc > 1 ? c.i(1) : 0;
         if (!wait_time_type_old() && (tt < 0 || tt > 2)) {
@@ -508,6 +690,7 @@ void ScriptRuntime::bind_core() {
         }
         const std::int64_t n = time_to_ticks(c.i(0), tt);
         c.wait_ticks(n);
+        c.th.ai_time = tt == kTimeAi && vm_.trigger_rules();
         if (tt == kTimeReal && n > 0 && !wait_time_type_old()) {
             if (real_waits_.size() > 32)
                 for (auto it = real_waits_.begin(); it != real_waits_.end();) {
@@ -531,7 +714,10 @@ void ScriptRuntime::bind_core() {
         });
         vm.bind("GameIsSpeedLocked", [this](NativeCall&) { return Value::of_bool(speed_locked_); });
     }
+}
 
+void ScriptRuntime::bind_timers() {
+    Vm& vm = vm_;
     vm.bind("TimerCreate", [this](NativeCall&) {
         const std::int64_t id = vm_.add_object(std::make_unique<TimerObj>());
         timers_.push_back(id);
@@ -553,6 +739,7 @@ void ScriptRuntime::bind_core() {
         }
         t->raw = c.i(1);
         t->real = tt == kTimeReal && !wait_time_type_old();
+        t->ai = tt == kTimeAi && !wait_time_type_old();
         t->due_tick = vm_.now() + std::max<std::int64_t>(1, time_to_ticks(c.i(1), tt));
         t->rem = t->real ? vm_.now() * 5 * kFixedOne + t->raw * Vm::kTicksPerSecond * (speed_index_ + 3) : 0;
         t->tick_scale = t->real ? speed_multiplier() : 1.0;
@@ -566,7 +753,7 @@ void ScriptRuntime::bind_core() {
         t->paused_at = -1;
         t->start_tick = vm_.now();
         t->tick_scale = t->real ? speed_multiplier() : 1.0;
-        t->due_tick = vm_.now() + std::max<std::int64_t>(1, wait_time_type_old() ? std::llround(t->duration * Vm::kTicksPerSecond) : time_to_ticks(t->raw, t->real ? kTimeReal : 0));
+        t->due_tick = vm_.now() + std::max<std::int64_t>(1, wait_time_type_old() ? whole_number(t->duration * Vm::kTicksPerSecond) : time_to_ticks(t->raw, t->real ? kTimeReal : 0));
         t->rem = t->real ? vm_.now() * 5 * kFixedOne + t->raw * Vm::kTicksPerSecond * (speed_index_ + 3) : 0;
         return Value{};
     });
@@ -588,27 +775,30 @@ void ScriptRuntime::bind_core() {
         TimerObj* t = vm_.as<TimerObj>(c.i(0));
         return Value::of_bool(t && t->paused_at >= 0);
     });
-    vm.bind("TimerGetElapsed", [this, fx](NativeCall& c) {
+    vm.bind("TimerGetElapsed", [this](NativeCall& c) {
         TimerObj* t = vm_.as<TimerObj>(c.i(0));
         if (!t || !t->running) return Value{};
         const std::int64_t at = t->paused_at >= 0 ? t->paused_at : vm_.now();
         return fx(double(at - t->start_tick) / (Vm::kTicksPerSecond * t->tick_scale));
     });
-    vm.bind("TimerGetRemaining", [this, fx](NativeCall& c) {
+    vm.bind("TimerGetRemaining", [this](NativeCall& c) {
         TimerObj* t = vm_.as<TimerObj>(c.i(0));
         if (!t || !t->running) return Value{};
         const std::int64_t at = t->paused_at >= 0 ? t->paused_at : vm_.now();
         return fx(double(std::max<std::int64_t>(0, t->due_tick - at)) / (Vm::kTicksPerSecond * t->tick_scale));
     });
-    vm.bind("TimerGetDuration", [this, fx](NativeCall& c) {
+    vm.bind("TimerGetDuration", [this](NativeCall& c) {
         TimerObj* t = vm_.as<TimerObj>(c.i(0));
         return t ? fx(t->duration) : Value{};
     });
     vm.bind("EventTimer", [](NativeCall& c) { return Value::of_handle(c.th.ev.timer); });
     vm.bind("EventUnit", [](NativeCall& c) { return Value::of_handle(c.th.ev.unit); });
     vm.bind("EventPlayer", [](NativeCall& c) { return Value::of_int(c.th.ev.player); });
-    vm.bind("GameGetMissionTime", [this, fx](NativeCall&) { return fx(double(vm_.now()) / Vm::kTicksPerSecond); });
+    vm.bind("GameGetMissionTime", [this](NativeCall&) { return fx(double(vm_.now()) / Vm::kTicksPerSecond); });
+}
 
+void ScriptRuntime::bind_conversions() {
+    Vm& vm = vm_;
     vm.bind("IntToFixed", [](NativeCall& c) { return Value::of_int(c.i(0) * kFixedOne); });
     vm.bind("FixedToInt", [](NativeCall& c) { return Value::of_int(c.i(0) / kFixedOne); });
     vm.bind("IntToString", [](NativeCall& c) { return Value::of_string(std::to_string(c.i(0))); });
@@ -624,7 +814,7 @@ void ScriptRuntime::bind_core() {
     vm.bind("FixedToString", fixed_str);
     vm.bind("FixedToText", fixed_str);
     vm.bind("StringToInt", [](NativeCall& c) { return Value::of_int(std::strtoll(c.s(0).c_str(), nullptr, 10)); });
-    vm.bind("StringToFixed", [fx](NativeCall& c) { return fx(std::strtod(c.s(0).c_str(), nullptr)); });
+    vm.bind("StringToFixed", [](NativeCall& c) { return fx(std::strtod(c.s(0).c_str(), nullptr)); });
     vm.bind("StringToText", [](NativeCall& c) { return c.args[0]; });
     vm.bind("StringExternal", [this](NativeCall& c) {
         auto it = external_.find(c.s(0));
@@ -633,10 +823,10 @@ void ScriptRuntime::bind_core() {
     });
     vm.bind("StringLength", [](NativeCall& c) { return Value::of_int(std::int64_t(c.s(0).size())); });
     vm.bind("BoolToInt", [](NativeCall& c) { return Value::of_int(c.b(0) ? 1 : 0); });
-    auto lower = [](std::string s) {
-        for (char& ch : s) ch = char(std::tolower(static_cast<unsigned char>(ch)));
-        return s;
-    };
+}
+
+void ScriptRuntime::bind_strings() {
+    Vm& vm = vm_;
     vm.bind("StringCase", [](NativeCall& c) {
         std::string s = c.s(0);
         for (char& ch : s)
@@ -649,13 +839,13 @@ void ScriptRuntime::bind_core() {
             ch = char(c.b(1) ? std::toupper(static_cast<unsigned char>(ch)) : std::tolower(static_cast<unsigned char>(ch)));
         return Value::of_string(s);
     });
-    vm.bind("StringFind", [lower](NativeCall& c) {
+    vm.bind("StringFind", [](NativeCall& c) {
         const std::string a = c.b(2) ? c.s(0) : lower(c.s(0));
         const std::string b = c.b(2) ? c.s(1) : lower(c.s(1));
         const std::size_t at = a.find(b);
         return Value::of_int(at == std::string::npos ? -1 : std::int64_t(at) + 1);
     });
-    vm.bind("StringContains", [lower](NativeCall& c) {
+    vm.bind("StringContains", [](NativeCall& c) {
         const std::string a = c.b(3) ? c.s(0) : lower(c.s(0));
         const std::string b = c.b(3) ? c.s(1) : lower(c.s(1));
         if (b.size() > a.size()) return Value::of_bool(false);
@@ -684,7 +874,7 @@ void ScriptRuntime::bind_core() {
         s.replace(std::size_t(a - 1), std::size_t(b - a + 1), c.s(1));
         return Value::of_string(s);
     });
-    vm.bind("StringReplaceWord", [lower](NativeCall& c) {
+    vm.bind("StringReplaceWord", [](NativeCall& c) {
         const std::string& s = c.s(0);
         const std::string& w = c.s(1);
         if (w.empty()) return Value::of_string(s);
@@ -722,7 +912,10 @@ void ScriptRuntime::bind_core() {
             if (std::tolower((unsigned char)a[k]) != std::tolower((unsigned char)b[k])) return Value::of_bool(false);
         return Value::of_bool(true);
     });
+}
 
+void ScriptRuntime::bind_math() {
+    Vm& vm = vm_;
     vm.bind("AbsI", [](NativeCall& c) { return Value::of_int(c.i(0) < 0 ? -c.i(0) : c.i(0)); });
     vm.bind("AbsF", [](NativeCall& c) { return Value::of_int(c.i(0) < 0 ? -c.i(0) : c.i(0)); });
     vm.bind("MinI", [](NativeCall& c) { return Value::of_int(std::min(c.i(0), c.i(1))); });
@@ -743,11 +936,11 @@ void ScriptRuntime::bind_core() {
         }
         return Value::of_int(c.i(0) % c.i(1));
     });
-    vm.bind("SquareRoot", [fx](NativeCall& c) { return fx(c.f(0) > 0 ? std::sqrt(c.f(0)) : 0.0); });
-    vm.bind("Pow", [fx](NativeCall& c) { return fx(std::pow(c.f(0), c.f(1))); });
-    vm.bind("Sin", [fx](NativeCall& c) { return fx(std::sin(c.f(0) * kPi / 180.0)); });
-    vm.bind("Cos", [fx](NativeCall& c) { return fx(std::cos(c.f(0) * kPi / 180.0)); });
-    vm.bind("ATan2", [fx](NativeCall& c) { return fx(std::atan2(c.f(0), c.f(1)) * 180.0 / kPi); });
+    vm.bind("SquareRoot", [](NativeCall& c) { return fx(c.f(0) > 0 ? std::sqrt(c.f(0)) : 0.0); });
+    vm.bind("Pow", [this](NativeCall& c) { return fx(power(c.i(0), c.i(1), old_math())); });
+    vm.bind("Sin", [this](NativeCall& c) { return fx(sine_degrees(c.i(0), old_math())); });
+    vm.bind("Cos", [this](NativeCall& c) { return fx(cosine_degrees(c.i(0), old_math())); });
+    vm.bind("ATan2", [this](NativeCall& c) { return fx(angle_degrees(c.f(0), c.f(1), old_math())); });
     vm.bind("RandomInt", [this](NativeCall& c) {
         std::int64_t lo = c.i(0), hi = c.i(1);
         if (hi < lo) std::swap(lo, hi);
@@ -760,7 +953,10 @@ void ScriptRuntime::bind_core() {
         const std::uint64_t span = std::uint64_t(hi - lo) + 1;
         return Value::of_int(lo + std::int64_t(random_next() % span));
     });
+}
 
+void ScriptRuntime::bind_points() {
+    Vm& vm = vm_;
     vm.bind("Point", [this](NativeCall& c) { return Value::of_handle(make_point(c.f(0), c.f(1))); });
     vm.bind("PointFromId", [this](NativeCall& c) {
         PointObj p;
@@ -778,22 +974,21 @@ void ScriptRuntime::bind_core() {
     vm.bind("PointWithOffsetPolar", [this](NativeCall& c) {
         const PointObj* p = vm_.as<PointObj>(c.i(0));
         if (!p) return Value{};
-        const double a = c.f(2) * kPi / 180.0;
-        return Value::of_handle(make_point(p->x + c.f(1) * std::cos(a), p->y + c.f(1) * std::sin(a), p->facing, p->height));
+        return Value::of_handle(make_point(p->x + c.f(1) * cosine_degrees(c.i(2), old_math()), p->y + c.f(1) * sine_degrees(c.i(2), old_math()), p->facing, p->height));
     });
-    vm.bind("PointGetX", [this, fx](NativeCall& c) {
+    vm.bind("PointGetX", [this](NativeCall& c) {
         const PointObj* p = vm_.as<PointObj>(c.i(0));
         return p ? fx(p->x) : Value{};
     });
-    vm.bind("PointGetY", [this, fx](NativeCall& c) {
+    vm.bind("PointGetY", [this](NativeCall& c) {
         const PointObj* p = vm_.as<PointObj>(c.i(0));
         return p ? fx(p->y) : Value{};
     });
-    vm.bind("PointGetFacing", [this, fx](NativeCall& c) {
+    vm.bind("PointGetFacing", [this](NativeCall& c) {
         const PointObj* p = vm_.as<PointObj>(c.i(0));
         return p ? fx(p->facing) : Value{};
     });
-    vm.bind("PointGetHeight", [this, fx](NativeCall& c) {
+    vm.bind("PointGetHeight", [this](NativeCall& c) {
         const PointObj* p = vm_.as<PointObj>(c.i(0));
         return p ? fx(p->height) : Value{};
     });
@@ -811,30 +1006,30 @@ void ScriptRuntime::bind_core() {
         if (a && b) *a = *b;
         return Value{};
     });
-    vm.bind("DistanceBetweenPoints", [this, fx](NativeCall& c) {
+    vm.bind("DistanceBetweenPoints", [this](NativeCall& c) {
         const PointObj* a = vm_.as<PointObj>(c.i(0));
         const PointObj* b = vm_.as<PointObj>(c.i(1));
         if (!a || !b) return Value{};
-        return fx(std::hypot(a->x - b->x, a->y - b->y));
+        return fx(plane_length(a->x - b->x, a->y - b->y, old_math()));
     });
-    vm.bind("DistanceSquaredBetweenPoints", [this, fx](NativeCall& c) {
+    vm.bind("DistanceSquaredBetweenPoints", [this](NativeCall& c) {
         const PointObj* a = vm_.as<PointObj>(c.i(0));
         const PointObj* b = vm_.as<PointObj>(c.i(1));
         if (!a || !b) return Value{};
         const double dx = a->x - b->x, dy = a->y - b->y;
         return fx(dx * dx + dy * dy);
     });
-    vm.bind("AngleBetweenPoints", [this, fx](NativeCall& c) {
+    vm.bind("AngleBetweenPoints", [this](NativeCall& c) {
         const PointObj* a = vm_.as<PointObj>(c.i(0));
         const PointObj* b = vm_.as<PointObj>(c.i(1));
         if (!a || !b) return Value{};
-        return fx(std::atan2(b->y - a->y, b->x - a->x) * 180.0 / kPi);
+        return fx(angle_degrees(b->y - a->y, b->x - a->x, old_math()));
     });
     vm.bind("PointsInRange", [this](NativeCall& c) {
         const PointObj* a = vm_.as<PointObj>(c.i(0));
         const PointObj* b = vm_.as<PointObj>(c.i(1));
         if (!a || !b) return Value::of_bool(false);
-        return Value::of_bool(std::hypot(a->x - b->x, a->y - b->y) <= c.f(2));
+        return Value::of_bool(plane_length(a->x - b->x, a->y - b->y, old_math()) <= c.f(2));
     });
     vm.bind("PointInterpolate", [this](NativeCall& c) {
         const PointObj* a = vm_.as<PointObj>(c.i(0));
@@ -843,7 +1038,10 @@ void ScriptRuntime::bind_core() {
         const double t = c.f(2);
         return Value::of_handle(make_point(a->x + (b->x - a->x) * t, a->y + (b->y - a->y) * t));
     });
+}
 
+void ScriptRuntime::bind_player_groups() {
+    Vm& vm = vm_;
     auto new_pg = [this](std::vector<int> players) {
         auto g = std::make_unique<PlayerGroupObj>();
         g->players = std::move(players);
@@ -898,7 +1096,10 @@ void ScriptRuntime::bind_core() {
         const PlayerGroupObj* g = vm_.as<PlayerGroupObj>(c.i(0));
         return Value::of_bool(g && std::find(g->players.begin(), g->players.end(), int(c.i(1))) != g->players.end());
     });
+}
 
+void ScriptRuntime::bind_commands() {
+    Vm& vm = vm_;
     vm.bind("AbilityCommand", [this](NativeCall& c) {
         auto a = std::make_unique<AbilCmdObj>();
         a->ability = c.s(0);
@@ -924,6 +1125,21 @@ void ScriptRuntime::bind_core() {
         return Value::of_handle(vm_.add_object(std::move(r)));
     });
     vm.bind("UnitRefToUnit", [this](NativeCall& c) { return Value::of_handle(resolve_unitref(c.i(0))); });
+}
+
+void ScriptRuntime::bind_core() {
+    bind_event_adders();
+    bind_data_tables();
+    bind_triggers();
+    bind_trigger_queue();
+    bind_waits();
+    bind_timers();
+    bind_conversions();
+    bind_strings();
+    bind_math();
+    bind_points();
+    bind_player_groups();
+    bind_commands();
 }
 
 }

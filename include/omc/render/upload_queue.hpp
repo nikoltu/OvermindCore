@@ -7,6 +7,7 @@
 #include <utility>
 #include <vector>
 
+#include "omc/render/queue_lock.hpp"
 #include "omc/render/vk_helpers.hpp"
 
 namespace omc::render {
@@ -42,7 +43,7 @@ public:
         auto si = vk_init<VkSubmitInfo>(VK_STRUCTURE_TYPE_SUBMIT_INFO);
         si.commandBufferCount = 1;
         si.pCommandBuffers = &cb;
-        check(vkQueueSubmit(queue, 1, &si, raw), "vkQueueSubmit(upload)");
+        check(queue_submit(queue, 1, &si, raw), "queue_submit(upload)");
         bytes_ += bytes;
         flights_.push_back(std::move(f));
     }

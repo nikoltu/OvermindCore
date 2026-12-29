@@ -71,6 +71,7 @@ public:
 private:
     friend class HudRender;
     friend struct HudFrameMarks;
+    friend struct HudPainter;
 
     bool base_ready() const { return base_ready_; }
     void restore_base();

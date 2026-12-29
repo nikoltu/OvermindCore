@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <string>
@@ -716,7 +717,7 @@ void decode_residue(BitReader& br, const Residue& r, const std::vector<Codebook>
 }
 
 const std::vector<double>& cos_table(int n) {
-    static std::map<int, std::vector<double>> cache;
+    thread_local std::map<int, std::vector<double>> cache;
     auto it = cache.find(n);
     if (it != cache.end()) return it->second;
     int mod = 4 * n;
@@ -725,7 +726,7 @@ const std::vector<double>& cos_table(int n) {
     return cache.emplace(n, std::move(tab)).first->second;
 }
 
-void imdct(const std::vector<float>& X, std::vector<float>& y, int n) {
+void imdct_direct(const std::vector<float>& X, std::vector<float>& y, int n) {
     int half = n / 2;
     int mod = 4 * n;
     const std::vector<double>& c = cos_table(n);
@@ -739,6 +740,69 @@ void imdct(const std::vector<float>& X, std::vector<float>& y, int n) {
         }
         y[m] = static_cast<float>(acc);
     }
+}
+
+struct FastTransform {
+    int half = 0;
+    std::vector<double> turn_re, turn_im, twist_re, twist_im, re, im, out;
+    std::vector<int> swap;
+
+    explicit FastTransform(int n) : half(n / 2) {
+        const int m = half / 2;
+        turn_re.resize(m);
+        turn_im.resize(m);
+        twist_re.resize(m);
+        twist_im.resize(m);
+        re.resize(m);
+        im.resize(m);
+        out.resize(half);
+        swap.assign(m, 0);
+        for (int i = 0; i < m; ++i) {
+            turn_re[i] = std::cos(kPi * (8.0 * i + 1.0) / (8.0 * half));
+            turn_im[i] = -std::sin(kPi * (8.0 * i + 1.0) / (8.0 * half));
+            twist_re[i] = std::cos(2.0 * kPi * i / m);
+            twist_im[i] = -std::sin(2.0 * kPi * i / m);
+            for (int bit = 1, r = m >> 1; bit < m; bit <<= 1, r >>= 1)
+                if (i & bit) swap[i] |= r;
+        }
+    }
+
+    void run(const float* x, float* y) {
+        const int m = half / 2;
+        for (int i = 0; i < m; ++i) {
+            const double a = x[2 * i], b = x[half - 1 - 2 * i];
+            re[swap[i]] = a * turn_re[i] - b * turn_im[i];
+            im[swap[i]] = a * turn_im[i] + b * turn_re[i];
+        }
+        for (int len = 2; len <= m; len <<= 1) {
+            const int part = len / 2, step = m / len;
+            for (int from = 0; from < m; from += len)
+                for (int k = 0; k < part; ++k) {
+                    const double wr = twist_re[k * step], wi = twist_im[k * step];
+                    const int p = from + k, q = p + part;
+                    const double tr = re[q] * wr - im[q] * wi, ti = re[q] * wi + im[q] * wr;
+                    re[q] = re[p] - tr;
+                    im[q] = im[p] - ti;
+                    re[p] += tr;
+                    im[p] += ti;
+                }
+        }
+        for (int i = 0; i < m; ++i) {
+            out[2 * i] = re[i] * turn_re[i] - im[i] * turn_im[i];
+            out[half - 1 - 2 * i] = -(re[i] * turn_im[i] + im[i] * turn_re[i]);
+        }
+        for (int i = 0; i < m; ++i) y[i] = float(out[m + i]);
+        for (int i = 0; i < half; ++i) y[m + i] = float(-out[half - 1 - i]);
+        for (int i = 0; i < m; ++i) y[m + half + i] = float(-out[i]);
+    }
+};
+
+void imdct(const std::vector<float>& X, std::vector<float>& y, int n) {
+    static const bool old = std::getenv("OMC_VORBIS_TRANSFORM_OLD") != nullptr;
+    if (old || n < 8 || (n & (n - 1))) return imdct_direct(X, y, n);
+    thread_local std::map<int, FastTransform> plans;
+    y.resize(n);
+    plans.try_emplace(n, n).first->second.run(X.data(), y.data());
 }
 
 struct WindowShape {
@@ -772,20 +836,15 @@ WindowShape window_shape(int n, int bs0, bool blockflag, bool prev_flag, bool ne
     return w;
 }
 
-float window_at(const WindowShape& w, int i) {
-    if (i < w.lws) return 0.0f;
-    if (i < w.lwe) {
-        double x = (kPi / (2.0 * w.left_n)) * (i - w.lws + 0.5);
-        double s = std::sin(x);
-        return static_cast<float>(std::sin(kPi / 2.0 * s * s));
-    }
-    if (i < w.rws) return 1.0f;
-    if (i < w.rwe) {
-        double x = kPi / 2.0 + (kPi / (2.0 * w.right_n)) * (i - w.rws + 0.5);
-        double s = std::sin(x);
-        return static_cast<float>(std::sin(kPi / 2.0 * s * s));
-    }
-    return 0.0f;
+const std::vector<float>& window_slope(int n, bool falling) {
+    thread_local std::map<int, std::vector<float>> slopes[2];
+    std::vector<float>& t = slopes[falling][n];
+    if (t.empty())
+        for (int i = 0; i < n; ++i) {
+            const double s = std::sin((falling ? kPi / 2.0 : 0.0) + (kPi / (2.0 * n)) * (i + 0.5));
+            t.push_back(static_cast<float>(std::sin(kPi / 2.0 * s * s)));
+        }
+    return t;
 }
 
 }
@@ -936,8 +995,12 @@ VorbisPcm decode_ogg_vorbis(const std::vector<std::uint8_t>& ogg_bytes) {
             }
             for (int k = 0; k < half; ++k) spec[k] = curves[c][k] * residue[c][k];
             imdct(spec, time, n);
-            for (int i = wpos < 0 ? -wpos : 0; i < n; ++i)
-                acc[c][wpos + i] += static_cast<double>(time[i]) * window_at(wsh, i);
+            const std::vector<float>& rise = window_slope(wsh.left_n, false);
+            const std::vector<float>& fall = window_slope(wsh.right_n, true);
+            for (int i = std::max(wsh.lws, -wpos); i < wsh.rwe; ++i) {
+                const float gain = i < wsh.lwe ? rise[i - wsh.lws] : i < wsh.rws ? 1.0f : fall[i - wsh.rws];
+                acc[c][wpos + i] += static_cast<double>(time[i]) * gain;
+            }
         }
 
         last_center = wpos + n / 2;

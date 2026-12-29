@@ -33,6 +33,9 @@ struct StartupStep {
     std::string label;
 };
 
+const char* const kStageMenu = "menu";
+std::string stage_text(const std::string& key);
+
 std::vector<StartupStep> plan_startup(const std::vector<std::string>& extra_files);
 
 void run_startup_step(const StartupStep& step, const std::string& data_dir, casc::Storage& store,

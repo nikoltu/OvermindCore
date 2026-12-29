@@ -27,8 +27,14 @@ void MissionMatch::start_record(const MissionStart& start, int difficulty) {
         r.mission = start.mission;
         r.campaign_active = start.campaign_active;
         r.difficulty = difficulty;
+        r.script_version = ms_->runtime().vm().run_version();
+        r.room_rules = ms_->room_rules() && !campaign::native_switch("OMC_ROOM_RULES_OLD");
+        r.script_speed = std::getenv("OMC_SCRIPT_SPEED_OLD") == nullptr;
         for (campaign::BankFile& b : campaign::read_bank_files(campaign_bank_dir())) r.banks.emplace_back(std::move(b.file), std::move(b.text));
     }
+    ms_->runtime().vm().set_run_version(r.script_version);
+    ms_->set_room_rules(r.room_rules);
+    game_->set_first_script_orders(ms_->runtime().vm().first_run_version(), ms_->runtime().vm().trigger_rules());
     auto banks = std::make_shared<campaign::BankFiles>();
     for (const auto& [file, text] : r.banks) banks->push_back({file, text});
     ms_->set_bank_files(std::move(banks));

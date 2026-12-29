@@ -14,10 +14,20 @@ bool scene_kept_old();
 RenderResult render_scene_kept(const std::string& key, const std::vector<SceneInstance>& instances, uint32_t width, uint32_t height,
                                const Camera& cam, const casc::Storage* storage, const data::EnvLight* env);
 
-void release_kept_scenes();
-void release_portrait_scenes();
+struct SceneReleaseHooks {
+    void (*kept)() = nullptr;
+    void (*kept_except)(const std::vector<std::string>& tags) = nullptr;
+    void (*portraits)() = nullptr;
+};
 
-std::size_t kept_scene_count();
+inline SceneReleaseHooks& scene_release_hooks() {
+    static SceneReleaseHooks h;
+    return h;
+}
+
+void release_kept_scenes();
+void release_kept_scenes_except(const std::vector<std::string>& tags);
+void release_portrait_scenes();
 
 inline bool menu_targets_old() {
     static const bool old = std::getenv("OMC_MENU_TARGETS_OLD") != nullptr;
@@ -25,7 +35,7 @@ inline bool menu_targets_old() {
 }
 
 inline std::string& kept_scene_tag() {
-    static std::string tag;
+    static thread_local std::string tag;
     return tag;
 }
 
@@ -34,8 +44,13 @@ inline bool scene_ahead_old() {
     return old;
 }
 
-inline bool& scene_ahead() {
+inline bool& scene_late() {
     static bool on = false;
+    return on;
+}
+
+inline bool& scene_ahead() {
+    static thread_local bool on = false;
     return on;
 }
 

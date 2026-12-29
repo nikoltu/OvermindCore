@@ -1,17 +1,14 @@
 #pragma once
 
-#include <cstdlib>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
-#include "omc/data/catalog.hpp"
 #include "omc/data/requirements.hpp"
-#include "omc/sim/fixed.hpp"
 
 namespace omc::data {
 
-#include "omc/data/authored.hpp"
+class Catalog;
 
 struct ProductInfo {
     std::string ability;

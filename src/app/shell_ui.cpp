@@ -420,21 +420,22 @@ std::vector<MatchRecord> ShellSettings::match_log() const {
     const int n = get_int("match.count", 0);
     for (int i = n - 1; i >= 0 && i >= n - 200; --i) {
         const std::string v = get("match." + std::to_string(i));
-        std::vector<std::string> f;
+        std::size_t bar[4];
         std::size_t at = 0;
-        for (;;) {
-            const std::size_t bar = v.find('|', at);
-            f.push_back(v.substr(at, bar == std::string::npos ? std::string::npos : bar - at));
-            if (bar == std::string::npos) break;
-            at = bar + 1;
+        int found = 0;
+        for (; found < 4; ++found) {
+            bar[found] = v.find('|', at);
+            if (bar[found] == std::string::npos) break;
+            at = bar[found] + 1;
         }
-        if (f.size() < 5) continue;
+        if (found < 4) continue;
+        const std::size_t end = v.find('|', at);
         MatchRecord m;
-        m.when = std::atoll(f[0].c_str());
-        m.type = f[1];
-        m.result = f[2];
-        m.map = f[3];
-        m.players = f[4];
+        m.when = std::atoll(v.c_str());
+        m.type.assign(v, bar[0] + 1, bar[1] - bar[0] - 1);
+        m.result.assign(v, bar[1] + 1, bar[2] - bar[1] - 1);
+        m.map.assign(v, bar[2] + 1, bar[3] - bar[2] - 1);
+        m.players.assign(v, at, end == std::string::npos ? std::string::npos : end - at);
         out.push_back(std::move(m));
     }
     return out;

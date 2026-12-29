@@ -63,6 +63,11 @@ jobs:
       - name: Check the simulation uses no floating point math library
         run: cmake -P cmake/check_sim_float.cmake
 
+      - name: Check every switch in game rule code is classed
+        run: cmake -P cmake/check_ruleset_names.cmake
+      - name: Check the size of the code and the order of the folders
+        run: cmake -P cmake/check_code_size.cmake
+
       - name: Configure
         run: |
           git config --global --add safe.directory '*'
@@ -84,3 +89,28 @@ jobs:
           path: build/overmindcore_v*.exe
           if-no-files-found: error
           retention-days: 14
+
+  linux-sanitizers:
+    name: Linux sanitizers (${{ matrix.compiler }})
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        compiler: [g++, clang++]
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build g++ clang
+
+      - name: Configure
+        run: >-
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=${{ matrix.compiler }}
+          -DOMC_API=OFF -DOMC_SANITIZE=ON -DOMC_WARNINGS_AS_ERRORS=OFF
+
+      - name: Build the engine and network libraries
+        run: cmake --build build --target omc_core omc_net

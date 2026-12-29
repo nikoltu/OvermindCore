@@ -33,7 +33,7 @@ bool World::revealed_by_behavior(int32_t player, const Unit& target) const {
 }
 
 void World::follow_scans() {
-    std::vector<ScanSweep::Scan>& all = scan_sweep_.all();
+    std::vector<ScanSweep::Scan>& all = map_.scan_sweep.all();
     for (std::size_t i = 0; i < all.size();) {
         ScanSweep::Scan& s = all[i];
         if (s.follow != kNoTarget) {
@@ -268,4 +268,228 @@ void World::update_toggled_creep() {
                                  : creep_.add_source(u.x, u.y, u.toggle_creep_radius, period);
     }
 }
+
+static bool compare_token(std::uint8_t cmp, Fixed a, Fixed b) {
+    switch (cmp) {
+        case 1: return a.raw() != b.raw();
+        case 2: return a < b;
+        case 3: return a <= b;
+        case 4: return a > b;
+        case 5: return a >= b;
+        default: return a.raw() == b.raw();
+    }
+}
+
+bool World::validator_passes(const std::vector<ValidatorOp>& ops, std::uint16_t i, const EffectContext& ctx,
+                             bool no_unit_passes) const {
+    if (i >= ops.size()) return true;
+    const ValidatorOp& v = ops[i];
+    bool r = true;
+    if (v.kind == ValidatorOp::And) {
+        for (const std::uint16_t k : v.kids)
+            if (!validator_passes(ops, k, ctx, no_unit_passes)) { r = false; break; }
+    } else if (v.kind == ValidatorOp::Or) {
+        r = false;
+        for (const std::uint16_t k : v.kids)
+            if (validator_passes(ops, k, ctx, no_unit_passes)) { r = true; break; }
+    } else if (v.kind == ValidatorOp::ConstFalse) {
+        r = false;
+    } else if (v.kind >= ValidatorOp::BehaviorState) {
+        r = validator_passes_ext(ops, v, ctx, no_unit_passes);
+    } else if (v.kind == ValidatorOp::Pathable) {
+        const Fixed px = ctx.has_cast_point || ctx.target >= units_.size() ? ctx.tx : units_[ctx.target].x;
+        const Fixed py = ctx.has_cast_point || ctx.target >= units_.size() ? ctx.ty : units_[ctx.target].y;
+        r = !nav_.configured() || !nav_.is_blocked(px, py);
+    } else if (v.kind == ValidatorOp::EnumArea) {
+        Fixed px = ctx.tx, py = ctx.ty;
+        if (v.loc_source) {
+            if (ctx.source < units_.size()) { px = units_[ctx.source].x; py = units_[ctx.source].y; }
+            else { px = ctx.sx; py = ctx.sy; }
+        } else if (!ctx.has_cast_point && ctx.target < units_.size()) {
+            px = units_[ctx.target].x;
+            py = units_[ctx.target].y;
+        }
+        const int32_t owner = ctx.origin >= 0 ? ctx.origin
+                                              : (ctx.source < units_.size() ? units_[ctx.source].player : -1);
+        std::int32_t n = 0;
+        for (size_t k_u = 0, n_u = scan_count(); k_u < n_u; ++k_u) {
+            const Unit& u = units_[scan_id(k_u)];
+            if (!u.alive) continue;
+            const Fixed reach = v.area_extend ? v.area_radius + u.radius : v.area_radius;
+            const Fixed dx = u.x - px, dy = u.y - py;
+            if (dx * dx + dy * dy > sq(reach)) continue;
+            const std::uint8_t plane = u.flying ? 2 : 1;
+            std::uint8_t rel = 8;
+            if (u.id == ctx.source) rel = 1;
+            else if (u.player == owner) rel = 2;
+            else if (u.player < 0) rel = 16;
+            else if (owner >= 0 && are_allied(u.player, owner)) rel = 4;
+            if ((u.attributes & v.req_attr) != v.req_attr || (u.attributes & v.exc_attr) != 0) continue;
+            if ((v.req_plane != 0 && (v.req_plane & plane) == 0) || (v.exc_plane & plane) != 0) continue;
+            if ((v.exc_rel & rel) != 0) continue;
+            if (v.exc_worker && u.is_worker) continue;
+            if (v.exc_constructing && u.constructing) continue;
+            if (!v.kids.empty()) {
+                EffectContext c2 = ctx;
+                c2.target = u.id;
+                c2.has_cast_point = false;
+                if (!validator_passes(ops, v.kids[0], c2, no_unit_passes)) continue;
+            }
+            ++n;
+        }
+        r = compare_token(v.area_cmp, Fixed::from_int(n), Fixed::from_int(v.area_count)) &&
+            compare_token(v.cmp, Fixed::from_int(n), Fixed::from_int(v.count_value));
+    } else {
+        std::uint32_t who = v.on_source && ctx.holder < units_.size() ? ctx.holder : v.on_caster ? ctx.source : ctx.target;
+        if (v.frame_tag != 0)
+            for (const EffectFrame& fr : ctx.frames)
+                if (fr.tag == v.frame_tag) who = fr.unit;
+        if (who >= units_.size() && v.on_caster && v.frame_tag == 0 && ctx.missile != 0 && v.kind == ValidatorOp::Filters) {
+            r = !v.exc_dead || missile_flying(ctx.missile);
+            return v.negate ? !r : r;
+        }
+        if (who >= units_.size()) return no_unit_passes;
+        const Unit& u = units_[who];
+        switch (v.kind) {
+            case ValidatorOp::OrderCount: {
+                std::int32_t held = 0;
+                for (const Order& o : u.orders)
+                    if (o.ability < abilities_.size() && abilities_[o.ability].abil_tag == v.abil_tag) ++held;
+                r = compare_token(v.cmp, Fixed::from_int(held), Fixed::from_int(v.count_value));
+                break;
+            }
+            case ValidatorOp::Vital: r = vital_gate_passes(v.vital, u); break;
+            case ValidatorOp::UnitType: {
+                static const bool kSpineOld = std::getenv("OMC_LURKER_SPINE_OLD") != nullptr;
+                r = u.catalog_id == v.unit_type ||
+                    (!kSpineOld && u.burrowed && !u.burrow_catalog_id.empty() && u.burrow_catalog_id == v.unit_type);
+                break;
+            }
+            case ValidatorOp::NoBehavior:
+                if (v.conjoined) {
+                    r = !(u.spawn_parent < units_.size() && units_[u.spawn_parent].alive);
+                    break;
+                }
+                for (const BehaviorInstance& b : u.behaviors)
+                    if (b.src == v.behavior) { r = false; break; }
+                break;
+            case ValidatorOp::BehaviorCount: {
+                std::int32_t n = 0;
+                if (v.conjoined) n = u.spawn_parent < units_.size() && units_[u.spawn_parent].alive ? 1 : 0;
+                else
+                    for (const BehaviorInstance& b : u.behaviors) n += b.src == v.behavior;
+                r = compare_token(v.cmp, Fixed::from_int(n), Fixed::from_int(v.count_value));
+                break;
+            }
+            case ValidatorOp::Compare: {
+                Fixed have;
+                static const bool kCargoDeathOld = std::getenv("OMC_CARGO_AT_DEATH_OLD") != nullptr;
+                if (v.field == 0) have = Fixed::from_int(cargo_used(u.id) + (u.alive || kCargoDeathOld ? 0 : u.cargo_at_death));
+                else if (v.field == 1) have = Fixed::from_int(u.resource_left);
+                else if (v.field == 2) have = u.radius;
+                else if (v.field == 4) have = u.flying ? Fixed::from_int(1) : Fixed();
+                else if (v.field == 5) have = (u.wpn_damage.raw() > 0 || u.wpn2_damage.raw() > 0 || u.has_burrowed_wpn || hosts_interceptors(u.id)) ? Fixed::from_int(1) : Fixed();
+                else if (v.field == 6) have = Fixed::from_int(u.race_code);
+                else {
+                    for (std::size_t s = 0; s < abilities_.size(); ++s)
+                        if (abilities_[s].abil_tag == v.abil_tag) {
+                            const Fixed left = ability_cooldown_left(u.id, int32_t(s));
+                            if (left > have) have = left;
+                        }
+                }
+                r = compare_token(v.cmp, have, v.value);
+                break;
+            }
+            case ValidatorOp::Mover: r = (u.flying == v.want_fly) == v.find; break;
+            case ValidatorOp::PlayerRequirement: {
+                const int32_t who = v.player_target ? u.player
+                                    : ctx.source < units_.size() ? units_[ctx.source].player
+                                                                 : ctx.origin;
+                const bool met = !rules_.requirement_gate || rules_.requirement_gate(who, v.requirement);
+                r = met == v.find;
+                break;
+            }
+            case ValidatorOp::OrderQueue: {
+                bool held = false;
+                if (v.order_mask == 0) {
+                    held = u.orders.empty();
+                } else {
+                    for (const Order& o : u.orders)
+                        if ((v.order_mask & std::uint16_t(1u << int(o.type))) &&
+                            (v.order_target_which == 0 ||
+                             o.target == (v.order_target_which == 1   ? ctx.source
+                                          : v.order_target_which == 2 ? (ctx.holder < units_.size() ? ctx.holder : ctx.source)
+                                                                      : ctx.target))) {
+                            held = true;
+                            break;
+                        }
+                }
+                r = held == v.find;
+                break;
+            }
+            case ValidatorOp::CompareRange: {
+                const Fixed ax = v.loc_a_target ? (ctx.target < units_.size() ? units_[ctx.target].x : ctx.tx) : ctx.sx;
+                const Fixed ay = v.loc_a_target ? (ctx.target < units_.size() ? units_[ctx.target].y : ctx.ty) : ctx.sy;
+                const Fixed bx = v.loc_b_target ? ctx.tx : ctx.sx, by = v.loc_b_target ? ctx.ty : ctx.sy;
+                const Fixed dx = ax - bx, dy = ay - by;
+                r = compare_token(v.cmp, isqrt(dx * dx + dy * dy), v.range);
+                break;
+            }
+            case ValidatorOp::Filters: {
+                if (v.exc_dead && !u.alive) { r = false; break; }
+                if (v.exc_constructing && u.constructing) { r = false; break; }
+                if (v.exc_stunned && behavior_stunned(u)) { r = false; break; }
+                if (v.exc_hidden && u.loaded) { r = false; break; }
+                if (v.exc_warping && u.warp_forming && u.constructing) { r = false; break; }
+                if (v.req_cloaked && !u.cloaked_effective()) { r = false; break; }
+                if (v.req_buried && !u.burrowed) { r = false; break; }
+                if (v.req_constructing && !u.constructing) { r = false; break; }
+                if (v.req_visible) {
+                    const int32_t viewer = ctx.origin >= 0 ? ctx.origin : (ctx.source < units_.size() ? units_[ctx.source].player : -1);
+                    if (viewer >= 0 && u.cloaked_effective() && !detected_by(viewer, u)) { r = false; break; }
+                }
+                const std::uint8_t plane = u.flying ? 2 : 1;
+                std::uint8_t rel = 8;
+                if (u.id == ctx.source) rel = 1;
+                else if (u.player == ctx.origin) rel = 2;
+                else if (u.player < 0) rel = 16;
+                else if (ctx.origin >= 0 && are_allied(u.player, ctx.origin)) rel = 4;
+                r = (u.attributes & v.req_attr) == v.req_attr && (u.attributes & v.exc_attr) == 0 &&
+                    (v.req_plane == 0 || (v.req_plane & plane) != 0) && (v.exc_plane & plane) == 0 &&
+                    (v.exc_rel & rel) == 0 && !(v.exc_invulnerable && is_invulnerable(u));
+                break;
+            }
+            default: break;
+        }
+    }
+    return v.negate ? !r : r;
+}
+
+bool World::validators_pass(const std::vector<ValidatorOp>& ops, std::uint16_t root, std::uint32_t source, std::uint32_t target) const {
+    EffectContext c;
+    c.source = source;
+    c.target = target;
+    if (source < units_.size()) {
+        c.origin = units_[source].player;
+        c.sx = units_[source].x;
+        c.sy = units_[source].y;
+    }
+    if (target < units_.size()) {
+        c.tx = units_[target].x;
+        c.ty = units_[target].y;
+    }
+    return validator_passes(ops, root, c);
+}
+
+bool World::script_revealed(int32_t player, Fixed x, Fixed y) const {
+    if (map_.script_revealers.empty()) return false;
+    const int cx = x.floor(), cy = y.floor();
+    for (const ScriptRevealer& r : map_.script_revealers) {
+        if (!r.enabled || r.removed || !are_allied(r.player, player)) continue;
+        if (cx < 0 || cy < 0 || cx >= r.w || cy >= r.h) continue;
+        if (r.cells[std::size_t(cy) * std::size_t(r.w) + std::size_t(cx)]) return true;
+    }
+    return false;
+}
+
 }

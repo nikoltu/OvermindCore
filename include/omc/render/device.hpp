@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "omc/render/offscreen.hpp"
+#include "omc/render/block_texture.hpp"
 #include "omc/render/vk_helpers.hpp"
 #include "omc/render/vk_raii.hpp"
 
@@ -60,6 +61,7 @@ public:
         vkGetPhysicalDeviceFeatures(d.pd_, &have);
         VkPhysicalDeviceFeatures want{};
         want.samplerAnisotropy = have.samplerAnisotropy;
+        enable_block_textures(d.pd_, have, want);
         VkDeviceCreateInfo dci{};
         dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
         dci.queueCreateInfoCount = 1;

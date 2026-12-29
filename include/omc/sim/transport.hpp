@@ -5,6 +5,8 @@
 #include <utility>
 #include <vector>
 
+#include "omc/core/fixed.hpp"
+#include "omc/sim/types.hpp"
 #include "omc/sim/world.hpp"
 
 namespace omc::sim {

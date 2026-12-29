@@ -1,6 +1,7 @@
 #include "omc/campaign/mission_load.hpp"
 
 #include <cctype>
+#include <cstdlib>
 #include <exception>
 #include <map>
 #include <stdexcept>
@@ -8,6 +9,7 @@
 
 #include "omc/casc/mndx.hpp"
 #include "omc/casc/storage.hpp"
+#include "omc/core/xml.hpp"
 #include "omc/formats/map_info.hpp"
 #include "omc/formats/placed_objects.hpp"
 #include "omc/formats/terrain.hpp"
@@ -74,10 +76,36 @@ struct StoreFolder {
     }
 };
 
+bool story_map_old() {
+    const char* e = std::getenv("OMC_STORY_MAP_OLD");
+    return e && *e && *e != '0';
+}
+
+formats::LoadedMap load_flat_map(const formats::MapInfoHeader& info) {
+    formats::LoadedMap out;
+    out.info = info;
+    out.width = out.terrain.width = info.width;
+    out.height = out.terrain.height = info.height;
+    const std::size_t cells = out.terrain.cell_count();
+    out.terrain.heights.assign(cells, 0.0f);
+    out.terrain.blocked.assign(cells, 0);
+    out.terrain.flags.assign(cells, 0);
+    out.nav.configure(int(info.width), int(info.height), sim::Fixed::from_int(1), sim::Fixed(), sim::Fixed());
+    return out;
+}
+
 }
 
 formats::LoadedMap load_mission_map_full(const casc::Storage& store, const std::string& map_prefix) {
     const StoreFolder folder{store, trim_slash(map_prefix) + "/", {}, {}};
+    if (!folder.contains("t3HeightMap") && folder.contains("MapInfo") && !story_map_old()) {
+        const formats::MapInfoHeader info = formats::parse_map_info(folder.read_file("MapInfo"));
+        if (info.width && info.height && info.width <= 1024 && info.height <= 1024) {
+            formats::LoadedMap flat = load_flat_map(info);
+            formats::load_map_content(folder, flat);
+            return flat;
+        }
+    }
     return formats::load_map_terrain_from(folder);
 }
 
@@ -101,8 +129,20 @@ formats::LoadedMap load_mission_map(const casc::Storage& store, const std::strin
 
     bool ok = false;
     std::vector<std::uint8_t> hb = read_chunk("t3HeightMap", ok);
-    if (!ok)
+    if (!ok) {
+        bool have = false;
+        const std::vector<std::uint8_t> mi = read_chunk("MapInfo", have);
+        if (have && !story_map_old()) {
+            const formats::MapInfoHeader info = formats::parse_map_info(mi);
+            if (info.width && info.height && info.width <= 1024 && info.height <= 1024) {
+                formats::LoadedMap flat = load_flat_map(info);
+                const std::vector<std::uint8_t> objs = read_chunk("Objects", have);
+                if (have) flat.objects = formats::parse_placed_objects(objs);
+                return flat;
+            }
+        }
         throw std::runtime_error("mission_load: no t3HeightMap under '" + base + "' (not a terrain map?)");
+    }
 
     formats::LoadedMap out;
     out.heightmap = formats::HeightMap::parse(hb);
@@ -110,9 +150,10 @@ formats::LoadedMap load_mission_map(const casc::Storage& store, const std::strin
     formats::TerrainQuantize q;
     std::vector<std::uint8_t> tx = read_chunk("t3Terrain.xml", ok);
     if (ok) {
-        q = formats::parse_terrain_quantize(tx);
-        out.tileset = formats::parse_terrain_tileset(tx);
-        out.tileset_textures = formats::parse_terrain_textures(tx);
+        const core::XmlNode root = core::xml_parse(std::string(tx.begin(), tx.end()));
+        q = formats::parse_terrain_quantize(root);
+        out.tileset = formats::parse_terrain_tileset(root);
+        out.tileset_textures = formats::parse_terrain_textures(root);
     }
 
     out.terrain = formats::build_terrain_grid(out.heightmap, hb, q);

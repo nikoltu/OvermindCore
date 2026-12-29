@@ -2,6 +2,7 @@
 #include "omc/app/shell_glue_skin.hpp"
 
 #include <algorithm>
+#include <cstdlib>
 
 namespace omc::app::shell {
 
@@ -106,16 +107,24 @@ std::string team_matchup(const ShellCtx& ctx) {
 
 bool map_picker(Ui& ui, ShellCtx& ctx, const std::string& key) {
     namespace L = layout::s20_skirmish_setup;
+    const int row_h = ui.touch_row(ui.px(64.0f));
+    const MapPickerBox box{ui.at(L::kLabelMap), ui.at(L::kSearch),        ui.at(L::kFolder),
+                           ui.at(L::kMapListViewport), ui.at(L::kScrollbar), ui.at(L::kCount43MapsReading),
+                           row_h, ui.px(68.0f) + row_h - ui.px(64.0f), ui.px(56.0f)};
+    return map_picker(ui, ctx, key, box);
+}
+
+bool map_picker(Ui& ui, ShellCtx& ctx, const std::string& key, const MapPickerBox& box) {
     UiState& st = ui.state();
     const std::vector<platform::MapEntry>& maps = ctx.maps();
     if (ui.input()) ctx.warm_map_thumbs(1);
     bool start_now = false;
-    ui.text(ui.at(L::kLabelMap), "MAP", v2::kLabel, v2::kTextMuted);
+    if (!box.label.empty()) ui.text(box.label, "MAP", v2::kLabel, v2::kTextMuted);
     std::string& search = st.str[key + "/search"];
     const bool picker = ctx.has_maps_folder_picker();
     {
-        Rect sr = ui.at(L::kSearch);
-        if (!picker) sr.x1 = ui.at(L::kFolder).x1;
+        Rect sr = box.search;
+        if (!picker) sr.x1 = box.folder.x1;
         Opts o;
         o.hint = "Type to filter the maps by name.";
         if (ui.text_field(key + "/search", sr, search, 32, "Search", o)) st.scroll_px[key + "/maps"] = 0;
@@ -123,7 +132,7 @@ bool map_picker(Ui& ui, ShellCtx& ctx, const std::string& key) {
             Opts f;
             f.hotkey = 'F';
             f.hint = "Point the client at a folder with your own .SC2Map files.";
-            if (ui.button(key + "/folder", ui.at(L::kFolder), "Folder...", ButtonKind::Normal, f)) ctx.pick_maps_folder();
+            if (ui.button(key + "/folder", box.folder, "Folder...", ButtonKind::Normal, f)) ctx.pick_maps_folder();
         }
     }
     std::vector<int> order;
@@ -140,8 +149,8 @@ bool map_picker(Ui& ui, ShellCtx& ctx, const std::string& key) {
     int sel_row = -1;
     for (std::size_t i = 0; i < order.size(); ++i)
         if (order[i] == selected) sel_row = int(i);
-    const Rect vp = ui.at(L::kMapListViewport);
-    const int row_h = ui.touch_row(ui.px(64.0f)), pitch = ui.px(68.0f) + row_h - ui.px(64.0f);
+    const Rect vp = box.viewport;
+    const int row_h = box.row_h, pitch = box.pitch;
     if (!st.num.count(key + "/primed")) {
         st.num[key + "/primed"] = 1;
         if (sel_row >= 0) st.scroll_px[key + "/maps"] = std::max(0, sel_row * pitch - (vp.h() - row_h) / 2);
@@ -174,31 +183,41 @@ bool map_picker(Ui& ui, ShellCtx& ctx, const std::string& key) {
             const Rect r = ui.list_item_rect(i);
             Opts o;
             o.hint = arena ? "The built-in flat arena: 72 x 72, no cliffs." : (e.casc ? "An install map, read from the game data." : e.path);
-            const int thumb = ui.px(56.0f), pad = ui.px(4.0f);
+            const int thumb = box.thumb, pad = ui.px(4.0f);
             if (ui.item(arena ? std::string("TEST ARENA (built-in)") : e.name, r, i == sel_row, "", o)) {
                 ctx.select_map(mi);
                 sel_row = i;
                 start_now = ui.double_clicked();
             }
-            const int ty = r.y0 + pad + (row_h - ui.px(64.0f)) / 2;
+            const int ty = r.y0 + (row_h - thumb) / 2;
             const Rect tr{r.x0 + pad * 2, ty, r.x0 + pad * 2 + thumb, ty + thumb};
             ui.image(tr, ctx.map_thumb(mi), draw::Fit::Contain, "", 1.0f);
             ui.text(Rect{tr.x1 + ui.px(16.0f), r.y0, r.x1 - ui.px(16.0f), r.y1}, arena ? std::string("TEST ARENA (built-in)") : e.name, v2::kBody,
                     i == sel_row ? v2::kTextHi : v2::kTextBody);
         }
         ui.list_end();
-        ui.scrollbar(key + "/maps", ui.at(L::kScrollbar));
+        ui.scrollbar(key + "/maps", box.scrollbar);
     }
     {
         std::string count = std::to_string(real_total) + " maps";
         if (!search.empty()) count = std::to_string(order.size()) + " of " + std::to_string(real_total + 1);
-        ui.text(ui.at(L::kCount43MapsReading), count, v2::kSmall, v2::kTextMuted);
+        ui.text(box.count, count, v2::kSmall, v2::kTextMuted);
     }
     return start_now;
 }
 
+bool lobby_window_old() {
+    static const bool old = std::getenv("OMC_LOBBY_WINDOW_OLD") != nullptr;
+    return old;
+}
+
 bool screen_setup(Ui& ui, ShellCtx& ctx) {
     chrome(ui, ctx, "SKIRMISH", menu_chrome_flags(), "ENTER Start   ESC Back");
+    if (!lobby_window_old()) {
+        lobby_window(ui, ctx, true);
+        toasts(ui, ctx);
+        return true;
+    }
     const bool glue_lobby = lobby_glue_layout(ui, ctx);
     ui.fluid({FluidSpan{L::kMapListViewport.x, L::kMapListViewport.x + L::kMapListViewport.w, 48.0f / 213.0f},
               FluidSpan{L::kRaceTerranZergProtoss.x, L::kRaceTerranZergProtoss.x + L::kRaceTerranZergProtoss.w, 165.0f / 213.0f}});

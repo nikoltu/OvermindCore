@@ -5,7 +5,7 @@
 #include <string>
 #include <vector>
 
-#include "omc/app/session_identity.hpp"
+#include "omc/session/session_identity.hpp"
 #include "omc/net/wire.hpp"
 #include "omc/platform/udp_socket.hpp"
 

@@ -11,6 +11,8 @@
 
 #include "omc/app/hud_layout.hpp"
 #include "omc/app/shell_retail.hpp"
+#include "omc/ui/ui_canvas.hpp"
+#include "omc/platform/touch_input.hpp"
 #include "omc/ui/layout.hpp"
 
 namespace omc::app {
@@ -21,6 +23,7 @@ constexpr char kPauseTemplate[] = "GameMenuDialog/GameMenuDialogTemplate";
 constexpr char kPauseLabelStyle[] = "@@GameFrameMenuButton";
 constexpr float kFirstRow = 86.0f, kRowHeight = 70.0f, kGapHeight = 60.0f, kBelowLastRow = 77.0f;
 constexpr float kFullWidth = 430.0f, kHalfWidth = 230.0f;
+constexpr float kTouchFill = 0.97f;
 
 struct RowDef {
     const char* frame;
@@ -33,7 +36,7 @@ struct RowDef {
 };
 
 constexpr RowDef kRows[] = {
-    {"AchievementsButton", "AchievementsControl", "@UI/GameMenuAchievements_Control", MeleeGame::PauseRow::None, 0, 0, false},
+    {"AchievementsButton", "AchievementsControl", "@UI/GameMenuAchievements_Control", MeleeGame::PauseRow::Achievements, 0, 0, false},
     {"MessageLogButton", "MessageLogControl", "@UI/GameMenuMessageLog_Control", MeleeGame::PauseRow::Messages, 1, 0, false},
     {"OptionsButton", "OptionsControl", "@UI/GameMenuOptions_Control", MeleeGame::PauseRow::Settings, 2, 0, false},
     {"SaveButton", "SaveControl", "@UI/GameMenuSave_Control", MeleeGame::PauseRow::Save, 3, -1, false},
@@ -69,9 +72,16 @@ RowList rows_of(PauseQuitText quit) {
     return {std::begin(kRows), std::end(kRows)};
 }
 
+PauseQuitText quit_text(bool replay, bool room, bool mission) {
+    if (replay) return PauseQuitText::QuitReplay;
+    if (room) return PauseQuitText::QuitCampaign;
+    return mission ? PauseQuitText::AbortMission : PauseQuitText::Surrender;
+}
+
 std::string row_text(const RowDef& r, const PauseMenuState& state) {
     if (r.row == MeleeGame::PauseRow::Pause && state.paused) return "@UI/GameMenuResume_Control";
     if (r.row == MeleeGame::PauseRow::Quit && state.quit == PauseQuitText::AbortMission) return "@UI/GameMenuAbortMission_Control";
+    if (r.row == MeleeGame::PauseRow::Quit && state.quit == PauseQuitText::QuitCampaign) return "@UI/GameMenuQuitCampaign_Control";
     return r.text;
 }
 
@@ -93,6 +103,21 @@ void drop_anchor(ui::Frame& f, const std::string& side) {
                   f.props.end());
 }
 
+bool has_side(const ui::Frame& f, const std::string& side) {
+    return std::any_of(f.props.begin(), f.props.end(), [&](const core::XmlNode& p) { return p.name == "Anchor" && p.attr_or("side", "") == side; });
+}
+
+void hold_height(ui::Frame& panel, float height) {
+    static const bool old = std::getenv("OMC_PAUSE_MENU_HEIGHT_OLD") != nullptr;
+    const bool filled = std::any_of(panel.props.begin(), panel.props.end(), [](const core::XmlNode& p) {
+        const std::string rel = p.attr_or("relative", "");
+        return p.name == "Anchor" && p.attr_or("side", "").empty() && !rel.empty() && rel != "$parent" && rel != "$this";
+    });
+    if (old || filled || !has_side(panel, "Top") || !has_side(panel, "Bottom")) return;
+    drop_anchor(panel, "Bottom");
+    set_anchor(panel, "Top", "Mid", -0.5f * height);
+}
+
 bool ends_with(const std::string& s, const std::string& tail) {
     return s.size() >= tail.size() && s.compare(s.size() - tail.size(), tail.size(), tail) == 0;
 }
@@ -111,6 +136,36 @@ bool inside(const MeleeGame::PauseRect& r, float x, float y) {
 
 }
 
+bool touch_back_opens_menu(int card_page) {
+    static const bool old = std::getenv("OMC_TOUCH_BACK_OLD") != nullptr;
+    return !old && card_page == 0 && omc::platform::touch_mode_on() && omc::platform::touch_source_present();
+}
+
+float pause_menu_ref_height() {
+    static const bool old = std::getenv("OMC_PAUSE_MENU_REF_OLD") != nullptr;
+    return old || pause_menu_old() ? ref_height() : RetailGlue::kRefH;
+}
+
+float pause_menu_finger_px(std::uint32_t view_h) {
+    static const bool old = std::getenv("OMC_PAUSE_MENU_TOUCH_OLD") != nullptr;
+    const float dp = omc::platform::screen_height_dp();
+    return old || pause_menu_old() || !omc::platform::touch_mode_on() || !omc::platform::touch_source_present() || dp <= 0.0f ? 0.0f : 48.0f * float(view_h) / dp;
+}
+
+PauseMenuView pause_menu_view(const HudAuthoredRects::R& panel, std::uint32_t view_w, std::uint32_t view_h, float finger_px) {
+    PauseMenuView v;
+    v.k = float(view_h) / pause_menu_ref_height();
+    const float w = panel.x1 - panel.x0, h = panel.y1 - panel.y0;
+    if (finger_px <= 0.0f || w <= 0.0f || h <= 0.0f) return v;
+    const float fits = std::min(float(view_h) * kTouchFill / h, float(view_w) * kTouchFill / w);
+    const float want = std::min(fits, finger_px / kRowHeight);
+    if (want <= v.k) return v;
+    v.k = want;
+    v.x = float(view_w) * 0.5f - 0.5f * (panel.x0 + panel.x1) * want;
+    v.y = float(view_h) * 0.5f - 0.5f * (panel.y0 + panel.y1) * want;
+    return v;
+}
+
 bool pause_menu_old() {
     static const bool old = std::getenv("OMC_PAUSE_MENU_OLD") != nullptr;
     return old;
@@ -122,10 +177,15 @@ void pause_menu_edit(ui::Frame& root, const PauseMenuState& state) {
     top.erase(std::remove_if(top.begin(), top.end(),
                              [](const ui::Frame& f) { return f.name != "FullscreenBlackoutImage" && f.name != "MainPanel"; }),
               top.end());
+    static const bool scrim_old = std::getenv("OMC_PAUSE_SCRIM_OLD") != nullptr;
+    for (ui::Frame& shade : top)
+        if (shade.name == "FullscreenBlackoutImage" && !scrim_old) set_value(shade, "Alpha", "178");
     for (ui::Frame& panel : top) {
         if (panel.name != "MainPanel") continue;
         set_value(panel, "Visible", "true");
-        set_value(panel, "Height", std::to_string(int(line_top(rows.lines(), true) + kBelowLastRow)));
+        const float height = line_top(rows.lines(), true) + kBelowLastRow;
+        set_value(panel, "Height", std::to_string(int(height)));
+        hold_height(panel, height);
         std::vector<ui::Frame>& parts = panel.children;
         parts.erase(std::remove_if(parts.begin(), parts.end(), [&rows](const ui::Frame& f) { return unused_part(f.name, rows); }), parts.end());
         for (ui::Frame& f : parts) {
@@ -158,14 +218,15 @@ MeleeGame::PauseRow MeleeGame::pause_row_at(const render::InputState& in) {
         if (all.has_save && inside(all.save, x, y)) return PauseRow::Save;
         if (all.has_load && inside(all.load, x, y)) return PauseRow::Load;
         if (all.has_pause && inside(all.pause, x, y)) return PauseRow::Pause;
+        if (all.has_achievements && inside(all.achievements, x, y)) return PauseRow::Achievements;
         if (all.has_messages && inside(all.messages, x, y)) return PauseRow::Messages;
     }
     if (pause_menu_old() || in.key_tokens.empty() || !ui_store_ || !help_glue_ || !help_glue_->ready()) return PauseRow::None;
     PauseMenuState state;
     state.paused = hud_ui_.menu.paused_by_key;
-    state.quit = replay_drive_ ? PauseQuitText::QuitReplay : mission_match_ ? PauseQuitText::AbortMission : PauseQuitText::Surrender;
+    state.quit = quit_text(replay_drive_, mission_view_.story_view, mission_view_.is_mission);
     for (const RowDef& r : rows_of(state.quit)) {
-        if (r.row == PauseRow::None || (r.row == PauseRow::Settings && !all.has_settings)) continue;
+        if (r.row == PauseRow::None || (r.row == PauseRow::Settings && !all.has_settings) || (r.row == PauseRow::Achievements && !all.has_achievements)) continue;
         const std::string ref = row_text(r, state);
         const int hot = help_glue_->hot_letter(ref);
         const std::string word = help_glue_->text(ref);
@@ -185,16 +246,31 @@ bool MeleeGame::pause_dialog_draw(std::uint32_t view_w, std::uint32_t view_h, st
     const RetailGlue::SkinScope skin(rg, ui::layout_race_suffix(human_race()));
     PauseMenuState state;
     state.paused = hud_ui_.menu.paused_by_key;
-    state.quit = replay_drive_ ? PauseQuitText::QuitReplay : mission_match_ ? PauseQuitText::AbortMission : PauseQuitText::Surrender;
+    state.quit = quit_text(replay_drive_, mission_view_.story_view, mission_view_.is_mission);
     const std::string tag = "pause" + std::to_string(int(state.quit)) + (state.paused ? "r" : "p");
     const RetailGlue::Scene* s = rg.scene(kPauseTemplate, view_w, view_h, tag, [&state](ui::Frame& root) { pause_menu_edit(root, state); });
     if (!s) return false;
+    RetailGlue::Scene moved;
+    if (const HudPauseRects* pr = hud_pause_rects(*ui_store_, float(view_w) / float(view_h), replay_drive_)) {
+        const PauseMenuView v = pause_menu_view(pr->panel, view_w, view_h, pause_menu_finger_px(view_h));
+        if (v.k != s->scale()) {
+            moved = *s;
+            moved.canvas_h = float(view_h) / v.k;
+            moved.canvas_w = float(view_w) / v.k;
+            for (ui::SolvedFrame& f : moved.frames) {
+                f.rect.x += v.x / v.k;
+                f.rect.y += v.y / v.k;
+            }
+            s = &moved;
+        }
+    }
     const PauseRects all = pause_rects_all(view_w, view_h);
     const auto look_of = [&](const RowDef& r) {
         ui::FrameLook look;
         const PauseRect* box = nullptr;
         switch (r.row) {
             case PauseRow::Settings: if (all.has_settings) box = &all.settings; break;
+            case PauseRow::Achievements: if (all.has_achievements) box = &all.achievements; break;
             case PauseRow::Save: if (on_save_) box = &all.save; break;
             case PauseRow::Load: if (on_load_) box = &all.load; break;
             case PauseRow::Pause: box = &all.pause; break;

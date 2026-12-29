@@ -5,10 +5,12 @@
 
 #include "omc/app/melee.hpp"
 #include "omc/app/melee_game.hpp"
-#include "omc/app/race.hpp"
-#include "omc/render/input.hpp"
+#include "omc/session/race.hpp"
 #include "omc/render/scene.hpp"
-#include "omc/sim/world.hpp"
+
+namespace omc::sim {
+class World;
+}
 
 namespace omc::data {
 class Catalog;

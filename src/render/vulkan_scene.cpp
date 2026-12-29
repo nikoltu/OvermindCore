@@ -1,4 +1,6 @@
 #include "omc/data/environment.hpp"
+#include "omc/render/menu_layer_pass.hpp"
+#include "omc/render/queue_lock.hpp"
 #include "omc/render/scene.hpp"
 
 #include <vulkan/vulkan.h>
@@ -25,7 +27,7 @@
 #include "omc/formats/dds.hpp"
 #include "omc/render/anim.hpp"
 #include "omc/render/device.hpp"
-#include "omc/render/frame_prof.hpp"
+#include "omc/core/frame_prof.hpp"
 #include "omc/render/scene_kept.hpp"
 #include "omc/render/scene_renderer.hpp"
 #include "omc/render/texture_decode.hpp"
@@ -110,7 +112,7 @@ void submit_ahead(VkDevice dev, VkQueue queue, const VkSubmitInfo& si, VkFence f
     void* mapped = nullptr;
     check(vkMapMemory(dev, mem, 0, bytes, 0, &mapped), "vkMapMemory(ahead readback)");
     MappedGuard guard{dev, mem};
-    check(vkQueueSubmit(queue, 1, &si, fence), what);
+    check(queue_submit(queue, 1, &si, fence), what);
     try {
         const bool fail = ahead_fail_seam();
         slot.pending_copy = std::async(std::launch::async, [dev, fence, mapped, bytes, fail] {
@@ -148,18 +150,6 @@ bool take_copy(VkDevice dev, VkDeviceMemory mem, VkFence fence, bool& pending, s
     }
 }
 
-}
-
-bool project(const Mat4& mvp, float x, float y, float z, uint32_t width,
-             uint32_t height, float& px, float& py) {
-    const auto& m = mvp.m;
-    float cx = m[0] * x + m[4] * y + m[8] * z + m[12];
-    float cy = m[1] * x + m[5] * y + m[9] * z + m[13];
-    float cw = m[3] * x + m[7] * y + m[11] * z + m[15];
-    if (cw <= 1e-6f) return false;
-    px = (cx / cw * 0.5f + 0.5f) * float(width);
-    py = (cy / cw * 0.5f + 0.5f) * float(height);
-    return true;
 }
 
 RenderResult render_scene(const std::vector<SceneInstance>& instances,
@@ -281,7 +271,7 @@ RenderResult render_scene(const std::vector<SceneInstance>& instances,
     si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
     si.commandBufferCount = 1;
     si.pCommandBuffers = &cmd;
-    check(vkQueueSubmit(queue, 1, &si, rawFence), "vkQueueSubmit");
+    check(queue_submit(queue, 1, &si, rawFence), "vkQueueSubmit");
     check(vkWaitForFences(dev, 1, &rawFence, VK_TRUE, UINT64_MAX), "vkWaitForFences");
 
     RenderResult out;
@@ -291,6 +281,7 @@ RenderResult render_scene(const std::vector<SceneInstance>& instances,
     out.lit_drawn = sr.lit_drawn();
     out.lit_culled = sr.lit_culled();
     out.shadow_culled = sr.shadow_culled();
+    out.lit_light = sr.lit_light();
     out.rgba.resize(size_t(rbytes));
     void* mapped = nullptr;
     check(vkMapMemory(dev, readback.mem.get(), 0, rbytes, 0, &mapped), "vkMapMemory(readback)");
@@ -347,7 +338,7 @@ void free_targets(VkQueue queue, bool idle_only) {
     for (auto it = sets.begin(); it != sets.end();) {
         SceneTargets& t = *it->second;
         if (t.filled() && (!idle_only || now - t.used > kTargetsIdle)) {
-            if (!waited) vkQueueWaitIdle(queue);
+            if (!waited) queue_drain(Device::shared_headless("render_scene").device(), queue);
             waited = true;
             t.clear();
         }
@@ -418,6 +409,7 @@ RenderResult render_scene_session(const std::string& key, const std::vector<Scen
         std::uint64_t pending_sig = 0;
         RenderResult pending_meta;
         std::future<std::vector<std::uint8_t>> pending_copy;
+        RenderResult last;
     };
     static const std::size_t kKeep = std::getenv("OMC_PORTRAIT_SESSION_ONE") ? 1u : 24u;
     static const bool kOwnShadow = std::getenv("OMC_PORTRAIT_SHADOW_OWN") != nullptr;
@@ -446,7 +438,7 @@ RenderResult render_scene_session(const std::string& key, const std::vector<Scen
         static void run() {
             DropAll::run();
             if (!sessions.empty() || shared_shadow_map()) {
-                vkDeviceWaitIdle(Device::shared_headless("render_scene").device());
+                queue_drain(Device::shared_headless("render_scene").device(), Device::shared_headless("render_scene").graphics_queue());
                 sessions.clear();
                 if (menu_targets_old() || shared_shadow_map().use_count() == 1) shared_shadow_map().reset();
             }
@@ -466,7 +458,7 @@ RenderResult render_scene_session(const std::string& key, const std::vector<Scen
     const uint32_t cap_now = render_scene_session_texture_max();
     if (std::any_of(sessions.begin(), sessions.end(), [&](const std::unique_ptr<Session>& s) { return s->cap != cap_now; })) {
         DropAll::run();
-        vkDeviceWaitIdle(dev);
+        queue_drain(dev, queue);
         sessions.erase(std::remove_if(sessions.begin(), sessions.end(), [&](const std::unique_ptr<Session>& s) { return s->cap != cap_now; }),
                        sessions.end());
     }
@@ -482,7 +474,7 @@ RenderResult render_scene_session(const std::string& key, const std::vector<Scen
         made = true;
         if (sessions.size() >= kKeep) {
             DropAll::run();
-            vkDeviceWaitIdle(dev);
+            queue_drain(dev, queue);
             sessions.resize(kKeep - 1);
         }
         auto s = std::make_unique<Session>();
@@ -492,14 +484,14 @@ RenderResult render_scene_session(const std::string& key, const std::vector<Scen
         s->cap = cap_now;
         SceneRenderer::Tunables tun;
         tun.max_texture_dim = cap_now;
-        tun.gpu_timing = gpu_prof_switch() ? 2 : 0;
+        tun.gpu_timing = gpu_prof_switch() ? 1 : 0;
         if (!kOwnShadow) {
             share_shadow(pd, dev, tun);
         }
         share_targets(tun, width, height);
         s->sr = std::make_unique<SceneRenderer>(pd, dev, queue, gfx, width, height, VK_FORMAT_R8G8B8A8_UNORM, storage, std::string(), tun);
         if (env) s->sr->set_environment(*env);
-        s->readback = make_readback_buffer(pd, dev, VkDeviceSize(width) * height * 4);
+        if (!layer_sink()) s->readback = make_readback_buffer(pd, dev, VkDeviceSize(width) * height * 4);
         VkCommandPoolCreateInfo cpi{};
         cpi.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
         cpi.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
@@ -531,7 +523,8 @@ RenderResult render_scene_session(const std::string& key, const std::vector<Scen
     }
     const VkDeviceSize rbytes = VkDeviceSize(width) * height * 4;
     const bool ahead_on = !scene_ahead_old();
-    const bool ahead = ahead_on && scene_ahead();
+    const bool ahead = ahead_on && scene_ahead() && !layer_sink();
+    const bool late = ahead_on && !ahead && scene_late() && !layer_sink();
     const std::uint64_t sig = ahead_on ? scene_signature(live, nullptr, cam, width, height, env) : 0;
     auto read_out = [&](const RenderResult& meta) {
         RenderResult out = meta;
@@ -543,6 +536,14 @@ RenderResult render_scene_session(const std::string& key, const std::vector<Scen
         vkUnmapMemory(dev, S.readback.mem.get());
         return out;
     };
+    if (late && S.pending) {
+        if (S.pending_copy.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return S.last;
+        std::vector<std::uint8_t> px;
+        if (take_copy(dev, S.readback.mem.get(), S.fence.get(), S.pending, S.pending_copy, rbytes, px)) {
+            S.last = S.pending_meta;
+            S.last.rgba = std::move(px);
+        }
+    }
     if (S.pending) {
         if (ahead && sig == S.pending_sig) return RenderResult{};
         std::vector<std::uint8_t> px;
@@ -590,7 +591,13 @@ RenderResult render_scene_session(const std::string& key, const std::vector<Scen
     VkBufferImageCopy region{};
     region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     region.imageExtent = {width, height, 1};
-    vkCmdCopyImageToBuffer(S.cmd, sr.ldr_image(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, S.readback.buf.get(), 1, &region);
+    LayerSink* const sink = layer_sink();
+    if (sink) {
+        record_layer_copy(pd, dev, S.cmd, sr.ldr_image(), width, height, *sink);
+    } else {
+        if (!S.readback.buf) S.readback = make_readback_buffer(pd, dev, rbytes);
+        vkCmdCopyImageToBuffer(S.cmd, sr.ldr_image(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, S.readback.buf.get(), 1, &region);
+    }
     check(vkEndCommandBuffer(S.cmd), "vkEndCommandBuffer(session)");
 
     const VkFence fence = S.fence.get();
@@ -606,18 +613,20 @@ RenderResult render_scene_session(const std::string& key, const std::vector<Scen
     meta.lit_drawn = sr.lit_drawn();
     meta.lit_culled = sr.lit_culled();
     meta.shadow_culled = sr.shadow_culled();
-    if (ahead) {
+    meta.lit_light = sr.lit_light();
+    if (ahead || late) {
         submit_ahead(dev, queue, si, fence, S.readback.mem.get(), rbytes, AheadSlot{S.pending, S.pending_sig, S.pending_meta, S.pending_copy}, sig,
-                     meta, "vkQueueSubmit(session ahead)");
+                     meta, "queue_submit(session ahead)");
         frame_prof_count("ps.ahead_submit", 1.0);
-        return RenderResult{};
+        return late ? S.last : RenderResult{};
     }
     {
         OMC_PROF_SCOPE("ps.gpu");
-        check(vkQueueSubmit(queue, 1, &si, fence), "vkQueueSubmit(session)");
+        check(queue_submit(queue, 1, &si, fence), "queue_submit(session)");
         check(vkWaitForFences(dev, 1, &fence, VK_TRUE, UINT64_MAX), "vkWaitForFences(session)");
         sr.retire_uploads();
     }
+    if (sink) return meta;
     return read_out(meta);
 }
 
@@ -742,6 +751,7 @@ std::uint64_t scene_signature(const std::vector<const SceneInstance*>& live, con
     s.val(cam.ortho_half_h);
     s.val(cam.ortho_half_w);
     s.val(cam.transparent_clear);
+    s.val(cam.clear_black);
     s.val(cam.dof_focus);
     s.val(cam.dof_start);
     s.val(cam.dof_end);
@@ -768,8 +778,6 @@ std::uint64_t scene_signature(const std::vector<const SceneInstance*>& live, con
     return s.h;
 }
 
-std::size_t kept_scene_count() { return kept_scenes().size(); }
-
 namespace {
 
 void drop_kept_pending() {
@@ -794,11 +802,28 @@ void release_kept_scenes() {
     drop_scene_ahead();
     std::vector<std::unique_ptr<KeptScene>>& v = kept_scenes();
     if (!v.empty()) {
-        vkDeviceWaitIdle(Device::shared_headless("render_scene").device());
+        queue_drain(Device::shared_headless("render_scene").device(), Device::shared_headless("render_scene").graphics_queue());
         v.clear();
         if (!menu_targets_old() && shared_shadow_map().use_count() == 1) shared_shadow_map().reset();
     }
     free_all_targets();
+}
+
+[[maybe_unused]] static const bool g_release_hooks = [] {
+    scene_release_hooks() = SceneReleaseHooks{&release_kept_scenes, &release_kept_scenes_except, &release_portrait_scenes};
+    return true;
+}();
+
+void release_kept_scenes_except(const std::vector<std::string>& tags) {
+    std::vector<std::unique_ptr<KeptScene>>& v = kept_scenes();
+    const auto wanted = [&tags](const std::unique_ptr<KeptScene>& k) {
+        return std::any_of(tags.begin(), tags.end(), [&k](const std::string& t) { return k->key.compare(0, t.size() + 1, t + "|") == 0; });
+    };
+    if (std::all_of(v.begin(), v.end(), wanted)) return;
+    drop_kept_pending();
+    Device& gpu = Device::shared_headless("render_scene");
+    queue_drain(gpu.device(), gpu.graphics_queue());
+    v.erase(std::remove_if(v.begin(), v.end(), [&wanted](const std::unique_ptr<KeptScene>& k) { return !wanted(k); }), v.end());
 }
 
 RenderResult render_scene_kept(const std::string& key, const std::vector<SceneInstance>& instances, uint32_t width, uint32_t height,
@@ -830,7 +855,7 @@ RenderResult render_scene_kept(const std::string& key, const std::vector<SceneIn
         OMC_PROF_SCOPE("ks.new");
         if (kept.size() >= kKeptScenes) {
             drop_kept_pending();
-            vkDeviceWaitIdle(dev);
+            queue_drain(dev, queue);
             kept.resize(kKeptScenes - 1);
         }
         auto k = std::make_unique<KeptScene>();
@@ -840,11 +865,12 @@ RenderResult render_scene_kept(const std::string& key, const std::vector<SceneIn
         SceneRenderer::Tunables tun;
         tun.upload_batch_mb = upload_batch_budget_mb();
         tun.halve_textures = false;
+        tun.gpu_timing = gpu_prof_switch() ? 1 : 0;
         if (!menu_targets_old()) share_shadow(pd, dev, tun);
         share_targets(tun, width, height);
         k->sr = std::make_unique<SceneRenderer>(pd, dev, queue, gfx, width, height, VK_FORMAT_R8G8B8A8_UNORM, storage, std::string(), tun);
         if (env) k->sr->set_environment(*env);
-        k->readback = make_readback_buffer(pd, dev, VkDeviceSize(width) * height * 4);
+        if (!layer_sink()) k->readback = make_readback_buffer(pd, dev, VkDeviceSize(width) * height * 4);
         VkCommandPoolCreateInfo cpi{};
         cpi.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
         cpi.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
@@ -869,7 +895,7 @@ RenderResult render_scene_kept(const std::string& key, const std::vector<SceneIn
     SceneRenderer& sr = *K.sr;
     const VkDeviceSize rbytes = VkDeviceSize(width) * height * 4;
     const bool ahead_on = !scene_ahead_old();
-    const bool ahead = ahead_on && scene_ahead();
+    const bool ahead = ahead_on && scene_ahead() && !layer_sink();
     const std::uint64_t sig = ahead_on ? scene_signature(live, &light_only, cam, width, height, env) : 0;
     auto read_out = [&](const RenderResult& meta) {
         RenderResult out = meta;
@@ -922,7 +948,13 @@ RenderResult render_scene_kept(const std::string& key, const std::vector<SceneIn
     VkBufferImageCopy region{};
     region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     region.imageExtent = {width, height, 1};
-    vkCmdCopyImageToBuffer(K.cmd, sr.ldr_image(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, K.readback.buf.get(), 1, &region);
+    LayerSink* const sink = layer_sink();
+    if (sink) {
+        record_layer_copy(pd, dev, K.cmd, sr.ldr_image(), width, height, *sink);
+    } else {
+        if (!K.readback.buf) K.readback = make_readback_buffer(pd, dev, rbytes);
+        vkCmdCopyImageToBuffer(K.cmd, sr.ldr_image(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, K.readback.buf.get(), 1, &region);
+    }
     check(vkEndCommandBuffer(K.cmd), "vkEndCommandBuffer(kept)");
     const VkFence fence = K.fence.get();
     check(vkResetFences(dev, 1, &fence), "vkResetFences(kept)");
@@ -937,18 +969,20 @@ RenderResult render_scene_kept(const std::string& key, const std::vector<SceneIn
     meta.lit_drawn = sr.lit_drawn();
     meta.lit_culled = sr.lit_culled();
     meta.shadow_culled = sr.shadow_culled();
+    meta.lit_light = sr.lit_light();
     if (ahead) {
         submit_ahead(dev, queue, si, fence, K.readback.mem.get(), rbytes, AheadSlot{K.pending, K.pending_sig, K.pending_meta, K.pending_copy}, sig,
-                     meta, "vkQueueSubmit(kept ahead)");
+                     meta, "queue_submit(kept ahead)");
         frame_prof_count("ks.ahead_submit", 1.0);
         return RenderResult{};
     }
     {
         OMC_PROF_SCOPE("ks.gpu");
-        check(vkQueueSubmit(queue, 1, &si, fence), "vkQueueSubmit(kept)");
+        check(queue_submit(queue, 1, &si, fence), "queue_submit(kept)");
         check(vkWaitForFences(dev, 1, &fence, VK_TRUE, UINT64_MAX), "vkWaitForFences(kept)");
         sr.retire_uploads();
     }
+    if (sink) return meta;
     return read_out(meta);
 }
 

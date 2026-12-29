@@ -5,7 +5,11 @@
 #include <string>
 #include <vector>
 
-#include "omc/sim/world.hpp"
+#include "omc/core/fixed.hpp"
+
+namespace omc::sim {
+class World;
+}
 
 namespace omc::campaign {
 

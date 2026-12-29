@@ -4,7 +4,9 @@
 #include <cstdint>
 #include <vector>
 
-#include "omc/sim/world.hpp"
+namespace omc::sim {
+class World;
+}
 
 namespace omc::app {
 

@@ -5,6 +5,7 @@
 
 #include "omc/app/ui_layout_source.hpp"
 #include "omc/casc/storage.hpp"
+#include "omc/core/xml.hpp"
 #include "omc/data/melee_mods.hpp"
 #include "omc/data/strings.hpp"
 #include "omc/ui/interact.hpp"

@@ -250,51 +250,38 @@ bool race_tabs(Ui& ui, ShellCtx& ctx, int& race) {
     return changed;
 }
 
-}  // namespace
+struct CollectionPages {
+    struct Category {
+        const char* label;
+        int kind;
+    };
+    struct Tile {
+        std::string id, name, kind;
+        const IconAtlas::Icon* art = nullptr;
+        bool owned = true;
+    };
 
-bool screen_collection_pages(Ui& ui, ShellCtx& ctx) {
-    chrome(ui, ctx, "COLLECTION", menu_chrome_flags());
-    UiState& st = ui.state();
-    int& tab = st.num["collection/tab"];
-    if (!st.num.count("collection/primed")) {
-        st.num["collection/primed"] = 1;
-        tab = 5;
-        st.str["collection/sel"] = PortraitRef::parse(ctx.settings.profile_portrait()).format();
-    }
-    int& last_tab = st.num["collection/last_tab"];
-    if (last_tab != tab) {
-        last_tab = tab;
-        st.num["collection/cat"] = 0;
-        st.str["collection/search"].clear();
-        st.scroll_px["collection/grid"] = 0;
-        st.scroll_px["collection/list"] = 0;
-    }
-    static const char* const kTitles[6] = {"Featured", "Skins", "Announcers", "Emoticons", "Consoles", "Augments"};
-    static const char* const kSub[6] = {"Browse new items and bundles available for purchase", "Browse and equip skins for your Multiplayer units",
-                                        "Browse and customize your announcers for Multiplayer and Co-op", "Browse available emoticon packs to customize your chat",
-                                        "Browse and equip consoles for Multiplayer", "Equip portraits, sprays and other items to personalize your identity"};
-    page_title(ui, ctx, kTitles[tab], kSub[tab]);
-    const Rect body = ui.at(rp(82, 222, 1126, 530));
-    ui.panel(body);
-    ui.fill(body.inset(2), kNavy, 150);
-    ui.publish_region("collection/body", body);
-    CollectionCatalog& cc = ctx.collection();
+    Ui& ui;
+    ShellCtx& ctx;
+    UiState& st;
+    int& tab;
+    CollectionCatalog& cc;
 
-    const auto info_row = [&](float x, const std::string& text) {
+    void info_row(float x, const std::string& text) const {
         template_at(ui, ctx, "CollectionTemplates/EquippedWarningContainerTemplate", ui.at(rp(x, 764, 440, 56)), {{"Title", text}, {"Label", text}}, ui::FrameLook{});
         const Rect ic = ui.at(rp(x, 771, 40, 40));
         ring(ui, ic, theme::Rgb{70, 170, 255}, std::max(2, ic.w() / 14));
         ui.text(ic, "i", v2::kH3, v2::kTextHi, Align::Centre);
         ui.publish_region("collection/equipped", ui.at(rp(x, 764, 440, 56)), text);
-    };
-    const auto sort_pulldown = [&](float x) {
+    }
+
+    int sort_pulldown(float x) const {
         int& v = st.num["collection/sort"];
         ui.dropdown("collection/sort", ui.at(rp(x, 237, 136, 27)), {"Newest", "Name"}, v);
         return v;
-    };
+    }
 
-    if (tab == 0) {
-        // The store is behind the online service: the big card shows what the install carries about the newest commander bundle.
+    void featured_page() const {
         const Rect card = ui.at(rp(95, 237, 402, 500));
         gradient_tile(ui, card, false, false, false);
         const std::vector<PageItem>& cmds = cc.pages(PageKind::Commanders);
@@ -329,12 +316,9 @@ bool screen_collection_pages(Ui& ui, ShellCtx& ctx) {
         }
         ui.text(ui.at(rp(524, 262, 660, 20)), collection_free_only() ? collection_unavailable_text() : "Sold in the store, which needs a connection.", v2::kSmall, kPale);
         padlock(ui, ctx, ui.at(rp(95, 237, 402, 500)));
-        toasts(ui, ctx);
-        return true;
     }
 
-    if (tab == 1 || tab == 2 || tab == 4) {
-        // Skins, announcers and consoles share the race tabs, sort pulldown and left list.
+    void race_pages() const {
         int& race = st.num["collection/race" + std::to_string(tab)];
         if (race_tabs(ui, ctx, race)) {
             st.scroll_px["collection/list"] = 0;
@@ -350,102 +334,138 @@ bool screen_collection_pages(Ui& ui, ShellCtx& ctx) {
         const char letter = kRaceLetter[race];
         const int sort = st.num["collection/sort"];
         std::string& sel = st.str["collection/sel" + std::to_string(tab)];
+        if (tab == 1) skins_page(race, letter, sort, sel);
+        else list_page(race, letter, sort, sel);
+    }
 
-        std::vector<const PageItem*> items;
-        std::string unit_sel;
-        if (tab == 1) {
-            // Left list: units of the race, right: the skins of the picked unit.
-            std::vector<std::pair<std::string, std::string>> units;  // display name, unit id
-            for (const PageItem& it : cc.pages(PageKind::Skins))
-                if (it.race == letter && std::none_of(units.begin(), units.end(), [&](const auto& u) { return u.second == it.unit; })) units.emplace_back(it.sub, it.unit);
-            std::sort(units.begin(), units.end());
-            std::string& us = st.str["collection/unit" + std::to_string(race)];
-            if (std::none_of(units.begin(), units.end(), [&](const auto& u) { return u.second == us; })) us = units.empty() ? std::string() : units.front().second;
-            unit_sel = us;
-            const Rect vp = ui.at(rp(95, 287, 352, 346));
-            int cur = -1;
-            for (std::size_t i = 0; i < units.size(); ++i)
-                if (units[i].second == us) cur = int(i);
-            int moved = cur;
-            const int pitch = ui.px(rp(0, 0, 0, 28.8f).h), item_h = ui.px(rp(0, 0, 0, 27).h);
-            const Ui::Range rg = ui.list("collection/list", vp, int(units.size()), pitch, item_h, 1, moved);
-            if (moved != cur && moved >= 0 && moved < int(units.size())) us = units[std::size_t(moved)].second;
-            for (int i = rg.first; i < rg.first + rg.count; ++i) {
-                const Rect r = ui.list_item_rect(i);
-                Opts o;
-                o.hint = units[std::size_t(i)].first;
-                const bool on = units[std::size_t(i)].second == us;
-                row_box(ui, r, false);
-                if (ui.item("collection/unit:" + units[std::size_t(i)].second, r, on, "", o)) us = units[std::size_t(i)].second;
-                ui.text(Rect{r.x0 + ui.px(rp(0, 0, 12, 0).w), r.y0, r.x1, r.y1}, upper(units[std::size_t(i)].first), v2::kLabel, on ? v2::kTextHi : v2::kTextBody);
-            }
-            ui.list_end();
-            ui.scrollbar("collection/list", ui.at(rp(453, 287, 6, 346)));
-            ui.fill(ui.at(rp(84, 643, 1122, 1)), kEdge, 255);
-            ui.text(ui.at(rp(95, 652, 300, 20)), "LARGE FORMAT GAMES", v2::kLabel, v2::kTextHi);
-            for (int i = 0; i < 4; ++i) {
-                const Rect r = ui.at(rp(95.0f + 92.7f * float(i), 677, 83, 61));
-                ui.fill(r, i == 0 ? theme::Rgb{12, 44, 96} : theme::Rgb{5, 12, 28}, 255);
-                ui.edge(r, i == 0 ? theme::Rgb{70, 150, 230} : theme::Rgb{18, 44, 84}, i == 0 ? 1.5f : 1.0f);
-                if (i == 0) ui.text(r, "+", v2::kH2, v2::kTextHi, Align::Centre);
-            }
-            for (const PageItem& it : cc.pages(PageKind::Skins))
-                if (it.unit == us && it.race == letter) items.push_back(&it);
-            if (sort == 1) std::stable_sort(items.begin(), items.end(), [](const PageItem* a, const PageItem* b) { return a->is_default != b->is_default ? a->is_default : a->name < b->name; });
-            else std::stable_sort(items.begin(), items.end(), [](const PageItem* a, const PageItem* b) { return a->is_default && !b->is_default; });
-            const std::string cur_eq = equipped_id(ctx, "collection.skin." + us, items.empty() ? std::string() : items.front()->id);
-            if (std::none_of(items.begin(), items.end(), [&](const PageItem* p) { return p->id == sel; })) sel = cur_eq;
-            const IconAtlas::Icon* tip_art = nullptr;
-            const PageItem* tip = nullptr;
-            Rect tip_r{};
-            for (std::size_t i = 0; i < items.size() && i < 6; ++i) {
-                const PageItem& it = *items[i];
-                const Rect r = ui.at(rp(479.0f + 240.0f * float(i % 3), 288.0f + 230.0f * float(i / 3), 228, 220));
-                const bool on = it.id == sel, eq = it.id == cur_eq;
-                Opts o;
-                o.hint = it.name;
-                Ui::BareLook bl;
-                if (ui.bare_button("collection/skin:" + it.id, r, it.name, o, &bl)) sel = it.id;
-                gradient_tile(ui, r, on, bl.hover > 0.5f, !it.owned);
-                const std::string coll = lower(it.id.substr(std::min(it.id.size(), it.unit.size())));
-                const IconAtlas::Icon* art = it.is_default ? tex(ctx, lower(it.unit) + "portrait_static.dds") : tex(ctx, lower(it.unit) + "_" + coll + "_portrait_static.dds");
-                if (!art) art = tex(ctx, it.icon);
-                const Rect pr{r.x0 + ui.px(rp(0, 0, 18, 0).w), r.y0 + ui.px(rp(0, 0, 0, 20).h), r.x1 - ui.px(rp(0, 0, 18, 0).w), r.y0 + ui.px(rp(0, 0, 0, 150).h)};
-                ui.picture(pr, art, draw::Fit::Contain);
-                ui.text(Rect{r.x0 + ui.px(rp(0, 0, 12, 0).w), r.y1 - ui.px(rp(0, 0, 0, 52).h), r.x1, r.y1 - ui.px(rp(0, 0, 0, 30).h)}, upper(it.name), v2::kLabel, it.owned ? v2::kTextHi : kMuted);
-                const std::string status = eq ? "Equipped" : it.owned ? "Owned" : collection_free_only() ? std::string(collection_unavailable_text()) : std::string("Locked");
-                ui.text(Rect{r.x0 + ui.px(rp(0, 0, 12, 0).w), r.y1 - ui.px(rp(0, 0, 0, 30).h), r.x1, r.y1 - ui.px(rp(0, 0, 0, 8).h)}, status, v2::kSmall, eq ? v2::kTextHi : kPale);
-                if (!it.owned) padlock(ui, ctx, r);
-                if (eq) equipped_corner(ui, ctx, r);
-                if (bl.hover > 0.5f) {
-                    tip = &it;
-                    tip_r = r;
-                    tip_art = art;
-                }
-            }
-            if (tip && !tip->info.empty()) tooltip_card(ui, tip_r, tip->name, tip->sub + " skin", tip->info);
-            (void)tip_art;
-            const PageItem* chosen = nullptr;
-            for (const PageItem* p : items)
-                if (p->id == sel) chosen = p;
-            const bool eq_now = chosen && chosen->id == cur_eq;
-            Opts eo;
-            eo.enabled = chosen && chosen->owned && !eq_now;
-            eo.hint = "Use the chosen skin for this unit.";
-            if (ui.button("collection/equip", ui.at(rp(84, 772, 200, 42)), "EQUIP", ButtonKind::Primary, eo) && chosen) equip(ctx, "collection.skin." + us, chosen->id);
-            Opts so;
-            so.enabled = chosen && chosen->owned && !items.empty();
-            so.hint = "Use the matching skin on every unit of this set.";
-            if (ui.button("collection/equip_set", ui.at(rp(306, 772, 196, 42)), "EQUIP SET", ButtonKind::Normal, so) && chosen)
-                for (const PageItem& it : cc.pages(PageKind::Skins))
-                    if (it.race == letter && it.owned && it.id.size() > it.unit.size() && it.id.substr(it.unit.size()) == chosen->id.substr(std::min(chosen->id.size(), chosen->unit.size())))
-                        equip(ctx, "collection.skin." + it.unit, it.id);
-            if (eq_now) info_row(525, "CURRENTLY EQUIPPED");
-            toasts(ui, ctx);
-            return true;
+    void unit_list(char letter, std::string& us) const {
+        std::vector<std::pair<std::string, std::string>> units;
+        for (const PageItem& it : cc.pages(PageKind::Skins))
+            if (it.race == letter && std::none_of(units.begin(), units.end(), [&](const auto& u) { return u.second == it.unit; })) units.emplace_back(it.sub, it.unit);
+        std::sort(units.begin(), units.end());
+        if (std::none_of(units.begin(), units.end(), [&](const auto& u) { return u.second == us; })) us = units.empty() ? std::string() : units.front().second;
+        const Rect vp = ui.at(rp(95, 287, 352, 346));
+        int cur = -1;
+        for (std::size_t i = 0; i < units.size(); ++i)
+            if (units[i].second == us) cur = int(i);
+        int moved = cur;
+        const int pitch = ui.px(rp(0, 0, 0, 28.8f).h), item_h = ui.px(rp(0, 0, 0, 27).h);
+        const Ui::Range rg = ui.list("collection/list", vp, int(units.size()), pitch, item_h, 1, moved);
+        if (moved != cur && moved >= 0 && moved < int(units.size())) us = units[std::size_t(moved)].second;
+        for (int i = rg.first; i < rg.first + rg.count; ++i) {
+            const Rect r = ui.list_item_rect(i);
+            Opts o;
+            o.hint = units[std::size_t(i)].first;
+            const bool on = units[std::size_t(i)].second == us;
+            row_box(ui, r, false);
+            if (ui.item("collection/unit:" + units[std::size_t(i)].second, r, on, "", o)) us = units[std::size_t(i)].second;
+            ui.text(Rect{r.x0 + ui.px(rp(0, 0, 12, 0).w), r.y0, r.x1, r.y1}, upper(units[std::size_t(i)].first), v2::kLabel, on ? v2::kTextHi : v2::kTextBody);
         }
+        ui.list_end();
+        ui.scrollbar("collection/list", ui.at(rp(453, 287, 6, 346)));
+        ui.fill(ui.at(rp(84, 643, 1122, 1)), kEdge, 255);
+        ui.text(ui.at(rp(95, 652, 300, 20)), "LARGE FORMAT GAMES", v2::kLabel, v2::kTextHi);
+        for (int i = 0; i < 4; ++i) {
+            const Rect r = ui.at(rp(95.0f + 92.7f * float(i), 677, 83, 61));
+            ui.fill(r, i == 0 ? theme::Rgb{12, 44, 96} : theme::Rgb{5, 12, 28}, 255);
+            ui.edge(r, i == 0 ? theme::Rgb{70, 150, 230} : theme::Rgb{18, 44, 84}, i == 0 ? 1.5f : 1.0f);
+            if (i == 0) ui.text(r, "+", v2::kH2, v2::kTextHi, Align::Centre);
+        }
+    }
 
-        // Announcers and consoles: one list with an icon, a big preview and a title with a text.
+    void skins_page(int race, char letter, int sort, std::string& sel) const {
+        std::vector<const PageItem*> items;
+        std::string& us = st.str["collection/unit" + std::to_string(race)];
+        unit_list(letter, us);
+        for (const PageItem& it : cc.pages(PageKind::Skins))
+            if (it.unit == us && it.race == letter) items.push_back(&it);
+        if (sort == 1) std::stable_sort(items.begin(), items.end(), [](const PageItem* a, const PageItem* b) { return a->is_default != b->is_default ? a->is_default : a->name < b->name; });
+        else std::stable_sort(items.begin(), items.end(), [](const PageItem* a, const PageItem* b) { return a->is_default && !b->is_default; });
+        const std::string cur_eq = equipped_id(ctx, "collection.skin." + us, items.empty() ? std::string() : items.front()->id);
+        if (std::none_of(items.begin(), items.end(), [&](const PageItem* p) { return p->id == sel; })) sel = cur_eq;
+        const IconAtlas::Icon* tip_art = nullptr;
+        const PageItem* tip = nullptr;
+        Rect tip_r{};
+        for (std::size_t i = 0; i < items.size() && i < 6; ++i) {
+            const PageItem& it = *items[i];
+            const Rect r = ui.at(rp(479.0f + 240.0f * float(i % 3), 288.0f + 230.0f * float(i / 3), 228, 220));
+            const bool on = it.id == sel, eq = it.id == cur_eq;
+            Opts o;
+            o.hint = it.name;
+            Ui::BareLook bl;
+            if (ui.bare_button("collection/skin:" + it.id, r, it.name, o, &bl)) sel = it.id;
+            gradient_tile(ui, r, on, bl.hover > 0.5f, !it.owned);
+            const std::string coll = lower(it.id.substr(std::min(it.id.size(), it.unit.size())));
+            const IconAtlas::Icon* art = it.is_default ? tex(ctx, lower(it.unit) + "portrait_static.dds") : tex(ctx, lower(it.unit) + "_" + coll + "_portrait_static.dds");
+            if (!art) art = tex(ctx, it.icon);
+            const Rect pr{r.x0 + ui.px(rp(0, 0, 18, 0).w), r.y0 + ui.px(rp(0, 0, 0, 20).h), r.x1 - ui.px(rp(0, 0, 18, 0).w), r.y0 + ui.px(rp(0, 0, 0, 150).h)};
+            ui.picture(pr, art, draw::Fit::Contain);
+            ui.text(Rect{r.x0 + ui.px(rp(0, 0, 12, 0).w), r.y1 - ui.px(rp(0, 0, 0, 52).h), r.x1, r.y1 - ui.px(rp(0, 0, 0, 30).h)}, upper(it.name), v2::kLabel, it.owned ? v2::kTextHi : kMuted);
+            const std::string status = eq ? "Equipped" : it.owned ? "Owned" : collection_free_only() ? std::string(collection_unavailable_text()) : std::string("Locked");
+            ui.text(Rect{r.x0 + ui.px(rp(0, 0, 12, 0).w), r.y1 - ui.px(rp(0, 0, 0, 30).h), r.x1, r.y1 - ui.px(rp(0, 0, 0, 8).h)}, status, v2::kSmall, eq ? v2::kTextHi : kPale);
+            if (!it.owned) padlock(ui, ctx, r);
+            if (eq) equipped_corner(ui, ctx, r);
+            if (bl.hover > 0.5f) {
+                tip = &it;
+                tip_r = r;
+                tip_art = art;
+            }
+        }
+        if (tip && !tip->info.empty()) tooltip_card(ui, tip_r, tip->name, tip->sub + " skin", tip->info);
+        (void)tip_art;
+        const PageItem* chosen = nullptr;
+        for (const PageItem* p : items)
+            if (p->id == sel) chosen = p;
+        const bool eq_now = chosen && chosen->id == cur_eq;
+        Opts eo;
+        eo.enabled = chosen && chosen->owned && !eq_now;
+        eo.hint = "Use the chosen skin for this unit.";
+        if (ui.button("collection/equip", ui.at(rp(84, 772, 200, 42)), "EQUIP", ButtonKind::Primary, eo) && chosen) equip(ctx, "collection.skin." + us, chosen->id);
+        Opts so;
+        so.enabled = chosen && chosen->owned && !items.empty();
+        so.hint = "Use the matching skin on every unit of this set.";
+        if (ui.button("collection/equip_set", ui.at(rp(306, 772, 196, 42)), "EQUIP SET", ButtonKind::Normal, so) && chosen)
+            for (const PageItem& it : cc.pages(PageKind::Skins))
+                if (it.race == letter && it.owned && it.id.size() > it.unit.size() && it.id.substr(it.unit.size()) == chosen->id.substr(std::min(chosen->id.size(), chosen->unit.size())))
+                    equip(ctx, "collection.skin." + it.unit, it.id);
+        if (eq_now) info_row(525, "CURRENTLY EQUIPPED");
+    }
+
+    void announcer_preview(const PageItem* chosen) const {
+        const Rect frame = ui.at(rp(480, 288, 352, 450));
+        ui.fill(frame, theme::Rgb{5, 13, 30}, 255);
+        ui.picture(frame, tex(ctx, chosen->large), draw::Fit::Cover);
+        ui.edge(frame, kEdge, 1.0f);
+        ui.text(ui.at(rp(855, 292, 330, 34)), upper(chosen->name), kBig, v2::kTextHi);
+        if (!chosen->info.empty()) wrapped(ui, chosen->info, ui.at(rp(855, 344, 330, 120)), v2::kSmall, kPale, 8, Align::Left, ui.px(rp(0, 0, 0, 15).h));
+        ui.text(ui.at(rp(855, 540, 330, 22)), "SOUND PREVIEW:", v2::kLabel, v2::kTextHi);
+        for (std::size_t i = 0; i < chosen->rows.size(); ++i) {
+            const Rect r = ui.at(rp(855, 568.0f + 36.0f * float(i), 327, 34));
+            ui.fill(Rect{r.x0, r.y0, r.x1, r.y0 + 2}, theme::Rgb{20, 100, 200}, 255);
+            ui.text(Rect{r.x0 + 2, r.y0 + 2, r.x1, r.y1}, chosen->rows[i].first, v2::kSmall, v2::kTextHi);
+            Opts po;
+            po.enabled = false;
+            po.hint = "Sound previews are not part of this client yet.";
+            ui.hotspot("collection/preview" + std::to_string(i), Rect{r.x1 - ui.px(rp(0, 0, 26, 0).w), r.y0 + 4, r.x1, r.y1}, "Play", po);
+            ui.picture(Rect{r.x1 - ui.px(rp(0, 0, 26, 0).w), r.y0 + ui.px(rp(0, 0, 0, 4).h), r.x1, r.y1 - ui.px(rp(0, 0, 0, 2).h)}, glue(ctx, "@UI/Glues_Icons_PlayCircle"), draw::Fit::Contain);
+        }
+    }
+
+    void console_preview(const PageItem* chosen, int race) const {
+        const Rect frame = ui.at(rp(479, 288, 713, 450));
+        ui.fill(frame, theme::Rgb{3, 8, 20}, 255);
+        const char* const bg_race[3] = {"terran", "zerg", "protoss"};
+        ui.picture(frame, tex(ctx, std::string("sc2_ui_collection_huds_background_") + bg_race[race] + ".dds"), draw::Fit::Cover);
+        const IconAtlas::Icon* big = tex(ctx, chosen->large);
+        if (!big) big = tex(ctx, chosen->thumb);
+        ui.picture(frame, big, draw::Fit::Cover);
+        ui.edge(frame, kEdge, 1.0f);
+        ui.text(ui.at(rp(497, 300, 600, 34)), upper(chosen->name), kBig, v2::kTextHi);
+        if (!chosen->info.empty()) wrapped(ui, chosen->info, ui.at(rp(497, 350, 340, 80)), v2::kSmall, kPale, 5, Align::Left, ui.px(rp(0, 0, 0, 15).h));
+    }
+
+    void list_page(int race, char letter, int sort, std::string& sel) const {
+        std::vector<const PageItem*> items;
         const PageKind pk = tab == 2 ? PageKind::Announcers : PageKind::Consoles;
         for (const PageItem& it : cc.pages(pk)) {
             if (tab == 4 && it.race != 'G' && it.race != letter) continue;
@@ -502,36 +522,8 @@ bool screen_collection_pages(Ui& ui, ShellCtx& ctx) {
         for (const PageItem* p : shown)
             if (p->id == sel) chosen = p;
         if (chosen) {
-            if (tab == 2) {
-                const Rect frame = ui.at(rp(480, 288, 352, 450));
-                ui.fill(frame, theme::Rgb{5, 13, 30}, 255);
-                ui.picture(frame, tex(ctx, chosen->large), draw::Fit::Cover);
-                ui.edge(frame, kEdge, 1.0f);
-                ui.text(ui.at(rp(855, 292, 330, 34)), upper(chosen->name), kBig, v2::kTextHi);
-                if (!chosen->info.empty()) wrapped(ui, chosen->info, ui.at(rp(855, 344, 330, 120)), v2::kSmall, kPale, 8, Align::Left, ui.px(rp(0, 0, 0, 15).h));
-                ui.text(ui.at(rp(855, 540, 330, 22)), "SOUND PREVIEW:", v2::kLabel, v2::kTextHi);
-                for (std::size_t i = 0; i < chosen->rows.size(); ++i) {
-                    const Rect r = ui.at(rp(855, 568.0f + 36.0f * float(i), 327, 34));
-                    ui.fill(Rect{r.x0, r.y0, r.x1, r.y0 + 2}, theme::Rgb{20, 100, 200}, 255);
-                    ui.text(Rect{r.x0 + 2, r.y0 + 2, r.x1, r.y1}, chosen->rows[i].first, v2::kSmall, v2::kTextHi);
-                    Opts po;
-                    po.enabled = false;
-                    po.hint = "Sound previews are not part of this client yet.";
-                    ui.hotspot("collection/preview" + std::to_string(i), Rect{r.x1 - ui.px(rp(0, 0, 26, 0).w), r.y0 + 4, r.x1, r.y1}, "Play", po);
-                    ui.picture(Rect{r.x1 - ui.px(rp(0, 0, 26, 0).w), r.y0 + ui.px(rp(0, 0, 0, 4).h), r.x1, r.y1 - ui.px(rp(0, 0, 0, 2).h)}, glue(ctx, "@UI/Glues_Icons_PlayCircle"), draw::Fit::Contain);
-                }
-            } else {
-                const Rect frame = ui.at(rp(479, 288, 713, 450));
-                ui.fill(frame, theme::Rgb{3, 8, 20}, 255);
-                const char* const bg_race[3] = {"terran", "zerg", "protoss"};
-                ui.picture(frame, tex(ctx, std::string("sc2_ui_collection_huds_background_") + bg_race[race] + ".dds"), draw::Fit::Cover);
-                const IconAtlas::Icon* big = tex(ctx, chosen->large);
-                if (!big) big = tex(ctx, chosen->thumb);
-                ui.picture(frame, big, draw::Fit::Cover);
-                ui.edge(frame, kEdge, 1.0f);
-                ui.text(ui.at(rp(497, 300, 600, 34)), upper(chosen->name), kBig, v2::kTextHi);
-                if (!chosen->info.empty()) wrapped(ui, chosen->info, ui.at(rp(497, 350, 340, 80)), v2::kSmall, kPale, 5, Align::Left, ui.px(rp(0, 0, 0, 15).h));
-            }
+            if (tab == 2) announcer_preview(chosen);
+            else console_preview(chosen, race);
             const bool eq_now = chosen->id == cur_eq;
             Opts eo;
             eo.enabled = chosen->owned && !eq_now;
@@ -549,11 +541,9 @@ bool screen_collection_pages(Ui& ui, ShellCtx& ctx) {
             else if (!chosen->owned) info_row(tab == 2 ? 525.0f : 303.0f, collection_free_only() ? collection_unavailable_text() : "SOLD IN THE STORE");
         }
         if (tip) tooltip_card(ui, tip_r, tip->name, tab == 2 ? "Announcer" : "Console", tip->info);
-        toasts(ui, ctx);
-        return true;
     }
 
-    if (tab == 3) {
+    void emoticons_page() const {
         int& sort = st.num["collection/sort"];
         ui.dropdown("collection/sort", ui.at(rp(95, 237, 136, 27)), {"Newest", "Name"}, sort);
         bool on = st.num["collection/hide3"] != 0;
@@ -618,165 +608,204 @@ bool screen_collection_pages(Ui& ui, ShellCtx& ctx) {
             ui.text(ui.at(rp(855, 292, 330, 34)), upper(chosen->name), kBig, v2::kTextHi);
             if (!chosen->info.empty()) wrapped(ui, chosen->info, ui.at(rp(855, 344, 330, 80)), v2::kSmall, kPale, 4, Align::Left, ui.px(rp(0, 0, 0, 15).h));
         }
-        toasts(ui, ctx);
-        return true;
     }
 
-    // Augments: portraits, sprays, banners and decals.
-    struct Category {
-        const char* label;
-        int kind;
-    };
-    struct Tile {
-        std::string id, name, kind;
-        const IconAtlas::Icon* art = nullptr;
-        bool owned = true;
-    };
-    const std::vector<Category> cats = {{"PORTRAITS", -1},
-                                        {"SPRAYS", int(CollectionKind::Sprays)},
-                                        {"TERRAN BANNERS", int(CollectionKind::TerranBanners)},
-                                        {"ZERG BANNERS", int(CollectionKind::ZergBanners)},
-                                        {"PROTOSS BANNERS", int(CollectionKind::ProtossBanners)},
-                                        {"RANDOM BANNERS", int(CollectionKind::RandomBanners)},
-                                        {"TERRAN DECALS", int(CollectionKind::TerranDecals)},
-                                        {"ZERG DECALS", int(CollectionKind::ZergDecals)},
-                                        {"PROTOSS DECALS", int(CollectionKind::ProtossDecals)},
-                                        {"ANIMATIONS", -2}};
-    int& cat = st.num["collection/cat"];
-    cat = std::max(0, std::min(int(cats.size()) - 1, cat));
-    std::string& sel = st.str["collection/sel"];
-    std::string& search = st.str["collection/search"];
-    const int kind = cats[std::size_t(cat)].kind;
-    const bool portraits = kind == -1;
-    const bool wide = kind == int(CollectionKind::TerranBanners) || kind == int(CollectionKind::ZergBanners) || kind == int(CollectionKind::ProtossBanners) ||
-                      kind == int(CollectionKind::RandomBanners);
-    std::string placeholder = std::string("Filter ") + (portraits ? "Portraits" : wide ? "Banners" : cats[std::size_t(cat)].label);
-    for (std::size_t i = 1; i < placeholder.size(); ++i) placeholder[i] = char(std::tolower(static_cast<unsigned char>(placeholder[i])));
-    Opts so;
-    so.hint = "Type to filter by name.";
-    ui.text_field("collection/search", ui.at(rp(95, 237, 358, 28)), search, 24, placeholder.c_str(), so);
-    int& show = st.num["collection/show"];
-    ui.dropdown("collection/show", ui.at(rp(479, 237, 136, 27)), {"All", "Owned", "Locked"}, show);
-    if (portraits) {
-        bool near_base = st.num["collection/near"] != 0;
-        checkbox(ui, "collection/near", ui.at(rp(635, 238, 250, 24)), "Show Portrait Near Base", near_base);
-        st.num["collection/near"] = near_base ? 1 : 0;
-    }
-    for (std::size_t i = 0; i < cats.size(); ++i) {
-        const Rect r = ui.at(rp(95, 287.0f + 28.8f * float(i), 358, 27));
-        Opts o;
-        o.hint = std::string("Show ") + cats[i].label + ".";
-        const bool on = int(i) == cat;
-        row_box(ui, r, false);
-        if (ui.item("collection/cat/" + std::to_string(i), r, on, "", o) && !on) {
-            cat = int(i);
-            sel.clear();
-            st.scroll_px["collection/grid"] = 0;
+    void category_column(const std::vector<Category>& cats, int& cat, std::string& sel) const {
+        for (std::size_t i = 0; i < cats.size(); ++i) {
+            const Rect r = ui.at(rp(95, 287.0f + 28.8f * float(i), 358, 27));
+            Opts o;
+            o.hint = std::string("Show ") + cats[i].label + ".";
+            const bool on = int(i) == cat;
+            row_box(ui, r, false);
+            if (ui.item("collection/cat/" + std::to_string(i), r, on, "", o) && !on) {
+                cat = int(i);
+                sel.clear();
+                st.scroll_px["collection/grid"] = 0;
+            }
+            ui.text(Rect{r.x0 + ui.px(rp(0, 0, 12, 0).w), r.y0, r.x1, r.y1}, cats[i].label, v2::kLabel, on ? v2::kTextHi : v2::kTextBody);
         }
-        ui.text(Rect{r.x0 + ui.px(rp(0, 0, 12, 0).w), r.y0, r.x1, r.y1}, cats[i].label, v2::kLabel, on ? v2::kTextHi : v2::kTextBody);
     }
 
-    const std::string needle = lower(search);
-    std::vector<Tile> tiles;
-    if (portraits) {
-        PortraitCatalog& pc = ctx.portraits();
-        if (ui.input()) ctx.scan_portraits(6);
-        for (const std::vector<PortraitCatalog::Entry>* list : {&pc.heroes(), &pc.units()})
-            for (const PortraitCatalog::Entry& e : *list) {
+    std::vector<Tile> augment_tiles(const Category& picked, int kind, bool portraits, int show, const std::string& needle) const {
+        std::vector<Tile> tiles;
+        if (portraits) {
+            PortraitCatalog& pc = ctx.portraits();
+            if (ui.input()) ctx.scan_portraits(6);
+            for (const std::vector<PortraitCatalog::Entry>* list : {&pc.heroes(), &pc.units()})
+                for (const PortraitCatalog::Entry& e : *list) {
+                    Tile t;
+                    t.id = e.ref.format();
+                    t.name = e.name;
+                    t.kind = "Portrait";
+                    t.owned = collection_portrait_free(e.ref.kind == PortraitRef::Kind::Hero, e.ref.id);
+                    if (!needle.empty() && lower(t.name).find(needle) == std::string::npos) continue;
+                    if ((show == 1 && !t.owned) || (show == 2 && t.owned)) continue;
+                    t.art = ctx.portrait_texture(e.texture);
+                    tiles.push_back(std::move(t));
+                }
+            std::stable_partition(tiles.begin(), tiles.end(), [](const Tile& t) { return t.owned; });
+        } else if (kind >= 0) {
+            for (const CollectionItem& it : cc.items(CollectionKind(kind))) {
                 Tile t;
-                t.id = e.ref.format();
-                t.name = e.name;
-                t.kind = "Portrait";
-                t.owned = collection_portrait_free(e.ref.kind == PortraitRef::Kind::Hero, e.ref.id);
+                t.id = it.id;
+                t.name = it.name;
+                t.owned = it.owned;
+                t.kind = picked.label;
                 if (!needle.empty() && lower(t.name).find(needle) == std::string::npos) continue;
                 if ((show == 1 && !t.owned) || (show == 2 && t.owned)) continue;
-                t.art = ctx.portrait_texture(e.texture);
                 tiles.push_back(std::move(t));
             }
-        std::stable_partition(tiles.begin(), tiles.end(), [](const Tile& t) { return t.owned; });
-    } else if (kind >= 0) {
-        for (const CollectionItem& it : cc.items(CollectionKind(kind))) {
-            Tile t;
-            t.id = it.id;
-            t.name = it.name;
-            t.owned = it.owned;
-            t.kind = cats[std::size_t(cat)].label;
-            if (!needle.empty() && lower(t.name).find(needle) == std::string::npos) continue;
-            if ((show == 1 && !t.owned) || (show == 2 && t.owned)) continue;
-            tiles.push_back(std::move(t));
         }
+        return tiles;
     }
-    const Rect vp = ui.at(rp(479, 288, 713, 450));
-    const std::string equipped = portraits ? PortraitRef::parse(ctx.settings.profile_portrait()).format() : ctx.settings.get("collection.equipped." + std::to_string(kind));
-    int sel_index = -1;
-    for (std::size_t i = 0; i < tiles.size(); ++i)
-        if (tiles[i].id == sel) sel_index = int(i);
-    const Tile* tip = nullptr;
-    Rect tip_r{};
-    if (tiles.empty()) {
-        const char* line = kind == -2 ? "No animations in this install" : !needle.empty() ? "Nothing matches the filter" : "Nothing here yet";
-        ui.text(Rect{vp.x0, vp.y0 + ui.px(rp(0, 0, 0, 190).h), vp.x1, vp.y0 + ui.px(rp(0, 0, 0, 220).h)}, line, v2::kH3, v2::kTextHi, Align::Centre);
-    } else {
-        const int cols = wide ? 2 : 7;
-        const int pitch = ui.px(rp(0, 0, 0, wide ? 155.0f : 152.0f).h), item_h = ui.px(rp(0, 0, 0, wide ? 142.0f : 146.0f).h);
-        int moved = sel_index;
-        const Ui::Range rg = ui.list("collection/grid", vp, int(tiles.size()), pitch, item_h, cols, moved);
-        if (moved != sel_index && moved >= 0 && moved < int(tiles.size())) {
-            sel_index = moved;
-            sel = tiles[std::size_t(moved)].id;
-        }
-        for (int i = rg.first; i < rg.first + rg.count; ++i) {
-            const Tile& t = tiles[std::size_t(i)];
-            const Rect r = ui.list_item_rect(i);
-            Opts o;
-            o.hint = t.name;
-            Ui::BareLook bl;
-            if (ui.bare_button("collection/item:" + t.id, r, t.name, o, &bl)) {
-                sel = t.id;
-                sel_index = i;
+
+    int augment_grid(const Rect& vp, const std::vector<Tile>& tiles, int kind, bool wide, const std::string& needle, const std::string& equipped, std::string& sel, const Tile*& tip,
+                     Rect& tip_r) const {
+        int sel_index = -1;
+        for (std::size_t i = 0; i < tiles.size(); ++i)
+            if (tiles[i].id == sel) sel_index = int(i);
+        if (tiles.empty()) {
+            const char* line = kind == -2 ? "No animations in this install" : !needle.empty() ? "Nothing matches the filter" : "Nothing here yet";
+            ui.text(Rect{vp.x0, vp.y0 + ui.px(rp(0, 0, 0, 190).h), vp.x1, vp.y0 + ui.px(rp(0, 0, 0, 220).h)}, line, v2::kH3, v2::kTextHi, Align::Centre);
+        } else {
+            const int cols = wide ? 2 : 7;
+            const int pitch = ui.px(rp(0, 0, 0, wide ? 155.0f : 152.0f).h), item_h = ui.px(rp(0, 0, 0, wide ? 142.0f : 146.0f).h);
+            int moved = sel_index;
+            const Ui::Range rg = ui.list("collection/grid", vp, int(tiles.size()), pitch, item_h, cols, moved);
+            if (moved != sel_index && moved >= 0 && moved < int(tiles.size())) {
+                sel_index = moved;
+                sel = tiles[std::size_t(moved)].id;
             }
-            gradient_tile(ui, r, i == sel_index, bl.hover > 0.5f, !t.owned);
-            const int name_h = ui.px(rp(0, 0, 0, wide ? 34.0f : 52.0f).h);
-            const Rect art{r.x0 + 2, r.y0 + 2, r.x1 - 2, r.y1 - name_h};
-            if (t.art) ui.picture(art, t.art, draw::Fit::Cover);
-            if (tile_band_old()) {
-                ui.fill(Rect{r.x0 + 1, r.y1 - name_h, r.x1 - 1, r.y1 - 1}, theme::Rgb{8, 22, 48}, 235);
-                ui.fill(Rect{r.x0 + 1, r.y1 - name_h, r.x1 - 1, r.y1 - name_h + 1}, theme::Rgb{40, 110, 190}, 255);
-            } else {
-                const int bh = std::max(1, name_h - 2);
-                constexpr int kSteps = 8;
-                for (int k = 0; k < kSteps; ++k) {
-                    const int y0 = r.y1 - 1 - bh + bh * k / kSteps, y1 = r.y1 - 1 - bh + bh * (k + 1) / kSteps;
-                    ui.fill(Rect{r.x0 + 1, y0, r.x1 - 1, y1}, theme::Rgb{std::uint8_t(14 + 4 * k / (kSteps - 1)), std::uint8_t(33 + 15 * k / (kSteps - 1)), std::uint8_t(55 + 27 * k / (kSteps - 1))}, 255);
+            for (int i = rg.first; i < rg.first + rg.count; ++i) {
+                const Tile& t = tiles[std::size_t(i)];
+                const Rect r = ui.list_item_rect(i);
+                Opts o;
+                o.hint = t.name;
+                Ui::BareLook bl;
+                if (ui.bare_button("collection/item:" + t.id, r, t.name, o, &bl)) {
+                    sel = t.id;
+                    sel_index = i;
                 }
-                ui.fill(Rect{r.x0 + 1, r.y1 - name_h, r.x1 - 1, r.y1 - name_h + 1}, theme::Rgb{40, 110, 190}, 255);
-                if (i != sel_index && bl.hover <= 0.5f) ui.edge(r, theme::Rgb{30, 87, 137}, 1.0f);
+                gradient_tile(ui, r, i == sel_index, bl.hover > 0.5f, !t.owned);
+                const int name_h = ui.px(rp(0, 0, 0, wide ? 34.0f : 52.0f).h);
+                const Rect art{r.x0 + 2, r.y0 + 2, r.x1 - 2, r.y1 - name_h};
+                if (t.art) ui.picture(art, t.art, draw::Fit::Cover);
+                if (tile_band_old()) {
+                    ui.fill(Rect{r.x0 + 1, r.y1 - name_h, r.x1 - 1, r.y1 - 1}, theme::Rgb{8, 22, 48}, 235);
+                    ui.fill(Rect{r.x0 + 1, r.y1 - name_h, r.x1 - 1, r.y1 - name_h + 1}, theme::Rgb{40, 110, 190}, 255);
+                } else {
+                    const int bh = std::max(1, name_h - 2);
+                    constexpr int kSteps = 8;
+                    for (int k = 0; k < kSteps; ++k) {
+                        const int y0 = r.y1 - 1 - bh + bh * k / kSteps, y1 = r.y1 - 1 - bh + bh * (k + 1) / kSteps;
+                        ui.fill(Rect{r.x0 + 1, y0, r.x1 - 1, y1}, theme::Rgb{std::uint8_t(14 + 4 * k / (kSteps - 1)), std::uint8_t(33 + 15 * k / (kSteps - 1)), std::uint8_t(55 + 27 * k / (kSteps - 1))}, 255);
+                    }
+                    ui.fill(Rect{r.x0 + 1, r.y1 - name_h, r.x1 - 1, r.y1 - name_h + 1}, theme::Rgb{40, 110, 190}, 255);
+                    if (i != sel_index && bl.hover <= 0.5f) ui.edge(r, theme::Rgb{30, 87, 137}, 1.0f);
+                }
+                wrapped(ui, t.name, Rect{r.x0 + ui.px(3.0f), r.y1 - name_h + ui.px(wide ? 8.0f : 5.0f), r.x1 - ui.px(3.0f), r.y1}, v2::kSmall, t.owned ? v2::kTextHi : kMuted, wide ? 1 : 3,
+                        Align::Centre, ui.px(rp(0, 0, 0, 14).h));
+                if (!t.owned) padlock(ui, ctx, r);
+                if (t.id == equipped) equipped_corner(ui, ctx, r);
+                if (bl.hover > 0.5f) {
+                    tip = &t;
+                    tip_r = r;
+                }
             }
-            wrapped(ui, t.name, Rect{r.x0 + ui.px(3.0f), r.y1 - name_h + ui.px(wide ? 8.0f : 5.0f), r.x1 - ui.px(3.0f), r.y1}, v2::kSmall, t.owned ? v2::kTextHi : kMuted, wide ? 1 : 3,
-                    Align::Centre, ui.px(rp(0, 0, 0, 14).h));
-            if (!t.owned) padlock(ui, ctx, r);
-            if (t.id == equipped) equipped_corner(ui, ctx, r);
-            if (bl.hover > 0.5f) {
-                tip = &t;
-                tip_r = r;
-            }
+            ui.list_end();
+            ui.scrollbar("collection/grid", ui.at(rp(1196, 288, 6, 450)));
         }
-        ui.list_end();
-        ui.scrollbar("collection/grid", ui.at(rp(1196, 288, 6, 450)));
+        return sel_index;
     }
-    ui.publish_region("collection/tiles", vp, std::to_string(tiles.size()));
-    const bool can = sel_index >= 0 && tiles[std::size_t(sel_index)].owned;
-    const bool is_equipped = sel_index >= 0 && sel == equipped;
-    Opts eo;
-    eo.enabled = can && !is_equipped;
-    eo.hint = "Use the chosen item.";
-    if (ui.button("collection/equip", ui.at(rp(84, 772, 200, 42)), "EQUIP", ButtonKind::Primary, eo)) {
-        const bool ok = portraits ? ctx.settings.set_profile_portrait(sel) : ctx.settings.set("collection.equipped." + std::to_string(kind), sel);
-        if (!ok) ctx.fx.toast("Setting could not be saved", true);
+
+    void augments_page() const {
+        const std::vector<Category> cats = {{"PORTRAITS", -1},
+                                            {"SPRAYS", int(CollectionKind::Sprays)},
+                                            {"TERRAN BANNERS", int(CollectionKind::TerranBanners)},
+                                            {"ZERG BANNERS", int(CollectionKind::ZergBanners)},
+                                            {"PROTOSS BANNERS", int(CollectionKind::ProtossBanners)},
+                                            {"RANDOM BANNERS", int(CollectionKind::RandomBanners)},
+                                            {"TERRAN DECALS", int(CollectionKind::TerranDecals)},
+                                            {"ZERG DECALS", int(CollectionKind::ZergDecals)},
+                                            {"PROTOSS DECALS", int(CollectionKind::ProtossDecals)},
+                                            {"ANIMATIONS", -2}};
+        int& cat = st.num["collection/cat"];
+        cat = std::max(0, std::min(int(cats.size()) - 1, cat));
+        std::string& sel = st.str["collection/sel"];
+        std::string& search = st.str["collection/search"];
+        const int kind = cats[std::size_t(cat)].kind;
+        const bool portraits = kind == -1;
+        const bool wide = kind == int(CollectionKind::TerranBanners) || kind == int(CollectionKind::ZergBanners) || kind == int(CollectionKind::ProtossBanners) ||
+                          kind == int(CollectionKind::RandomBanners);
+        std::string placeholder = std::string("Filter ") + (portraits ? "Portraits" : wide ? "Banners" : cats[std::size_t(cat)].label);
+        for (std::size_t i = 1; i < placeholder.size(); ++i) placeholder[i] = char(std::tolower(static_cast<unsigned char>(placeholder[i])));
+        Opts so;
+        so.hint = "Type to filter by name.";
+        ui.text_field("collection/search", ui.at(rp(95, 237, 358, 28)), search, 24, placeholder.c_str(), so);
+        int& show = st.num["collection/show"];
+        ui.dropdown("collection/show", ui.at(rp(479, 237, 136, 27)), {"All", "Owned", "Locked"}, show);
+        if (portraits) {
+            bool near_base = st.num["collection/near"] != 0;
+            checkbox(ui, "collection/near", ui.at(rp(635, 238, 250, 24)), "Show Portrait Near Base", near_base);
+            st.num["collection/near"] = near_base ? 1 : 0;
+        }
+        category_column(cats, cat, sel);
+        const std::string needle = lower(search);
+        const std::vector<Tile> tiles = augment_tiles(cats[std::size_t(cat)], kind, portraits, show, needle);
+        const Rect vp = ui.at(rp(479, 288, 713, 450));
+        const std::string equipped = portraits ? PortraitRef::parse(ctx.settings.profile_portrait()).format() : ctx.settings.get("collection.equipped." + std::to_string(kind));
+        const Tile* tip = nullptr;
+        Rect tip_r{};
+        const int sel_index = augment_grid(vp, tiles, kind, wide, needle, equipped, sel, tip, tip_r);
+        ui.publish_region("collection/tiles", vp, std::to_string(tiles.size()));
+        const bool can = sel_index >= 0 && tiles[std::size_t(sel_index)].owned;
+        const bool is_equipped = sel_index >= 0 && sel == equipped;
+        Opts eo;
+        eo.enabled = can && !is_equipped;
+        eo.hint = "Use the chosen item.";
+        if (ui.button("collection/equip", ui.at(rp(84, 772, 200, 42)), "EQUIP", ButtonKind::Primary, eo)) {
+            const bool ok = portraits ? ctx.settings.set_profile_portrait(sel) : ctx.settings.set("collection.equipped." + std::to_string(kind), sel);
+            if (!ok) ctx.fx.toast("Setting could not be saved", true);
+        }
+        if (is_equipped) info_row(303, "CURRENTLY EQUIPPED");
+        else if (sel_index >= 0 && !tiles[std::size_t(sel_index)].owned) info_row(303, collection_free_only() ? collection_unavailable_text() : "SOLD IN THE STORE");
+        if (tip) tooltip_card(ui, tip_r, tip->name, tip->kind, tip->owned ? std::string("Equip it to use it on your profile.") : std::string(collection_free_only() ? collection_unavailable_text() : "Sold in the store, which needs a connection."));
     }
-    if (is_equipped) info_row(303, "CURRENTLY EQUIPPED");
-    else if (sel_index >= 0 && !tiles[std::size_t(sel_index)].owned) info_row(303, collection_free_only() ? collection_unavailable_text() : "SOLD IN THE STORE");
-    if (tip) tooltip_card(ui, tip_r, tip->name, tip->kind, tip->owned ? std::string("Equip it to use it on your profile.") : std::string(collection_free_only() ? collection_unavailable_text() : "Sold in the store, which needs a connection."));
+};
+
+}
+
+bool screen_collection_pages(Ui& ui, ShellCtx& ctx) {
+    chrome(ui, ctx, "COLLECTION", menu_chrome_flags());
+    UiState& st = ui.state();
+    int& tab = st.num["collection/tab"];
+    if (!st.num.count("collection/primed")) {
+        st.num["collection/primed"] = 1;
+        tab = 5;
+        st.str["collection/sel"] = PortraitRef::parse(ctx.settings.profile_portrait()).format();
+    }
+    int& last_tab = st.num["collection/last_tab"];
+    if (last_tab != tab) {
+        last_tab = tab;
+        st.num["collection/cat"] = 0;
+        st.str["collection/search"].clear();
+        st.scroll_px["collection/grid"] = 0;
+        st.scroll_px["collection/list"] = 0;
+    }
+    static const char* const kTitles[6] = {"Featured", "Skins", "Announcers", "Emoticons", "Consoles", "Augments"};
+    static const char* const kSub[6] = {"Browse new items and bundles available for purchase", "Browse and equip skins for your Multiplayer units",
+                                        "Browse and customize your announcers for Multiplayer and Co-op", "Browse available emoticon packs to customize your chat",
+                                        "Browse and equip consoles for Multiplayer", "Equip portraits, sprays and other items to personalize your identity"};
+    page_title(ui, ctx, kTitles[tab], kSub[tab]);
+    const Rect body = ui.at(rp(82, 222, 1126, 530));
+    ui.panel(body);
+    ui.fill(body.inset(2), kNavy, 150);
+    ui.publish_region("collection/body", body);
+    const CollectionPages pages{ui, ctx, st, tab, ctx.collection()};
+    if (tab == 0) pages.featured_page();
+    else if (tab == 1 || tab == 2 || tab == 4) pages.race_pages();
+    else if (tab == 3) pages.emoticons_page();
+    else pages.augments_page();
     toasts(ui, ctx);
     return true;
 }

@@ -4,7 +4,10 @@
 #include <vector>
 
 #include "omc/ai/assess.hpp"
-#include "omc/sim/world.hpp"
+
+namespace omc::sim {
+class World;
+}
 
 namespace omc::ai {
 

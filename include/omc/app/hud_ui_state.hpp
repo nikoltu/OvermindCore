@@ -36,6 +36,7 @@ struct HudMenuUi {
     bool paused_by_key = false;
     bool message_log_open = false;
     bool help_open = false;
+    std::int64_t tip_shown = 0;
     bool social_open = false;
     bool chat_panel_open = false;
     struct LogLine {

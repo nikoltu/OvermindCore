@@ -1,4 +1,5 @@
 #include "omc/app/shell_screens.hpp"
+#include "omc/app/shell_scene_lease.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -99,17 +100,10 @@ const IconAtlas::Icon* turned_glue(ShellCtx& ctx, const char* ref, int quarter_t
 }
 
 const IconAtlas::Icon* achievement_icon(ShellCtx& ctx, const AchievementDef& d) {
-    static std::map<std::string, const IconAtlas::Icon*> cache;
-    auto it = cache.find(d.id);
-    if (it != cache.end()) return it->second;
-    const IconAtlas::Icon* ic = nullptr;
-    if (!d.icon.empty()) {
-        ic = ctx.glue_image("@UI/" + d.icon);
-        if (!ic || !ic->ok()) ic = ctx.data_image("Assets/Textures/" + d.icon + ".dds");
-    }
-    if (ic && !ic->ok()) ic = nullptr;
-    cache[d.id] = ic;
-    return ic;
+    if (d.icon.empty()) return nullptr;
+    const IconAtlas::Icon* ic = ctx.glue_image("@UI/" + d.icon);
+    if (!ic || !ic->ok()) ic = ctx.data_image("Assets/Textures/" + d.icon + ".dds");
+    return ic && ic->ok() ? ic : nullptr;
 }
 
 const IconAtlas::Icon* medal_icon(ShellCtx& ctx, const std::string& key, bool earned) {
@@ -181,7 +175,8 @@ void dialog_border(Ui& ui, ShellCtx& ctx, const Rect& win) {
     if (!rg || !out || win.w() <= 0 || win.h() <= 0) return;
     const RetailGlue::Scene* base = rg->scene("LoadGameDialog/LoadGameDialog", ui.view_w(), ui.view_h());
     if (!base) return;
-    RetailGlue::Scene s = *base;
+    const SceneLease lease(base);
+    RetailGlue::Scene& s = lease.scene();
     const int bf = rg->find(s, "BackgroundFrame");
     if (bf < 0) return;
     s.props[std::size_t(bf)].hidden = false;
@@ -233,6 +228,8 @@ void window_art(Ui& ui, ShellCtx& ctx, bool& close) {
             ui.fill(Rect{a.x0 + ui.px(rp(0, 0, 14, 0).w), a.y0 + ui.px(rp(0, 0, 0, 12).h), a.x1 - ui.px(rp(0, 0, 14, 0).w), a.y1 - ui.px(rp(0, 0, 0, 12).h)}, theme::Rgb{2, 8, 18}, 228);
         }
         if (!frame_old()) dialog_border(ui, ctx, ui.at(rp(208, 65, 1122, 717)));
+        s = rg->scene("ScreenUserProfile/ScreenUserProfile", ui.view_w(), ui.view_h());
+        if (!s) return;
         ui::FrameLook lk;
         lk.hover = bl.hover;
         lk.pressed = bl.pressed;
@@ -880,7 +877,8 @@ bool page_local_report(Ui& ui, ShellCtx& ctx, int ladder) {
 }  // namespace
 
 bool screen_profile_window(Ui& ui, ShellCtx& ctx) {
-    chrome(ui, ctx, "PROFILE", menu_chrome_flags(), "ESC Back");
+    const bool over_match = ctx.saves_over_match();
+    if (!over_match) chrome(ui, ctx, "PROFILE", menu_chrome_flags(), "ESC Back");
     UiState& st = ui.state();
     int& group = st.num["profile/group"];
     int& page = st.num["profile/page"];
@@ -972,7 +970,7 @@ bool screen_profile_window(Ui& ui, ShellCtx& ctx) {
     else page_empty(ui, ui.at(rp(508, 179, 798, 563)), "Reviews", "No map reviews", "Reviews you write are shown here.");
 
     if (portrait) ctx.router.follow("PortraitButton");
-    if (close) ctx.router.follow("BackButton");
+    if (close) ctx.router.follow(over_match ? "AchievementsCloseButton" : "BackButton");
     toasts(ui, ctx);
     return true;
 }

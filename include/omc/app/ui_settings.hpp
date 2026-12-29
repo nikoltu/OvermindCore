@@ -7,7 +7,7 @@
 #include <functional>
 #include <string>
 
-#include "omc/app/ui_canvas.hpp"
+#include "omc/ui/ui_canvas.hpp"
 
 namespace omc::app {
 
@@ -49,6 +49,8 @@ inline constexpr char kDisplayModeKey[] = "display.mode";
 inline constexpr char kDisplayWidthKey[] = "display.width";
 inline constexpr char kDisplayHeightKey[] = "display.height";
 inline constexpr char kDisplayRefreshKey[] = "display.refresh_mHz";
+inline constexpr char kDisplayWindowWidthKey[] = "display.window_width";
+inline constexpr char kDisplayWindowHeightKey[] = "display.window_height";
 inline constexpr char kDisplayMonitorKey[] = "display.monitor";
 inline constexpr char kDisplayVsyncKey[] = "display.vsync";
 

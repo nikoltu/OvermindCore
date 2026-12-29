@@ -5,6 +5,7 @@
 #include <exception>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <utility>
 #include <vector>
 
@@ -30,6 +31,8 @@ const ui::LayoutSet* layout_namespace(casc::Storage& store, const std::string& m
 
 const ui::LayoutSet* layout_namespace(casc::Storage& store, const std::string& mod_prefix,
                                       const ui::ConstScope& scope, const LayoutTick& tick) {
+    static std::mutex lock;
+    const std::lock_guard<std::mutex> held(lock);
     static std::map<std::pair<const casc::Storage*, std::string>, SetCache> cache;
     SetCache& c = cache[{&store, mod_prefix + "|" + scope.race + "|" + scope.skin}];
     if (c.tried) return c.set.get();

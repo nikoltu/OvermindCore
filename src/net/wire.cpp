@@ -4,6 +4,9 @@
 #include <cstdlib>
 #include <cstring>
 
+#include "omc/sim/world.hpp"
+#include "wire_order.hpp"
+
 namespace omc::net {
 
 namespace {
@@ -91,11 +94,6 @@ struct Reader {
 };
 
 Reader reader_of(const std::vector<uint8_t>& b) { return Reader{b.data(), b.data() + b.size()}; }
-
-bool uses_proto(sim::CommandKind k) {
-    return k == sim::CommandKind::Train || k == sim::CommandKind::TrainAt || k == sim::CommandKind::TrainLarva ||
-           k == sim::CommandKind::WorkerBuild;
-}
 
 constexpr int32_t kCoordLimit = 4096;
 
@@ -366,6 +364,11 @@ bool decode_turn_done(const std::vector<uint8_t>& body, TurnDone& out) {
     return true;
 }
 
+bool wire_compact_old() {
+    static const bool kOld = std::getenv("OMC_WIRE_COMPACT_OLD") != nullptr;
+    return kOld || wire_order_fields_old();
+}
+
 bool wire_order_fields_old() {
     static const bool kOld = std::getenv("OMC_WIRE_ORDER_FIELDS_OLD") != nullptr;
     return kOld;
@@ -381,7 +384,6 @@ uint8_t order_extras(const sim::Order& o) {
 constexpr uint8_t kFlagExtras = 32;
 constexpr uint8_t kFlagPhase = 64;
 constexpr uint8_t kFlagAction = 128;
-constexpr std::size_t kMaxActionUnits = 500;
 
 void encode_action(Writer& w, const app::ClientAction& a) {
     w.u8(uint8_t(a.kind));
@@ -420,6 +422,7 @@ bool decode_action(Reader& r, app::ClientAction& a) {
 }
 
 void encode_wire_order(const app::TimedOrder& t, std::vector<uint8_t>& out) {
+    if (!wire_compact_old()) return encode_compact_order(t, out);
     Writer w{out};
     if (t.is_action) {
         w.u8(kFlagAction);
@@ -479,6 +482,7 @@ void encode_wire_order(const app::TimedOrder& t, std::vector<uint8_t>& out) {
 }
 
 bool decode_wire_order(const uint8_t* data, std::size_t len, const ProtoResolver& resolve, app::TimedOrder& out) {
+    if (!wire_compact_old()) return decode_compact_order(data, len, resolve, out);
     Reader r{data, data + len};
     app::TimedOrder t;
     const uint8_t flags = r.u8();

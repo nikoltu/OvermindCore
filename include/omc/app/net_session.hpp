@@ -5,17 +5,28 @@
 #include <memory>
 
 #include "omc/app/net_play.hpp"
-#include "omc/app/session_identity.hpp"
+#include "omc/session/session_identity.hpp"
 #include "omc/net/desync.hpp"
 #include "omc/net/discovery.hpp"
+#include "omc/net/drop_vote.hpp"
 #include "omc/net/hold_up.hpp"
 #include "omc/net/lobby.hpp"
+#include "omc/net/rejoin.hpp"
+#include "omc/net/seats.hpp"
 #include "omc/net/tcp_link.hpp"
 #include "omc/net/turn_scheduler.hpp"
 
 namespace omc::app {
 
+inline constexpr double kSeatHoldMs = 120000.0;
+inline constexpr bool kOthersWaitForSeat = true;
+inline constexpr double kReturnStallMs = 120000.0;
+inline constexpr std::int64_t kReturnOfferSeconds = 6 * 3600;
+
+using UnitKnown = std::function<bool(const std::string&)>;
+
 struct NetSessionConfig {
+    UnitKnown unit_known;
     SessionIdentity identity;
     std::string player_name;
     net::SessionUid uid{};
@@ -32,12 +43,18 @@ struct NetSessionConfig {
     double lag_show_ms = 2000.0;
     double lag_drop_ms = 30000.0;
     double lag_auto_ms = 120000.0;
+    double vote_clear_ms = 5000.0;
     double linger_ms = 2000.0;
     double exit_wait_ms = 500.0;
     std::size_t max_unconfirmed = 2048;
     int max_pauses = 3;
     double pause_hold_ms = 30000.0;
     std::string report_dir;
+    double seat_hold_ms = kSeatHoldMs;
+    bool others_wait = kOthersWaitForSeat;
+    double return_stall_ms = kReturnStallMs;
+    double return_budget_ms = 30.0;
+    std::string return_path;
 };
 
 class NetSession final : public NetPlay {
@@ -58,6 +75,9 @@ public:
     std::vector<NetGameRow> games() const override;
     bool host(const NetHostSetup& setup) override;
     bool join(const std::string& address, std::uint16_t port) override;
+    NetReturnOffer return_offer() const override;
+    bool return_to_match() override;
+    void forget_match() override;
     void set_map_lookup(MapLookup lookup) override { lookup_ = std::move(lookup); }
 
     NetLobbyView lobby() const override;
@@ -77,10 +97,12 @@ public:
 
     NetStatus status() const override;
     void send_order(const TimedOrder& t) override;
+    bool takes_orders() const override;
     void request_pause(bool on) override;
     void surrender() override;
     void leave() override;
     void drop_lagging() override;
+    void vote_drop(int player, bool drop) override;
     int advance(NetGame& game, double dt_ms) override;
     double tick_phase_ms() const override { return accum_ms_; }
 
@@ -94,8 +116,10 @@ private:
     struct Link {
         std::unique_ptr<net::TcpLink> tcp;
         int player = -1;
+        bool direct = false;
         bool closing = false;
         double close_at = 0.0;
+        double idle_since = 0.0;
     };
     struct Watch {
         std::int64_t ack = -1;
@@ -103,6 +127,12 @@ private:
         double lag = 0.0;
         net::HoldUp held;
     };
+
+    struct Away {
+        double since = 0.0;
+        double seen = 0.0;
+    };
+    struct ReturnTarget;
 
     void fail(const std::string& why);
     void lose(const std::string& why);
@@ -113,10 +143,24 @@ private:
     void pump_host();
     void pump_client();
     void pump_match();
+    void pump_return();
+    void load_return();
+    void finish_return();
+    bool return_stalled();
+    void serve_returns();
+    void open_seat_keeper(const std::vector<int>& humans, const std::vector<int>& late);
+    bool hold_seat(int player);
+    bool seat_open(std::int32_t player, net::SeatState& out);
+    void send_away();
+    bool returns_on() const;
+    int advance_return(NetGame& game);
+    void reset_match(const std::vector<int>& humans);
+    bool note_turn(const net::Turn& t);
+    void keep_ticket(const net::RejoinTicket& t);
     void send_all(net::MsgType type, const std::vector<std::uint8_t>& body, bool players_only);
     void follow_lobby();
     void follow_client();
-    void enter_loading(const net::StartMsg& msg, int slot);
+    bool enter_loading(const net::StartMsg& msg, int slot);
     void enter_match(const std::vector<net::StartStatus>& status);
     void host_frame(Link& link, const net::Frame& f);
     void client_frame(const net::Frame& f);
@@ -126,12 +170,17 @@ private:
     void drop_player(int player);
     void release_link(Link& l);
     void link_lost(int player);
+    void drop_absent();
+    void close_idle_links();
     void host_gone();
     double drop_time() const;
     bool alone_after_drop(int player);
     bool plays_on_alone(const NetGame& game) const;
     void open_turn_host(const std::vector<int>& players);
     void watch_players();
+    void settle_votes();
+    void send_votes();
+    std::vector<net::VoteCase> vote_cases() const;
     void apply(NetGame& game, const net::Turn& t);
     void send_acks();
     void write_report(NetGame& game);
@@ -164,6 +213,24 @@ private:
     std::unique_ptr<net::TurnClient> turns_;
     net::TurnConfig turn_cfg_;
     std::map<int, Watch> watch_;
+    std::unique_ptr<net::RejoinHost> keeper_;
+    bool tickets_due_ = false;
+    std::uint64_t loaded_hash_ = 0;
+    std::map<int, Away> away_;
+    std::map<int, double> away_total_;
+    std::vector<net::AwaySeat> away_rows_;
+    bool away_sent_ = false;
+    double next_away_send_ = 0.0;
+    std::unique_ptr<net::RejoinClient> returning_;
+    std::uint64_t return_moves_ = 0;
+    double return_moved_ = 0.0;
+    net::ReturnNote note_;
+    std::string host_address_;
+    std::uint16_t host_port_ = 0;
+    std::unique_ptr<net::DropVote> vote_;
+    std::vector<net::VoteCase> votes_;
+    std::vector<net::VoteCase> votes_sent_;
+    double next_vote_send_ = 0.0;
     std::vector<int> present_;
     std::vector<int> standing_;
     std::vector<int> conceded_;

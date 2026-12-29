@@ -1,4 +1,6 @@
 #pragma once
+
+#include "omc/platform/display_control.hpp"
 #include <functional>
 #include <map>
 #include <string>
@@ -12,6 +14,7 @@
 #include "omc/app/shell_widgets.hpp"
 #include "omc/app/ui_icons.hpp"
 #include "omc/campaign/flow.hpp"
+#include "omc/campaign/screen_state.hpp"
 #include "omc/app/shell_retail.hpp"
 
 namespace omc::data {
@@ -35,6 +38,7 @@ struct MissionPanelRows {
     bool shown = false;
     std::map<std::string, std::string> text;
     std::vector<std::pair<std::string, std::string>> stats;
+    std::vector<std::string> achievements;
 };
 
 struct MissionObjectiveRow {
@@ -71,6 +75,10 @@ struct ShellCtx {
     std::string pick_game_folder();
     std::string pick_replays_folder();
     bool team_color(int slot, theme::Rgb& out);
+    bool player_color(int player, theme::Rgb& out);
+    int own_seat() const;
+    std::string seat_name(int seat) const;
+    int rival_seat() const;
     int first_real_map() const;
     int setup_map() const;
     std::string map_title(int index) const;
@@ -92,6 +100,7 @@ struct ShellCtx {
         std::size_t done = 0, total = 0;
         float elapsed_ms = 0.0f;
         const campaign::MissionInfo* mission = nullptr;
+        std::string help;
     };
     LoadView loading() const;
     struct ResultView {
@@ -110,6 +119,10 @@ struct ShellCtx {
     int lobby_format() const;
     bool set_lobby_format(int format);
     int lobby_rows() const;
+    int colour_count();
+    int seat_colour(int row) const;
+    void set_seat_colour(int row, int colour);
+    bool start_countdown() const;
     void lobby_row(int i, int& controller, int& race, int& difficulty, int& team) const;
     void set_lobby_row(int i, int controller, int race, int difficulty, int team);
     void prepare_custom_lobby();
@@ -120,6 +133,7 @@ struct ShellCtx {
     using ChallengeEntry = ChallengeInfo;
     const std::vector<ChallengeEntry>& challenges();
     const std::vector<campaign::CampaignFlow>& campaign_flows();
+    const campaign::CampaignShown* campaign_shown(const std::string& campaign);
     AchievementCatalog& achievements();
     CollectionCatalog& collection();
     int selected_campaign() const;
@@ -135,7 +149,12 @@ struct ShellCtx {
     int campaign_difficulty() const;
     void set_campaign_difficulty(int d);
     bool start_mission(const char* via);
+    std::string campaign_room();
+    bool continue_to_room();
+    bool begin_campaign(int difficulty);
     bool leave_mission(const char* via);
+    bool can_play_again() const;
+    bool play_mission_again();
     const IconAtlas::Icon* data_image(const std::string& path);
     struct RecordingRow {
         std::string path, name, date, map, matchup;
@@ -147,6 +166,11 @@ struct ShellCtx {
         std::string reason;
         bool autosave = false;
         bool old_build = false;
+        struct Player {
+            std::string name, race;
+            int colour = 0;
+        };
+        std::vector<Player> players;
     };
     const IconAtlas::Icon* glue_image(const std::string& ref);
     std::vector<RecordingRow> recordings(bool saves);
@@ -156,6 +180,7 @@ struct ShellCtx {
     const std::string& saves_dir() const;
     bool delete_recording(const std::string& path);
     void rescan_recordings();
+    bool recordings_fresh() const;
     bool resume_save(const std::string& path, const char* via, std::string* why = nullptr);
     std::string save_as(const std::string& name, std::string* why);
     bool saves_over_match() const;
@@ -183,7 +208,10 @@ struct ShellCtx {
     bool scan_portraits(int budget);
     void quit();
     void apply_settings();
+    omc::platform::DisplayWish display_wish() const;
+    void pick_display(const omc::platform::DisplayWish& wish);
     bool in_match() const;
+    Race match_race() const;
     bool result_over_match() const;
     void close_result_dialog();
     float result_dialog_ms() const;
@@ -191,6 +219,11 @@ struct ShellCtx {
     ScorePage score_page() const;
     void set_score_page(ScorePage p);
     const std::map<std::string, UnitTally>& score_units() const;
+    const StatLog& match_statistics() const;
+    std::string statistics_name(int player) const;
+    int statistics_race(int player) const;
+    std::string statistics_item_name(const std::string& id, StatKind kind) const;
+    const IconAtlas::Icon* statistics_icon(const std::string& id, StatKind kind);
     std::string unit_name(const std::string& id) const;
     bool rename_last_replay(const std::string& name);
     const char* version() const;
@@ -251,6 +284,7 @@ bool chrome(Ui& ui, ShellCtx& ctx, const std::string& title, unsigned flags, con
 // Draws the foreground layout's clock text again, above whatever has been painted since (a dialog's dimming layer).
 void chrome_clock_on_top(Ui& ui, ShellCtx& ctx);
 void chrome_front(Ui& ui, ShellCtx& ctx);
+void chrome_chat_front(Ui& ui, ShellCtx& ctx);
 void toasts(Ui& ui, ShellCtx& ctx);
 bool profile_old();
 bool social_old();
@@ -306,7 +340,8 @@ bool screen_lan(Ui&, ShellCtx&);
 int lobby_seated(const ShellCtx& ctx);
 int lobby_teams_mode(const ShellCtx& ctx);
 void lobby_set_teams_mode(ShellCtx& ctx, int mode);
-bool lobby_window(Ui& ui, ShellCtx& ctx);
+bool lobby_window(Ui& ui, ShellCtx& ctx, bool versus = false);
+bool lobby_window_old();
 bool versus_old();
 bool custom_pages_old();
 bool screen_versus_ai(Ui&, ShellCtx&);
@@ -346,10 +381,18 @@ Rect frame_rect(const ui::Rect& r);
 ui::FontStyle campaign_style(RetailGlue& rg, const std::string& name);
 int retail_text(Ui& ui, RetailGlue& rg, Rect r, const std::string& s, const std::string& style, bool wrap,
                 const theme::Rgb* ink = nullptr, const Align* align = nullptr);
+void placed_text(Ui& ui, RetailGlue& rg, Rect r, const std::string& text);
 void paint_campaign_scene(Ui& ui, RetailGlue& rg, const RetailGlue::Scene& sc, const std::vector<std::string>& skip,
                           const std::map<std::string, ui::FrameLook>& looks = {}, int only_subtree = -1);
+bool mission_award_old();
+void achievement_frames(Ui& ui, ShellCtx& ctx, RetailGlue& rg, const RetailGlue::Scene& sc, const std::vector<std::string>& ids);
 void campaign_labels(Ui& ui, RetailGlue& rg, const RetailGlue::Scene& sc, const std::map<std::string, std::string>& text);
+struct MapPickerBox {
+    Rect label, search, folder, viewport, scrollbar, count;
+    int row_h = 0, pitch = 0, thumb = 0;
+};
 bool map_picker(Ui& ui, ShellCtx& ctx, const std::string& key);
+bool map_picker(Ui& ui, ShellCtx& ctx, const std::string& key, const MapPickerBox& box);
 void slot_rows(Ui& ui, ShellCtx& ctx, bool custom);
 std::string team_matchup(const ShellCtx& ctx);
 

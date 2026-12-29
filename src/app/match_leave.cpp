@@ -30,6 +30,7 @@ void MeleeGame::leave_match() {
         return;
     }
     if (!replay_drive_ && cfg_.human_player >= 0) {
+        if (mission_view_.hooks.input && outcome_ == MatchResult::Outcome::Ongoing) mission_input({MissionInputKind::AbortMission});
         if (outcome_ == MatchResult::Outcome::Ongoing && !cfg_.no_victory &&
             MatchResult::evaluate(world_, cfg_.human_player, stalemate_ticks_) == MatchResult::Outcome::Victory)
             outcome_ = MatchResult::Outcome::Victory;
@@ -40,30 +41,30 @@ void MeleeGame::leave_match() {
     m.paused_by_key = m.help_open = m.social_open = m.chat_panel_open = m.message_log_open = false;
     hud_ui_.chat.open = false;
     hud_ui_.chat.buffer.clear();
-    clock_.set_paused(false);
+    ctx_.clock.set_paused(false);
 }
 
 void FrontEnd::remember_watched_match() {
-    watched_match_.reset();
+    recordings_.watched_match.reset();
     if (leave_result_old() || !skirmish_) return;
     ShellSettings::LastMatch m;
-    for (const platform::MapEntry& e : maps_)
-        if (e.path == match_map_path_) {
+    for (const platform::MapEntry& e : setup_.maps)
+        if (e.path == load_.match_map_path) {
             m.map = e.name;
             break;
         }
-    m.race[0] = int(race_of(0));
-    m.race[1] = int(race_of(1));
+    m.race[0] = int(race_of(std::size_t(own_seat())));
+    m.race[1] = int(race_of(std::size_t(rival_seat())));
     m.ticks = static_cast<long long>(skirmish_->world().tick());
-    m.replay = skirmish_->replay_active() ? replay_path_ : last_recorded_replay_;
-    watched_match_ = m;
+    m.replay = skirmish_->replay_active() ? recordings_.replay_path : recordings_.last_recorded_replay;
+    recordings_.watched_match = m;
 }
 
 void FrontEnd::finish_watched_match() {
-    last_outcome_ = skirmish_->outcome();
+    host_.last_outcome = skirmish_->outcome();
     remember_watched_match();
     release_match();
-    if (!leave_result_old() && last_outcome_ != MatchResult::Outcome::Ongoing) router_.replace(ScreenId::GameResult);
+    if (!leave_result_old() && host_.last_outcome != MatchResult::Outcome::Ongoing) router_.replace(ScreenId::GameResult);
     else if (!router_.follow("end of replay")) router_.replace(ScreenId::Score);
 }
 
@@ -78,7 +79,7 @@ std::string FrontEnd::replay_complete_text() const {
 
 void FrontEnd::finish_returned_match() {
     if (router_.top() == ScreenId::PauseMenu) router_.follow("Resume");
-    if (!last_recorded_replay_.empty()) skirmish_->write_replay(last_recorded_replay_);
+    if (!recordings_.last_recorded_replay.empty()) skirmish_->write_replay(recordings_.last_recorded_replay);
     ShellSettings::LastMatch m = settings_.last_match();
     m.ticks = static_cast<long long>(skirmish_->world().tick());
     settings_.set_last_match(m);
@@ -87,8 +88,8 @@ void FrontEnd::finish_returned_match() {
 }
 
 bool FrontEnd::leave_result_dialog() {
-    if (leave_result_old() || !result_over_match() || camp_active_) return false;
-    result_kept_ = false;
+    if (leave_result_old() || !result_over_match() || campaign_.camp_active) return false;
+    host_.result_kept = false;
     release_match();
     return true;
 }

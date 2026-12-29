@@ -14,7 +14,12 @@ namespace omc::script {
 
 struct Value;
 
-enum class StateKind : std::uint8_t { Machine = 1, Runtime = 2, Mission = 3 };
+enum class StateKind : std::uint8_t { Machine = 1, Runtime = 2, Mission = 3, Dialogs = 4, Conversations = 5, TextTags = 6, Portraits = 7, SceneAnimation = 8, Natives = 9, ConversationNodes = 10, MissionPanel = 11, NextDifficulty = 12, SavedBanks = 13, Sounds = 14, StoryView = 15, TypeAnims = 16, StoryPanels = 17, HubView = 18, MissionData = 19, Rooms = 20 };
+
+constexpr std::uint32_t kFirstRunVersion = 3;
+constexpr std::uint32_t kNativesRunVersion = 4;
+constexpr std::uint32_t kTriggerRunVersion = 5;
+constexpr std::uint32_t kRunVersion = kTriggerRunVersion;
 
 using ProgramHash = std::array<std::uint8_t, 32>;
 
@@ -34,12 +39,15 @@ class StateWriter {
     void value(const Value& v);
     std::size_t open_block();
     void close_block(std::size_t at);
+    void set_version(std::uint32_t v) { version_ = v; }
+    std::uint32_t version() const { return version_; }
 
     std::vector<std::uint8_t> finish(StateKind kind, const ProgramHash& program) const;
 
   private:
     std::uint32_t text_id(const std::string& s);
 
+    std::uint32_t version_ = kNativesRunVersion;
     std::vector<std::uint8_t> body_;
     std::map<std::string, std::uint32_t> ids_;
     std::vector<const std::string*> texts_;
@@ -61,6 +69,7 @@ class StateReader {
     Value value();
 
     bool ok() const { return ok_; }
+    std::uint32_t version() const { return version_; }
     void reject() { ok_ = false; }
     std::size_t position() const { return pos_; }
     bool at_end() const { return ok_ && pos_ == end_; }
@@ -72,6 +81,7 @@ class StateReader {
     std::size_t pos_ = 0;
     std::size_t end_ = 0;
     bool ok_ = false;
+    std::uint32_t version_ = 0;
     std::vector<std::shared_ptr<const std::string>> texts_;
 };
 

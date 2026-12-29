@@ -1,4 +1,6 @@
 #include "omc/campaign/mission_pings.hpp"
+#include "omc/sim/types.hpp"
+#include "omc/sim/world.hpp"
 
 #include <algorithm>
 #include <utility>

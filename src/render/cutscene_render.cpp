@@ -1,4 +1,4 @@
-#include "omc/app/cutscene_render.hpp"
+#include "omc/render/cutscene_render.hpp"
 
 #include <cmath>
 #include <cstdio>
@@ -22,7 +22,7 @@ std::vector<std::uint8_t> render_cutscene(casc::Storage& store, const std::vecto
         render::SceneInstance inst;
         inst.model = a.model;
         inst.world = a.world;
-        inst.team = {0, 0, 0, -1.0f};
+        inst.team = a.team;
         inst.tint = a.tint;
         inst.opacity = a.opacity;
         inst.seq = a.model->sequences.empty() ? -1 : 0;

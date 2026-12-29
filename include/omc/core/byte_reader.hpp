@@ -48,12 +48,6 @@ public:
         return v;
     }
 
-    uint16_t u16be() {
-        need(2);
-        uint16_t v = uint16_t(data_[pos_]) << 8 | uint16_t(data_[pos_ + 1]);
-        pos_ += 2;
-        return v;
-    }
     uint32_t u24be() {
         need(3);
         uint32_t v = uint32_t(data_[pos_]) << 16 |

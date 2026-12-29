@@ -1,7 +1,7 @@
 #pragma once
 #include <cstdint>
 
-#include "omc/app/ui_canvas.hpp"
+#include "omc/ui/ui_canvas.hpp"
 
 namespace omc::app::theme {
 

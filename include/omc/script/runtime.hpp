@@ -43,6 +43,7 @@ struct TimerObj : Object {
     std::int64_t due_tick = 0;
     double tick_scale = 1.0;
     bool real = false;
+    bool ai = false;
     std::int64_t raw = 0;
     std::int64_t rem = 0;
 };
@@ -66,6 +67,7 @@ struct EventReg {
     bool done = false;
     std::int64_t rem = 0;
     std::string name;
+    bool repeat = false;
 };
 
 struct TimelineEntry {
@@ -73,6 +75,9 @@ struct TimelineEntry {
     std::string kind;
     std::string detail;
 };
+
+constexpr int kMostNestedStarts = 128;
+constexpr std::size_t kMostLiveThreads = 1024;
 
 class ScriptRuntime {
   public:
@@ -101,6 +106,7 @@ class ScriptRuntime {
     std::size_t queue_waiting() const { return queue_.size(); }
     std::size_t triggers_created() const { return triggers_.size(); }
     TriggerObj* trigger(std::int64_t id) const { return vm_.as<TriggerObj>(id); }
+    bool trigger_running(std::int64_t id) const { return !trigger_threads(id).empty(); }
     const std::vector<std::int64_t>& trigger_ids() const { return triggers_; }
 
     void set_external_strings(std::unordered_map<std::string, std::string> s) { external_ = std::move(s); }
@@ -111,6 +117,8 @@ class ScriptRuntime {
     }
     std::size_t external_misses() const { return external_misses_; }
     void set_point_lookup(std::function<bool(int id, PointObj&)> f) { point_lookup_ = std::move(f); }
+
+    void set_object_roots(std::function<void(std::vector<std::int64_t>&)> f) { object_roots_ = std::move(f); }
 
     std::int64_t make_point(double x, double y, double facing = 0, double height = 0);
 
@@ -123,6 +131,8 @@ class ScriptRuntime {
     int speed_request() const { return speed_request_; }
     void clear_speed_request() { speed_request_ = -1; }
     bool speed_locked() const { return speed_locked_; }
+    void set_ai_time_paused(bool on) { ai_paused_ = on; }
+    bool ai_time_paused() const { return ai_paused_; }
     std::int64_t time_to_ticks(std::int64_t fixed_raw, std::int64_t time_type) const;
 
     bool save_state(std::vector<std::uint8_t>& out, std::string& error) const;
@@ -133,15 +143,39 @@ class ScriptRuntime {
     void adopt(State&& s);
 
   private:
+    void count_run(std::uint32_t thread);
     void bind_core();
+    void bind_event_adders();
+    void bind_data_tables();
+    void bind_triggers();
+    void bind_trigger_queue();
+    void bind_waits();
+    void bind_timers();
+    void bind_conversions();
+    void bind_strings();
+    void bind_math();
+    void bind_points();
+    void bind_player_groups();
+    void bind_commands();
+    bool old_math() const;
     std::vector<std::uint32_t> trigger_threads(std::int64_t trig) const;
+    bool same_filter(const EventReg& a, const EventReg& b) const;
+    bool repeats_earlier(std::size_t index) const;
+    void move_to_end(std::int64_t trig);
     void run_trigger_thread(std::int64_t trig, const EventContext& ev, bool test_conds);
+    bool counts_at_start() const;
+    bool on_thread_begin(Thread& t);
+    bool nesting_left();
     void on_thread_done(Thread& t);
+    void on_thread_end(Thread& t);
     void advance_queue();
     bool queue_owner_live();
+    bool holds_queue(const Thread& thread);
+    void release_objects();
 
     Vm vm_;
     std::vector<EventReg> regs_;
+    std::vector<std::uint32_t> order_;
     std::vector<std::int64_t> triggers_;
     std::vector<std::int64_t> timers_;
     std::vector<TimelineEntry> timeline_;
@@ -152,6 +186,7 @@ class ScriptRuntime {
     std::unordered_map<std::uint32_t, std::vector<std::pair<std::string, Value>>> local_tables_;
     std::vector<std::pair<std::string, Value>>& data_table(NativeCall& c);
     std::function<bool(int, PointObj&)> point_lookup_;
+    std::function<void(std::vector<std::int64_t>&)> object_roots_;
     std::unordered_map<std::uint32_t, std::int64_t> thread_trigger_;
     std::uint32_t queue_owner_ = 0;
     std::size_t queue_owner_frames_ = 0;
@@ -163,6 +198,12 @@ class ScriptRuntime {
     int speed_index_ = 2;
     std::unordered_map<std::uint32_t, std::int64_t> real_waits_;
     void rescale_real_time(int old_index, int new_index);
+    void hold_ai_time();
+    int nested_ = 0;
+    bool nesting_logged_ = false;
+    bool threads_logged_ = false;
+    bool ai_paused_ = false;
+    std::int64_t ai_held_ = 0;
     int speed_request_ = -1;
     bool speed_locked_ = false;
 };
@@ -170,6 +211,7 @@ class ScriptRuntime {
 struct ScriptRuntime::State {
     Vm::State machine;
     std::vector<EventReg> regs;
+    std::vector<std::uint32_t> order;
     std::vector<std::int64_t> triggers;
     std::vector<std::int64_t> timers;
     std::vector<TimelineEntry> timeline;
@@ -189,6 +231,10 @@ struct ScriptRuntime::State {
     std::unordered_map<std::uint32_t, std::int64_t> real_waits;
     int speed_request = -1;
     bool speed_locked = false;
+    bool ai_paused = false;
+    std::int64_t ai_held = 0;
+    bool nesting_logged = false;
+    bool threads_logged = false;
 };
 
 }

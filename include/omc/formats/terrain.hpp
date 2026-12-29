@@ -7,6 +7,10 @@
 
 #include "omc/formats/m3.hpp"
 
+namespace omc::core {
+struct XmlNode;
+}
+
 namespace omc::formats {
 
 struct HeightMap {
@@ -29,6 +33,7 @@ struct TerrainQuantize {
 };
 
 TerrainQuantize parse_terrain_quantize(const std::vector<uint8_t>& t3terrain_xml);
+TerrainQuantize parse_terrain_quantize(const core::XmlNode& root);
 
 struct TerrainUvTiling {
     float u = 9.0f, v = 9.0f;
@@ -36,14 +41,19 @@ struct TerrainUvTiling {
     bool found = false;
 };
 TerrainUvTiling parse_terrain_uvtiling(const std::vector<uint8_t>& t3terrain_xml);
+TerrainUvTiling parse_terrain_uvtiling(const core::XmlNode& root);
 
 std::string parse_terrain_tileset(const std::vector<uint8_t>& t3terrain_xml);
+std::string parse_terrain_tileset(const core::XmlNode& root);
 
 std::vector<std::string> parse_terrain_textures(const std::vector<uint8_t>& t3terrain_xml);
+std::vector<std::string> parse_terrain_textures(const core::XmlNode& root);
 
 std::string parse_terrain_cliffset(const std::vector<uint8_t>& t3terrain_xml);
+std::string parse_terrain_cliffset(const core::XmlNode& root);
 
 std::vector<std::string> parse_terrain_cliffsets(const std::vector<uint8_t>& t3terrain_xml);
+std::vector<std::string> parse_terrain_cliffsets(const core::XmlNode& root);
 
 struct CliffCell {
     uint32_t index = 0;
@@ -53,6 +63,7 @@ struct CliffCell {
 };
 std::vector<CliffCell> parse_terrain_cliffcells(const std::vector<uint8_t>& t3terrain_xml,
                                                 uint32_t& grid_w, uint32_t& grid_h);
+std::vector<CliffCell> parse_terrain_cliffcells(const core::XmlNode& root, uint32_t& grid_w, uint32_t& grid_h);
 
 struct RampFrame {
     float ux = 0, uy = 0;
@@ -72,6 +83,7 @@ struct TerrainRamp {
 };
 
 std::vector<TerrainRamp> parse_terrain_ramps(const std::vector<uint8_t>& t3terrain_xml);
+std::vector<TerrainRamp> parse_terrain_ramps(const core::XmlNode& root);
 
 Model build_terrain_mesh(const HeightMap& hm, const std::vector<uint8_t>& data,
                          float cell = 1.0f, float quantize_scale = 1.0f / 512.0f,

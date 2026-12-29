@@ -1,4 +1,8 @@
 <p align="center">
+  <a href="https://ko-fi.com/A2G829QSLU"><img src="https://ko-fi.com/img/githubbutton_sm.svg" alt="Support me on Ko-fi"></a>
+</p>
+
+<p align="center">
   <img src="assets/branding/banner.png" width="100%" alt="OvermindCore - Windows and Android">
 </p>
 
@@ -9,7 +13,7 @@
 
 <p align="center">
   <img alt="Status: alpha" src="https://img.shields.io/badge/status-alpha-orange">
-  <img alt="Version v0.2.189-alpha" src="https://img.shields.io/badge/version-v0.2.189--alpha-blue">
+  <img alt="Version v0.2.405-alpha" src="https://img.shields.io/badge/version-v0.2.405--alpha-blue">
   <img alt="Platform: Windows, Android in progress" src="https://img.shields.io/badge/platform-Windows%20%7C%20Android%20(in%20progress)-0078D6?logo=windows&logoColor=white">
   <img alt="Licence: GPL-3.0-or-later" src="https://img.shields.io/badge/licence-GPL--3.0--or--later-blue">
   <img alt="Code: C++17, Vulkan, GLSL" src="https://img.shields.io/badge/code-C%2B%2B17%20%7C%20Vulkan%20%7C%20GLSL-lightgrey">
@@ -79,6 +83,20 @@ then on Android phones and tablets.
     <td align="center"><sub>A melee game against the AI, main building selected</sub></td>
     <td align="center"><sub>The same engine on an Android phone</sub></td>
   </tr>
+  <tr>
+    <td width="50%"><img src="assets/screenshots/room.jpg" alt="A room between two campaign missions"></td>
+    <td width="50%"><img src="assets/screenshots/mission_select.jpg" alt="Choosing a campaign mission"></td>
+  </tr>
+  <tr>
+    <td align="center"><sub>A room between two campaign missions</sub></td>
+    <td align="center"><sub>Choosing the next mission and its difficulty</sub></td>
+  </tr>
+  <tr>
+    <td colspan="2"><img src="assets/screenshots/creep.jpg" alt="Creep covers the ground of a base up to the cliffs"></td>
+  </tr>
+  <tr>
+    <td colspan="2" align="center"><sub>Creep covers the ground of a base, under the resources and up to the cliffs</sub></td>
+  </tr>
 </table>
 
 <p align="center"><sub>All pictures here are drawn by OvermindCore from the game data of an installed copy. Nothing from that
@@ -129,6 +147,8 @@ timeline
                   : 30 - v0.2.0, full melee on Windows
     December 2026 : 18 - v0.2.124, fast menus
                   : 22 - first match on a phone
+                  : 27 - a room between two missions
+                  : 28 - the first mission won by hand
 ```
 
 <a id="july-2026"></a>
@@ -233,6 +253,10 @@ timeline
 - **18 December, v0.2.124** - in a 1280x720 window, menu screens draw in 7 to 16 ms instead of 179 to over 1300 ms.
 - **22 December** - mission objectives, touch control and a network lobby base are in the source, and the engine plays
   its first match on an Android phone.
+- **27 December** - a won mission leads to a room with its people, and the next mission is chosen there. The
+  source is divided into files by subject, and a match on the tested phone runs about twice as fast.
+- **29 December, v0.2.405** - the first three missions are won by hand, from the menu to the bridge of the ship. People in rooms and
+  scenes move smoothly, and the room has its star map, armory and research console.
 
 <table>
   <tr>
@@ -254,9 +278,9 @@ Lines in `src`, `include`, `tools` and `shaders`, in thousands:
 ```mermaid
 xychart-beta
     title "Engine source, thousand lines"
-    x-axis ["28 Jul", "31 Jul", "14 Aug", "31 Aug", "29 Oct", "30 Nov", "22 Dec"]
-    y-axis "Thousand lines" 0 --> 180
-    bar [12, 25, 36, 54, 106, 146, 163]
+    x-axis ["28 Jul", "31 Jul", "14 Aug", "31 Aug", "29 Oct", "30 Nov", "22 Dec", "28 Dec"]
+    y-axis "Thousand lines" 0 --> 260
+    bar [12, 25, 36, 54, 106, 146, 163, 242]
 ```
 
 </details>
@@ -271,19 +295,20 @@ Legend: **Working** - in the regular test runs · **In progress** - partly built
 |---|---|---|---|
 | Game data | Game folder setup on first start, read in place | Working | Your installed copy; nothing is copied |
 | Client | Main menu, melee setup, settings, loading, result | Working | |
-| Client | Menus built from the game's layout data | In progress | Most windows done, corrected one by one |
+| Client | Menus built from the game's layout data | In progress | Match menu, lobby, score, replay and campaign windows redrawn; small ornaments still differ |
 | Game | Melee against the AI, all three races | Working | Played end to end in the regular soak runs |
 | Game | Abilities, spells, passives and their visuals | In progress | Measured against the original, ability by ability |
 | Game | Production, structures, add-ons, upgrades | In progress | Audited against the game data tables |
-| Game | Campaign missions and their scripts | In progress | First missions run their own scripts, with objectives and speech |
+| Game | Campaign missions and their scripts | In progress | First mission won by hand from the menu to the room after it; later missions run in part |
+| Game | Rooms between missions | In progress | The first room: people, talks, objects on the walls, mission selection; star map, armory and research are new; films are not finished |
 | Game | Replays and saves (own order log) | Working | Also inside campaign missions, with automatic saves |
 | Simulation | Determinism (fixed point, state hash) | Working | |
 | Rendering | Vulkan renderer, effects, HUD from game data | In progress | |
 | Platform | Windows 10 / 11 | Working | |
-| Platform | Android phones and tablets | In progress | First matches on a phone; engine only in the APK, game data read from your copy |
+| Platform | Android phones and tablets | In progress | Matches on a phone at about 40 frames a second; engine only in the APK, game data read from your copy |
 | Platform | Touch and pen control | In progress | Three layouts: Double tap, Classic, Smart; keyboard and mouse unchanged |
 | Tooling | Machine-learning API protocol (optional) | Working | `-DOMC_API=ON` |
-| Multiplayer | LAN | In progress | Host or join from the menus, lobby and chat; not yet tried on many different computers |
+| Multiplayer | LAN | In progress | One to eight seats, lobby, chat, vote on a lost player and a way back into the match; not yet tried on many different computers |
 
 <a id="requirements"></a>
 <img src="assets/branding/strips/04-requirements.png" width="100%" alt="Requirements">
@@ -329,7 +354,7 @@ flowchart LR
 ```
 
 To find and read your installation, the engine uses the file and folder names of the original game's data (for
-example the data folder and the map file extension). They are collected in `include/omc/app/install_ids.hpp`.
+example the data folder and the map file extension). They are collected in `include/omc/core/install_ids.hpp`.
 
 <a id="building"></a>
 <img src="assets/branding/strips/07-building.png" width="100%" alt="Building">
@@ -355,7 +380,7 @@ shaders on every push to `main`, and the APK on request.
 <a id="tests"></a>
 <img src="assets/branding/strips/08-tests.png" width="100%" alt="Tests">
 
-The engine is checked by a separate test and measurement suite (more than 2,100 tests: unit, value and live tests that
+The engine is checked by a separate test and measurement suite (more than 2,300 tests: unit, value and live tests that
 run the engine on real maps from the game data, plus long AI-vs-AI soak runs and side-by-side comparisons with the
 original). It needs the game data and is kept outside this repository so that nothing derived from the game is
 published here.
@@ -377,7 +402,7 @@ published here.
 <img src="assets/branding/strips/10-status-and-roadmap.png" width="100%" alt="Status and roadmap">
 
 - **0.2 (now)** - full melee and custom games against the AI with all races on Windows, with complete map drawing.
-- **0.3 (next)** - the first campaign missions, from the menu to the result screen.
+- **0.3 (next)** - the whole first campaign, won by hand with every talk and room between its missions.
 - **In work alongside** - LAN games, Android and touch control.
 - **1.0** - the full melee engine. The complete campaigns follow after it.
 

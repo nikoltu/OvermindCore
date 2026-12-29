@@ -4,9 +4,9 @@
 #include <optional>
 #include <string>
 
-#include "omc/data/catalog.hpp"
-
 namespace omc::data {
+
+class Catalog;
 
 std::string unit_actor_id(const Catalog& catalog, const std::string& unit_id);
 

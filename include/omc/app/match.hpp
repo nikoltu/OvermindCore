@@ -12,9 +12,15 @@
 #include "omc/app/match_rules.hpp"
 #include "omc/app/melee.hpp"
 #include "omc/app/melee_research.hpp"
-#include "omc/app/replay.hpp"
-#include "omc/data/catalog.hpp"
-#include "omc/sim/world.hpp"
+#include "omc/session/replay.hpp"
+
+namespace omc::data {
+class Catalog;
+}
+
+namespace omc::sim {
+class World;
+}
 
 namespace omc::app {
 
@@ -77,7 +83,6 @@ public:
     bool& ai_paused() { return ai_paused_; }
     bool& ai_inject() { return ai_inject_; }
     int& ai_injects() { return ai_injects_; }
-    std::map<std::string, std::string>& inject_abilities() { return inject_abil_; }
     std::size_t& autocast_primed() { return autocast_primed_; }
 
     using CommandSender = std::function<void(const TimedOrder&)>;
@@ -91,6 +96,7 @@ public:
     using Localizer = std::function<Localized(std::int32_t, TimedOrder&)>;
     static bool net_price_old();
     void set_localizer(Localizer l) { localizer_ = std::move(l); }
+    void set_tick_watcher(std::function<void()> f) { watcher_ = std::move(f); }
     using ReplayFeed = std::function<void(ReplayPhase)>;
     void set_recorder(LogRecorder* r) { recorder_ = r; }
     LogRecorder* recorder() const { return replay_drive_ ? nullptr : recorder_; }
@@ -115,6 +121,27 @@ public:
     std::uint64_t commands_refused() const { return refused_; }
     std::uint64_t commands_sent() const { return sent_; }
     std::uint64_t commands_not_admitted() const { return not_admitted_; }
+
+    struct Kept {
+        PlayerRules rules;
+        std::vector<std::size_t> slot_primed;
+        std::vector<int> own_counter;
+        std::size_t autocast_primed = 0;
+        int tick_counter = 0;
+        bool grants_done = false, rally_done = false;
+    };
+    Kept keep() const {
+        return {player_rules_, slot_primed_, ai_own_counter_, autocast_primed_, tick_counter_, start_grants_done_, start_rally_done_};
+    }
+    void restore(const Kept& k) {
+        player_rules_ = k.rules;
+        slot_primed_ = k.slot_primed;
+        ai_own_counter_ = k.own_counter;
+        autocast_primed_ = k.autocast_primed;
+        tick_counter_ = k.tick_counter;
+        start_grants_done_ = k.grants_done;
+        start_rally_done_ = k.rally_done;
+    }
 
 private:
     MatchConfig cfg_;
@@ -150,6 +177,7 @@ private:
     Localizer localizer_;
     LogRecorder* recorder_ = nullptr;
     ReplayFeed feed_;
+    std::function<void()> watcher_;
     int nested_ = 0;
     PlayerRules player_rules_;
     std::int32_t issuer_ = -1;

@@ -8,9 +8,12 @@
 
 #include "omc/ai/hd_builds.hpp"
 #include "omc/ai/melee_ai.hpp"
-#include "omc/sim/world.hpp"
 
-#include "omc/app/spawn.hpp"
+#include "omc/rules/spawn.hpp"
+
+namespace omc::sim {
+class World;
+}
 
 namespace omc::app {
 
@@ -28,7 +31,12 @@ struct MeleeSlot {
     Controller controller = Controller::AI;
     int difficulty = 0;
     int team = -1;
+    int colour = -1;
+    std::string name{};
 };
+
+bool seat_team_slots(const std::vector<MeleeSlot>& slots, std::array<int, 16>& out);
+std::vector<int> seat_colours(const std::vector<int>& picked, int count);
 
 struct MeleePlayerSetup {
     MeleePos start;

@@ -107,6 +107,43 @@ int retail_text(Ui& ui, RetailGlue& rg, Rect r, const std::string& s, const std:
     return y - y0;
 }
 
+void placed_text(Ui& ui, RetailGlue& rg, Rect r, const std::string& text) {
+    constexpr int kPlainHeight = 20;
+    constexpr float kLine = 1.2f;
+    const float k = float(ui.view_h()) / RetailGlue::kRefH;
+    std::string style, line;
+    float y = float(r.y0);
+    const auto flush = [&](bool blank_ends) {
+        if (line.empty() && !blank_ends) return;
+        const ui::FontStyle st = style.empty() ? ui::FontStyle{} : campaign_style(rg, style);
+        const bool plain = line.empty() && style.empty();
+        const float tall = float(!plain && st.height > 0 ? st.height : kPlainHeight) * kLine * k;
+        if (!line.empty()) retail_text(ui, rg, Rect{r.x0, int(std::lround(y)), r.x1, int(std::lround(y + tall))}, line, style, false);
+        y += tall;
+        line.clear();
+    };
+    for (std::size_t at = 0; at < text.size();) {
+        if (text.compare(at, 4, "<n/>") == 0) {
+            flush(true);
+            at += 4;
+        } else if (text.compare(at, 8, "<s val=\"") == 0) {
+            const std::size_t end = text.find('"', at + 8), close = text.find('>', at);
+            if (end == std::string::npos || close == std::string::npos) break;
+            style = text.substr(at + 8, end - at - 8);
+            at = close + 1;
+        } else if (text.compare(at, 4, "</s>") == 0) {
+            at += 4;
+            const bool breaks = text.compare(at, 4, "<n/>") == 0;
+            flush(false);
+            style.clear();
+            if (breaks) at += 4;
+        } else {
+            line.push_back(text[at++]);
+        }
+    }
+    flush(false);
+}
+
 void paint_campaign_scene(Ui& ui, RetailGlue& rg, const RetailGlue::Scene& sc, const std::vector<std::string>& skip,
                           const std::map<std::string, ui::FrameLook>& looks, int only_subtree) {
     std::vector<std::uint8_t>* out = ui.canvas();

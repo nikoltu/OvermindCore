@@ -124,6 +124,7 @@ struct ConsolePanel {
     int tw = 0, th = 0;
     int race = 0;
     const HudAuthoredRects* authored = nullptr;
+    bool picture = false;
     bool ok() const {
         return rgba && tw > 0 && th > 0 &&
                rgba->size() >= std::size_t(tw) * std::size_t(th) * 4;

@@ -5,6 +5,7 @@
 
 #include "omc/audio/vorbis.hpp"
 #include "omc/casc/storage.hpp"
+#include "omc/core/xml.hpp"
 
 namespace omc::campaign {
 
@@ -56,6 +57,18 @@ void SoundLengths::add_catalog_xml(const std::vector<std::uint8_t>& xml) {
             if (f.name == "?token") {
                 const std::string* tid = f.attr("id");
                 if (tid) d.tokens.emplace_back(*tid, f.attr_or("value", ""));
+                continue;
+            }
+            if (f.name == "Category" || f.name == "LoopCount") {
+                const std::string* value = f.attr("value");
+                if (!value) continue;
+                bool found = false;
+                for (auto& kv : d.attrs)
+                    if (kv.first == f.name) {
+                        kv.second = *value;
+                        found = true;
+                    }
+                if (!found) d.attrs.emplace_back(f.name, *value);
                 continue;
             }
             if (f.name != "AssetArray") continue;
@@ -122,6 +135,21 @@ std::vector<std::string> SoundLengths::files(const std::string& sound) const {
         f = r;
     }
     return out;
+}
+
+std::vector<std::uint8_t> SoundLengths::bytes(const std::string& sound, int index) const {
+    const std::vector<std::string> fs = files(sound);
+    if (fs.empty()) return {};
+    const std::string& f = fs[index >= 0 && std::size_t(index) < fs.size() ? std::size_t(index) : 0];
+    for (const std::string& r : roots_)
+        for (const char* sub : {"/enus.sc2assets/", "/base.sc2assets/"}) {
+            try {
+                std::vector<std::uint8_t> out = store_.read_by_name(r + sub + f);
+                if (!out.empty()) return out;
+            } catch (const std::exception&) {
+            }
+        }
+    return {};
 }
 
 double SoundLengths::seconds(const std::string& sound, int index) {

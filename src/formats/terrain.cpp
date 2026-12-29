@@ -37,10 +37,8 @@ HeightMap HeightMap::parse(const std::vector<uint8_t>& data) {
     return hm;
 }
 
-TerrainQuantize parse_terrain_quantize(const std::vector<uint8_t>& t3terrain_xml) {
+TerrainQuantize parse_terrain_quantize(const core::XmlNode& root) {
     TerrainQuantize q;
-    core::XmlNode root =
-        core::xml_parse(std::string(t3terrain_xml.begin(), t3terrain_xml.end()));
     std::vector<const core::XmlNode*> stack{&root};
     while (!stack.empty()) {
         const core::XmlNode* n = stack.back();
@@ -60,10 +58,8 @@ TerrainQuantize parse_terrain_quantize(const std::vector<uint8_t>& t3terrain_xml
     return q;
 }
 
-TerrainUvTiling parse_terrain_uvtiling(const std::vector<uint8_t>& t3terrain_xml) {
+TerrainUvTiling parse_terrain_uvtiling(const core::XmlNode& root) {
     TerrainUvTiling out;
-    core::XmlNode root =
-        core::xml_parse(std::string(t3terrain_xml.begin(), t3terrain_xml.end()));
     std::vector<const core::XmlNode*> stack{&root};
     while (!stack.empty()) {
         const core::XmlNode* n = stack.back();
@@ -89,9 +85,7 @@ TerrainUvTiling parse_terrain_uvtiling(const std::vector<uint8_t>& t3terrain_xml
     return out;
 }
 
-std::string parse_terrain_tileset(const std::vector<uint8_t>& t3terrain_xml) {
-    core::XmlNode root =
-        core::xml_parse(std::string(t3terrain_xml.begin(), t3terrain_xml.end()));
+std::string parse_terrain_tileset(const core::XmlNode& root) {
     std::vector<const core::XmlNode*> stack{&root};
     while (!stack.empty()) {
         const core::XmlNode* n = stack.back();
@@ -103,9 +97,7 @@ std::string parse_terrain_tileset(const std::vector<uint8_t>& t3terrain_xml) {
     return {};
 }
 
-std::string parse_terrain_cliffset(const std::vector<uint8_t>& t3terrain_xml) {
-    core::XmlNode root =
-        core::xml_parse(std::string(t3terrain_xml.begin(), t3terrain_xml.end()));
+std::string parse_terrain_cliffset(const core::XmlNode& root) {
     std::vector<const core::XmlNode*> stack{&root};
     std::string best;
     int best_i = 1 << 30;
@@ -123,9 +115,7 @@ std::string parse_terrain_cliffset(const std::vector<uint8_t>& t3terrain_xml) {
     return best;
 }
 
-std::vector<std::string> parse_terrain_cliffsets(const std::vector<uint8_t>& t3terrain_xml) {
-    core::XmlNode root =
-        core::xml_parse(std::string(t3terrain_xml.begin(), t3terrain_xml.end()));
+std::vector<std::string> parse_terrain_cliffsets(const core::XmlNode& root) {
     std::vector<std::pair<int, std::string>> found;
     std::vector<const core::XmlNode*> stack{&root};
     while (!stack.empty()) {
@@ -163,10 +153,8 @@ uint32_t ramp_u32(const core::XmlNode& n, const char* key, uint32_t dflt) {
 }
 }
 
-std::vector<TerrainRamp> parse_terrain_ramps(const std::vector<uint8_t>& t3terrain_xml) {
+std::vector<TerrainRamp> parse_terrain_ramps(const core::XmlNode& root) {
     std::vector<TerrainRamp> out;
-    core::XmlNode root =
-        core::xml_parse(std::string(t3terrain_xml.begin(), t3terrain_xml.end()));
     const core::XmlNode* list = nullptr;
     std::vector<const core::XmlNode*> stack{&root};
     while (!stack.empty()) {
@@ -198,11 +186,8 @@ std::vector<TerrainRamp> parse_terrain_ramps(const std::vector<uint8_t>& t3terra
     return out;
 }
 
-std::vector<CliffCell> parse_terrain_cliffcells(const std::vector<uint8_t>& t3terrain_xml,
-                                                uint32_t& grid_w, uint32_t& grid_h) {
+std::vector<CliffCell> parse_terrain_cliffcells(const core::XmlNode& root, uint32_t& grid_w, uint32_t& grid_h) {
     grid_w = grid_h = 0;
-    core::XmlNode root =
-        core::xml_parse(std::string(t3terrain_xml.begin(), t3terrain_xml.end()));
     std::vector<CliffCell> out;
     const core::XmlNode* list = nullptr;
     std::vector<const core::XmlNode*> stack{&root};
@@ -246,9 +231,7 @@ std::vector<CliffCell> parse_terrain_cliffcells(const std::vector<uint8_t>& t3te
     return out;
 }
 
-std::vector<std::string> parse_terrain_textures(const std::vector<uint8_t>& t3terrain_xml) {
-    core::XmlNode root =
-        core::xml_parse(std::string(t3terrain_xml.begin(), t3terrain_xml.end()));
+std::vector<std::string> parse_terrain_textures(const core::XmlNode& root) {
     std::vector<std::pair<int, std::string>> slots;
     std::vector<const core::XmlNode*> stack{&root};
     while (!stack.empty()) {
@@ -270,6 +253,38 @@ std::vector<std::string> parse_terrain_textures(const std::vector<uint8_t>& t3te
     out.reserve(slots.size());
     for (auto& s : slots) out.push_back(std::move(s.second));
     return out;
+}
+
+TerrainQuantize parse_terrain_quantize(const std::vector<uint8_t>& t3terrain_xml) {
+    return parse_terrain_quantize(core::xml_parse(std::string(t3terrain_xml.begin(), t3terrain_xml.end())));
+}
+
+TerrainUvTiling parse_terrain_uvtiling(const std::vector<uint8_t>& t3terrain_xml) {
+    return parse_terrain_uvtiling(core::xml_parse(std::string(t3terrain_xml.begin(), t3terrain_xml.end())));
+}
+
+std::string parse_terrain_tileset(const std::vector<uint8_t>& t3terrain_xml) {
+    return parse_terrain_tileset(core::xml_parse(std::string(t3terrain_xml.begin(), t3terrain_xml.end())));
+}
+
+std::string parse_terrain_cliffset(const std::vector<uint8_t>& t3terrain_xml) {
+    return parse_terrain_cliffset(core::xml_parse(std::string(t3terrain_xml.begin(), t3terrain_xml.end())));
+}
+
+std::vector<std::string> parse_terrain_cliffsets(const std::vector<uint8_t>& t3terrain_xml) {
+    return parse_terrain_cliffsets(core::xml_parse(std::string(t3terrain_xml.begin(), t3terrain_xml.end())));
+}
+
+std::vector<TerrainRamp> parse_terrain_ramps(const std::vector<uint8_t>& t3terrain_xml) {
+    return parse_terrain_ramps(core::xml_parse(std::string(t3terrain_xml.begin(), t3terrain_xml.end())));
+}
+
+std::vector<CliffCell> parse_terrain_cliffcells(const std::vector<uint8_t>& t3terrain_xml, uint32_t& grid_w, uint32_t& grid_h) {
+    return parse_terrain_cliffcells(core::xml_parse(std::string(t3terrain_xml.begin(), t3terrain_xml.end())), grid_w, grid_h);
+}
+
+std::vector<std::string> parse_terrain_textures(const std::vector<uint8_t>& t3terrain_xml) {
+    return parse_terrain_textures(core::xml_parse(std::string(t3terrain_xml.begin(), t3terrain_xml.end())));
 }
 
 Model build_terrain_mesh(const HeightMap& hm, const std::vector<uint8_t>& data,

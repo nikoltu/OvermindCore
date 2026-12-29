@@ -1,5 +1,7 @@
 #include "omc/platform/touch_input.hpp"
 
+#include "omc/platform/app_host.hpp"
+
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -42,6 +44,7 @@ int touch_pick_dp() { return g_pick.load(); }
 void set_touch_pick_dp(int dp) { g_pick.store(std::clamp(dp, 0, kTouchPickMax)); }
 
 void publish_touch(TouchBatch batch) {
+    if (batch.px_per_dp > 0.0f && batch.view_h > 0.0f) set_screen_height_dp(batch.view_h / batch.px_per_dp);
     if (g_unread) batch.gap = true;
     g_pen = batch.pen;
     g_batch = std::move(batch);
@@ -50,12 +53,9 @@ void publish_touch(TouchBatch batch) {
 }
 
 bool touch_source_present() { return g_source; }
+bool touch_pen_last() { return g_pen; }
 bool touch_hides_cursor() {
-#if defined(__ANDROID__)
-    return touch_mode_on();
-#else
-    return touch_mode_on() && g_source && !g_pen;
-#endif
+    return touch_mode_on() && (host_mobile() || (g_source && !g_pen));
 }
 
 float screen_dpi(float measured, float nominal) {

@@ -12,7 +12,7 @@
 
 #include "omc/app/casc_maps.hpp"
 #include "omc/app/front_end.hpp"
-#include "omc/app/install_ids.hpp"
+#include "omc/core/install_ids.hpp"
 #include "omc/app/shell_screens.hpp"
 #include "omc/formats/map_file.hpp"
 #include "omc/platform/file.hpp"
@@ -273,8 +273,8 @@ bool map_kinds_old() {
 namespace shell {
 
 MapKind ShellCtx::map_kind(int index) {
-    if (index < 0 || index >= int(fe.maps_.size())) return MapKind::Unknown;
-    const platform::MapEntry& e = fe.maps_[std::size_t(index)];
+    if (index < 0 || index >= int(fe.setup_.maps.size())) return MapKind::Unknown;
+    const platform::MapEntry& e = fe.setup_.maps[std::size_t(index)];
     if (e.path.empty()) return MapKind::Unknown;
     const auto it = kind_cache().find(e.path);
     if (it != kind_cache().end()) return it->second;
@@ -290,12 +290,12 @@ MapKind ShellCtx::map_kind(int index) {
 }
 
 bool ShellCtx::map_kind_known(int index) const {
-    return index >= 0 && index < int(fe.maps_.size()) && kind_cache().count(fe.maps_[std::size_t(index)].path) != 0;
+    return index >= 0 && index < int(fe.setup_.maps.size()) && kind_cache().count(fe.setup_.maps[std::size_t(index)].path) != 0;
 }
 
 bool ShellCtx::warm_map_kinds(int budget) {
-    for (std::size_t i = 0; i < fe.maps_.size(); ++i) {
-        if (fe.maps_[i].path.empty() || map_kind_known(int(i))) continue;
+    for (std::size_t i = 0; i < fe.setup_.maps.size(); ++i) {
+        if (fe.setup_.maps[i].path.empty() || map_kind_known(int(i))) continue;
         if (budget-- <= 0) return false;
         map_kind(int(i));
     }
@@ -310,7 +310,7 @@ void ShellCtx::import_maps() {
     if (from.empty()) return;
     const std::string dir = imported_maps_dir(config_file());
     const MapImport r = omc::app::import_maps(from, dir);
-    add_imported_maps(fe.maps_, dir);
+    add_imported_maps(fe.setup_.maps, dir);
     fx.toast(import_summary(r), r.added + r.known == 0);
 }
 

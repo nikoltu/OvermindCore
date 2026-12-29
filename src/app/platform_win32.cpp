@@ -1,4 +1,6 @@
 #include "omc/app/platform.hpp"
+#include "omc/app/shell_emblem.hpp"
+#include "omc/app/splash_painter.hpp"
 #include "omc/core/client_identity.hpp"
 #include "omc/platform/file.hpp"
 
@@ -17,6 +19,7 @@
 #include <ws2tcpip.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -24,6 +27,7 @@
 #include <map>
 #include <mutex>
 #include <sstream>
+#include <thread>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -143,6 +147,173 @@ std::vector<MapEntry> list_maps(const std::string& root, int max_depth) {
     return out;
 }
 
+namespace {
+
+class SplashWindow {
+public:
+    SplashWindow() : wake_(::CreateEventW(nullptr, FALSE, FALSE, nullptr)), thread_([this] { run(); }) {}
+    ~SplashWindow() {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            stop_ = true;
+        }
+        ::SetEvent(wake_);
+        thread_.join();
+        ::CloseHandle(wake_);
+    }
+    SplashWindow(const SplashWindow&) = delete;
+    SplashWindow& operator=(const SplashWindow&) = delete;
+
+    void set(float frac, const std::string& stage) {
+        std::lock_guard<std::mutex> lk(mu_);
+        frac_ = frac;
+        stage_ = stage;
+    }
+
+private:
+    static LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+        if (msg == WM_CREATE) {
+            ::SetWindowLongPtr(h, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(reinterpret_cast<CREATESTRUCT*>(lp)->lpCreateParams));
+            return 0;
+        }
+        auto* self = reinterpret_cast<SplashWindow*>(::GetWindowLongPtr(h, GWLP_USERDATA));
+        if (msg == WM_PAINT && self) {
+            PAINTSTRUCT ps;
+            HDC dc = ::BeginPaint(h, &ps);
+            self->blit(dc, 0, 0, self->w_, self->h_);
+            ::EndPaint(h, &ps);
+            return 0;
+        }
+        if (msg == WM_ERASEBKGND) return 1;
+        if (msg == WM_CLOSE) return 0;
+        return ::DefWindowProcW(h, msg, wp, lp);
+    }
+
+    BITMAPINFO info() const {
+        BITMAPINFO bi = {};
+        bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bi.bmiHeader.biWidth = w_;
+        bi.bmiHeader.biHeight = -h_;
+        bi.bmiHeader.biPlanes = 1;
+        bi.bmiHeader.biBitCount = 32;
+        bi.bmiHeader.biCompression = BI_RGB;
+        return bi;
+    }
+
+    void blit(HDC dc, int x, int y, int w, int h) const {
+        if (frame_.empty()) return;
+        BITMAPINFO bi = info();
+        bi.bmiHeader.biHeight = -h;
+        ::StretchDIBits(dc, x, y, w, h, x, 0, w, h, &frame_[std::size_t(y) * std::size_t(w_) * 4], &bi, DIB_RGB_COLORS, SRCCOPY);
+    }
+
+    void put(const SplashLayer& l) {
+        for (int y = 0; y < l.h; ++y) {
+            const std::uint8_t* s = &l.rgba[std::size_t(y) * std::size_t(l.w) * 4];
+            std::uint8_t* d = &frame_[(std::size_t(l.y + y) * std::size_t(w_) + std::size_t(l.x)) * 4];
+            for (int x = 0; x < l.w; ++x, s += 4, d += 4) {
+                d[0] = s[2];
+                d[1] = s[1];
+                d[2] = s[0];
+                d[3] = 255;
+            }
+        }
+    }
+
+    void shot(float frac) {
+        if (shot_done_ || frac < 0.5f) return;
+        shot_done_ = true;
+        const char* path = std::getenv("OMC_SPLASH_SHOT");
+        if (!path || !*path) return;
+        const BITMAPINFO bi = info();
+        BITMAPFILEHEADER fh = {};
+        fh.bfType = 0x4D42;
+        fh.bfOffBits = sizeof(BITMAPFILEHEADER) + sizeof(BITMAPINFOHEADER);
+        fh.bfSize = DWORD(fh.bfOffBits + frame_.size());
+        std::ofstream f(omc::platform::u8path(path), std::ios::binary);
+        f.write(reinterpret_cast<const char*>(&fh), sizeof fh);
+        f.write(reinterpret_cast<const char*>(&bi.bmiHeader), sizeof(BITMAPINFOHEADER));
+        f.write(reinterpret_cast<const char*>(frame_.data()), std::streamsize(frame_.size()));
+    }
+
+    void run() {
+        ::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        try {
+            show();
+        } catch (const std::exception&) {
+        }
+        if (hwnd_) ::DestroyWindow(hwnd_);
+        hwnd_ = nullptr;
+    }
+
+    void show() {
+        const auto start = std::chrono::steady_clock::now();
+        const int sw = ::GetSystemMetrics(SM_CXSCREEN), sh = ::GetSystemMetrics(SM_CYSCREEN);
+        const int w = std::min({sw * 2 / 3, sh * 4 / 5 * 16 / 9, 1920});
+        const IconAtlas::Icon& mark = shell_emblem(false);
+        SplashPainter art(w, w * 9 / 16, {}, identity::kWordmark, SplashImage{mark.rgba.data(), int(mark.w), int(mark.h)});
+        w_ = art.width();
+        h_ = art.height();
+        frame_.resize(std::size_t(w_) * std::size_t(h_) * 4);
+        put(art.base());
+        for (const SplashLayer& l : art.overlays()) put(l);
+
+        WNDCLASSW wc = {};
+        wc.lpfnWndProc = &SplashWindow::proc;
+        wc.hInstance = ::GetModuleHandle(nullptr);
+        wc.lpszClassName = identity::kLoadingWindowClass;
+        wc.hCursor = ::LoadCursor(nullptr, IDC_ARROW);
+        ::RegisterClassW(&wc);
+        hwnd_ = ::CreateWindowExW(WS_EX_TOPMOST, wc.lpszClassName, widen(identity::kName).c_str(), WS_POPUP, (sw - w_) / 2, (sh - h_) / 2, w_, h_,
+                                  nullptr, nullptr, wc.hInstance, this);
+        if (!hwnd_) return;
+        ::ShowWindow(hwnd_, SW_SHOW);
+        ::UpdateWindow(hwnd_);
+        for (;;) {
+            float frac;
+            std::string stage;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                if (stop_) return;
+                frac = frac_;
+                stage = stage_;
+            }
+            art.update(std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count(), frac, stage);
+            HDC dc = ::GetDC(hwnd_);
+            for (const SplashLayer& l : art.overlays()) {
+                if (!l.changed) continue;
+                put(l);
+                if (dc) blit(dc, l.x, l.y, l.w, l.h);
+            }
+            if (dc) ::ReleaseDC(hwnd_, dc);
+            shot(frac);
+            const auto next = std::chrono::steady_clock::now() + std::chrono::milliseconds(SplashPainter::kFrameMs);
+            for (;;) {
+                MSG msg;
+                while (::PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+                    ::TranslateMessage(&msg);
+                    ::DispatchMessageW(&msg);
+                }
+                const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(next - std::chrono::steady_clock::now()).count();
+                if (left <= 0 || ::MsgWaitForMultipleObjects(1, &wake_, FALSE, DWORD(left), QS_ALLINPUT) == WAIT_OBJECT_0) break;
+            }
+        }
+    }
+
+    HANDLE wake_;
+    std::mutex mu_;
+    bool stop_ = false;
+    float frac_ = 0.0f;
+    std::string stage_ = "Starting";
+    HWND hwnd_ = nullptr;
+    int w_ = 0, h_ = 0;
+    bool shot_done_ = false;
+    std::vector<std::uint8_t> frame_;
+    std::thread thread_;
+};
+
+}
+
 struct LoadingScreen::Impl {
     // Splash art is the project's own picture, linked into the executable as bitmap resource 101
     // (assets/splash.bmp). The progress bar and status line are drawn on top in the art's free left area.
@@ -150,6 +321,7 @@ struct LoadingScreen::Impl {
     static constexpr int kArtW = 960, kArtH = 540;
     static constexpr int kBarX0 = 72, kBarX1 = 520, kBarY = 400, kBarH = 6, kTextY = 418;
 
+    std::unique_ptr<SplashWindow> window;
     HWND hwnd = nullptr;
     HBITMAP art = nullptr;
     bool old_look = false;
@@ -317,7 +489,11 @@ LoadingScreen::LoadingScreen(const std::string& title) : impl_(std::make_unique<
     impl_->title = widen(title);
     impl_->status = L"Starting...";
     const char* old_env = std::getenv("OMC_SPLASH_OLD");
-    impl_->old_look = old_env && *old_env && *old_env != '0';
+    if (!old_env || !*old_env || *old_env == '0') {
+        impl_->window = std::make_unique<SplashWindow>();
+        return;
+    }
+    impl_->old_look = *old_env == '2';
     if (!impl_->old_look)
         impl_->art = static_cast<HBITMAP>(::LoadImageW(::GetModuleHandle(nullptr), MAKEINTRESOURCEW(Impl::kSplashBitmap),
                                                        IMAGE_BITMAP, 0, 0, LR_CREATEDIBSECTION));
@@ -347,7 +523,17 @@ LoadingScreen::LoadingScreen(const std::string& title) : impl_(std::make_unique<
 
 LoadingScreen::~LoadingScreen() { close(); }
 
+bool LoadingScreen::holds() const {
+    const char* old = std::getenv("OMC_SPLASH_GAP_OLD");
+    return impl_ && impl_->window && !(old && *old && *old != '0');
+}
+
+void LoadingScreen::hold(float frac, const std::string& label) {
+    if (impl_ && impl_->window) impl_->window->set(frac, label);
+}
+
 void LoadingScreen::progress(float frac, const std::string& label) {
+    hold(frac, label);
     if (!impl_ || !impl_->hwnd) return;
     impl_->frac = frac;
     impl_->status = widen(label);
@@ -361,6 +547,7 @@ void LoadingScreen::progress(float frac, const std::string& label) {
 }
 
 void LoadingScreen::close() {
+    if (impl_) impl_->window.reset();
     if (impl_ && impl_->hwnd) {
         ::DestroyWindow(impl_->hwnd);
         impl_->hwnd = nullptr;

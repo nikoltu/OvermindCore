@@ -15,11 +15,13 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.concurrent.CancellationException;
 
 final class DataFolder {
     static final String DATA = "SC2Data";
     private static final String INFO = ".build.info";
     private static final int MAX_CHILDREN = 400;
+    private static final int MAX_FILES = 60;
 
     enum State { COMPLETE, MISSING, UNREADABLE, DAMAGED }
 
@@ -58,7 +60,13 @@ final class DataFolder {
         return only == null ? chosen : only;
     }
 
-    static Result check(File root, boolean deep) {
+    interface Steps {
+        void at(int done, int all);
+    }
+
+    static Result check(File root, boolean deep) { return check(root, deep, null); }
+
+    static Result check(File root, boolean deep, Steps steps) {
         if (root == null) return new Result(State.MISSING, null, DATA, "", 0);
         if (!new File(root, DATA).isDirectory()) return missing(root, DATA);
         for (String sub : new String[] {"data", "indices", "config"}) {
@@ -101,13 +109,17 @@ final class DataFolder {
         }
         if (!deep) return new Result(State.COMPLETE, root, "", version, bytes);
 
+        int done = 0;
+        final int all = archives.size() + tables.size();
         for (Map.Entry<Integer, Long> a : archives.entrySet()) {
+            step(steps, done++, all);
             if (!readable(new File(root, archive(a.getKey())), a.getValue())) {
                 return new Result(State.UNREADABLE, root, archive(a.getKey()), version, bytes);
             }
         }
         TreeMap<Integer, Long> needed = new TreeMap<>();
         for (String name : tables.values()) {
+            step(steps, done++, all);
             try {
                 readTable(Files.readAllBytes(new File(dir, name).toPath()), needed);
             } catch (IOException e) {
@@ -122,6 +134,46 @@ final class DataFolder {
             if (size < n.getValue()) return new Result(State.DAMAGED, root, archive(n.getKey()), version, bytes);
         }
         return new Result(State.COMPLETE, root, "", version, bytes);
+    }
+
+    static List<String> gaps(File root) {
+        List<String> out = new ArrayList<>();
+        if (!new File(root, INFO).isFile()) out.add(INFO);
+        for (String sub : new String[] {"config", "indices", "data"}) {
+            String name = DATA + "/" + sub;
+            String[] inside = new File(root, name).list();
+            if (inside == null || inside.length == 0) out.add(name);
+        }
+        File dir = new File(root, DATA + "/data");
+        File[] files = dir.listFiles();
+        if (files == null || files.length == 0) return out;
+        TreeMap<Integer, Long> have = new TreeMap<>();
+        TreeMap<String, String> tables = new TreeMap<>();
+        for (File f : files) {
+            String n = f.getName();
+            if (n.matches("data\\.\\d{3}")) have.put(Integer.parseInt(n.substring(5)), f.length());
+            else if (n.matches("[0-9a-fA-F]{10}\\.idx")) tables.merge(n.substring(0, 2).toLowerCase(), n, (a, b) -> a.compareToIgnoreCase(b) > 0 ? a : b);
+        }
+        TreeMap<Integer, Long> needed = new TreeMap<>();
+        for (String name : tables.values()) {
+            try {
+                readTable(Files.readAllBytes(new File(dir, name).toPath()), needed);
+            } catch (IOException | RuntimeException e) {
+                out.add(DATA + "/data/" + name);
+            }
+        }
+        if (tables.isEmpty()) out.add(DATA + "/data/*.idx");
+        int last = Math.max(have.isEmpty() ? 0 : have.lastKey(), needed.isEmpty() ? 0 : needed.lastKey());
+        for (int i = 0; i <= last; ++i) {
+            Long size = have.get(i);
+            if (size == null || size == 0 || size < needed.getOrDefault(i, 0L)) out.add(archive(i));
+        }
+        return out;
+    }
+
+    private static void step(Steps steps, int done, int all) {
+        if (Thread.currentThread().isInterrupted()) throw new CancellationException();
+        if (steps != null) steps.at(done, all);
     }
 
     private static Result missing(File root, String part) { return new Result(State.MISSING, root, part, "", 0); }
@@ -220,6 +272,21 @@ final class DataFolder {
             if (f.getName().startsWith(".") || !f.isDirectory()) continue;
             out.add(f);
             if (out.size() >= MAX_CHILDREN) break;
+        }
+        return out;
+    }
+
+    static boolean marks(File f) { return f.getName().equals(INFO) && new File(f.getParentFile(), DATA).isDirectory(); }
+
+    static List<File> files(File dir) {
+        List<File> out = new ArrayList<>();
+        File[] all = dir.listFiles();
+        if (all == null) return out;
+        Arrays.sort(all);
+        for (File f : all) {
+            if (!f.isFile() || (f.getName().startsWith(".") && !f.getName().equals(INFO))) continue;
+            out.add(f);
+            if (out.size() >= MAX_FILES) break;
         }
         return out;
     }

@@ -25,7 +25,7 @@ struct UnitTally {
     int lost[2] = {0, 0};
 };
 
-std::map<std::string, UnitTally> tally_units(const sim::World& w);
+std::map<std::string, UnitTally> tally_units(const sim::World& w, int own = 0, int rival = 1);
 std::string clean_file_name(const std::string& raw);
 bool rename_recording(std::string& path, const std::string& name);
 

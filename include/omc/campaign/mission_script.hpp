@@ -10,15 +10,30 @@
 #include <unordered_map>
 #include <vector>
 
+#include "omc/campaign/camera_steps.hpp"
+#include "omc/campaign/portraits.hpp"
+#include "omc/campaign/text_tags.hpp"
+#include "omc/campaign/texture_defs.hpp"
+#include "omc/campaign/story_panels.hpp"
 #include "omc/campaign/bank_files.hpp"
 #include "omc/campaign/conversation_state.hpp"
+#include "omc/campaign/dialog_system.hpp"
+#include "omc/campaign/hub_view_state.hpp"
+#include "omc/campaign/room_state.hpp"
+#include "omc/campaign/mission_data_state.hpp"
+#include "omc/campaign/mission_natives_state.hpp"
 #include "omc/campaign/mission_pings.hpp"
 #include "omc/campaign/sound_lengths.hpp"
 #include "omc/formats/placed_objects.hpp"
 #include "omc/formats/regions.hpp"
 #include "omc/script/program.hpp"
 #include "omc/script/runtime.hpp"
-#include "omc/sim/world.hpp"
+#include "omc/sim/types.hpp"
+#include "omc/sim/world_state.hpp"
+
+namespace omc::sim {
+class World;
+}
 
 namespace omc::casc {
 class Storage;
@@ -32,6 +47,10 @@ namespace omc::campaign {
 
 std::vector<std::string> mission_script_roots(const casc::Storage& store, const std::string& map_prefix);
 
+class ConversationDefs;
+class ScriptSounds;
+struct ScriptSoundSource;
+
 struct MissionScriptLoad {
     std::vector<std::string> roots;
     script::ScriptBundle bundle;
@@ -40,8 +59,13 @@ struct MissionScriptLoad {
     std::vector<formats::MapRegion> regions;
     std::size_t game_strings = 0;
     std::shared_ptr<ConversationStates> conversations;
+    std::shared_ptr<ConversationDefs> talk_defs;
     std::shared_ptr<SoundLengths> sounds;
+    std::shared_ptr<TextureDefs> textures;
     std::array<std::int32_t, 16> player_control{{-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}};
+    std::array<std::int32_t, 16> player_start{};
+    std::array<int, 16> player_color{{-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}};
+    std::array<double, 4> playable{};
     bool from_install = true;
     bool ok() const { return bundle.errors.empty() && compiled.ok(); }
 };
@@ -136,6 +160,7 @@ class MissionScript {
                   std::unordered_map<std::string, std::string> strings, std::uint64_t seed = 1);
 
     script::ScriptRuntime& runtime() { return rt_; }
+    void see_tip(std::int64_t id, int player);
     bool ui_frame_shown(int player, const char* frame_const, std::int64_t fallback) const;
     bool vision_disabled() const { return !vis_mask_on_ || !vis_fog_on_; }
     void set_ui_frame_visible(int player, std::int64_t frame, bool shown) { ui_frames_[std::int64_t(player) * 1000 + frame] = shown; }
@@ -152,13 +177,15 @@ class MissionScript {
     std::int64_t handle_for_placed(int placed_id) const;
     const std::string& unit_type(std::int64_t handle) const;
 
-    std::size_t deaths_seen() const { return deaths_seen_; }
     std::size_t units_created() const { return created_; }
     int game_over_player() const { return game_over_player_; }
     int game_over_type() const { return game_over_type_; }
 
     void set_difficulty(int d) { difficulty_ = d; }
     int difficulty() const { return difficulty_; }
+    int next_difficulty() const { return next_difficulty_; }
+    void note_conversation_played(const std::string& id) { ++conv_nodes_[id]; }
+    int conversation_played(const std::string& id) const;
     void set_sound_length(std::function<double(const std::string& sound, int index)> f) { sound_length_ = std::move(f); }
     void set_bank_dir(std::string dir) { bank_dir_ = std::move(dir); }
     void set_bank_files(std::shared_ptr<const BankFiles> files) { bank_files_ = std::move(files); }
@@ -167,13 +194,9 @@ class MissionScript {
         bank_rerun_ = bank_rerun_ || !on;
     }
     std::size_t bank_write_failures() const { return bank_write_failures_; }
-    void set_map_from_install(bool v) { map_from_install_ = v; }
-    bool map_from_install() const { return map_from_install_; }
     void attach(const MissionScriptLoad& ld);
     void set_conversations(std::shared_ptr<const ConversationStates> c) { conv_ = std::move(c); }
     int conversation_value(const std::string& key) const;
-    bool ability_allowed(int player, const std::string& abil, int cmd) const;
-    std::size_t revealers_enabled() const;
     BankStore* bank(const std::string& name, int player);
     const std::map<std::string, BankStore>& banks() const { return banks_; }
     bool hidden(std::int64_t handle) const { return hidden_.count(handle) != 0; }
@@ -183,6 +206,11 @@ class MissionScript {
     using AbilityOrder = std::function<bool(std::uint32_t unit, const std::string& abil, int cmd, std::uint32_t target,
                                             bool has_point, double x, double y, bool queued)>;
     void set_ability_order(AbilityOrder f) { ability_order_ = std::move(f); }
+    void hold_ability_orders(bool on) { ability_orders_held_ = on; }
+    bool give_ability_order(std::uint32_t unit, const std::string& abil, int cmd, std::uint32_t target, bool has_point, double x,
+                            double y, bool queued);
+    using AbilityNamer = std::function<std::string(std::uint32_t ability)>;
+    void set_ability_namer(AbilityNamer f) { ability_namer_ = std::move(f); }
     using OrderReleased = std::function<void(std::uint32_t unit)>;
     void set_order_released(OrderReleased f) { order_released_ = std::move(f); }
     void release_orders(std::uint32_t unit) { if (order_released_) order_released_(unit); }
@@ -196,6 +224,10 @@ class MissionScript {
         point_send_ = std::move(send);
     }
     void set_doodad_message(DoodadMessage f) { doodad_message_ = std::move(f); }
+    using AttachPoint = std::function<bool(std::uint32_t unit, const std::string& name, double out[3])>;
+    void set_attach_point(AttachPoint f) { attach_point_ = std::move(f); }
+    using PlayerNamer = std::function<std::string(int world_player)>;
+    void set_player_namer(PlayerNamer f) { player_name_ = std::move(f); }
     void set_player_offset(int offset) { player_offset_ = offset; }
     int world_player(int script_player) const { return script_player - player_offset_; }
     int script_player(int world_player) const { return world_player + player_offset_; }
@@ -206,8 +238,18 @@ class MissionScript {
     struct CameraRequest {
         double x = 0, y = 0;
         std::uint64_t seq = 0;
+        std::vector<std::pair<std::string, float>> values;
+        std::int64_t model_unit = 0;
+        std::string model_camera;
     };
     const CameraRequest& camera_request() const { return camera_; }
+    const CameraSteps& camera_steps() const { return camera_steps_; }
+    const std::string& story_lighting() const { return story_lighting_; }
+    using TypeAnims = std::map<std::string, std::vector<std::pair<std::string, bool>>>;
+    const TypeAnims& type_anims() const { return type_anims_; }
+    std::uint32_t type_anim_seq() const { return type_anim_seq_; }
+    bool talking() const;
+    bool skip_talk();
     int game_over_outcome() const;
 
     struct WorldStats {
@@ -261,6 +303,11 @@ class MissionScript {
 
   private:
     void bind();
+    void bind_units();
+    void bind_placed_regions();
+    void bind_unit_queries();
+    void bind_unit_groups();
+    void bind_group_loops();
     sim::Unit* unit(std::int64_t handle);
     std::int64_t new_group(std::vector<std::int64_t> units);
     void note_unsupported(const std::string& what);
@@ -329,6 +376,7 @@ class MissionScript {
     std::int64_t last_cargo_ = 0;
     int player_offset_ = 0;
     CameraRequest camera_;
+    CameraSteps camera_steps_;
     std::map<std::string, std::int64_t> const_cache_;
     std::int64_t script_const(const std::string& name, std::int64_t fallback);
     void sync_stance(std::int64_t a, std::int64_t b);
@@ -345,7 +393,108 @@ class MissionScript {
         int fn = -1;
     };
     std::unordered_map<std::uint32_t, std::vector<GroupLoop>> loops_;
-    std::vector<GroupLoop>& thread_loops(const script::Thread& t);
+    std::unordered_map<std::uint32_t, std::vector<GroupLoop>> player_loops_;
+    std::vector<GroupLoop>& thread_loops(const script::Thread& t, bool players = false);
+    void bind_loops();
+    struct IdleWait {
+        std::uint32_t thread = 0;
+        std::vector<std::int64_t> units;
+        std::int64_t need = 0;
+    };
+    struct PlayedSound {
+        std::int64_t start_tick = 0;
+        std::int64_t length = 0;
+    };
+    std::vector<IdleWait> idle_waits_;
+    std::vector<PlayedSound> played_sounds_;
+    bool sound_played(std::int64_t id) const { return id > 0 && id <= std::int64_t(played_sounds_.size()); }
+    bool idle_enough(const IdleWait& w) const;
+    void step_idle_waits();
+    void bind_waits();
+    std::shared_ptr<ScriptSoundSource> sound_source_;
+    std::shared_ptr<ScriptSounds> heard_;
+    std::map<std::int64_t, std::int32_t> heard_ids_;
+  public:
+    struct ScriptScene {
+        std::string path, camera;
+        std::int64_t sound = 0;
+        std::int64_t start_tick = 0;
+        std::int64_t length = 0;
+        std::uint64_t seq = 0;
+    };
+    const ScriptScene& scene() const { return scene_; }
+  private:
+    ScriptScene scene_;
+    DialogSystem dialogs_;
+    std::int32_t subtitle_dialog_ = 0;
+    void attach_sounds(const std::shared_ptr<SoundLengths>& lengths);
+    void step_sounds(std::int64_t tick);
+    void hear_sound(const std::string& native, script::NativeCall& c, std::int64_t played);
+    void stop_heard(std::int64_t played, bool fade);
+    void volume_heard(std::int64_t played, double volume);
+    void bind_story_sounds();
+    void bind_story_dialogs();
+    void bind_hub_natives();
+    HubViewState hub_;
+    RoomState room_;
+    bool room_rules_ = true;
+    std::map<std::string, script::NativeFn> room_natives_;
+    struct LookPart {
+        std::string group;
+        double weight = 1.0;
+        std::int64_t start_ticks = 0;
+        std::int64_t stop_ticks = 0;
+    };
+    void bind_room(const char* name, script::NativeFn fn);
+    void bind_look_natives();
+    AttachPoint attach_point_;
+    void bind_attach_native();
+    void bind_room_natives();
+    bool tell_film(std::int64_t unit, const std::string& msg);
+    static std::int64_t room_ticks(double seconds) { return seconds > 0.0 ? std::int64_t(seconds * script::Vm::kTicksPerSecond + 0.5) : 0; }
+    static inline const std::string kPortraitActor = "portrait#";
+    bool tell_portrait(const std::string& actor, const std::string& msg);
+    std::int64_t key_code(const std::string& key);
+    bool key_matches(const script::EventReg& r, std::int64_t code, int modifiers, int script_player) const;
+    bool any_player(std::int64_t player) const { return player < 0 || (player == 16 && new_events()); }
+    bool new_events() const { return room_rules_ && !rt_.vm().first_run_version() && !native_switch("OMC_SCRIPT_ANY_PLAYER_OLD"); }
+    std::vector<LookPart> look_parts(const std::string& name) const;
+    bool look_target(std::int64_t actor, LookTarget& out);
+    void start_look(std::int64_t unit, const std::string& name, const LookPart& part, const LookTarget& target);
+    bool restore_parts(const std::vector<std::uint8_t>& in, std::string& error);
+    MissionDataState data_;
+    std::array<double, 4> playable_{};
+    std::array<int, 16> map_color_{{-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}};
+    void bind_data_natives();
+    void bind_board_natives();
+    std::string catalog_family(std::int64_t catalog) const;
+    std::vector<std::string> unit_ability_ids(std::int64_t handle);
+    void leave_waves(std::int64_t handle);
+    void bind_hub_view_natives();
+    void bind_hub_scene_natives();
+    void bind_screen_natives();
+    void bind_loading_screens();
+    void bind_campaign_progress();
+    void delete_campaign_banks(int player);
+    void bind_character_sheet();
+    void bind_moving_marks();
+    void bind_score_values();
+    void count_score();
+    void bind_sound_waits();
+    void bind_help_tips();
+    void note_music_start();
+    void note_audience(const script::NativeCall& c);
+    void clear_transmissions(PlayerMask cleared);
+    double link_seconds(const std::string& sound, int index);
+    void step_hub_view();
+    PlayerMask players_of(std::int64_t group) const;
+    std::string external_or(const std::string& key, const char* otherwise) const;
+    std::int32_t add_label(std::int32_t dialog, PlayerMask players, DialogItemType type, DialogAnchor anchor, int x, int y, int w, int h,
+                           const std::string& text);
+    void show_custom_dialog(PlayerMask players, int type, const std::string& title, const std::string& text, bool pause);
+    void close_custom_dialog();
+    bool custom_dialog_pressed(const DialogEvent& e);
+    void step_dialogs();
     std::unordered_map<int, formats::PlacedCamera> cameras_;
     std::unordered_map<int, std::string> doodads_;
     std::unordered_map<int, std::array<float, 2>> doodad_pos_;
@@ -353,6 +502,8 @@ class MissionScript {
     PointModelSend point_send_;
     DoodadMessage doodad_message_;
     std::set<std::int64_t> hidden_;
+    std::set<std::int64_t> unhighlightable_;
+    std::set<std::int64_t> uncursorable_;
     std::size_t placed_not_created_ = 0;
     int difficulty_ = 2;
     std::function<double(const std::string&, int)> sound_length_;
@@ -374,6 +525,7 @@ class MissionScript {
         std::string speaker;
         std::string text;
         SpeakerRef portrait;
+        std::string sound;
     };
     std::vector<Transmission> transmissions_;
     SpeakerRef speaker_from_args(const script::NativeCall& c, int first, int last) const;
@@ -386,11 +538,29 @@ class MissionScript {
         std::string text;
         SpeakerRef portrait;
         std::int64_t start_tick = 0;
+        std::string sound;
     };
+    std::vector<std::uint8_t> voice_bytes(const std::string& sound, int variation = 0) const {
+        return sounds_ ? sounds_->bytes(sound, variation) : std::vector<std::uint8_t>();
+    }
+    const ScriptSounds* heard_sounds() const { return heard_.get(); }
     bool caption(Caption& out) const;
     std::vector<Caption> captions() const;
+    const DialogSystem& dialogs() const { return dialogs_; }
+    void dialog_input(const DialogInput& in);
+    const HubViewState& hub_view() const { return hub_; }
+    const RoomState& room_state() const { return room_; }
+    bool room_rules() const { return room_rules_; }
+    void set_room_rules(bool on);
+    const MissionDataState& data_state() const { return data_; }
+    std::vector<std::string> board_lines(int script_player) const;
+    void chat_message(int script_player, const std::string& text);
     SpeakerRef conversation_speaker(const std::string& character) const;
     MissionPings& pings() { return pings_; }
+    const NativeState& natives() const { return natives_; }
+    NativeState& natives() { return natives_; }
+    double channel_volume(int script_player, int channel) const;
+    bool start_location(int script_player, double& x, double& y) const;
     const MissionPings& pings() const { return pings_; }
     std::size_t transmissions_with_text() const;
     std::vector<std::string> overlay_lines() const;
@@ -409,7 +579,9 @@ class MissionScript {
         std::map<std::string, std::string> text;
         std::vector<std::pair<std::string, std::string>> stats;
         std::vector<std::string> tracked;
+        std::vector<int> tracked_at;
         std::vector<std::string> achievements;
+        std::vector<std::string> awarded;
     };
     const VictoryPanel& victory_panel() const { return victory_panel_; }
     struct Transition {
@@ -433,6 +605,52 @@ class MissionScript {
         bool console_shown(std::int64_t tick) const;
     };
     const Presentation& presentation() const { return presentation_; }
+    struct Planet {
+        int id = 0;
+        int state = 0;
+        std::map<std::string, std::string> text;
+    };
+    struct PlanetPanel {
+        bool created = false;
+        std::vector<Planet> planets;
+        int selected = 0;
+        bool back_enabled = true;
+        bool dismiss_enabled = true;
+        int contact_state = 0;
+        std::string background;
+    };
+    const PlanetPanel& planet_panel() const { return planet_panel_; }
+    bool launch_planet(int planet, int difficulty);
+    bool planet_panel_shown() const;
+    bool cancel_planet_panel();
+    bool question_open() const { return hub_.custom_dialog.dialog != 0; }
+    bool select_planet(int planet);
+    bool press_planet_contact();
+    bool planet_panel_ready();
+    void leave_story();
+    const StoryPanels& story_panels() const { return story_; }
+    StoryPanel story_panel_shown() const;
+    bool victory_panel_heard(bool again) const;
+    bool leave_victory_panel(bool again, int difficulty);
+    bool story_input(StoryPanel panel, StoryAction action, std::int32_t entry, int value);
+    const TextTags& text_tags() const { return tags_; }
+    const Portraits& portraits() const { return *portraits_; }
+    std::int32_t subtitle_dialog() const { return subtitle_dialog_; }
+    bool unit_cursorable(std::uint32_t unit) const { return uncursorable_.empty() || uncursorable_.count(unit_handle(unit)) == 0; }
+    std::string unit_cursor(std::uint32_t unit) const {
+        const auto it = unit_cursors_.find(unit);
+        return it == unit_cursors_.end() ? std::string() : it->second;
+    }
+    bool wants_unit_click(std::uint32_t unit, int script_player) const;
+    bool wants_unit_highlight(std::uint32_t unit, int script_player) const;
+    void raise_unit_click(std::uint32_t unit, int script_player);
+    void raise_abort_mission(int script_player);
+    void raise_load_done();
+    void raise_movie_marker(int script_player, const std::string& name);
+    static constexpr int kKeyShift = 1, kKeyControl = 2, kKeyAlt = 4;
+    bool wants_key(const std::string& key, int modifiers, int script_player);
+    void raise_key(const std::string& key, int modifiers, int script_player);
+    void raise_unit_highlight(std::uint32_t unit, int script_player, bool state);
     struct Music {
         std::string soundtrack;
         std::string fallback;
@@ -454,9 +672,89 @@ class MissionScript {
   private:
     std::vector<Objective> objectives_;
     void bind_presentation();
+    void bind_transmissions();
+    void bind_scenes();
+    void bind_objectives();
     void bind_banks();
+    void bind_bank_files();
+    void bind_bank_sections();
+    void bind_bank_values();
+    BankStore* bank_store(std::int64_t handle);
     void bind_data();
+    void bind_conversation_data();
+    void bind_tech_tree();
+    void bind_vision();
+    void bind_small_values();
+    void bind_regions();
+    void bind_victory_panel();
+    void bind_player_states();
+    void bind_unit_values();
+    void bind_transmission_ends();
+    void bind_unit_states();
+    void bind_progress();
+    void bind_panels();
+    void bind_story_panels();
+    void bind_store_panel();
+    void bind_research_panel();
+    void bind_troop_panel();
+    void bind_report_panel();
+    void bind_victory_events();
+    void bind_story_overlay();
+    void bind_story_tags();
+    void bind_story_portraits();
+    void bind_story_controls();
+    void step_story_overlay();
+    TextTags tags_;
+    PortraitLengths portrait_lengths_;
+    std::unique_ptr<Portraits> portraits_ = std::make_unique<Portraits>(portrait_lengths_);
+    std::map<std::string, std::int32_t> hookups_;
+    std::map<std::uint32_t, std::string> unit_cursors_;
+    std::int32_t hookup_dialog_ = 0;
+    StoryPanels story_;
+    std::vector<std::pair<int, std::string>> store_categories_;
+    std::map<std::int32_t, int> store_group_category_;
+    std::int64_t story_closed_at_ = -1;
+    std::map<int, int> store_category_states_;
+    void refresh_store_group(std::int32_t group);
+    void refresh_store_category(std::int64_t category);
+    int store_category_of(std::int32_t group) const;
+    Planet* planet(std::int64_t id);
+    bool panel_frame_shown(const char* frame_const, std::int64_t fallback) const;
+    std::int64_t panel_frame(const char* frame_const, std::int64_t fallback) const;
+    PlanetPanel planet_panel_;
+    int panel_difficulty_ = 0;
+    std::string story_lighting_;
+    void bind_story_view();
+    void bind_story_anims();
+    struct Talk;
+    std::shared_ptr<Talk> talk_;
+    std::shared_ptr<const ConversationDefs> talk_defs_;
+    std::shared_ptr<const TextureDefs> textures_;
+    void bind_talk();
+    void step_talk(std::int64_t tick);
+    void write_talk(script::StateWriter& w) const;
+    bool read_talk(script::StateReader& r);
+    void set_conversation_value(const std::string& key, int value);
+    TypeAnims type_anims_;
+    std::uint32_t type_anim_seq_ = 0;
+    int planet_ids_ = 0;
+    std::map<std::string, int> conv_nodes_;
+    int next_difficulty_ = 0;
+    std::map<std::string, std::string> saved_banks_;
     void bind_world();
+    void bind_player_properties();
+    void bind_unit_creation();
+    void bind_unit_properties();
+    void bind_unit_behaviors();
+    void bind_orders();
+    void bind_unit_orders();
+    void bind_actors();
+    void bind_actor_messages();
+    void bind_unit_event_values();
+    script::Value new_actor(const std::string& name, std::int64_t unit, bool main, bool scope);
+    std::int64_t actor_unit(std::int64_t handle) const;
+    void tell_actor(std::int64_t unit, const std::string& name, const std::string& msg);
+    script::Value send_wave(script::NativeCall& c);
     void bind_waves();
     void bind_revealers();
     const std::vector<std::string>& default_behaviors(const std::string& type);
@@ -464,6 +762,9 @@ class MissionScript {
     const data::Catalog* cat_ = nullptr;
     std::function<double(double, double)> height_;
     AbilityOrder ability_order_;
+    bool ability_orders_held_ = false;
+    AbilityNamer ability_namer_;
+    std::string order_ability(const sim::Unit& u, const sim::Order& o) const;
     OrderReleased order_released_;
     ActorMessage actor_message_;
     std::int64_t last_actor_ = 0;
@@ -527,6 +828,35 @@ class MissionScript {
     Presentation presentation_;
     Music music_;
     void bind_music();
+    NativeState natives_;
+    std::array<std::int32_t, 16> player_start_{};
+    void bind_natives();
+    void bind_ping_natives();
+    void bind_unit_natives();
+    void bind_view_natives();
+    void bind_text_natives();
+    void bind_ai_natives();
+    void bind_event_natives();
+    void bind_more_unit_natives();
+    void bind_more_player_natives();
+    PlayerNamer player_name_;
+    void bind_sight_natives();
+    void move_attached_regions();
+    void bind_time_natives();
+    std::int64_t mission_time() const;
+    void bind_sound_mute();
+    void bind_small_natives();
+    bool mute_heard(int player, int channel, bool muted);
+    void mute_heard_again(bool muted);
+    bool issue_unit_order(std::int64_t handle, const OrderObj& order, int queue);
+    void set_script_controlled(std::int64_t handle, bool on);
+    void script_hit(std::uint32_t attacker, std::uint32_t target);
+    void scan_script_events();
+    void scan_player_props();
+    void scan_unit_states(std::vector<sim::TapCast> casts);
+    std::size_t fire_idle(std::int64_t handle, bool idle);
+    void fire_progress(const char* event, std::int64_t handle, std::int64_t other, int stage, const std::string& type);
+    void fire_ability_event(std::int64_t handle, const std::string& abil, int cmd, int stage, std::int64_t target);
     std::map<int, std::vector<std::int64_t>> selections_;
     std::uint64_t selection_seq_ = 0;
     std::map<std::pair<std::uint32_t, int>, double> prop_seen_;

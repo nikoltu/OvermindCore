@@ -8,8 +8,9 @@
 #include <sstream>
 #include <system_error>
 
+#include "omc/core/ruleset.hpp"
 #include "omc/platform/file.hpp"
-#include "omc/sim/ruleset.hpp"
+#include "omc/sim/world.hpp"
 
 namespace omc::net {
 
@@ -195,7 +196,7 @@ DesyncReport build_desync_report(const sim::World& w, const DesyncNotice& notice
     r.sections = w.state_hash_sections();
     r.ring = ring;
     r.orders = orders;
-    r.ruleset = sim::SimulationRuleset::from_environment().dump();
+    r.ruleset = core::simulation_ruleset().dump();
     if (other_sections) {
         const SectionDiff d = first_section_difference(r.sections, *other_sections);
         if (d.found && d.unit != sim::kNoTarget) r.unit_dumps.emplace_back(d.unit, dump_unit(w, d.unit));
@@ -245,7 +246,7 @@ bool write_desync_report(const std::string& dir, const DesyncReport& r) {
     {
         std::ofstream f(root / "ruleset.txt");
         if (!f) return false;
-        f << (r.ruleset.empty() ? sim::SimulationRuleset::from_environment().dump() : r.ruleset);
+        f << (r.ruleset.empty() ? core::simulation_ruleset().dump() : r.ruleset);
         if (!f) return false;
     }
     if (r.orders && !app::write_order_log_file(*r.orders, (root / "orders.sc2orders").u8string())) return false;

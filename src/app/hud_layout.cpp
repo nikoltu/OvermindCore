@@ -12,6 +12,7 @@
 
 #include "omc/app/ui_layout_source.hpp"
 #include "omc/casc/storage.hpp"
+#include "omc/core/xml.hpp"
 #include "omc/ui/layout.hpp"
 
 namespace omc::app {
@@ -48,7 +49,7 @@ const HudPauseRects* hud_pause_rects(casc::Storage& store, float aspect, bool re
     const ui::Frame* dlg = set->find_template("GameMenuDialog/GameMenuDialogTemplate");
     if (!dlg) return nullptr;
     try {
-        const float ch = ref_height();
+        const float ch = pause_menu_ref_height();
         const float cw = ch * (float(akey) / kAspectSteps);
         ui::Frame inst = set->instantiate(*dlg);
         const bool old = pause_menu_old();
@@ -155,6 +156,242 @@ const MeleeGameUiSolve* melee_gameui_solve(casc::Storage& store, float aspect) {
     return slot.get();
 }
 
+namespace {
+
+struct GameUi {
+    const ui::Frame& inst;
+    const std::vector<ui::SolvedFrame>& solved;
+    float cw, ch;
+};
+
+void read_timing(const ui::Frame& inst, const char* frame_name, HudMessageTiming& out) {
+    const ui::Frame* f = inst.find(frame_name);
+    if (!f) return;
+    auto num = [f](const char* tag) -> float {
+        const core::XmlNode* n = f->prop(tag);
+        if (!n) return 0.0f;
+        const std::string v = n->attr_or("val", "");
+        return v.empty() ? 0.0f : float(std::atof(v.c_str()));
+    };
+    out.duration_ms = num("MessageDuration");
+    out.fade_ms = num("FadeDuration");
+    out.max_messages = int(num("MaxMessages"));
+}
+
+void read_style(const ui::Frame& inst, const char* frame_name, std::string& out) {
+    const ui::Frame* f = inst.find(frame_name);
+    if (!f) return;
+    if (const core::XmlNode* n = f->prop("Style")) out = n->attr_or("val", "");
+}
+
+int slot_number(const std::string& name, const char* prefix, std::size_t length, int most) {
+    if (name.compare(0, length, prefix) != 0) return -1;
+    const std::string digits = name.substr(length);
+    if (digits.empty() || digits.size() > 2) return -1;
+    int idx = 0;
+    for (char ch : digits) {
+        if (ch < '0' || ch > '9') return -1;
+        idx = idx * 10 + (ch - '0');
+    }
+    return idx < most ? idx : -1;
+}
+
+int numbered_slots(const std::vector<ui::SolvedFrame>& solved, const char* prefix, std::size_t length, const char* parent, HudAuthoredRects::R* slots, int most) {
+    int found = 0;
+    for (const ui::SolvedFrame& f : solved) {
+        if (parent && f.parent != parent) continue;
+        const int idx = slot_number(f.name, prefix, length, most);
+        if (idx < 0 || f.rect.w <= 0 || f.rect.h <= 0) continue;
+        if (!slots[idx].ok()) ++found;
+        slots[idx] = {f.rect.x, f.rect.y, f.rect.x + f.rect.w, f.rect.y + f.rect.h};
+    }
+    return found;
+}
+
+void map_rects(const GameUi& s, HudAuthoredRects& r) {
+    const std::vector<ui::SolvedFrame>& solved = s.solved;
+    const float cw = s.cw, ch = s.ch;
+    r.minimap = find_rect(solved, "Minimap", cw, ch);
+    r.minimap_panel = find_rect(solved, "MinimapPanel", cw, ch);
+    if (!r.minimap.ok()) r.minimap = r.minimap_panel;
+    r.control_group = find_rect(solved, "ControlGroupPanel", cw, ch);
+    r.alert = find_rect(solved, "AlertPanel", cw, ch);
+    r.idle_button = find_rect(solved, "IdleButton", cw, ch);
+    r.army_button = find_rect(solved, "ArmyButton", cw, ch);
+    r.warp_button = find_rect(solved, "PylonButton", cw, ch);
+    r.equipment = find_rect(solved, "EquipmentPanel", cw, ch);
+}
+
+void message_rects(const GameUi& s, HudAuthoredRects& r) {
+    const ui::Frame& inst = s.inst;
+    const std::vector<ui::SolvedFrame>& solved = s.solved;
+    const float cw = s.cw, ch = s.ch;
+    r.error_display = find_rect(solved, "ErrorDisplay", cw, ch);
+    r.warning_display = find_rect(solved, "WarningDisplay", cw, ch);
+    read_timing(inst, "ErrorDisplay", r.error_timing);
+    read_timing(inst, "WarningDisplay", r.warning_timing);
+    r.chat_display = find_rect(solved, "ChatDisplay", cw, ch);
+    read_timing(inst, "ChatDisplay", r.chat_timing);
+    r.chat_bar = find_rect(solved, "ChatBar", cw, ch);
+    r.chat_bar_bg = find_rect(solved, "BackgroundImage", cw, ch, "ChatBar");
+    r.chat_recipient_image = find_rect(solved, "RecipientImage", cw, ch, "ChatBar");
+    r.chat_recipient_label = find_rect(solved, "RecipientLabel", cw, ch, "ChatBar");
+    r.chat_edit = find_rect(solved, "ChatEditBox", cw, ch, "ChatBar");
+    auto find_spot = [&](const char* name, HudAuthoredRects::R& out) {
+        if (out.ok()) return;
+        for (const ui::SolvedFrame& f : solved)
+            if (f.name == name && f.parent == "ChatBar" && f.rect.x >= 0 && f.rect.y >= 0) {
+                out = {f.rect.x, f.rect.y, f.rect.x + std::max(1.0f, f.rect.w), f.rect.y + std::max(1.0f, f.rect.h)};
+                return;
+            }
+    };
+    r.chat_help = find_rect(solved, "HelpLabel", cw, ch, "ChatBar");
+    find_spot("HelpLabel", r.chat_help);
+    find_spot("RecipientLabel", r.chat_recipient_label);
+}
+
+void label_styles(const GameUi& s, HudAuthoredRects& r) {
+    const ui::Frame& inst = s.inst;
+    auto pane_style_of = [&](const char* frame_name, std::string& out) {
+        if (const ui::Frame* pane = inst.find("InfoPaneUnit"))
+            if (const ui::Frame* f = pane->find(frame_name))
+                if (const core::XmlNode* n = f->prop("Style")) {
+                    out = n->attr_or("val", "");
+                    return;
+                }
+        read_style(inst, frame_name, out);
+    };
+    pane_style_of("NameLabel", r.style_unit_name);
+    pane_style_of("TypeLabel", r.style_unit_type);
+    pane_style_of("InfoLabel", r.style_unit_info);
+    read_style(inst, "CountLabel", r.style_group_count);
+    read_style(inst, "ChatDisplay", r.style_chat_display);
+    if (const ui::Frame* bar = inst.find("ChatBar")) {
+        auto bar_style = [bar](const char* frame_name, std::string& out) {
+            if (const ui::Frame* f = bar->find(frame_name))
+                if (const core::XmlNode* n = f->prop("Style")) out = n->attr_or("val", "");
+        };
+        if (const ui::Frame* edit = bar->find("ChatEditBox"))
+            if (const ui::Frame* f = edit->find("Label"))
+                if (const core::XmlNode* n = f->prop("Style")) r.style_chat_bar = n->attr_or("val", "");
+        bar_style("RecipientLabel", r.style_chat_recipient);
+        bar_style("HelpLabel", r.style_chat_help);
+    }
+    read_style(inst, "IndexLabel", r.style_group_index);
+}
+
+void vital_rects(const GameUi& s, HudAuthoredRects& r) {
+    const ui::Frame& inst = s.inst;
+    const std::vector<ui::SolvedFrame>& solved = s.solved;
+    const float cw = s.cw, ch = s.ch;
+    const HudAuthoredRects::R b0 = find_rect(solved, "ControlGroupButton0", cw, ch);
+    const HudAuthoredRects::R cl = find_rect(solved, "CountLabel", cw, ch, "ControlGroupButton0");
+    if (b0.ok() && cl.ok()) r.group_count_box = {cl.x0 - b0.x0, cl.y0 - b0.y0, cl.x1 - b0.x0, cl.y1 - b0.y0};
+    r.vital_shield = find_rect(solved, "ShieldLabel", cw, ch);
+    r.vital_life = find_rect(solved, "LifeLabel", cw, ch);
+    r.vital_energy = find_rect(solved, "EnergyLabel", cw, ch);
+    read_style(inst, "LifeLabel", r.style_vital);
+    if (r.style_vital.empty()) read_style(inst, "ShieldLabel", r.style_vital);
+}
+
+void pane_rects(const GameUi& s, HudAuthoredRects& r) {
+    const std::vector<ui::SolvedFrame>& solved = s.solved;
+    const float cw = s.cw, ch = s.ch;
+    r.command = find_rect(solved, "CommandPanel", cw, ch);
+    r.command_tooltip = find_rect(solved, "CommandTooltip", cw, ch, "CommandPanel");
+    r.info = find_rect(solved, "InfoPanel", cw, ch);
+    r.unit_pane = find_rect(solved, "InfoPaneUnit", cw, ch);
+    r.wireframe = find_rect(solved, "UnitWireframe", cw, ch);
+    r.progress_bar = find_rect(solved, "ProgressBar", cw, ch, "ProgressContainer");
+    r.progress_button = find_rect(solved, "ProgressButton", cw, ch, "ProgressContainer");
+    r.progress_ok = r.progress_bar.ok() && r.progress_button.ok();
+    r.portrait = find_rect(solved, "PortraitPanel", cw, ch);
+    r.resource = find_rect(solved, "ResourcePanel", cw, ch);
+}
+
+void behavior_rects(const GameUi& s, HudAuthoredRects& r) {
+    const std::vector<ui::SolvedFrame>& solved = s.solved;
+    int found = 0;
+    for (const ui::SolvedFrame& f : solved) {
+        if (f.name.size() != 13 || f.name.compare(0, 12, "BehaviorIcon") != 0) continue;
+        const int idx = f.name[12] - '0';
+        if (idx < 0 || idx >= 6 || f.rect.w <= 0 || f.rect.h <= 0) continue;
+        if (!r.behavior_slots[idx].ok()) ++found;
+        r.behavior_slots[idx] = {f.rect.x, f.rect.y, f.rect.x + f.rect.w, f.rect.y + f.rect.h};
+    }
+    if (found == 0 && r.wireframe.ok()) {
+        const auto unit = (r.wireframe.x1 - r.wireframe.x0) / 140;
+        const auto bx1 = r.wireframe.x0 + unit * 10, bx0 = bx1 - unit * 32;
+        for (int i = 0; i < 6; ++i) {
+            const auto by0 = r.wireframe.y0 + unit * 32 * i;
+            r.behavior_slots[i] = {bx0, by0, bx1, by0 + unit * 32};
+        }
+        found = 6;
+    }
+    r.behavior_slots_ok = found > 0;
+}
+
+void command_rects(const GameUi& s, HudAuthoredRects& r) {
+    const std::vector<ui::SolvedFrame>& solved = s.solved;
+    int found = 0;
+    for (const ui::SolvedFrame& f : solved) {
+        if (f.name.size() != 15 || f.name.compare(0, 13, "CommandButton") != 0) continue;
+        const char a = f.name[13], b = f.name[14];
+        if (a < '0' || a > '9' || b < '0' || b > '9') continue;
+        const int idx = (a - '0') * 10 + (b - '0');
+        if (idx >= 15 || f.rect.w <= 0 || f.rect.h <= 0) continue;
+        if (f.parent != "CommandPanel") continue;
+        const float cx = f.rect.x + f.rect.w * 0.5f, cy = f.rect.y + f.rect.h * 0.5f;
+        if (cx < r.command.x0 || cx > r.command.x1 || cy < r.command.y0 ||
+            cy > r.command.y1)
+            continue;
+        if (!r.buttons[idx].ok()) ++found;
+        r.buttons[idx] = {f.rect.x, f.rect.y, f.rect.x + f.rect.w,
+                           f.rect.y + f.rect.h};
+    }
+    r.buttons_ok = found == 15;
+}
+
+void page_rects(const GameUi& s, HudAuthoredRects& r) {
+    const std::vector<ui::SolvedFrame>& solved = s.solved;
+    std::string pane_parent;
+    for (const ui::SolvedFrame& f : solved)
+        if (f.name == "PageFrame0") { pane_parent = f.parent; break; }
+    int found = 0;
+    for (const ui::SolvedFrame& f : solved) {
+        if (f.parent != pane_parent) continue;
+        if (f.name.size() != 11 || f.name.compare(0, 10, "PageButton") != 0) continue;
+        const char d = f.name[10];
+        if (d < '0' || d > '5' || f.rect.w <= 0 || f.rect.h <= 0) continue;
+        const int idx = d - '0';
+        if (!r.page_buttons[idx].ok()) ++found;
+        r.page_buttons[idx] = {f.rect.x, f.rect.y, f.rect.x + f.rect.w, f.rect.y + f.rect.h};
+    }
+    r.page_buttons_ok = found == 6;
+}
+
+void resource_rects(const GameUi& s, HudAuthoredRects& r) {
+    const std::vector<ui::SolvedFrame>& solved = s.solved;
+    int found = 0;
+    for (const ui::SolvedFrame& f : solved) {
+        if (f.parent != "ResourceFrame") continue;
+        if (f.rect.w <= 0 || f.rect.h <= 0) continue;
+        HudAuthoredRects::R* dst = nullptr;
+        if (f.name == "ResourceIcon0") dst = &r.resource_icon[0];
+        else if (f.name == "ResourceIcon1") dst = &r.resource_icon[1];
+        else if (f.name == "SupplyIcon") dst = &r.supply_icon;
+        else if (f.name == "ResourceLabel0") dst = &r.resource_label[0];
+        else if (f.name == "ResourceLabel1") dst = &r.resource_label[1];
+        else if (f.name == "SupplyLabel") dst = &r.supply_label;
+        if (!dst) continue;
+        if (!dst->ok()) ++found;
+        *dst = {f.rect.x, f.rect.y, f.rect.x + f.rect.w, f.rect.y + f.rect.h};
+    }
+    r.resource_icons_ok = found == 6;
+}
+
+}
+
 const HudAuthoredRects* hud_authored_rects(casc::Storage& store, float aspect) {
     if (!(aspect > 0.1f) || aspect > 10.0f) return nullptr;
     const int akey = int(std::lround(aspect * kAspectSteps));
@@ -168,236 +405,21 @@ const HudAuthoredRects* hud_authored_rects(casc::Storage& store, float aspect) {
     const MeleeGameUiSolve* sol = melee_gameui_solve(store, aspect);
     if (!sol) return nullptr;
     try {
-        const ui::Frame& inst = sol->root;
-        const std::vector<ui::SolvedFrame>& solved = sol->frames;
-        const float cw = sol->canvas_w;
-        const float ch = sol->canvas_h;
         auto r = std::make_unique<HudAuthoredRects>();
-        r->canvas_w = cw;
-        r->minimap = find_rect(solved, "Minimap", cw, ch);
-        r->minimap_panel = find_rect(solved, "MinimapPanel", cw, ch);
-        if (!r->minimap.ok()) r->minimap = r->minimap_panel;
-        r->control_group = find_rect(solved, "ControlGroupPanel", cw, ch);
-        r->alert = find_rect(solved, "AlertPanel", cw, ch);
-        r->idle_button = find_rect(solved, "IdleButton", cw, ch);
-        r->army_button = find_rect(solved, "ArmyButton", cw, ch);
-        r->warp_button = find_rect(solved, "PylonButton", cw, ch);
-        r->equipment = find_rect(solved, "EquipmentPanel", cw, ch);
-        r->error_display = find_rect(solved, "ErrorDisplay", cw, ch);
-        r->warning_display = find_rect(solved, "WarningDisplay", cw, ch);
-        auto timing_of = [&inst](const char* frame_name, HudMessageTiming& out) {
-            const ui::Frame* f = inst.find(frame_name);
-            if (!f) return;
-            auto num = [f](const char* tag) -> float {
-                const core::XmlNode* n = f->prop(tag);
-                if (!n) return 0.0f;
-                const std::string v = n->attr_or("val", "");
-                return v.empty() ? 0.0f : float(std::atof(v.c_str()));
-            };
-            out.duration_ms = num("MessageDuration");
-            out.fade_ms = num("FadeDuration");
-            out.max_messages = int(num("MaxMessages"));
-        };
-        timing_of("ErrorDisplay", r->error_timing);
-        timing_of("WarningDisplay", r->warning_timing);
-        r->chat_display = find_rect(solved, "ChatDisplay", cw, ch);
-        timing_of("ChatDisplay", r->chat_timing);
-        r->chat_bar = find_rect(solved, "ChatBar", cw, ch);
-        r->chat_bar_bg = find_rect(solved, "BackgroundImage", cw, ch, "ChatBar");
-        r->chat_recipient_image = find_rect(solved, "RecipientImage", cw, ch, "ChatBar");
-        r->chat_recipient_label = find_rect(solved, "RecipientLabel", cw, ch, "ChatBar");
-        r->chat_edit = find_rect(solved, "ChatEditBox", cw, ch, "ChatBar");
-        auto find_spot = [&](const char* name, HudAuthoredRects::R& out) {
-            if (out.ok()) return;
-            for (const ui::SolvedFrame& f : solved)
-                if (f.name == name && f.parent == "ChatBar" && f.rect.x >= 0 && f.rect.y >= 0) {
-                    out = {f.rect.x, f.rect.y, f.rect.x + std::max(1.0f, f.rect.w), f.rect.y + std::max(1.0f, f.rect.h)};
-                    return;
-                }
-        };
-        r->chat_help = find_rect(solved, "HelpLabel", cw, ch, "ChatBar");
-        find_spot("HelpLabel", r->chat_help);
-        find_spot("RecipientLabel", r->chat_recipient_label);
-        auto style_of = [&inst](const char* frame_name, std::string& out) {
-            const ui::Frame* f = inst.find(frame_name);
-            if (!f) return;
-            if (const core::XmlNode* n = f->prop("Style")) out = n->attr_or("val", "");
-        };
-        auto pane_style_of = [&](const char* frame_name, std::string& out) {
-            if (const ui::Frame* pane = inst.find("InfoPaneUnit"))
-                if (const ui::Frame* f = pane->find(frame_name))
-                    if (const core::XmlNode* n = f->prop("Style")) {
-                        out = n->attr_or("val", "");
-                        return;
-                    }
-            style_of(frame_name, out);
-        };
-        pane_style_of("NameLabel", r->style_unit_name);
-        pane_style_of("TypeLabel", r->style_unit_type);
-        pane_style_of("InfoLabel", r->style_unit_info);
-        style_of("CountLabel", r->style_group_count);
-        style_of("ChatDisplay", r->style_chat_display);
-        if (const ui::Frame* bar = inst.find("ChatBar")) {
-            auto bar_style = [bar](const char* frame_name, std::string& out) {
-                if (const ui::Frame* f = bar->find(frame_name))
-                    if (const core::XmlNode* n = f->prop("Style")) out = n->attr_or("val", "");
-            };
-            if (const ui::Frame* edit = bar->find("ChatEditBox"))
-                if (const ui::Frame* f = edit->find("Label"))
-                    if (const core::XmlNode* n = f->prop("Style")) r->style_chat_bar = n->attr_or("val", "");
-            bar_style("RecipientLabel", r->style_chat_recipient);
-            bar_style("HelpLabel", r->style_chat_help);
-        }
-        style_of("IndexLabel", r->style_group_index);
-        {
-            const HudAuthoredRects::R b0 = find_rect(solved, "ControlGroupButton0", cw, ch);
-            const HudAuthoredRects::R cl = find_rect(solved, "CountLabel", cw, ch, "ControlGroupButton0");
-            if (b0.ok() && cl.ok()) r->group_count_box = {cl.x0 - b0.x0, cl.y0 - b0.y0, cl.x1 - b0.x0, cl.y1 - b0.y0};
-        }
-        r->vital_shield = find_rect(solved, "ShieldLabel", cw, ch);
-        r->vital_life = find_rect(solved, "LifeLabel", cw, ch);
-        r->vital_energy = find_rect(solved, "EnergyLabel", cw, ch);
-        style_of("LifeLabel", r->style_vital);
-        if (r->style_vital.empty()) style_of("ShieldLabel", r->style_vital);
-        {
-            int found = 0;
-            for (const ui::SolvedFrame& f : solved) {
-                if (f.name.compare(0, 11, "QueueButton") != 0) continue;
-                const std::string digits = f.name.substr(11);
-                if (digits.empty() || digits.size() > 2) continue;
-                int idx = 0;
-                bool numeric = true;
-                for (char ch : digits) {
-                    if (ch < '0' || ch > '9') { numeric = false; break; }
-                    idx = idx * 10 + (ch - '0');
-                }
-                if (!numeric || idx >= 8 || f.rect.w <= 0 || f.rect.h <= 0) continue;
-                if (!r->queue_slots[idx].ok()) ++found;
-                r->queue_slots[idx] = {f.rect.x, f.rect.y, f.rect.x + f.rect.w, f.rect.y + f.rect.h};
-            }
-            r->queue_slots_ok = found > 0;
-        }
-        {
-            int found = 0;
-            for (const ui::SolvedFrame& f : solved) {
-                if (f.name.compare(0, 11, "CargoButton") != 0) continue;
-                const std::string digits = f.name.substr(11);
-                if (digits.empty() || digits.size() > 2) continue;
-                int idx = 0;
-                bool numeric = true;
-                for (char ch : digits) {
-                    if (ch < '0' || ch > '9') { numeric = false; break; }
-                    idx = idx * 10 + (ch - '0');
-                }
-                if (!numeric || idx >= 8 || f.rect.w <= 0 || f.rect.h <= 0) continue;
-                if (!r->cargo_slots[idx].ok()) ++found;
-                r->cargo_slots[idx] = {f.rect.x, f.rect.y, f.rect.x + f.rect.w, f.rect.y + f.rect.h};
-            }
-            r->cargo_slots_ok = found > 0;
-        }
-        r->command = find_rect(solved, "CommandPanel", cw, ch);
-        r->command_tooltip = find_rect(solved, "CommandTooltip", cw, ch, "CommandPanel");
-        r->info = find_rect(solved, "InfoPanel", cw, ch);
-        r->unit_pane = find_rect(solved, "InfoPaneUnit", cw, ch);
-        r->wireframe = find_rect(solved, "UnitWireframe", cw, ch);
-        {
-            int found = 0;
-            for (const ui::SolvedFrame& f : solved) {
-                if (f.name.size() != 13 || f.name.compare(0, 12, "BehaviorIcon") != 0) continue;
-                const int idx = f.name[12] - '0';
-                if (idx < 0 || idx >= 6 || f.rect.w <= 0 || f.rect.h <= 0) continue;
-                if (!r->behavior_slots[idx].ok()) ++found;
-                r->behavior_slots[idx] = {f.rect.x, f.rect.y, f.rect.x + f.rect.w, f.rect.y + f.rect.h};
-            }
-            if (found == 0 && r->wireframe.ok()) {
-                const auto unit = (r->wireframe.x1 - r->wireframe.x0) / 140;
-                const auto bx1 = r->wireframe.x0 + unit * 10, bx0 = bx1 - unit * 32;
-                for (int i = 0; i < 6; ++i) {
-                    const auto by0 = r->wireframe.y0 + unit * 32 * i;
-                    r->behavior_slots[i] = {bx0, by0, bx1, by0 + unit * 32};
-                }
-                found = 6;
-            }
-            r->behavior_slots_ok = found > 0;
-        }
-        r->progress_bar = find_rect(solved, "ProgressBar", cw, ch, "ProgressContainer");
-        r->progress_button = find_rect(solved, "ProgressButton", cw, ch, "ProgressContainer");
-        r->progress_ok = r->progress_bar.ok() && r->progress_button.ok();
-        r->portrait = find_rect(solved, "PortraitPanel", cw, ch);
-        r->resource = find_rect(solved, "ResourcePanel", cw, ch);
-        if (r->command.ok()) {
-            int found = 0;
-            for (const ui::SolvedFrame& f : solved) {
-                if (f.name.size() != 15 || f.name.compare(0, 13, "CommandButton") != 0) continue;
-                const char a = f.name[13], b = f.name[14];
-                if (a < '0' || a > '9' || b < '0' || b > '9') continue;
-                const int idx = (a - '0') * 10 + (b - '0');
-                if (idx >= 15 || f.rect.w <= 0 || f.rect.h <= 0) continue;
-                if (f.parent != "CommandPanel") continue;
-                const float cx = f.rect.x + f.rect.w * 0.5f, cy = f.rect.y + f.rect.h * 0.5f;
-                if (cx < r->command.x0 || cx > r->command.x1 || cy < r->command.y0 ||
-                    cy > r->command.y1)
-                    continue;
-                if (!r->buttons[idx].ok()) ++found;
-                r->buttons[idx] = {f.rect.x, f.rect.y, f.rect.x + f.rect.w,
-                                   f.rect.y + f.rect.h};
-            }
-            r->buttons_ok = found == 15;
-        }
-        {
-            int found = 0;
-            for (const ui::SolvedFrame& f : solved) {
-                if (f.parent != "PageFrame0") continue;
-                if (f.name.compare(0, 15, "GroupUnitButton") != 0) continue;
-                const std::string digits = f.name.substr(15);
-                if (digits.empty() || digits.size() > 2) continue;
-                int idx = 0;
-                bool numeric = true;
-                for (char ch : digits) {
-                    if (ch < '0' || ch > '9') { numeric = false; break; }
-                    idx = idx * 10 + (ch - '0');
-                }
-                if (!numeric || idx >= 24 || f.rect.w <= 0 || f.rect.h <= 0) continue;
-                if (!r->group_slots[idx].ok()) ++found;
-                r->group_slots[idx] = {f.rect.x, f.rect.y, f.rect.x + f.rect.w,
-                                       f.rect.y + f.rect.h};
-            }
-            r->group_slots_ok = found == 24;
-        }
-        {
-            std::string pane_parent;
-            for (const ui::SolvedFrame& f : solved)
-                if (f.name == "PageFrame0") { pane_parent = f.parent; break; }
-            int found = 0;
-            for (const ui::SolvedFrame& f : solved) {
-                if (f.parent != pane_parent) continue;
-                if (f.name.size() != 11 || f.name.compare(0, 10, "PageButton") != 0) continue;
-                const char d = f.name[10];
-                if (d < '0' || d > '5' || f.rect.w <= 0 || f.rect.h <= 0) continue;
-                const int idx = d - '0';
-                if (!r->page_buttons[idx].ok()) ++found;
-                r->page_buttons[idx] = {f.rect.x, f.rect.y, f.rect.x + f.rect.w, f.rect.y + f.rect.h};
-            }
-            r->page_buttons_ok = found == 6;
-        }
-        {
-            int found = 0;
-            for (const ui::SolvedFrame& f : solved) {
-                if (f.parent != "ResourceFrame") continue;
-                if (f.rect.w <= 0 || f.rect.h <= 0) continue;
-                HudAuthoredRects::R* dst = nullptr;
-                if (f.name == "ResourceIcon0") dst = &r->resource_icon[0];
-                else if (f.name == "ResourceIcon1") dst = &r->resource_icon[1];
-                else if (f.name == "SupplyIcon") dst = &r->supply_icon;
-                else if (f.name == "ResourceLabel0") dst = &r->resource_label[0];
-                else if (f.name == "ResourceLabel1") dst = &r->resource_label[1];
-                else if (f.name == "SupplyLabel") dst = &r->supply_label;
-                if (!dst) continue;
-                if (!dst->ok()) ++found;
-                *dst = {f.rect.x, f.rect.y, f.rect.x + f.rect.w, f.rect.y + f.rect.h};
-            }
-            r->resource_icons_ok = found == 6;
-        }
+        r->canvas_w = sol->canvas_w;
+        const GameUi s{sol->root, sol->frames, sol->canvas_w, sol->canvas_h};
+        map_rects(s, *r);
+        message_rects(s, *r);
+        label_styles(s, *r);
+        vital_rects(s, *r);
+        r->queue_slots_ok = numbered_slots(s.solved, "QueueButton", 11, nullptr, r->queue_slots, 8) > 0;
+        r->cargo_slots_ok = numbered_slots(s.solved, "CargoButton", 11, nullptr, r->cargo_slots, 8) > 0;
+        pane_rects(s, *r);
+        behavior_rects(s, *r);
+        if (r->command.ok()) command_rects(s, *r);
+        r->group_slots_ok = numbered_slots(s.solved, "GroupUnitButton", 15, "PageFrame0", r->group_slots, 24) == 24;
+        page_rects(s, *r);
+        resource_rects(s, *r);
         r->ok = r->minimap.ok() && r->command.ok() && r->info.ok();
         slot = std::move(r);
     } catch (const std::exception&) {

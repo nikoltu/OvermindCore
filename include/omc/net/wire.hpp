@@ -5,8 +5,8 @@
 #include <string>
 #include <vector>
 
-#include "omc/app/replay.hpp"
-#include "omc/app/session_identity.hpp"
+#include "omc/session/replay.hpp"
+#include "omc/session/session_identity.hpp"
 #include "omc/net/turn_scheduler.hpp"
 
 namespace omc::net {
@@ -42,6 +42,8 @@ enum class MsgType : uint8_t {
     Loading = 57,
     Loaded = 58,
     Go = 59,
+    VoteCases = 60,
+    VoteCast = 61,
 };
 
 struct Frame {
@@ -113,6 +115,7 @@ bool decode_lag(const std::vector<uint8_t>& body, std::vector<SlotLag>& out);
 using ProtoResolver = std::function<bool(const std::string& catalog_id, int32_t player, sim::Unit& out)>;
 
 bool wire_order_fields_old();
+bool wire_compact_old();
 void encode_wire_order(const app::TimedOrder& t, std::vector<uint8_t>& out);
 bool decode_wire_order(const uint8_t* data, std::size_t len, const ProtoResolver& resolve, app::TimedOrder& out);
 bool command_proto_matches(const app::TimedOrder& received, const ProtoResolver& resolve);

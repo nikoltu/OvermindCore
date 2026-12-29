@@ -1,5 +1,7 @@
 #include "omc/script/vm.hpp"
 
+#include "omc/script/script_math.hpp"
+
 #include <algorithm>
 #include <cmath>
 
@@ -12,9 +14,42 @@ constexpr std::int64_t kLocalBit = std::int64_t(1) << 40;
 
 std::int64_t wrap(std::int64_t v) { return std::int32_t(std::uint32_t(std::uint64_t(v))); }
 
+bool arithmetic(Op op, std::int64_t a, std::int64_t b, std::int64_t& r) {
+    switch (op) {
+        case Op::AddI:
+        case Op::AddF: r = a + b; break;
+        case Op::SubI:
+        case Op::SubF: r = a - b; break;
+        case Op::MulI: r = a * b; break;
+        case Op::MulF: r = (a * b) >> 12; break;
+        case Op::DivI:
+        case Op::ModI:
+        case Op::DivF:
+        case Op::ModF:
+            if (b == 0) return false;
+            if (op == Op::DivI) r = a / b;
+            else if (op == Op::DivF) r = (a * 4096) / b;
+            else r = a % b;
+            break;
+        case Op::Shl: r = std::int64_t(std::uint32_t(a) << (b & 31)); break;
+        case Op::Shr: r = std::int32_t(a) >> (b & 31); break;
+        case Op::BAnd: r = a & b; break;
+        case Op::BOr: r = a | b; break;
+        case Op::BXor: r = a ^ b; break;
+        case Op::EqI: r = a == b; break;
+        case Op::NeI: r = a != b; break;
+        case Op::LtI: r = a < b; break;
+        case Op::LeI: r = a <= b; break;
+        case Op::GtI: r = a > b; break;
+        case Op::GeI: r = a >= b; break;
+        default: break;
+    }
+    return true;
 }
 
-Value Value::of_fixed(double v) { return of_int(std::llround(v * 4096.0)); }
+}
+
+Value Value::of_fixed(double v) { return of_int(whole_number(v * 4096.0)); }
 
 const std::string& Value::str() const { return s ? *s : kEmpty; }
 
@@ -22,6 +57,7 @@ void NativeCall::wait_ticks(std::int64_t ticks) {
     if (ticks < 1) ticks = 1;
     th.state = ThreadState::Waiting;
     th.wake_tick = vm.now_ + ticks;
+    th.ai_time = false;
     th.seq = vm.next_seq_++;
     ++vm.stats_.waits;
 }
@@ -42,24 +78,44 @@ std::int64_t NativeCall::trigger() const { return th.frames.empty() ? 0 : th.fra
 
 Vm::Vm(std::shared_ptr<const Program> program) : prog_(std::move(program)) {
     natives_.resize(prog_->natives.size());
+    native_since_.resize(prog_->natives.size(), kFirstRunVersion);
+    guards_.resize(prog_->natives.size());
     globals_.resize(std::size_t(prog_->global_slots));
     for (const std::string& s : prog_->strings) strings_.push_back(std::make_shared<const std::string>(s));
-    objects_.emplace_back();
 }
 
 bool Vm::bind(const std::string& native, NativeFn fn) {
     auto it = prog_->native_index.find(native);
     if (it == prog_->native_index.end()) return false;
     natives_[std::size_t(it->second)] = std::move(fn);
+    native_since_[std::size_t(it->second)] = kFirstRunVersion;
+    older_natives_.erase(std::size_t(it->second));
     return true;
+}
+
+bool Vm::bind_since(std::uint32_t run_version, const std::string& native, NativeFn fn) {
+    const auto it = prog_->native_index.find(native);
+    if (it == prog_->native_index.end()) return false;
+    run_version = std::min(run_version, kNativesRunVersion);
+    const std::size_t k = std::size_t(it->second);
+    if (natives_[k] && native_since_[k] == kFirstRunVersion && run_version > kFirstRunVersion) older_natives_[k] = std::move(natives_[k]);
+    natives_[k] = std::move(fn);
+    native_since_[k] = run_version;
+    return true;
+}
+
+void Vm::set_guard(const std::string& native, std::function<bool(NativeCall&)> skip) {
+    const auto it = prog_->native_index.find(native);
+    if (it != prog_->native_index.end()) guards_[std::size_t(it->second)] = std::move(skip);
 }
 
 Value Vm::call_native(const std::string& native, std::vector<Value> args) {
     auto it = prog_->native_index.find(native);
-    if (it == prog_->native_index.end() || !natives_[std::size_t(it->second)]) return Value{};
+    const NativeFn* fn = it == prog_->native_index.end() ? nullptr : this->native(std::size_t(it->second), run_version_);
+    if (!fn) return Value{};
     Thread t;
     NativeCall c{*this, t, args.data(), int(args.size()), int(it->second)};
-    return natives_[std::size_t(it->second)](c);
+    return (*fn)(c);
 }
 
 bool Vm::bound(const std::string& native) const {
@@ -68,13 +124,15 @@ bool Vm::bound(const std::string& native) const {
 }
 
 std::int64_t Vm::add_object(std::unique_ptr<Object> o) {
-    objects_.push_back(std::move(o));
-    return std::int64_t(objects_.size()) - 1;
+    const std::int64_t id = next_object_++;
+    objects_.push_back({id, std::move(o)});
+    return id;
 }
 
 Object* Vm::object(std::int64_t id) const {
-    if (id <= 0 || id >= std::int64_t(objects_.size())) return nullptr;
-    return objects_[std::size_t(id)].get();
+    const auto it = std::lower_bound(objects_.begin(), objects_.end(), id,
+                                     [](const Held& h, std::int64_t v) { return h.id < v; });
+    return it == objects_.end() || it->id != id ? nullptr : it->object.get();
 }
 
 const Value* Vm::global(const std::string& name) const {
@@ -96,7 +154,6 @@ void Vm::note_error(const std::string& e) {
 
 void Vm::fail(Thread& t, const std::string& why) {
     if (t.state == ThreadState::Failed) return;
-    t.state = ThreadState::Failed;
     std::string where;
     if (!t.frames.empty()) {
         const Frame& f = t.frames.back();
@@ -107,6 +164,40 @@ void Vm::fail(Thread& t, const std::string& why) {
     t.error = why + " in " + where;
     ++stats_.threads_failed;
     note_error(t.error);
+    end(t, ThreadState::Failed);
+}
+
+void Vm::end(Thread& t, ThreadState state) {
+    const bool first = t.live();
+    t.state = state;
+    if (!first || t.id == 0) return;
+    t.waits_for = 0;
+    if (t.begun) --begun_;
+    t.begun = false;
+    if (end_hook_) end_hook_(t);
+    if (t.waited_by == 0) return;
+    Thread* caller = thread(t.waited_by);
+    if (!caller || caller->waits_for != t.id) return;
+    caller->waits_for = 0;
+    wake(caller->id);
+}
+
+void Vm::wait_for(Thread& caller, std::uint32_t inner) {
+    Thread* t = thread(inner);
+    if (!t || !t->live() || caller.id == 0 || caller.state != ThreadState::Runnable) return;
+    caller.state = ThreadState::Blocked;
+    caller.waits_for = inner;
+    t->waited_by = caller.id;
+}
+
+void Vm::link_threads() {
+    begun_ = 0;
+    for (const auto& t : threads_) {
+        t->begun = t->live() && (t->frames.size() > 1 || t->frames.front().pc != 0);
+        begun_ += t->begun ? 1 : 0;
+        if (t->waits_for == 0) continue;
+        if (Thread* inner = thread(t->waits_for)) inner->waited_by = t->id;
+    }
 }
 
 Thread* Vm::thread(std::uint32_t id) {
@@ -117,25 +208,32 @@ Thread* Vm::thread(std::uint32_t id) {
 
 void Vm::wake(std::uint32_t id) {
     Thread* t = thread(id);
-    if (!t || t->state != ThreadState::Blocked) return;
+    if (!t || t->state != ThreadState::Blocked || t->waits_for != 0) return;
     t->state = ThreadState::Waiting;
     t->wake_tick = now_;
+    t->ai_time = false;
     t->seq = next_seq_++;
 }
 
 void Vm::kill(std::uint32_t id) {
     Thread* t = thread(id);
-    if (t && t->state != ThreadState::Failed) t->state = ThreadState::Done;
+    if (t && t->state != ThreadState::Failed) end(*t, ThreadState::Done);
 }
 
 bool Vm::unwind(std::uint32_t id, std::size_t depth) {
     Thread* t = thread(id);
     if (!t || t->state == ThreadState::Done || t->state == ThreadState::Failed) return false;
     if (depth >= t->frames.size()) return false;
+    std::uint32_t next = t->waits_for;
+    t->waits_for = 0;
+    while (Thread* inner = next ? thread(next) : nullptr) {
+        next = inner->waits_for;
+        end(*inner, ThreadState::Done);
+    }
     if (depth == 0) {
-        t->state = ThreadState::Done;
         ++stats_.threads_finished;
         if (done_hook_) done_hook_(*t);
+        end(*t, ThreadState::Done);
         return true;
     }
     const Frame top = t->frames[depth];
@@ -144,6 +242,7 @@ bool Vm::unwind(std::uint32_t id, std::size_t depth) {
     if (!top.discard && prog_->functions[std::size_t(top.fn)].ret != 0) t->stack.push_back(Value{});
     t->state = ThreadState::Waiting;
     t->wake_tick = now_;
+    t->ai_time = false;
     t->seq = next_seq_++;
     return true;
 }
@@ -188,8 +287,8 @@ std::uint32_t Vm::spawn(int fn, std::vector<Value> args, const EventContext& ev,
     return id;
 }
 
-bool Vm::run_now(int fn, std::vector<Value> args, Value* result) {
-    const std::uint32_t id = spawn(fn, std::move(args), EventContext{}, 0);
+bool Vm::run_now(int fn, std::vector<Value> args, Value* result, const EventContext& ev) {
+    const std::uint32_t id = spawn(fn, std::move(args), ev, 0);
     Thread* t = thread(id);
     if (t->state == ThreadState::Runnable) execute(*t);
     if (result) *result = t->result;
@@ -233,9 +332,67 @@ Value& Vm::slot(Thread& t, std::int64_t addr) {
     return globals_[std::size_t(addr)];
 }
 
+void Vm::run_native(Thread& t, const Ins& in) {
+    const NativeInfo& ni = prog_->natives[std::size_t(in.a)];
+    const std::size_t argc = std::size_t(in.b);
+    const std::size_t base = t.stack.size() - argc;
+    std::vector<Value> argv(t.stack.begin() + std::ptrdiff_t(base), t.stack.end());
+    t.stack.resize(base);
+    Value r;
+    ++stats_.native_calls;
+    const NativeFn* fn = native(std::size_t(in.a), run_version_);
+    if (fn) {
+        ++stats_.implemented[ni.name];
+        NativeCall nc{*this, t, argv.data(), int(argc), in.a};
+        const auto& skip = guards_[std::size_t(in.a)];
+        if (!skip || !skip(nc)) r = (*fn)(nc);
+    } else {
+        ++stats_.unimplemented[ni.name];
+    }
+    if (t.state == ThreadState::Failed) return;
+    if (ni.ret != 0) t.stack.push_back(std::move(r));
+    if (pending_.active) {
+        pending_.active = false;
+        const std::size_t n = pending_.args.size();
+        for (Value& v : pending_.args) t.stack.push_back(std::move(v));
+        pending_.args.clear();
+        enter(t, pending_.fn, n, pending_.discard, pending_.trigger);
+    }
+}
+
+void Vm::leave(Thread& t, bool with_value) {
+    Value rv;
+    if (with_value) {
+        rv = std::move(t.stack.back());
+        t.stack.pop_back();
+    }
+    const Frame done = t.frames.back();
+    t.stack.resize(done.base);
+    t.frames.pop_back();
+    if (t.frames.empty()) {
+        t.result = std::move(rv);
+        ++stats_.threads_finished;
+        if (done_hook_) done_hook_(t);
+        end(t, ThreadState::Done);
+    } else if (with_value && !done.discard) {
+        t.stack.push_back(std::move(rv));
+    }
+}
+
+void Vm::begin(Thread& t) {
+    if (t.begun || t.id == 0 || t.state != ThreadState::Runnable) return;
+    if (begin_hook_ && !begin_hook_(t)) {
+        end(t, ThreadState::Done);
+        return;
+    }
+    t.begun = true;
+    ++begun_;
+}
+
 void Vm::execute(Thread& t) {
     Thread* prev = current_;
     current_ = &t;
+    begin(t);
     std::uint64_t budget = 0;
     auto pop = [&t]() {
         Value v = std::move(t.stack.back());
@@ -269,7 +426,10 @@ void Vm::execute(Thread& t) {
             case Op::Dup: t.stack.push_back(t.stack.back()); break;
             case Op::LoadG: t.stack.push_back(globals_[std::size_t(in.a)]); break;
             case Op::StoreG: globals_[std::size_t(in.a)] = pop(); break;
-            case Op::LoadL: t.stack.push_back(t.stack[f.base + std::size_t(in.a)]); break;
+            case Op::LoadL:
+                t.stack.push_back(t.stack[f.base + std::size_t(in.a)]);
+                if (in.a == 1 && actions_hook_ && t.frames.size() == 1 && t.stack.back().i != 0) actions_hook_(t);
+                break;
             case Op::StoreL: {
                 Value v = pop();
                 t.stack[f.base + std::size_t(in.a)] = std::move(v);
@@ -324,38 +484,7 @@ void Vm::execute(Thread& t) {
                 const std::int64_t a = top.i;
                 top.s.reset();
                 std::int64_t r = 0;
-                switch (in.op) {
-                    case Op::AddI:
-                    case Op::AddF: r = a + b; break;
-                    case Op::SubI:
-                    case Op::SubF: r = a - b; break;
-                    case Op::MulI: r = a * b; break;
-                    case Op::MulF: r = (a * b) >> 12; break;
-                    case Op::DivI:
-                    case Op::ModI:
-                    case Op::DivF:
-                    case Op::ModF:
-                        if (b == 0) {
-                            fail(t, "divide by zero");
-                            break;
-                        }
-                        if (in.op == Op::DivI) r = a / b;
-                        else if (in.op == Op::DivF) r = (a * 4096) / b;
-                        else r = a % b;
-                        break;
-                    case Op::Shl: r = std::int64_t(std::uint32_t(a) << (b & 31)); break;
-                    case Op::Shr: r = std::int32_t(a) >> (b & 31); break;
-                    case Op::BAnd: r = a & b; break;
-                    case Op::BOr: r = a | b; break;
-                    case Op::BXor: r = a ^ b; break;
-                    case Op::EqI: r = a == b; break;
-                    case Op::NeI: r = a != b; break;
-                    case Op::LtI: r = a < b; break;
-                    case Op::LeI: r = a <= b; break;
-                    case Op::GtI: r = a > b; break;
-                    case Op::GeI: r = a >= b; break;
-                    default: break;
-                }
+                if (!arithmetic(in.op, a, b, r)) fail(t, "divide by zero");
                 top.i = wrap(r);
                 break;
             }
@@ -405,50 +534,9 @@ void Vm::execute(Thread& t) {
                 enter(t, int(fn), std::size_t(in.a), false, 0);
                 break;
             }
-            case Op::CallNative: {
-                const NativeInfo& ni = prog_->natives[std::size_t(in.a)];
-                const std::size_t argc = std::size_t(in.b);
-                const std::size_t base = t.stack.size() - argc;
-                std::vector<Value> argv(t.stack.begin() + std::ptrdiff_t(base), t.stack.end());
-                t.stack.resize(base);
-                Value r;
-                ++stats_.native_calls;
-                const NativeFn& fn = natives_[std::size_t(in.a)];
-                if (fn) {
-                    ++stats_.implemented[ni.name];
-                    NativeCall nc{*this, t, argv.data(), int(argc), in.a};
-                    r = fn(nc);
-                } else {
-                    ++stats_.unimplemented[ni.name];
-                }
-                if (t.state == ThreadState::Failed) break;
-                if (ni.ret != 0) t.stack.push_back(std::move(r));
-                if (pending_.active) {
-                    pending_.active = false;
-                    const std::size_t n = pending_.args.size();
-                    for (Value& v : pending_.args) t.stack.push_back(std::move(v));
-                    pending_.args.clear();
-                    enter(t, pending_.fn, n, pending_.discard, pending_.trigger);
-                }
-                break;
-            }
+            case Op::CallNative: run_native(t, in); break;
             case Op::Ret:
-            case Op::RetV: {
-                Value rv;
-                if (in.op == Op::RetV) rv = pop();
-                const Frame done = t.frames.back();
-                t.stack.resize(done.base);
-                t.frames.pop_back();
-                if (t.frames.empty()) {
-                    t.result = std::move(rv);
-                    t.state = ThreadState::Done;
-                    ++stats_.threads_finished;
-                    if (done_hook_) done_hook_(t);
-                } else if (in.op == Op::RetV && !done.discard) {
-                    t.stack.push_back(std::move(rv));
-                }
-                break;
-            }
+            case Op::RetV: leave(t, in.op == Op::RetV); break;
         }
     }
     current_ = prev;

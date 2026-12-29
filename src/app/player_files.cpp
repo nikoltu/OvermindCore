@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -12,8 +13,13 @@
 #include <fstream>
 #include <iterator>
 #include <map>
+#include <optional>
 #include <stdexcept>
+#include <system_error>
+#include <unordered_map>
+#include <utility>
 
+#include "omc/app/background_list.hpp"
 #include "omc/app/install.hpp"
 #include "omc/app/player_variables.hpp"
 #include "omc/formats/mpq.hpp"
@@ -323,11 +329,21 @@ void read_save(const std::string& path, PlayerFile& out) {
     }
 }
 
-std::vector<PlayerFile> scan(bool saves) {
-    std::vector<PlayerFile> out;
+struct Found {
+    PlayerFile file;
+    fs::file_time_type time{};
+    std::uintmax_t size = 0;
+    bool detailed = false;
+
+    bool same(const Found& o) const { return file.path == o.file.path && time == o.time && size == o.size && detailed == o.detailed; }
+};
+
+std::vector<Found> scan(bool saves, const std::string& root, const std::vector<Found>& before, const std::atomic<bool>& stop) {
+    std::vector<Found> out;
     if (std::getenv("OMC_PLAYER_FILES_OLD")) return out;
-    const std::string root = PlayerVariables::game_folder();
     if (root.empty()) return out;
+    std::unordered_map<std::string, const Found*> known;
+    for (const Found& f : before) known.emplace(f.file.path, &f);
     std::error_code ec;
     const fs::path accounts = omc::platform::u8path(root) / "Accounts";
     if (!fs::is_directory(accounts, ec)) return out;
@@ -342,8 +358,19 @@ std::vector<PlayerFile> scan(bool saves) {
                 const fs::path rel = it->path().lexically_relative(base);
                 // Files at the top of Saves are the game's campaign archives, not saved games.
                 if (saves && std::distance(rel.begin(), rel.end()) < 2) continue;
-                PlayerFile pf;
+                if (stop.load()) return out;
+                Found found;
+                PlayerFile& pf = found.file;
                 pf.path = omc::platform::u8string(it->path());
+                std::error_code gone;
+                found.time = fs::last_write_time(it->path(), gone);
+                found.size = gone ? 0 : fs::file_size(it->path(), gone);
+                if (gone) continue;
+                const auto same = known.find(pf.path);
+                if (same != known.end() && same->second->time == found.time && same->second->size == found.size) {
+                    out.push_back(*same->second);
+                    continue;
+                }
                 pf.name = omc::platform::u8string(it->path().stem());
                 std::string kind;
                 for (const fs::path& part : rel) {
@@ -353,18 +380,22 @@ std::vector<PlayerFile> scan(bool saves) {
                     break;
                 }
                 pf.kind = kind;
-                pf.date = stamp(fs::last_write_time(it->path(), ec));
-                out.push_back(std::move(pf));
+                pf.date = stamp(found.time);
+                out.push_back(std::move(found));
             }
         }
     }
-    std::sort(out.begin(), out.end(), [](const PlayerFile& a, const PlayerFile& b) { return a.date != b.date ? a.date > b.date : a.name < b.name; });
+    std::sort(out.begin(), out.end(), [](const Found& a, const Found& b) {
+        if (a.file.date != b.file.date) return a.file.date > b.file.date;
+        return a.file.name != b.file.name ? a.file.name < b.file.name : a.file.path < b.file.path;
+    });
     static const bool lazy_old = std::getenv("OMC_PLAYER_FILES_LAZY_OLD") != nullptr;
     constexpr std::size_t kDetailed = 100;
     for (std::size_t i = 0; i < out.size(); ++i) {
-        if (!lazy_old && i >= kDetailed) break;
-        if (!saves) read_replay(out[i].path, out[i]);
-        else if (!std::getenv("OMC_SAVE_DETAILS_OLD")) read_save(out[i].path, out[i]);
+        if ((!lazy_old && i >= kDetailed) || stop.load()) break;
+        if (std::exchange(out[i].detailed, true)) continue;
+        if (!saves) read_replay(out[i].file.path, out[i].file);
+        else if (!std::getenv("OMC_SAVE_DETAILS_OLD")) read_save(out[i].file.path, out[i].file);
     }
     return out;
 }
@@ -377,33 +408,62 @@ bool lazy_old() {
     return old;
 }
 
-struct Listing {
-    std::vector<PlayerFile> files;
-    bool have = false;
+std::uint32_t g_changes = 0;
+
+bool thread_old() {
+    static const bool old = std::getenv("OMC_PLAYER_FILES_THREAD_OLD") != nullptr;
+    return old;
+}
+
+class Listing {
+public:
+    explicit Listing(bool saves) : saves_(saves) {}
+
+    const std::vector<PlayerFile>& files() const { return files_; }
+    void poll() { show(list_.poll(scanner(), thread_old())); }
+    void wait() { show(list_.wait(scanner())); }
+    void refresh() {
+        folder_.reset();
+        list_.refresh(true);
+    }
+
+private:
+    BackgroundList<Found>::Scan scanner() {
+        if (!folder_ || (folder_->empty() && list_.due())) folder_ = PlayerVariables::game_folder();
+        return [saves = saves_, root = *folder_](const std::vector<Found>& before, const std::atomic<bool>& stop) { return scan(saves, root, before, stop); };
+    }
+    void show(bool changed) {
+        if (!changed) return;
+        files_.clear();
+        for (const Found& f : list_.items()) files_.push_back(f.file);
+        ++g_changes;
+    }
+
+    bool saves_;
+    std::optional<std::string> folder_;
+    std::vector<PlayerFile> files_;
+    BackgroundList<Found> list_;
 };
 
 Listing& listing(bool saves) {
-    static Listing replays, saved;
+    static Listing replays(false), saved(true);
     return saves ? saved : replays;
-}
-
-void fill(bool saves) {
-    Listing& l = listing(saves);
-    if (l.have) return;
-    l.files = scan(saves);
-    l.have = true;
 }
 }
 
 const std::vector<PlayerFile>& player_files(bool saves) {
-    if (lazy_old()) fill(!saves);
-    fill(saves);
-    return listing(saves).files;
+    if (lazy_old()) listing(!saves).poll();
+    listing(saves).poll();
+    return listing(saves).files();
 }
 
+std::uint32_t player_files_changes() { return g_changes; }
+
+void wait_player_files(bool saves) { listing(saves).wait(); }
+
 void rescan_player_files(bool saves) {
-    listing(saves).have = false;
-    if (lazy_old()) fill(saves);
+    listing(saves).refresh();
+    if (lazy_old()) listing(saves).poll();
 }
 
 void rescan_player_files() {

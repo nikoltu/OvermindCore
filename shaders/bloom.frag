@@ -27,7 +27,8 @@ void main() {
     if (pc.p.x < 0.5) {
         vec3 c = in_range(texture(src, vUV + pc.p.zw * vec2(-1.0, -1.0)).rgb) + in_range(texture(src, vUV + pc.p.zw * vec2(1.0, -1.0)).rgb) +
                  in_range(texture(src, vUV + pc.p.zw * vec2(-1.0, 1.0)).rgb) + in_range(texture(src, vUV + pc.p.zw * vec2(1.0, 1.0)).rgb);
-        outColor = vec4(in_range(max(c * 0.25 * pc.q.z - pc.p.y, vec3(0.0))), 1.0);
+        c = in_range(max(c * 0.25 * pc.q.z - pc.p.y, vec3(0.0)));
+        outColor = vec4(pc.q.w > 0.0 ? min(c, vec3(pc.q.w)) : c, 1.0);
         return;
     }
     vec3 c = blur1d(src, max(pc.q.x, 0.5), int(pc.q.y + 0.5));
