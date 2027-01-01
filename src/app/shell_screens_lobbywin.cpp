@@ -3,6 +3,7 @@
 #include <cmath>
 #include <map>
 
+#include "omc/app/setting_trouble.hpp"
 #include "omc/app/shell_countdown.hpp"
 #include "omc/app/shell_page.hpp"
 #include "omc/app/shell_scene_lease.hpp"
@@ -136,7 +137,7 @@ void styled(Ui& ui, RetailGlue* rg, const Rect& r, const std::string& text, cons
         return;
     }
     if (out)
-        rg->draw_label(*out, ui.view_w(), ui.view_h(), r.x0, r.y0, r.x1, r.y1, text, style, float(ui.view_h()) / RetailGlue::kRefH * ui.zoom(), ui::FrameLook{}, 1.0f);
+        rg->draw_label(*out, ui.view_w(), ui.view_h(), r.x0, r.y0, r.x1, r.y1, text, style, RetailGlue::tall(ui.view_w(), ui.view_h()) / RetailGlue::kRefH * ui.zoom(), ui::FrameLook{}, 1.0f);
 }
 
 struct Seat {
@@ -171,7 +172,7 @@ struct Seats {
         if (s.row == 0) ok = ctx.settings.set_profile_race(LobbyRace(s.race));
         else
             ok = ctx.settings.set_opponent_race(LobbyRace(s.race)) && ctx.settings.set(ShellSettings::kAiDifficultyKey, std::to_string(std::max(1, s.diff)));
-        if (!ok) ctx.fx.toast("Setting could not be saved", true);
+        if (!ok) ctx.fx.toast(setting_trouble(), true);
     }
 };
 
@@ -292,7 +293,7 @@ struct LobbyWindow {
         Opts b;
         b.enabled = !frozen;
         b.hint = "Invite a player. Needs the online service.";
-        if (ui.button(pre + "add_player", p.r(1331.0f, 76.0f - over, 1465.0f, 102.0f + over), "Add Player", small, b)) ctx.fx.toast("Needs the online service.", true);
+        if (ui.button(pre + "add_player", p.r(1331.0f, 76.0f - over, 1465.0f, 102.0f + over), "Add Player", small, b)) ctx.fx.hint("Needs the online service.");
     }
 
     int group_of(const Seat& s) const {
@@ -468,9 +469,8 @@ struct LobbyWindow {
                 o.enabled = !frozen;
                 o.hint = "1v1, a team game or a free-for-all. A format needs as many start locations as it has players.";
                 if (ui.dropdown(did, dr, {"1v1", "2v2", "3v3", "4v4", "FFA"}, fmt, o) && !ctx.set_lobby_format(fmt))
-                    ctx.fx.toast(std::string(fmt == 4 ? "FFA" : std::to_string(fmt + 1) + "v" + std::to_string(fmt + 1)) + " needs " +
-                                     std::to_string(fmt == 4 ? 3 : 2 * (fmt + 1)) + " start locations - this map has " + std::to_string(ctx.map_start_count(selected)),
-                                 true);
+                    ctx.fx.hint(std::string(fmt == 4 ? "FFA" : std::to_string(fmt + 1) + "v" + std::to_string(fmt + 1)) + " needs " +
+                                     std::to_string(fmt == 4 ? 3 : 2 * (fmt + 1)) + " start locations - this map has " + std::to_string(ctx.map_start_count(selected)));
             } else if (key == "mode") {
                 std::string label = "1V1";
                 if (teams) {
@@ -496,7 +496,7 @@ struct LobbyWindow {
                 o.enabled = !frozen;
                 o.hint = "How fast the match runs. Ladder melee runs at Faster.";
                 if (ui.dropdown(did, dr, {"Slower", "Slow", "Normal", "Fast", "Faster"}, sp, o) && !ctx.settings.set(ShellSettings::kGameSpeedKey, std::to_string(sp)))
-                    ctx.fx.toast("Setting could not be saved", true);
+                    ctx.fx.toast(setting_trouble(), true);
             } else if (key == "locked") ui.dropdown(did, dr, {"Yes"}, v, off);
             else ui.dropdown(did, dr, {"Normal"}, v, off);
         }

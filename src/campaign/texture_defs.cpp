@@ -63,20 +63,25 @@ TextureDef TextureDefs::find(const std::string& id) const {
     return out;
 }
 
-bool put_texture(const formats::Model& body, formats::Model& to, const TextureDef& def, const std::string& file) {
+static bool declared_place(const std::string& path, const std::string& slot, const std::vector<TextureDeclare>& declares) {
+    return std::any_of(declares.begin(), declares.end(), [&](const TextureDeclare& d) { return !d.prefix.empty() && d.slot_of(path) == slot; });
+}
+
+bool put_texture(const formats::Model& body, formats::Model& to, const TextureDef& def, const std::string& file, const std::vector<TextureDeclare>& declares) {
     struct Place {
         std::size_t material, layer;
     };
     const std::string slot = lowered(def.slot), usage = lowered(def.layer);
-    std::vector<Place> named, only;
+    std::vector<Place> named, only, declared;
     for (std::size_t m = 0; m < body.materials.size(); ++m)
         for (std::size_t l = 0; l < body.materials[m].layers.size(); ++l) {
             const formats::M3Layer& layer = body.materials[m].layers[l];
             if (layer.image_path.empty() || (!usage.empty() && lowered(layer.usage) != usage)) continue;
             if (!usage.empty()) only.push_back({m, l});
             if (!slot.empty() && lowered(layer.image_path).find(slot) != std::string::npos) named.push_back({m, l});
+            if (!slot.empty() && declared_place(lowered(layer.image_path), slot, declares)) declared.push_back({m, l});
         }
-    const std::vector<Place>& at = named.empty() ? only : named;
+    const std::vector<Place>& at = !named.empty() ? named : !declared.empty() ? declared : only;
     const auto path = [&](const Place& p) { return lowered(body.materials[p.material].layers[p.layer].image_path); };
     const bool sure = !file.empty() && !at.empty() && std::all_of(at.begin(), at.end(), [&](const Place& p) { return path(p) == path(at.front()); });
     static const bool trace = std::getenv("OMC_TEXTURE_SELECT_TRACE") != nullptr;

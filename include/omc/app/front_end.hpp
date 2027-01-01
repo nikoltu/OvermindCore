@@ -1,5 +1,6 @@
 #pragma once
 
+#include "omc/app/kept_paint.hpp"
 #include "omc/app/display_question.hpp"
 #include "omc/app/replay_bar.hpp"
 #include "omc/platform/display_control.hpp"
@@ -33,6 +34,7 @@
 #include "omc/app/portrait_catalog.hpp"
 #include "omc/app/arena_map.hpp"
 #include "omc/app/score_pages.hpp"
+#include "omc/app/screen_layers.hpp"
 #include "omc/app/screen_router.hpp"
 #include "omc/app/shell_ui.hpp"
 #include "omc/app/shell_scale.hpp"
@@ -63,11 +65,16 @@ namespace omc::data {
 class Catalog;
 }
 
+namespace omc::video {
+class DialogFilms;
+}
+
 namespace omc::app {
 
 struct StartProgress;
 
 class MissionMatch;
+struct PortraitShot;
 class NetPlay;
 
 // Draws a map's terrain as a preview image (open ground green by height, blocked ground dark); false when there is no terrain or OMC_MINIMAP_TERRAIN_OLD is set.
@@ -79,6 +86,7 @@ struct Ctl;
 
 class FrontEnd {
     friend struct FrontEndProbe;
+    friend class ShipReport;
 public:
     FrontEnd(data::Catalog& cat, MeleeModels& models, casc::Storage& store);
     FrontEnd(data::Catalog& cat, MeleeModels& models, casc::Storage& store, const ArenaMap& arena);
@@ -96,6 +104,7 @@ public:
     ShellSettings& settings() { return settings_; }
     const ShellSettings& settings() const { return settings_; }
     const ShellFx& fx() const { return fx_; }
+    MenuSound& menu_sound() { return host_.menu_sound; }
 
     static void request_boot_screen(const std::string& name);
     bool follow_route(const std::string& trigger) { return router_.follow(trigger); }
@@ -145,7 +154,7 @@ public:
     void set_double_click_ms(double ms) { double_click_ms_ = ms; }
 
     void set_console_renderer(MeleeGame::ConsoleRenderer fn) { console_renderer_ = std::move(fn); }
-    const data::EnvLight& map_environment() const { return load_.current_env; }
+    const data::EnvLight& map_environment() const { return current_environment(); }
     void set_portrait_renderer(MeleeGame::PortraitRenderer fn) { portrait_renderer_ = std::move(fn); }
     void set_backdrop_renderer(MeleeGame::PortraitRenderer fn) { backdrop_.renderer = std::move(fn); }
     void set_backdrop_scene_renderer(GlueBackdrop::SceneRenderer fn) { backdrop_.scene_renderer = std::move(fn); }
@@ -166,10 +175,10 @@ public:
     void set_portrait_full_rate(bool on) { portrait_full_rate_ = on; }
     void apply_performance_settings();
 
-    const data::EnvLight& current_environment() const { return load_.current_env; }
+    const data::EnvLight& current_environment() const { return load_.worker.busy() ? load_.shown_env : load_.current_env; }
     void set_ground_fog(bool on) { ground_fog_ = on; if (skirmish_) skirmish_->set_ground_fog(on); }
     void set_reveal_map(bool on) { reveal_map_ = on; if (skirmish_) skirmish_->set_reveal_map(on); }
-    const render::FogField* ground_fog() const { return skirmish_ ? skirmish_->ground_fog() : nullptr; }
+    const render::FogField* ground_fog() const { return !load_.worker.busy() && skirmish_ ? skirmish_->ground_fog() : nullptr; }
 
     void enter_skirmish() { start_skirmish(); }
 
@@ -182,12 +191,19 @@ public:
     void set_saves_dir(std::string dir) { recordings_.saves_dir = std::move(dir); }
     const std::string& saves_dir() const { return recordings_.saves_dir; }
     std::string save_game();
-    std::string save_game_as(const std::string& name, std::string* why = nullptr);
+    void keep_background(bool leaving = true);
+    void keep_scene();
+    bool scene_is_kept();
+    void keep_purchase(float dt_ms);
+    bool resume_log(OrderLog log, const std::string& path, std::string* why, bool anyway = false);
+    LeftGame keep_before_load(std::string& problem);
+    void drop_kept_before_load();
+    std::string save_game_as(const std::string& name, std::string* why = nullptr, std::function<void(bool)> done = {});
     static bool save_name_allowed(const std::string& name);
     std::string autosave_dir() const { return recordings_.autosave_dir(); }
     static constexpr std::size_t kAutosavesKept = ReplaySaves::kAutosavesKept;
     const MissionRerun& mission_rerun() const { return campaign_.rerun; }
-    bool load_save(const std::string& path, std::string* why = nullptr);
+    bool load_save(const std::string& path, std::string* why = nullptr, bool anyway = false);
     const std::vector<ReplayEntry>& replays() const { return recordings_.replays; }
     bool replay_pending() const { return recordings_.replay_pending; }
     const std::string& last_recorded_replay() const { return recordings_.last_recorded_replay; }
@@ -229,8 +245,8 @@ public:
     const std::vector<ScoreRow>& last_score() const { return host_.last_score; }
     void clear_score() { host_.last_score.clear(); }
     void draw_score_table(std::uint32_t view_w, std::uint32_t view_h, std::vector<std::uint8_t>& out) const { host_.draw_score_table(view_w, view_h, out, lobby_.p0_pick, lobby_.p1_pick); }
-    MeleeGame* active_match() { return skirmish_.get(); }
-    const formats::LoadedMap* active_map() const { return load_.real_map.get(); }
+    MeleeGame* active_match() { return load_.worker.busy() ? nullptr : skirmish_.get(); }
+    const formats::LoadedMap* active_map() const { return load_.worker.busy() ? nullptr : load_.real_map.get(); }
 
     void set_menu_data_dir(std::string dir) {
         menu_data_dir_ = std::move(dir);
@@ -349,6 +365,7 @@ private:
 
     ReplaySaves recordings_;
     NetLobby lobby_;
+    NetLobby lobby_shown_;
     MapSetup setup_;
     ShellSettings settings_;
     ShellFx fx_;
@@ -361,6 +378,9 @@ private:
     ScreenId last_drawn_ = ScreenId::Count;
     bool portrait_full_rate_ = false;
     bool observe_next_ = false;
+    bool canvas_alone(std::uint32_t view_w, std::uint32_t view_h) const;
+    bool story_window_alone(std::uint32_t view_w, std::uint32_t view_h, std::vector<std::uint8_t>& out);
+    bool over_standing(std::uint32_t view_w, std::uint32_t view_h, std::vector<std::uint8_t>& out, const std::function<void()>& under, const KeptPaint::Draw& draw);
     void build_overlay_body(std::uint32_t view_w, std::uint32_t view_h, std::vector<std::uint8_t>& out);
     void paint_replay_screen(std::uint32_t view_w, std::uint32_t view_h, std::vector<std::uint8_t>& out);
     void paint_match_screen(std::uint32_t view_w, std::uint32_t view_h, std::vector<std::uint8_t>& out);
@@ -393,38 +413,73 @@ private:
     static bool flow_old();
     static std::uint64_t new_match_seed();
     static constexpr const char* kFileNotWritten = "The file could not be written.";
+    std::string save_trouble(const std::string& words) const;
     std::string mission_save_problem() const;
-    bool write_match_log(const std::string& path, std::string* why = nullptr);
+    bool write_match_log(const std::string& path, std::function<void(bool)> done, std::string* why = nullptr, bool view = false);
     void autosave(const char* moment);
+    void tell_room_of_save(bool done);
+    std::string room_for_autosave(const char* moment);
+    void forget_ended_match();
     bool mission_map_present(const std::string& map_path) const;
     void read_campaign_flows() { campaign_.read_flows(store_); }
     void restore_mission_choice(const OrderLog& log);
     MissionStart mission_start() const { return campaign_.mission_start(recordings_.replay_pending ? &recordings_.replay_log_pending : nullptr); }
     bool prepare_watch(OrderLog log, const std::string& name, std::string& why);
     bool restart_last_mission(const char* via);
+    void forget_lost_try();
+    void remember_lost_try();
     void open_saves_over_match();
     void step_rerun(const render::InputState& in);
-    void leave_rerun(std::string message);
+    void leave_rerun(std::string message, bool failed = true);
+    bool rerun_without_state();
     void report_bank_failure();
     using SaveWindow = omc::app::SaveWindow;
     using LastMission = omc::app::LastMission;
     void drop_pending_replay() { recordings_.drop_pending(); }
     using StoryDialogs = omc::app::StoryDialogs;
     void story_dialog_input(render::InputState& in);
+    void touch_guard(render::InputState& in);
+    void touch_cover();
+    bool touch_shut_ = false;
+    void walk_room(render::InputState& in);
+    std::shared_ptr<class RoomWalk> room_walk_;
+    ui::PaintImage story_model_picture(const PortraitShot& shot); void portrait_told(std::int32_t portrait);
     void story_dialog_paint(std::uint32_t view_w, std::uint32_t view_h, std::vector<std::uint8_t>& out);
     using StoryOverlay = omc::app::StoryOverlay;
+    video::DialogFilms& portrait_films();
+    bool portrait_films_begun();
+    void open_from_menu(const render::InputState& in);
+    bool step_held(const render::InputState& in, float dt_ms);
     void story_overlay_paint(std::uint32_t view_w, std::uint32_t view_h, std::vector<std::uint8_t>& out);
     void story_paint(std::uint32_t view_w, std::uint32_t view_h, std::vector<std::uint8_t>& out);
-    void story_camera(bool stays, render::Camera& cam);
-    void story_screens(bool stays);
+    void story_camera(bool stays, float aspect, render::Camera& cam);
+    void story_sky(bool stays, std::vector<render::SceneInstance>& scene, const render::Camera& cam);
+    void story_screens(bool stays, std::uint32_t view_w, std::uint32_t view_h);
+    void story_films_free();
+    void story_dialog_films_free();
     void record_mission_win();
+    void keep_awards();
+    void read_achievements();
     using PlanetScreen = omc::app::PlanetScreen;
     void story_planet_input(render::InputState& in, float dt_ms);
+    void story_window_input(render::InputState& in, float dt_ms);
+    OpenLayers open_layers() const;
     bool question_over_panel() const;
     void leave_victory(bool again);
+    void keep_transition(const campaign::MissionScript& script);
+    void keep_quit_victory();
+    void close_star_window();
+    void trace_room(const render::Camera& cam);
+    void note_open_victory();
     bool planet_window_input(PlanetScreen& s, const campaign::MissionScript::PlanetPanel& panel, render::InputState& in, float dt_ms);
+    struct ReportAward report_award(const std::string& id);
+    void follow_models(RetailGlue& glue);
+    void foresee_windows();
+    bool room_models_ready(MeleeGame& game);
+    bool planet_picture_ready(const std::string& link, int kind);
     ui::PaintImage planet_window_picture(PlanetScreen& s, const std::string& link, int kind, int w, int h);
-    std::vector<std::uint8_t> planet_window_unit(const std::string& unit, int w, int h, float time_ms);
+    std::vector<std::uint8_t> planet_window_icon(const std::string& link, int w, int h, float time_ms);
+    std::vector<std::uint8_t> planet_window_unit(const std::string& unit, int w, int h, float time_ms, float turned = 0.0f);
     bool planet_window_paint(std::uint32_t view_w, std::uint32_t view_h, std::vector<std::uint8_t>& out);
     void story_planet_paint(std::uint32_t view_w, std::uint32_t view_h, std::vector<std::uint8_t>& out);
     std::string story_next_path() const;
@@ -432,14 +487,26 @@ private:
     bool story_continue();
     void story_begin();
     void story_finish();
+    bool side_map_over() const;
+    void side_map_finish();
+    void ending_prepare();
+    void scene_films_prepare();
+    bool ending_begin();
+    void ending_input(render::InputState& in, float dt_ms);
+    void ending_paint(std::uint32_t view_w, std::uint32_t view_h, std::vector<std::uint8_t>& out);
+    void ending_finish();
     void story_leave();
     void story_light();
-    void story_view_camera(render::Camera& cam);
+    void story_view_camera(float aspect, render::Camera& cam);
     void release_match() {
+        recordings_.writer.wait();
+        story_films_free();
         story_leave();
         campaign_.rerun.clear();
+        forget_ended_match();
         host_.result_kept = host_.result_returned = false;
         net_finish();
+        remember_lost_try();
         campaign_.mission_match.reset();
         capture_score();
         capture_players();
@@ -494,6 +561,8 @@ private:
     bool overlay_quit_held_ = false;
     bool settings_over_match() const;
     bool result_over_match() const;
+    bool lost_mission_window() const;
+    void end_mission(EndGameChoice choice);
     std::string newest_save() const { return recordings_.newest_save(); }
     void remember_watched_match();
     void finish_watched_match();
@@ -525,17 +594,24 @@ public:
 private:
     void plan_load();
     bool step_load(std::uint32_t view_w, std::uint32_t view_h);
+    bool load_aside(const LoadStep& step);
+    void run_load_step(const LoadStep& step, std::uint32_t view_w, std::uint32_t view_h);
+    void warm_loading_screen();
+    void prepare_match_models(const MeleeGame& game);
+    void plan_effect_models(const MeleeGame& game, const MissionMatch* mission);
     bool run_start_stage(MatchStart& st, StartStage stage);
     bool start_stage(MatchStart& st, StartStage stage);
     bool start_setup(MatchStart& st);
     bool start_on_arena(MatchStart& st);
     bool start_on_map(MatchStart& st);
+    int mission_level(const MatchStart& st) const;
     MeleeGameConfig game_config(const MatchStart& st) const;
     void start_game(const MatchStart& st);
     void give_map_heights(MatchStart& st);
     void start_world(MatchStart& st);
     void start_mission_script(const MatchStart& st);
     void start_scenery(const MatchStart& st);
+    void read_upgrades_ahead();
     void start_upgrades();
     void start_rules(MatchStart& st);
     bool start_finish(const MatchStart& st);
@@ -545,6 +621,7 @@ private:
 
     void capture_score();
     void set_two_player_races(Race r0, Race r1) { lobby_.set_races(r0, r1); }
+    const NetLobby& seen_lobby() const { return load_.worker.busy() ? lobby_shown_ : lobby_; }
     Race race_of(std::size_t p) const { return p < lobby_.slots.size() ? lobby_.slots[p].race : Race::Terran; }
     int own_seat() const { return lobby_.own_seat(); }
     std::string seat_name(int seat) const { return lobby_.seat_name(seat, settings_.profile_name()); }
@@ -559,6 +636,9 @@ private:
     bool coll_loaded_ = false;
     AchievementCatalog ach_catalog_;
     bool ach_loaded_ = false;
+    std::size_t awards_kept_ = 0;
+    std::map<std::string, std::int64_t> award_counts_kept_;
+    bool awards_fresh_ = true;
     void capture_players();
 
     std::function<void()> maps_folder_cb_;
@@ -578,6 +658,9 @@ private:
     std::unique_ptr<RetailGlue> retail_;
     std::unique_ptr<shell::UiSkin> glue_skin_;
     MenuBackdrop backdrop_;
+    KeptPaint over_match_;
+    std::uint64_t under_key_ = 0;
+    double under_ms_ = 0.0;
     double glue_clock_ms_ = 0.0;
     void release_menu_caches();
     std::string ui_signature(std::uint32_t view_w, std::uint32_t view_h, bool pointer = true) const;

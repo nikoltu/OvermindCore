@@ -1,5 +1,7 @@
 #include "scene_emitter.hpp"
 
+#include "omc/render/clip_clock.hpp"
+
 namespace omc::app {
 
 static bool same_placement(const formats::PlacedDoodad& a, const formats::PlacedDoodad& b) {
@@ -16,7 +18,7 @@ static bool on_creep(const sim::CreepGrid& grid, float x, float y) {
 
 void SceneEmitter::emit_fluff() {
     static const bool kFluffOnCreepOld = std::getenv("OMC_FLUFF_ON_CREEP_OLD") != nullptr;
-    if (scene_.fluff && models_ && ui_store_) {
+    if (scene_.fluff && models_ && ui_store_ && scene_.script_ground.shows(campaign::GroundState::kDoodads)) {
         static const float kFluffRange = std::getenv("OMC_FLUFF_RANGE")
             ? float(std::atof(std::getenv("OMC_FLUFF_RANGE"))) : 40.0f;
         const float fx = camera_.control.focus.x, fy = camera_.control.focus.y;
@@ -38,6 +40,7 @@ void SceneEmitter::emit_fluff() {
             if (!dd.model) continue;
             render::SceneInstance inst;
             inst.model = dd.model;
+            inst.source_id = render::source_id(render::SourceKind::Fluff, di);
             inst.world = dd.world;
             inst.team = {0, 0, 0, -2.0f};
             inst.seq = -1;
@@ -80,6 +83,7 @@ bool SceneEmitter::script_doodad(const formats::PlacedDoodad& d, const MatchScen
                                                    std::size_t(ts->sequence) < inst.model->sequences.size()) {
         inst.seq = ts->sequence;
         inst.time_ms = ts->time_ms;
+        render::show_turns(inst, ts->looped ? 1 : 0);
         ++script_actors_.doodad_drawn;
         scene.push_back(inst);
         return false;
@@ -95,18 +99,20 @@ void SceneEmitter::emit_doodad(const formats::PlacedDoodad& d, MatchScene::Dooda
     if (dd.thin_at != 0 && density >= dd.thin_at) return;
     render::SceneInstance inst;
     inst.model = dd.model;
+    inst.source_id = render::source_id(render::SourceKind::Placed, dd.seed);
     inst.world = dd.world;
     inst.team = {0, 0, 0, -2.0f};
     inst.seq = dd.seq;
     if (!script_doodad(d, dd, inst)) return;
     if (kDoodadClock && inst.seq >= 0 && std::size_t(inst.seq) < dd.model->sequences.size()) {
         const double len = double(dd.model->sequences[std::size_t(inst.seq)].length_ms());
-        if (len > 0.0) inst.time_ms = float(std::fmod(clock_ms_, len));
+        if (len > 0.0) render::show_clip(inst, render::clip_clock(clock_ms_, len));
     }
     if (kDoodadTakes && kDoodadClock && inst.seq >= 0) {
         float take_ms = 0.0f;
         const int take = render::select_variation(*dd.model, *dd.takes, dd.seed, double(clock_ms_), &take_ms, dd.walk);
         if (take >= 0) {
+            if (dd.takes->cands.size() > 1) render::show_turns(inst, clock_ms_ > double(take_ms) + 1.0 ? 1 : 0);
             inst.seq = take;
             inst.time_ms = take_ms;
         }
@@ -157,7 +163,7 @@ void SceneEmitter::emit_traced_doodad(const formats::PlacedDoodad& d, const Dood
     inst.seq = render::select_sequence(*dm, {"Stand"}, dseed);
     if (kDoodadClock && inst.seq >= 0 && std::size_t(inst.seq) < dm->sequences.size()) {
         const double len = double(dm->sequences[std::size_t(inst.seq)].length_ms());
-        if (len > 0.0) inst.time_ms = float(std::fmod(clock_ms_, len));
+        if (len > 0.0) render::show_clip(inst, render::clip_clock(clock_ms_, len));
     }
     if (kDoodadTakes && kDoodadClock && inst.seq >= 0) {
         float take_ms = 0.0f;
@@ -183,7 +189,7 @@ void SceneEmitter::emit_traced_doodad(const formats::PlacedDoodad& d, const Dood
 }
 
 void SceneEmitter::emit_doodads() {
-    if (!scene_.doodads || !models_ || !ui_store_) return;
+    if (!scene_.doodads || !models_ || !ui_store_ || !scene_.script_ground.shows(campaign::GroundState::kDoodads)) return;
     const DoodadSwitches env{OMC_ENV_ONCE("OMC_DOODAD_VAR"), OMC_ENV_ONCE("OMC_DOODAD_SKIP"),
                              OMC_ENV_ONCE("OMC_DOODAD_XFORM"), OMC_ENV_ONCE("OMC_DOODAD_SEQ")};
     const bool reuse = !env.var && !env.skip && !env.xform && !env.seq;
@@ -199,7 +205,9 @@ void SceneEmitter::emit_doodads() {
 }
 
 void SceneEmitter::emit_cliffs() {
-    if (scene_.cliffs) scene.insert(scene.end(), scene_.cliffs->begin(), scene_.cliffs->end());
+    if (!scene_.cliffs || !scene_.script_ground.shows(campaign::GroundState::kTerrain)) return;
+    const std::vector<render::SceneInstance>& cliffs = scene_.script_ground.hidden_cells.empty() ? *scene_.cliffs : scene_.cliffs_shown;
+    scene.insert(scene.end(), cliffs.begin(), cliffs.end());
 }
 
 }

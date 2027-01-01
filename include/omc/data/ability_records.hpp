@@ -15,6 +15,7 @@ struct CommandCardSlot {
     std::string requirements;
     int row = -1;
     int col = -1;
+    bool glossary = true;
 };
 
 struct CommandCardLayout {
@@ -30,6 +31,7 @@ struct AbilityCardButton {
     int row = -1;
     int col = -1;
     int card = 0;
+    bool glossary = true;
 };
 
 struct AbilityAutocast {
@@ -37,6 +39,7 @@ struct AbilityAutocast {
     bool on_by_default = false;
     double range = 0.0;
     bool targets_allies = false;
+    bool acquire_attackers = false;
 };
 
 struct PhaseShiftInfo {
@@ -148,6 +151,8 @@ struct AbilInfoRow {
     bool requirement_written = false;
     int unit_count = 1;
     double warp_charge = 0;
+    std::string effect;
+    std::string location;
     bool is_gas = false;
     bool self_macro = false;
 };

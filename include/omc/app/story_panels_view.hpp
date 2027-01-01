@@ -14,6 +14,8 @@
 
 namespace omc::app {
 
+class RetailGlue;
+
 enum class StoryPicture : std::uint8_t { Image, Model, Film };
 
 using StoryPictures = std::function<ui::PaintImage(StoryPicture kind, const std::string& name, int w, int h, double clock_ms)>;
@@ -56,6 +58,7 @@ struct StoryTemplate {
     ui::Frame root;
     std::vector<StoryBinding> bindings;
     ui::SolveOptions options;
+    RetailGlue* glue = nullptr;
     std::function<ui::PaintImage(const std::string& ref)> image;
     decltype(ui::PaintEnv::label) label;
     float ref_height = 1200.0f;

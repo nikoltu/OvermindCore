@@ -22,15 +22,18 @@
 #include "omc/app/boot.hpp"
 #include "omc/app/casc_maps.hpp"
 #include "omc/app/frame_monitor.hpp"
+#include "omc/app/frame_report.hpp"
 #include "omc/app/front_end.hpp"
 #include "omc/app/glue_backdrop.hpp"
 #include "omc/app/ui_repaint.hpp"
+#include "omc/app/unit_pictures.hpp"
 #include "omc/app/install.hpp"
 #include "omc/app/replay_orders.hpp"
 #include "omc/app/map_list.hpp"
 #include "omc/app/melee_models.hpp"
 #include "omc/app/mission_overlay.hpp"
 #include "omc/app/net_session.hpp"
+#include "omc/app/plan_hand.hpp"
 #include "omc/app/platform.hpp"
 #include "omc/platform/app_host.hpp"
 #include "omc/app/start_maps.hpp"
@@ -54,6 +57,7 @@
 #include "omc/render/input_script.hpp"
 #include "omc/render/offscreen.hpp"
 #include "omc/render/overlay_pass.hpp"
+#include "omc/render/pipeline_store.hpp"
 #include "omc/render/scene.hpp"
 #include "omc/render/scene_kept.hpp"
 #include "omc/render/terrain_tex.hpp"
@@ -194,6 +198,7 @@ public:
     void draw(app::FrontEnd& fe, std::uint32_t view_w, std::uint32_t view_h, std::vector<std::uint8_t>& out) {
         std::vector<std::string> lines = overlay_.lines(now_ms());
         if (lines.empty()) return;
+        render::menu_layers().news.ground(out);
         float sx = 1.0f, sy = 1.0f;
         int ww = 0, wh = 0;
         omc::platform::host_window_size(ww, wh);
@@ -243,6 +248,8 @@ private:
 
 app::InstallInfo resolve_install() {
     app::set_campaign_bank_root(omc::platform::u8string(omc::platform::u8path(plat::config_path()).parent_path()));
+    app::pay_left_victory();
+    if (plat::config_started_empty()) plat::set_config(app::ShellSettings::kFirstLevelKey, app::ShellSettings::kFirstLevelWaits);
     std::string root = plat::get_config("install_root");
     const std::string chosen = omc::platform::host_data_folder();
     if (!chosen.empty()) root = chosen;
@@ -347,6 +354,10 @@ public:
                 if (!fe_.step(in, tick_ms, scene, cam)) break;
                 fe_.build_overlay(view_w_, view_h_, overlay);
                 if (!fe_.active_match()) break;
+                if (fe_.active_match()->mission_hooks().hold.waits(fe_.active_match()->pause_menu_open())) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                    --guard;
+                }
             }
             game = fe_.active_match();
             if (!game) return before;
@@ -458,6 +469,7 @@ struct HeadlessMove {
 struct StartArgs {
     bool want_listen = false, want_skirmish = false;
     std::vector<std::pair<int, std::string>> png_at;
+    render::LastPainted last_painted;
     std::uint32_t canvas_w = 1280, canvas_h = 720;
     uint32_t exit_after = 0;
     std::vector<std::pair<int, std::pair<float, float>>> cam_at;
@@ -725,6 +737,7 @@ struct Boot {
         if (std::getenv("OMC_MEM_TRACE")) render::mem_mark_fn() = [this](const char* s) { mem_mark(s); };
         const auto start_t0 = std::chrono::steady_clock::now();
         casc::set_default_cache_dir(omc::platform::u8string(omc::platform::u8path(plat::config_path()).parent_path() / "cache"));
+        render::set_pipeline_path(omc::platform::u8string(omc::platform::u8path(plat::config_path()).parent_path() / "cache" / "pipelines.bin"));
         return start_t0;
     }
 
@@ -799,12 +812,14 @@ struct Client : StartArgs {
     omc::api::Server server;
 #endif
     std::optional<app::StartJob> start_job, menu_job;
-    const bool menu_in_window = maps_in_window && !std::getenv("OMC_START_MENU_OLD") && !render::frame_prof().on;
-    bool maps_wait = maps_in_window, first_frame = true;
+    const bool menu_in_window = maps_in_window && !std::getenv("OMC_START_MENU_OLD");
+    bool maps_wait = maps_in_window, first_frame = true, first_shown = false;
     float start_part = 0.0f;
 
     Client(StartArgs& args, Boot& b)
         : StartArgs(std::move(args)), boot(b), info(b.info), perf(b.perf), store(b.store), cat(b.cat), models(b.models), splash(b.splash), splash_part(b.splash_part), fe(cat, models, store) {}
+
+    ~Client() { app::stop_frame_report(); }
 
     void mem_mark(const std::string& stage) { boot.mem_mark(stage); }
     void start_mark(const char* what) const { boot.start_mark(what); }
@@ -863,6 +878,10 @@ struct Client : StartArgs {
         set_renderers();
         set_folders();
         fe.set_texture_callback([&](formats::Model& ground, const formats::LoadedMap& lm) { render::texture_map_ground(ground, store, lm); });
+        app::unit_pictures() = [](const formats::Model& m, const casc::Storage& from) {
+            if (!render::world_async_loads()) return true;
+            return render::upload_slices_old() ? render::request_model_textures(m, &from, std::string(), 0) : render::model_uploaded(m);
+        };
         return true;
     }
 
@@ -1344,11 +1363,15 @@ struct Client : StartArgs {
         perf.frame(fe, in.view_w, in.view_h);
         try {
             static int cam_frame = 0;
-            ++cam_frame;
-            aim_camera(cam_frame);
-            if (cam_frame == 2 || cam_frame % 60 == 0) count_memory(cam_frame);
-            change_units(cam_frame);
-            render::InputState scripted = scripted_input(in, cam_frame);
+            const bool waits = frames_wait();
+            render::InputState scripted = in;
+            if (!waits) {
+                ++cam_frame;
+                aim_camera(cam_frame);
+                if (cam_frame == 2 || cam_frame % 60 == 0) count_memory(cam_frame);
+                change_units(cam_frame);
+                scripted = scripted_input(in, cam_frame);
+            }
             if (const char* us = std::getenv("OMC_UNIT_STATUS"); us && fe.active_match()) {
                 using M = render::UnitOverlay::StatusBarOptions::Mode;
                 const std::string s = us;
@@ -1361,25 +1384,38 @@ struct Client : StartArgs {
                 else fm->no_selection();
             }
             { OMC_PROF_SCOPE("fe.overlay"); fe.build_overlay(in.view_w, in.view_h, overlay); }
+            app::frame_report_window(fe);
             render::set_os_cursor_hidden(fe.cursor_drawn());
             frame_failures = 0;
             static int frame_index = 0;
-            ++frame_index;
+            if (!waits) ++frame_index;
             morph_units();
-            for (const auto& pa : png_at)
-                if (pa.first == frame_index) write_picture(pa, in, scene, cam, overlay);
+            if (!waits && !png_at.empty()) {
+                std::vector<std::uint8_t>& painted = last_painted.after(overlay);
+                for (const auto& pa : png_at)
+                    if (pa.first == frame_index) write_picture(pa, in, scene, cam, painted);
+            }
         } catch (const std::exception& e) {
             std::fprintf(stderr, "overmindcore: frame error: %s\n", e.what());
             cont = ++frame_failures < 120;
         }
-        return cont;
+        static const bool plan_leaves = std::getenv("OMC_PLAN_LEAVES") != nullptr;
+        return cont && !(plan_leaves && app::plan_over());
+    }
+
+    bool frames_wait() {
+        static const bool old = std::getenv("OMC_SCRIPT_FRAMES_OLD") != nullptr;
+        app::MeleeGame* g = fe.active_match();
+        return !old && g && g->mission_hooks().hold.waits(g->pause_menu_open());
     }
 
     void prepare_run() {
         app::start_frame_monitor(plat::get_config("frame_monitor"), plat::config_path());
+        app::start_frame_report(plat::config_path(), exit_after ? 1 : render::frames_in_flight());
         fe.set_reveal_map(no_fog);
         fe.set_ground_fog(!no_fog);
         fe.set_software_cursor(png_at.empty());
+        if (png_at.empty() && !headless) fe.menu_sound().request(app::MenuSound::Output::Device);
         fe.set_portrait_full_rate(!png_at.empty());
         fe.set_backdrop_release([] { render::release_kept_scenes(); });
         if (const char* wc = std::getenv("OMC_WALL_CLOCK_AT")) {
@@ -1475,10 +1511,13 @@ struct Client : StartArgs {
             hin.key_tokens.clear();
             hin.quit = false;
             float hdt = 1000.0f / 60.0f;
-            headless_input(moves, f, hin, hdt);
+            const bool waits = frames_wait();
+            if (!waits) headless_input(moves, f, hin, hdt);
+            else std::this_thread::sleep_for(std::chrono::milliseconds(1));
             hscene.clear();
             bool go = false;
             { OMC_PROF_SCOPE("frame_cb"); go = frame(hin, hdt, hscene, hcam, hoverlay); }
+            if (waits) --f;
             render::frame_prof_count("units", fe.active_match() ? double(fe.active_match()->world().units().size()) : 0.0);
             render::frame_prof_count("instances", double(hscene.size()));
             render::frame_prof_count("ahead.pending_mb", double(render::scene_ahead_stats().pending_bytes) / 1048576.0);
@@ -1512,8 +1551,16 @@ struct Client : StartArgs {
             return !in.quit;
         }
         if (!first_frame) splash.reset();
+        if (!first_frame && !first_shown) {
+            first_shown = true;
+            render::pipelines_proven();
+        }
         const bool more = frame(in, dt_ms, scene, cam, overlay);
-        if (first_frame) start_mark("first menu frame built");
+        if (first_frame) {
+            start_mark("first menu frame built");
+            start_mark(render::pipelines_line().c_str());
+            render::save_pipelines();
+        }
         first_frame = false;
         return more;
     }
@@ -1521,6 +1568,7 @@ struct Client : StartArgs {
     int run_window() {
         if (maps_in_window) start_job.emplace([this](app::StartProgress& progress) { find_maps(progress); });
         try {
+            omc::platform::host_on_background([this] { fe.keep_background(); });
             render::WindowResult r = render::run_game_window(
                 [this](const render::InputState& in, float dt_ms, std::vector<render::SceneInstance>& scene, render::Camera& cam, std::vector<std::uint8_t>& overlay) {
                     return window_frame(in, dt_ms, scene, cam, overlay);
@@ -1528,6 +1576,7 @@ struct Client : StartArgs {
                 &store, canvas_w, canvas_h, "", exit_after, [&] { return fe.current_environment(); },
                 app::melee_shadow_clip(cat),
                 [&]() -> const render::FogField* { return fe.ground_fog(); });
+            omc::platform::host_on_background(nullptr);
             splash.reset();
             if (!r.created) {
                 plat::alert(omc::identity::kName, "Could not open a display window (Vulkan/WSI unavailable).");

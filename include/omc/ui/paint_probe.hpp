@@ -47,6 +47,15 @@ struct PaintHash {
             word(v);
         }
     }
+    void every(const std::uint8_t* p, std::size_t bytes) {
+        constexpr std::size_t kStride = 32;
+        word(bytes);
+        for (std::size_t i = 0; i + 8 <= bytes; i += kStride) {
+            std::uint64_t v = 0;
+            std::memcpy(&v, p + i, 8);
+            word(v);
+        }
+    }
     void image(const std::uint8_t* p, std::uint32_t w, std::uint32_t hgt) {
         add(reinterpret_cast<std::uintptr_t>(p), w, hgt);
         pixels(p, std::size_t(w) * hgt * 4);

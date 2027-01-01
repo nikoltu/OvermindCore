@@ -19,12 +19,17 @@ public:
         return *pool;
     }
 
+    static bool& here_only() {
+        static thread_local bool on = false;
+        return on;
+    }
+
     int workers() const { return int(threads_.size()); }
 
     void run(int y0, int y1, int chunk, const std::function<void(int, int)>& fn) {
         if (y1 <= y0) return;
         bool expected = false;
-        if (threads_.empty() || !busy_.compare_exchange_strong(expected, true)) {
+        if (threads_.empty() || here_only() || !busy_.compare_exchange_strong(expected, true)) {
             fn(y0, y1);
             return;
         }

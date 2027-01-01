@@ -10,6 +10,7 @@
 #include "omc/app/ui_repaint.hpp"
 #include "omc/core/frame_prof.hpp"
 #include "omc/render/menu_layers.hpp"
+#include "omc/ui/blur_sheet.hpp"
 #include "omc/ui/paint_probe.hpp"
 
 namespace omc::app {
@@ -167,6 +168,13 @@ const GlueBackdrop::Frame* MenuBackdrop::frame(casc::Storage& store, MeleeModels
 
 void MenuBackdrop::feed(casc::Storage& store, data::Catalog& cat, double clock_ms) {
     render::MenuLayers& l = render::menu_layers();
+    if (!next_path.empty() && renderer) {
+        layer_idle_frames = 0;
+        if (!worker) worker = std::make_unique<MenuBackdropWorker>(store, cat, renderer, scene_renderer);
+        worker->want(next_path, layer_w, layer_h, clock_ms);
+        if (layer_settle) worker->settle();
+        return;
+    }
     if (layer_path.empty()) {
         l.back.reset();
         l.over.reset();
@@ -189,6 +197,93 @@ void MenuBackdrop::feed(casc::Storage& store, data::Catalog& cat, double clock_m
 }
 
 bool MenuBackdrop::failed(const std::string& path) const { return worker && worker->failed(path); }
+
+bool MenuBackdrop::back_missing(const std::string& path) const {
+    return renderer && !path.empty() && !failed(path) && !(worker && worker->shown().path == path);
+}
+
+bool MenuBackdrop::turns(ScreenId from, ScreenId to) {
+    const auto page = [](ScreenId id) {
+        switch (id) {
+            case ScreenId::GlueRoot:
+            case ScreenId::Home:
+            case ScreenId::Campaign:
+            case ScreenId::VersusAI:
+            case ScreenId::VersusTraining:
+            case ScreenId::VersusTeams:
+            case ScreenId::VersusTournaments:
+            case ScreenId::Custom:
+            case ScreenId::CustomLobbies:
+            case ScreenId::CustomArcade:
+            case ScreenId::CustomCampaigns:
+            case ScreenId::Collection:
+            case ScreenId::Coop:
+            case ScreenId::CoopMissions:
+            case ScreenId::Help:
+            case ScreenId::Tutorial:
+            case ScreenId::Friends:
+            case ScreenId::Challenges:
+            case ScreenId::Archives:
+            case ScreenId::Achievements:
+            case ScreenId::Ladders:
+            case ScreenId::MatchHistory:
+            case ScreenId::ReplayBrowse:
+            case ScreenId::Credits: return true;
+            default: return false;
+        }
+    };
+    const bool dialog = to == ScreenId::Options || to == ScreenId::LoadGame || to == ScreenId::CampaignDifficulty || to == ScreenId::MapInfo ||
+                        to == ScreenId::Profile || to == ScreenId::Portraits || to == ScreenId::Hotkeys;
+    return from != to && page(from) && (page(to) || dialog);
+}
+
+void MenuBackdrop::drop_coming() {
+    if (coming && ahead) ahead->let_go(MenuAhead::kComing);
+    coming.reset();
+}
+
+bool MenuBackdrop::ready(const MenuPainter& menu) {
+    const render::MenuLayers& l = render::menu_layers();
+    if (!ahead) return true;
+    OMC_PROF_SCOPE("ui.probe_next");
+    ui::PaintProbe& probe = ui::paint_probe();
+    UiRepaint& rp = ui_repaint();
+    const UiRepaint seen = rp;
+    const ui::BlurSheet blurs = ui::blur_sheet();
+    const std::string path = layer_path, film = cutscene;
+    const bool moved = layer_moved, front = layer_front_seen;
+    std::vector<std::uint8_t> page, page_front;
+    page.swap(layer_page);
+    page_front.swap(layer_front);
+    bool stuck = false;
+    {
+        const MenuAhead::Pass pass(ahead.get(), true, MenuAhead::kComing);
+        probe.begin(int(l.w), int(l.h));
+        layer_path.clear();
+        try {
+            layer_pass(menu, ui::PaintRect{0, 0, int(l.w), int(l.h)}, true);
+        } catch (const MenuPending&) {
+            stuck = true;
+            probe.ox = probe.oy = probe.layer = 0;
+            layer_target = layer_front_target = nullptr;
+            if (menu.retail) menu.retail->reset_pass();
+        }
+        stuck = stuck || pass.held();
+    }
+    if (!stuck && back_missing(layer_path)) {
+        next_path = layer_path;
+        stuck = true;
+    }
+    layer_path = path;
+    cutscene = film;
+    layer_moved = moved;
+    layer_front_seen = front;
+    layer_page.swap(page);
+    layer_front.swap(page_front);
+    rp = seen;
+    ui::blur_sheet() = blurs;
+    return !stuck;
+}
 
 bool MenuBackdrop::front_marker() {
     render::MenuLayers& l = render::menu_layers();
@@ -236,12 +331,13 @@ bool MenuBackdrop::layer_pass(const MenuPainter& menu, const ui::PaintRect& rect
     if (!outside) {
         const LayerPaint scope(at, probe);
         if (zoomed) ui::paint_span() = ui::PaintSpan{true, int(pw)};
-        done = menu.paint(pw, ph, zoomed ? &win : nullptr, target, zoomed ? &seen : nullptr);
+        done = menu.paint(pw, ph, zoomed ? &win : nullptr, target, zoomed || (probe && next_top != int(menu.top)) ? &seen : nullptr);
         span = ui::paint_span();
     }
     if (layer_front_seen && l.over_front && !probe && !outside) target.swap(front);
     layer_target = layer_front_target = nullptr;
     p.replay = false;
+    if (probe && done && next_top != int(menu.top)) layer_controls = seen;
     if (!zoomed || !done) return done;
     if (probe) {
         if (menu.pager.measured(page, menu.ui, seen, span.x0, span.x1)) layer_moved = true;
@@ -290,7 +386,7 @@ bool MenuBackdrop::paint(std::uint32_t view_w, std::uint32_t view_h, const MenuP
     bool done = false, stuck = false;
     const std::string shown_path = layer_path;
     {
-        const MenuAhead::Pass pass(ahead.get(), ahead_open(menu.clock_ms));
+        const MenuAhead::Pass pass(ahead.get(), ahead_open(menu.clock_ms), MenuAhead::kPaint);
         OMC_PROF_SCOPE("ui.probe");
         ++l.walks;
         for (int round = 0; round < 2; ++round) {
@@ -309,6 +405,15 @@ bool MenuBackdrop::paint(std::uint32_t view_w, std::uint32_t view_h, const MenuP
             if (!done || !layer_moved) break;
         }
         stuck = stuck || pass.held();
+    }
+    const bool whole = !window_whole_old() && l.window && layer_shown && done;
+    if (!stuck && whole && layer_top != int(menu.top)) {
+        turning = true;
+        layer_shown_ms = menu.clock_ms;
+        if (ahead_open(menu.clock_ms) && back_missing(layer_path)) {
+            next_path = layer_path;
+            stuck = true;
+        }
     }
     if (stuck) {
         if (!held) held_ms = menu.clock_ms;
@@ -372,11 +477,13 @@ bool MenuBackdrop::paint(std::uint32_t view_w, std::uint32_t view_h, const MenuP
         ++l.shares;
         ++layer_share_run;
         layer_sig.clear();
+        if (turning && whole) next_path = layer_path;
         layer_path = shown_path;
         feed(menu.store, menu.cat, menu.clock_ms);
         return true;
     }
     layer_share_run = 0;
+    turning = false;
     for (const ui::PaintRect& r : layer_wait) {
         l.dirty.push_back({0, r});
         if (l.over_front) l.dirty.push_back({1, r});
@@ -389,20 +496,54 @@ bool MenuBackdrop::paint(std::uint32_t view_w, std::uint32_t view_h, const MenuP
 
 bool MenuBackdrop::ahead_open(double clock_ms) const {
     const render::MenuLayers& l = render::menu_layers();
-    constexpr double kLongestHoldMs = 5000.0;
     return ahead && l.window && l.on && layer_shown && !(held && clock_ms - held_ms > kLongestHoldMs);
+}
+
+bool MenuBackdrop::open_ahead(casc::Storage& store, RetailGlue* retail) {
+    if (!render::menu_layers().window || !retail) return false;
+    if (!ahead) {
+        ahead = std::make_unique<MenuAhead>(store);
+        ahead->set_glue(retail->helper_maker());
+        retail->set_ahead(ahead.get());
+    }
+    return true;
+}
+
+std::vector<ScreenId> MenuBackdrop::targets(ScreenId from, std::vector<shell::Control> controls) {
+    std::stable_sort(controls.begin(), controls.end(), [](const shell::Control& a, const shell::Control& b) {
+        return a.rect.y0 != b.rect.y0 ? a.rect.y0 < b.rect.y0 : a.rect.x0 < b.rect.x0;
+    });
+    std::vector<ScreenId> out;
+    for (const shell::Control& c : controls) {
+        if (!c.enabled || c.region || c.trigger.empty()) continue;
+        for (const FlowEdge& e : screen_flow_edges())
+            if (e.from == from && c.trigger == e.trigger && e.to != from) {
+                if (std::find(out.begin(), out.end(), e.to) == out.end()) out.push_back(e.to);
+                break;
+            }
+    }
+    return out;
 }
 
 bool MenuBackdrop::warm_due(casc::Storage& store, RetailGlue* retail, double clock_ms) {
     const render::MenuLayers& l = render::menu_layers();
-    if (!l.on) held = layer_shown = false;
+    if (!l.on) {
+        held = layer_shown = turning = false;
+        next_top = -1;
+        shown.reset();
+        drop_coming();
+    }
     if (ahead) ahead->collect();
     if (!l.window || !l.on || !layer_shown || !retail) return false;
-    if (!ahead) {
-        ahead = std::make_unique<MenuAhead>(store);
-        retail->set_ahead(ahead.get());
-    }
+    open_ahead(store, retail);
     constexpr double kWarmAfterMs = 300.0;
+    if (!window_whole_old()) {
+        if (next_top == layer_top || held || turning || coming || clock_ms - layer_shown_ms < kWarmAfterMs) return false;
+        next_top = layer_top;
+        ahead->forget_next();
+        warmed = true;
+        return true;
+    }
     if (warmed || clock_ms - layer_shown_ms < kWarmAfterMs) return false;
     warmed = true;
     return true;

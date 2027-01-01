@@ -734,6 +734,15 @@ bool Catalog::calldown_ammo_unit(const std::string& unit_id) const {
     return calldown_ammo_.count(unit_id) != 0;
 }
 
+bool Catalog::hangar_fighter(const std::string& unit_id) const {
+    if (!hangar_fighters_built_) {
+        for (const std::string& id : ids("CUnit"))
+            if (const auto mag = interceptor_magazine_of(id); mag && !mag->external) hangar_fighters_.insert(mag->unit);
+        hangar_fighters_built_ = true;
+    }
+    return hangar_fighters_.count(unit_id) != 0;
+}
+
 SalvageSpec Catalog::salvage_spec(const std::string& abil_id) const {
     SalvageSpec s;
     for (const std::string& beh : array_links("CAbil", abil_id, "BehaviorArray")) {

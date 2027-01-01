@@ -49,6 +49,8 @@ struct MissionInfo {
     std::string report_image;
     LoadingText loading_text;
     int loading_scale = -1;
+    int reward = 0;
+    std::vector<std::string> words;
     bool mission = false;
 };
 

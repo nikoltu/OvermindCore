@@ -19,6 +19,7 @@ namespace {
 namespace fs = std::filesystem;
 
 constexpr const char* kBankSuffix = ".bank";
+constexpr const char* kRoomPrefix = "room_";
 
 std::string upper_ascii(std::string s) {
     for (char& c : s)
@@ -138,30 +139,38 @@ bool write_bank_file(const std::string& dir, const std::string& file, const std:
             if (ec) return false;
         }
     }
-    const fs::path tmp = platform::u8path(dir + "/" + file + ".tmp");
-    {
-        std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
-        if (!f) return false;
-        f.write(text.data(), std::streamsize(text.size()));
-        f.close();
-        if (!f) {
-            fs::remove(tmp, ec);
-            return false;
-        }
-    }
-    fs::rename(tmp, path, ec);
-    if (!ec) return true;
-    fs::remove(tmp, ec);
-    return false;
+    return platform::replace_file(path, text);
 }
 
-bool delete_bank_file(const std::string& dir, const std::string& file) {
+bool delete_bank_file(const std::string& dir, const std::string& file, const std::vector<std::string>& known) {
     const fs::path path = platform::u8path(dir + "/" + file);
     std::error_code ec;
     const fs::file_status found = fs::symlink_status(path, ec);
     if (found.type() == fs::file_type::not_found) return true;
     if (ec || found.type() != fs::file_type::regular || path.extension() != kBankSuffix) return false;
-    return keep_newer_bank(dir, file, {}) && fs::remove(path, ec) && !ec;
+    return keep_newer_bank(dir, file, known) && fs::remove(path, ec) && !ec;
+}
+
+bool give_back_banks(const std::string& dir, const std::vector<WrittenBank>& written) {
+    const BankFiles stored = read_bank_files(dir);
+    bool ok = true;
+    for (const WrittenBank& w : written) {
+        const BankFile* there = find_bank_file(stored, w.file);
+        if (there ? !w.has || there->text != w.text : w.has) continue;
+        if (w.had == w.has && w.text == w.before) continue;
+        if (w.had) ok = write_bank_file(dir, w.file, w.before) && ok;
+        else ok = delete_bank_file(dir, w.file) && ok;
+    }
+    return ok;
+}
+
+std::string room_bank_name(const std::string& file) { return kRoomPrefix + file; }
+
+void forget_room_banks(const std::string& dir) {
+    for (const BankFile& b : read_bank_files(dir)) {
+        std::error_code ec;
+        if (b.file.rfind(kRoomPrefix, 0) == 0) fs::remove(platform::u8path(dir + "/" + b.file), ec);
+    }
 }
 
 }

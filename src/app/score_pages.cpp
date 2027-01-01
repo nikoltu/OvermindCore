@@ -56,6 +56,7 @@ bool FrontEnd::rename_last_replay(const std::string& name) {
     ShellSettings::LastMatch last = settings_.last_match();
     std::string path = recordings_.watched_match ? recordings_.watched_match->replay : last.replay;
     const std::string before = path;
+    recordings_.writer.wait();
     if (!rename_recording(path, name)) return false;
     if (recordings_.watched_match) recordings_.watched_match->replay = path;
     if (recordings_.last_recorded_replay == before) recordings_.last_recorded_replay = path;

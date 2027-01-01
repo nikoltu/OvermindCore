@@ -17,6 +17,7 @@
 #include "omc/render/texture_decode.hpp"
 #include "omc/render/vk_helpers.hpp"
 #include "omc/render/vk_raii.hpp"
+#include "scene/upload_slices.hpp"
 
 namespace omc::render {
 
@@ -37,6 +38,7 @@ WindowResult run_game_offscreen(const GameFrameFn& frame, const casc::Storage* s
     tun.clear_color[0] = tun.clear_color[1] = tun.clear_color[2] = 0.0f;
     tun.gpu_timing = gpu_prof_switch() ? 1 : 0;
     tun.live_quality = true;
+    UploadSlices slices;
     SceneRenderer sr(pd, dev, queue, gfx, scaled_extent(width, render_quality().scale_pct), scaled_extent(height, render_quality().scale_pct),
                      target_format, storage, "", tun);
 
@@ -80,6 +82,7 @@ WindowResult run_game_offscreen(const GameFrameFn& frame, const casc::Storage* s
     std::vector<SceneInstance> scene;
     std::vector<uint8_t> overlay;
     Camera cam;
+    Unique<VkFramebuffer> window_frame;
     for (uint32_t f = 0; f < frames; ++f) {
         OMC_PROF_SCOPE("loop_iter");
         InputState in;
@@ -105,15 +108,17 @@ WindowResult run_game_offscreen(const GameFrameFn& frame, const casc::Storage* s
         for (const SceneInstance& s : scene)
             if (s.model && s.model->vertex_count && !s.model->indices.empty()) live.push_back(&s);
         std::unordered_map<const formats::Model*, bool> model_ready;
-        auto ready_to_draw = [&](const formats::Model* m) {
+        slices.begin();
+        auto ready_to_draw = [&](const formats::Model* m, std::uint64_t version) {
             if (!world_async_loads() || !storage || f == 0 || sr.has_mesh(m)) return true;
             auto it = model_ready.find(m);
             if (it != model_ready.end()) return it->second;
-            const bool r = SceneRenderer::request_model_textures(*m, storage, "", 0);
+            const bool r = slices.shown(sr, *m, version, storage, "");
             model_ready.emplace(m, r);
             return r;
         };
-        live.erase(std::remove_if(live.begin(), live.end(), [&](const SceneInstance* s) { return !ready_to_draw(s->model); }), live.end());
+        if (world_async_loads() && storage && f) slices.serve_awaited(sr, storage, "");
+        live.erase(std::remove_if(live.begin(), live.end(), [&](const SceneInstance* s) { return !ready_to_draw(s->model, s->mesh_version); }), live.end());
         std::vector<const SceneInstance*> light_only;
         for (const SceneInstance& s : scene)
             if (s.model && !(s.model->vertex_count && !s.model->indices.empty()) && !s.model->lights.empty()) light_only.push_back(&s);
@@ -123,7 +128,7 @@ WindowResult run_game_offscreen(const GameFrameFn& frame, const casc::Storage* s
         std::vector<const SceneInstance*> emitting = live;
         for (const SceneInstance& s : scene)
             if (s.model && !(s.model->vertex_count && !s.model->indices.empty()) && (!s.model->particles.empty() || !s.model->ribbons.empty()) &&
-                ready_to_draw(s.model))
+                ready_to_draw(s.model, s.mesh_version))
                 emitting.push_back(&s);
         { OMC_PROF_SCOPE("particles"); build_particles(sr, emitting, cam, pverts, pgroups); }
 
@@ -132,8 +137,14 @@ WindowResult run_game_offscreen(const GameFrameFn& frame, const casc::Storage* s
         VkCommandBufferBeginInfo bbi{};
         bbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
         check(vkBeginCommandBuffer(cmd, &bbi), "vkBeginCommandBuffer(game_offscreen)");
+        const bool same_size = sr.width() == width && sr.height() == height;
+        if (same_size && !window_frame) window_frame = sr.window_frame(target.view.get(), width, height);
+        const bool straight = same_size && window_frame;
+        if (straight) sr.show_in({window_frame.get(), target.img.get()});
         sr.record(cmd, live, cam, pverts, pgroups);
-
+        sr.show_in({});
+        frame_prof_count("window.copies", straight ? 0.0 : 1.0);
+        if (!straight) {
         VkImageMemoryBarrier lb{};
         lb.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
         lb.oldLayout = lb.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
@@ -160,6 +171,7 @@ WindowResult run_game_offscreen(const GameFrameFn& frame, const casc::Storage* s
         vkCmdBlitImage(cmd, sr.ldr_image(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, target.img.get(), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bl,
                        VK_FILTER_LINEAR);
         sr.gpu_timer().mark(cmd, "gpu.blit");
+        }
         if (has_overlay &&
             record_overlay_upload(dev, cmd, ovl_stage.mem.get(), ovl_stage.buf.get(), ovl_tex.img.get(), ovl_shown, overlay, width, height,
                                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL))

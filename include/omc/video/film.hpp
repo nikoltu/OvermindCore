@@ -13,6 +13,7 @@
 
 #include "omc/audio/mixer.hpp"
 #include "omc/audio/vorbis.hpp"
+#include "omc/video/film_marks.hpp"
 
 namespace omc::video {
 
@@ -21,6 +22,9 @@ struct FilmLimits {
     std::size_t max_file_bytes = std::size_t(512) << 20;
     std::size_t max_sound_bytes = std::size_t(128) << 20;
     std::size_t frames_ahead = 4;
+    bool play = true;
+    bool jump = false;
+    double from = 0.0;
 };
 
 struct FilmInfo {
@@ -31,6 +35,8 @@ struct FilmInfo {
     int sound_channels = 0;
     std::uint32_t sound_rate = 0;
     std::int64_t sound_frames = 0;
+    std::vector<FilmMark> marks;
+    std::vector<std::string> notes;
     double seconds() const { return rate_num ? double(frames) * double(rate_den) / double(rate_num) : 0.0; }
 };
 
@@ -49,6 +55,7 @@ struct FilmFrame {
     std::uint32_t chroma_skip_x = 0, chroma_skip_y = 0;
     FilmPlane planes[3];
     void to_rgba(std::vector<std::uint8_t>& out) const;
+    void write_rgba(std::uint8_t* out) const;
 };
 
 using FilmFramePtr = std::shared_ptr<const FilmFrame>;
@@ -72,6 +79,7 @@ public:
     void restart();
     void set_loop(bool on);
     bool ended(double seconds) const;
+    bool failed() const;
 
     std::shared_ptr<const audio::VorbisPcm> sound() const;
     bool sound_pending() const { return sound_pending_; }

@@ -16,8 +16,11 @@ std::vector<uint8_t> read_file(const std::string& path);
 std::vector<uint8_t> read_file_at(const std::string& path, uint64_t offset,
                                   size_t count);
 
+bool replace_file(const std::string& path, const std::vector<uint8_t>& bytes);
+
 uint64_t file_size(const std::string& path);
 bool file_exists(const std::string& path);
+bool replace_file(const std::filesystem::path& path, const std::string& body);
 
 std::vector<std::string> list_dir(const std::string& dir,
                                   const std::string& suffix);

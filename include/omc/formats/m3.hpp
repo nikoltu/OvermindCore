@@ -329,9 +329,14 @@ struct M3Material {
     bool spec_undimmed = false;
     bool spec_luma = false;
     float emis_mult = 1.0f;
+    bool volume = false;
+    std::uint16_t density_interp = 0, density_flags = 0;
+    std::uint32_t density_id = 0;
+    float density = 0.0f, density_null = 0.0f;
     float displace = 0.0f;
     std::uint16_t displace_interp = 0, displace_flags = 0;
     std::uint32_t displace_id = 0;
+    std::uint32_t decal_op = 3;
     std::uint32_t emis_op = 2;
     std::uint32_t emis2_op = 2;
     float depth_blend = 0.0f;
@@ -371,6 +376,14 @@ inline const M3Layer* material_const_alpha_layer(const M3Material& m) {
         return a > 0.0f && a < 0.999f ? &L : nullptr;
     }
     return nullptr;
+}
+
+inline int displacement_strength_channel(const M3Material& m) {
+    static const bool old = std::getenv("OMC_DISPLACE_CHANNEL_OLD") != nullptr;
+    if (old) return 0;
+    for (const M3Layer& L : m.layers)
+        if (L.usage == "AlphaMask") return !L.raw_record.empty() && L.word44 >= 3 && L.word44 <= 5 ? int(L.word44) - 2 : 0;
+    return 0;
 }
 
 inline int material_alpha_mask_channel(const M3Material& m) {
@@ -489,6 +502,7 @@ struct M3Bone {
 
 struct M3Event {
     std::string name;
+    std::string data;
     int32_t bone = -1;
     int32_t time_ms = 0;
     float matrix[16] = {};
@@ -545,6 +559,12 @@ struct M3HitShape {
     float size[3] = {0, 0, 0};
 };
 
+struct M3Floor {
+    int bone = -1;
+    std::vector<float> points;
+    std::vector<std::uint16_t> faces;
+};
+
 struct Model {
     std::string name;
     uint32_t vertex_flags = 0;
@@ -564,6 +584,7 @@ struct Model {
     std::vector<M3MaterialRef> material_refs;
     std::vector<M3CreepMaterial> creep_materials;
     std::vector<int> displacement_materials;
+    std::vector<int> volume_materials;
     std::vector<int> region_material;
     std::vector<M3Composite> composites;
     std::vector<int> region_composite;
@@ -592,6 +613,7 @@ struct Model {
     std::vector<M3HitShape> hit_fuzzy;
     M3HitShape hit_tight;
     std::vector<M3AttachVolume> attach_volumes;
+    std::vector<M3Floor> floors;
     bool has_tight_hit = false;
 
     std::vector<M3Particle> particles;
@@ -629,6 +651,7 @@ struct Model {
     std::vector<std::uint8_t> vertex_shade;
     std::vector<std::uint8_t> vertex_ao;
     ModelIdentity identity;
+    std::uint32_t file_key = 0;
 };
 
 std::string m3_tag(uint32_t tag);

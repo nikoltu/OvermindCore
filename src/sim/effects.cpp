@@ -1,9 +1,12 @@
+#include "omc/sim/custom_resource.hpp"
+#include "omc/sim/script_access.hpp"
 #include "omc/sim/world.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
 
+#include "omc/sim/effect_shares.hpp"
 #include "omc/sim/fixed_math.hpp"
 #include "omc/sim/transport.hpp"
 #include "omc/sim/weapon.hpp"
@@ -20,6 +23,17 @@ struct World::FxStop {
     }
 };
 
+static std::uint8_t area_relation(const World& world, const EffectContext& ctx, const Unit& u) {
+    static const bool kOld = std::getenv("OMC_AREA_ALLIANCE_OLD") != nullptr;
+    if (u.id == ctx.source) return kAffilSelf;
+    if (World::is_neutral(u.player)) return kAffilNeutral;
+    if (u.player == ctx.origin) return kAffilPlayer;
+    if (ctx.origin < 0) return kAffilEnemy;
+    const int32_t team = world.team_of(ctx.origin);
+    const bool ally = kOld ? team >= 0 && team == world.team_of(u.player) : world.are_allied(ctx.origin, u.player);
+    return ally ? kAffilAlly : kAffilEnemy;
+}
+
 void World::effect_enum_area(const EffectNode& n, const EffectContext& ctx, int depth) {
     if (n.children.empty()) return;
     const EffectRef child = n.children[0];
@@ -30,7 +44,6 @@ void World::effect_enum_area(const EffectNode& n, const EffectContext& ctx, int 
         else { cx = ctx.sx; cy = ctx.sy; }
     }
     const std::uint8_t affil = n.search_affiliation;
-    const int32_t caster_team = ctx.origin >= 0 ? team_of(ctx.origin) : -1;
     const bool skip_structures = n.search_exclude_structure;
     std::vector<uint32_t> ids;
     static const bool kBlindOld = std::getenv("OMC_BLIND_EFFECTS_OLD") != nullptr;
@@ -47,15 +60,10 @@ void World::effect_enum_area(const EffectNode& n, const EffectContext& ctx, int 
             if (n.search_req_plane && !(n.search_req_plane & plane)) continue;
             if (n.search_exc_plane & plane) continue;
         }
-        std::uint8_t rel;
-        if (u.id == ctx.source) rel = kAffilSelf;
-        else if (is_neutral(u.player)) rel = kAffilNeutral;
-        else if (u.player == ctx.origin) rel = kAffilPlayer;
-        else if (caster_team >= 0 && team_of(u.player) == caster_team) rel = kAffilAlly;
-        else rel = kAffilEnemy;
+        const std::uint8_t rel = area_relation(*this, ctx, u);
         if (!(affil & rel)) continue;
         const Fixed dx = u.x - cx, dy = u.y - cy, reach = rad + u.radius;
-        if (dx * dx + dy * dy <= sq(reach) && search_sees(n.search_visible, ctx.origin, u)) ids.push_back(u.id);
+        if (dx * dx + dy * dy <= sq(reach) && rocks_fit(n.search_visible, u) && search_sees(n.search_visible & 3u, ctx.origin, u)) ids.push_back(u.id);
     }
     for (const std::uint32_t tag : n.search_include_frames)
         for (const EffectFrame& fr : ctx.frames) {
@@ -103,6 +111,7 @@ void World::effect_enum_area(const EffectNode& n, const EffectContext& ctx, int 
             std::stable_sort(ids.begin(), ids.end(), [&](uint32_t a, uint32_t b) { return d2(a) < d2(b); });
         ids.resize(size_t(n.search_max_count));
     }
+    if (n.search_min_count > 0 && ids.size() < size_t(n.search_min_count)) return;
     int32_t ridx = 0;
     for (uint32_t id : ids) {
         EffectContext cc = ctx;
@@ -381,6 +390,8 @@ void World::effect_create_persistent(const EffectNode& n, const EffectContext& c
     p.frames[0] = ctx.frames[0];
     p.frames[1] = ctx.frames[1];
     p.channeled = n.persist_channeled;
+    p.of_weapon = n.persist_of_weapon;
+    p.weapon_hold = n.weapon_hold;
     if (!n.periodic_validator_roots.empty()) {
         p.pval = n.validators;
         p.pval_roots = n.periodic_validator_roots;
@@ -388,6 +399,7 @@ void World::effect_create_persistent(const EffectNode& n, const EffectContext& c
     p.allies = n.persist_allies;
     p.affiliation = n.persist_affiliation;
     p.excludes_structure = n.persist_excludes_structure;
+    p.rocks = n.persist_rocks;
     if (n.persist_caster_point && ctx.source < units_.size()) {
         p.x = units_[ctx.source].x;
         p.y = units_[ctx.source].y;
@@ -404,6 +416,7 @@ void World::effect_create_persistent(const EffectNode& n, const EffectContext& c
     }
     p.periodic = n.periodic;
     p.periodic_seq = n.periodic_seq;
+    p.keeps_frames = n.persist_keeps_frames;
     p.period_seq = n.period_seq;
     p.marker = n.persist_marks && ctx.marker == 0 ? ++effect_state_.marker_seq : ctx.marker;
     p.radius_bonus = n.radius_bonus;
@@ -411,38 +424,49 @@ void World::effect_create_persistent(const EffectNode& n, const EffectContext& c
     ictx.marker = p.marker;
     if (!n.persist_offsets.empty()) {
         p.offsets = n.persist_offsets;
-        const Fixed fx = ctx.tx - p.x, fy = ctx.ty - p.y;
+        fold_offsets(*this, ctx.origin, n.frame_tag, p.offsets);
+        p.offsets_repeat = n.persist_offsets_repeat;
+        Fixed fx = ctx.tx - p.x, fy = ctx.ty - p.y;
+        if (n.persist_offsets_repeat) {
+            const bool has_src = ctx.source < units_.size();
+            fx = ctx.tx - (has_src ? units_[ctx.source].x : ctx.sx);
+            fy = ctx.ty - (has_src ? units_[ctx.source].y : ctx.sy);
+            if (has_src) fixed_sincos(units_[ctx.source].facing, p.face_x, p.face_y);
+        }
         const Fixed len = isqrt(fx * fx + fy * fy);
         if (len.raw() > 0) {
             p.face_x = fx / len;
             p.face_y = fy / len;
         }
     }
+    shift_persistent(*this, n, ctx, p, ictx);
     p.expire = n.expire;
     p.final_effect = n.final_effect;
     p.expire_delay = n.persist_expire_delay;
     p.src = n.persist_src;
     p.present_tag = n.persist_src != 0 ? n.persist_src : n.fx_tag;
-    if (!n.persist_offsets.empty() && !n.period_seq.empty()) {
-        p.timer = n.period_seq[0];
+    const bool offset_delay = n.persist_offsets_repeat && n.persist_initial_delay.raw() > 0;
+    const bool stepped = !n.persist_offsets.empty() && !n.period_seq.empty() && !(offset_delay && n.initial >= 0);
+    const bool delayed = n.persist_initial_delay.raw() > 0;
+    if (stepped || n.persist_wait_first || delayed || n.initial >= 0) {
         p.count = period_count;
+        effect_state_.apply_persistent_now = false;
+    }
+    if (stepped) {
+        p.timer = offset_delay ? n.persist_initial_delay + n.period_seq[0] : n.period_seq[0];
         effect_state_.apply_persistent_now = p.timer.raw() <= 0;
         if (n.initial >= 0) execute_effect(n.initial, ictx, depth + 1);
-    } else if (n.persist_wait_first) {
-        p.timer = n.period;
-        p.count = period_count;
-        effect_state_.apply_persistent_now = false;
-    } else if (n.persist_initial_delay.raw() > 0) {
+    } else if (n.persist_wait_first && (persist_first_old() || !delayed || n.initial < 0)) {
+        p.timer = delayed && !persist_first_old() ? n.persist_initial_delay + n.period : n.period;
+        if (n.initial >= 0 && !persist_first_old()) execute_effect(n.initial, ictx, depth + 1);
+    } else if (delayed) {
         p.timer = n.persist_initial_delay;
-        p.count = period_count;
         p.initial_deferred = n.initial;
-        effect_state_.apply_persistent_now = false;
     } else if (n.initial >= 0) {
         p.timer = n.period;
-        p.count = period_count;
-        effect_state_.apply_persistent_now = false;
         execute_effect(n.initial, ictx, depth + 1);
     }
+    p.silent_end = period_count > 0 && p.count > period_count && !period_count_old();
     if (n.persist_marks) p.first_index = p.count == period_count ? 1 : 0;
     add_persistent(p);
 }
@@ -464,6 +488,8 @@ void World::effect_create_unit(const EffectNode& n, const EffectContext& ctx, in
         n.spawn_count > 0) {
         PendingSpawn ps{n.spawn_proto, n.spawn_count, ctx.tx, ctx.ty,
                         n.spawn_neutral ? -1 : ctx.origin};
+        ps.creator = ctx.source;
+        ps.node = EffectRef(&n - effects_.data());
         if (n.spawn_owner_target && ctx.target < units_.size()) ps.owner = units_[ctx.target].player;
         if (n.spawn_face_source && ctx.source < units_.size()) {
             ps.face_source = true;
@@ -577,6 +603,15 @@ void World::effect_reveal(const EffectNode& n, const EffectContext& ctx, FxStop&
 void World::effect_force(const EffectNode& n, const EffectContext& ctx) {
     if (ctx.target >= units_.size() || !units_[ctx.target].alive) return;
     const Unit& t = units_[ctx.target];
+    if (n.force_by_amount) {
+        const bool own = n.force_from_source && ctx.source < units_.size();
+        const auto shift = force_shift(t, own ? units_[ctx.source].x : ctx.tx, own ? units_[ctx.source].y : ctx.ty, n.amount);
+        Fixed px = t.x + shift.first, py = t.y + shift.second;
+        if (!t.flying) nearest_open_spot(px, py, Fixed(), t.mover_avoids_nospawn);
+        const Fixed vx = px - t.x, vy = py - t.y;
+        add_knockback(ctx.target, vx, vy, isqrt(vx * vx + vy * vy), dt());
+        return;
+    }
     const Fixed dx = t.x - ctx.sx, dy = t.y - ctx.sy;
     if (n.amount.raw() > 0) {
         const Fixed len = isqrt(dx * dx + dy * dy);
@@ -602,6 +637,8 @@ void World::effect_phase_shift(const EffectNode& n, const EffectContext& ctx) {
     if (units_[ctx.source].phase_timer.raw() > 0) return;
     PendingSpawn ps{n.spawn_proto, 1, ctx.sx, ctx.sy, ctx.origin};
     ps.phase_link = ctx.source;
+    ps.creator = ctx.source;
+    ps.node = EffectRef(&n - effects_.data());
     ps.move_x = ctx.tx;
     ps.move_y = ctx.ty;
     effect_state_.pending_spawns.push_back(ps);
@@ -641,6 +678,9 @@ void World::effect_inject(const EffectNode& n, const EffectContext& ctx) {
 }
 
 void World::effect_damage(const EffectNode& n, const EffectContext& ctx) {
+    if (EffectNode own; weapon_strike(n, ctx, units_, &World::behavior_weapon_bonus, own)) return effect_damage(own, ctx);
+    const ValueScope<std::int32_t> owner_scope(combat_.damage_owner, ctx.origin);
+    const DamageSourceScope source_scope(combat_.damage_source, {n.frame_tag, kNoWeaponSlot});
     if (n.damage_kill) {
         const std::uint32_t victim = n.kill_holder ? (ctx.holder < units_.size() ? ctx.holder : ctx.source)
                                      : n.kill_source ? ctx.source
@@ -654,16 +694,28 @@ void World::effect_damage(const EffectNode& n, const EffectContext& ctx) {
             return;
         }
         if (victim < units_.size() && units_[victim].alive) {
+            const Fixed vitals = units_[victim].hp + units_[victim].shields;
             units_[victim].hp = Fixed();
             units_[victim].alive = false;
+            DamageTap::note(*this, victim, ctx.source, vitals, vitals, n.damage_kind);
             tap_death(victim, ctx.source);
             if (stat_sink_) stat_sink_->on_kill(victim, ctx.source);
             if (n.kill_holder || (n.kill_source && n.death_code != 0)) units_[victim].death_code = n.death_code;
         }
         return;
     }
-    if (n.area_ring_count > 0 && (ctx.target >= units_.size() || n.area_at_source)) {
+    const auto strip_shield_bonus = [this](uint32_t id, Fixed amount) {
+        if (id >= units_.size() || (!invulnerable_strip_old() && is_invulnerable(units_[id]))) return;
+        const Fixed before = units_[id].hp + units_[id].shields;
+        if (strip_shields(units_[id], amount)) note_shield_hit(units_[id], before);
+    };
+    const bool excludes = n.area_exclude != 0 || !n.area_exclude_frames.empty();
+    if (n.area_ring_count > 0 && (ctx.target >= units_.size() || n.area_at_source || excludes || n.area_on_unit)) {
         Fixed ax = ctx.tx, ay = ctx.ty;
+        if ((excludes || n.area_on_unit) && !n.area_at_point && ctx.target < units_.size()) {
+            ax = units_[ctx.target].x;
+            ay = units_[ctx.target].y;
+        }
         if (n.area_at_source) {
             if (ctx.source < units_.size()) { ax = units_[ctx.source].x; ay = units_[ctx.source].y; }
             else { ax = ctx.sx; ay = ctx.sy; }
@@ -674,75 +726,46 @@ void World::effect_damage(const EffectNode& n, const EffectContext& ctx) {
         Fixed widest;
         for (std::uint8_t k = 0; k < n.area_ring_count; ++k)
             if (ring_r[k] > widest) widest = ring_r[k];
-        const int32_t caster_team = ctx.origin >= 0 ? team_of(ctx.origin) : -1;
+        const bool spares_own = n.area_spares_own && ctx.target < units_.size() && !n.area_at_source;
         const int impact_level = n.area_same_cliff ? cliff_level_at(ax, ay) : -1;
         std::vector<std::pair<uint32_t, Fixed>> hits;
         for (size_t k_u = 0, n_u = scan_count(); k_u < n_u; ++k_u) {
             const Unit& u = units_[scan_id(k_u)];
-            if (!u.alive || out_of_area(u)) continue;
+            if (!u.alive || out_of_area(u) || (excludes && left_out_of_area(n, ctx, u.id))) continue;
             if (impact_level >= 0 && !u.flying && cliff_level_at(u.x, u.y) != impact_level) continue;
-            std::uint8_t rel;
-            if (u.id == ctx.source) rel = kAffilSelf;
-            else if (is_neutral(u.player)) rel = kAffilNeutral;
-            else if (u.player == ctx.origin) rel = kAffilPlayer;
-            else if (caster_team >= 0 && team_of(u.player) == caster_team) rel = kAffilAlly;
-            else rel = kAffilEnemy;
-            if (n.area_affiliation != 0 && !(n.area_affiliation & rel)) continue;
+            const std::uint8_t rel = area_relation(*this, ctx, u);
+            if ((n.area_affiliation != 0 && !(n.area_affiliation & rel)) || (spares_own && u.id != ctx.target && (rel & kOwnSide))) continue;
             const std::uint8_t plane = u.flying ? 2 : 1;
             if ((n.search_req_plane != 0 && !(n.search_req_plane & plane)) || (n.search_exc_plane & plane)) continue;
             if ((u.attributes & n.search_req_attr) != n.search_req_attr || (u.attributes & n.search_exc_attr)) continue;
             const Fixed dx = u.x - ax, dy = u.y - ay, d2 = dx * dx + dy * dy;
             const Fixed reach = widest + u.radius;
             if (d2 > sq(reach)) continue;
-            if (!search_sees(n.search_visible, ctx.origin, u)) continue;
+            if (!rocks_fit(n.search_visible, u) || !search_sees(n.search_visible & 3u, ctx.origin, u)) continue;
             Fixed frac;
             Fixed best_r = widest + Fixed::from_int(1);
             for (std::uint8_t k = 0; k < n.area_ring_count; ++k) {
                 const Fixed rr = ring_r[k] + u.radius;
                 if (d2 <= sq(rr) && ring_r[k] < best_r) { best_r = ring_r[k]; frac = n.area_ring_frac[k]; }
             }
-            if (frac.raw() <= 0) continue;
-            Fixed dmg = n.amount * frac;
-            if (n.wpn_bonus_attr != 0 && (u.attributes & n.wpn_bonus_attr) != 0) dmg = dmg + n.wpn_bonus_amount * frac;
-            hits.emplace_back(u.id, dmg);
+            if (frac.raw() > 0) hits.emplace_back(u.id, frac);
         }
-        for (const auto& h : hits)
-            apply_spell_damage(h.first, h.second, ctx.source, n.armor_reduction,
-                               !n.damage_hidden, n.damage_kind, n.death_code);
+        const Fixed amount = folded_damage(*this, ctx.origin, n);
+        for (const auto& [id, frac] : hits) {
+            const Fixed bonus = folded_bonus(*this, ctx.origin, n, units_[id].attributes);
+            const Fixed dmg = area_amount(n, units_[id], frac, amount, bonus);
+            if (!area_shares_old()) strip_shield_bonus(id, n.shield_bonus * frac);
+            deal_damage(*this, n, ctx, id, area_order_old() ? dmg : area_amount(n, units_[id], frac, amount, bonus));
+            if (id == ctx.target && !area_marker_old()) leave_marker(n, ctx, units_[id], tick_);
+        }
         return;
     }
-    if (n.shield_bonus.raw() > 0 && ctx.target < units_.size()) {
-        Unit& st = units_[ctx.target];
-        if (st.alive && st.shields.raw() > 0) {
-            const Fixed strip = st.shields < n.shield_bonus ? st.shields : n.shield_bonus;
-            st.shields = st.shields - strip;
-            note_shield_hit(st, st.hp + st.shields + strip);
-        }
+    strip_shield_bonus(ctx.target, n.shield_bonus);
+    if (const Fixed dmg = direct_damage(*this, n, ctx); !share_too_small(n, dmg)) {
+        const ValueScope<std::uint32_t> shield_scope(combat_.reaches_shielded, n.reaches_shielded ? ctx.target : combat_.reaches_shielded);
+        deal_damage(*this, n, ctx, ctx.target, dmg);
     }
-    {
-        Fixed dmg = n.amount;
-        std::uint32_t bonus_attr = n.wpn_bonus_attr;
-        Fixed bonus_amount = n.wpn_bonus_amount;
-        if (n.dmg_weapon_amount && ctx.source < units_.size() && units_[ctx.source].wpn_damage.raw() > 0) {
-            dmg = units_[ctx.source].wpn_damage;
-            bonus_attr = units_[ctx.source].wpn_bonus_attr;
-            bonus_amount = units_[ctx.source].wpn_bonus_amount;
-        }
-        if (ctx.target < units_.size()) {
-            const Unit& vt = units_[ctx.target];
-            dmg = dmg + vt.hp * n.dmg_frac_cur_life + vt.shields * n.dmg_frac_cur_shields +
-                  vt.energy * n.dmg_frac_cur_energy;
-        }
-        if (bonus_attr != 0 && ctx.target < units_.size() && (units_[ctx.target].attributes & bonus_attr) != 0)
-            dmg = dmg + bonus_amount;
-        apply_spell_damage(ctx.target, dmg, ctx.source, n.armor_reduction,
-                           !n.damage_hidden, n.damage_kind, n.death_code);
-        if (n.adds_marker && ctx.marker != 0 && ctx.target < units_.size()) {
-            std::vector<std::uint32_t>& mk = units_[ctx.target].markers;
-            if (mk.size() >= 8) mk.erase(mk.begin());
-            mk.push_back(ctx.marker);
-        }
-    }
+    if (ctx.target < units_.size()) leave_marker(n, ctx, units_[ctx.target], tick_);
 }
 
 void World::effect_redirect_passengers(const EffectNode& n, const EffectContext& ctx, int depth) {
@@ -775,6 +798,8 @@ void World::effect_redirect_passengers(const EffectNode& n, const EffectContext&
             execute_effect(rd.root, pc, depth + 1);
             ++units_[pid].cast_count;
             tap_cast(pid, uint32_t(s), pid);
+            ScriptAccess::tap_stage(*this, {pid, uint32_t(s), pid, -1, kStageCast});
+            ScriptAccess::tap_stage(*this, {pid, uint32_t(s), pid, -1, kStageFinish});
             break;
         }
     }
@@ -807,6 +832,7 @@ void World::effect_modify_vitals(const EffectNode& n, const EffectContext& ctx) 
         if (stat_sink_) stat_sink_->on_salvage(t.id);
         return;
     }
+    if (n.charge_delta != 0) give_unit_charge(who, n.cd_abil_tag, n.charge_delta);
     if (n.cd_abil_tag != 0) {
         for (std::size_t s = 0; s < abilities_.size(); ++s) {
             if (abilities_[s].abil_tag != n.cd_abil_tag) continue;
@@ -836,7 +862,7 @@ void World::effect_apply_behavior(const EffectNode& n, const EffectContext& ctx,
             if (e.ctrl_orig_owner != -2) { orig = e.ctrl_orig_owner; break; }
         b.ctrl_orig_owner = orig;
         b.ctrl_caster = ctx.source;
-        ctgt.player = units_[ctx.source].player;
+        ScriptAccess::change_owner(*this, ctgt, units_[ctx.source].player, false);
     }
     b.caster = ctx.source;
     const bool fresh = add_behavior(ctx.target, b);
@@ -844,11 +870,12 @@ void World::effect_apply_behavior(const EffectNode& n, const EffectContext& ctx,
     if (n.behavior_tag != 0 && ctx.target < units_.size() && units_[ctx.target].phase_timer.raw() > 0 &&
         units_[ctx.target].phase_cancel_tag == n.behavior_tag)
         phase_cancel(ctx.target);
-    if (n.initial != kNoEffect && ctx.target < units_.size() && units_[ctx.target].alive) {
+    const EffectRef then = fresh || buff_refresh_old() ? n.initial : n.refresh;
+    if (then != kNoEffect && ctx.target < units_.size() && units_[ctx.target].alive) {
         EffectContext ic = ctx;
         ic.tx = units_[ctx.target].x;
         ic.ty = units_[ctx.target].y;
-        execute_effect(n.initial, ic, depth + 1);
+        execute_effect(then, ic, depth + 1);
     }
     if (n.beh_lift && ctx.target < units_.size() && units_[ctx.target].alive &&
         !units_[ctx.target].flying && !units_[ctx.target].land_early) {
@@ -891,13 +918,13 @@ void World::effect_apply_behavior(const EffectNode& n, const EffectContext& ctx,
     }
 }
 
-void World::effect_destroy_persistent(const EffectNode& n, const EffectContext& ctx, int depth) {
+void World::effect_destroy_persistent(const EffectNode& n, const EffectContext& ctx, int depth, bool with_waiting) {
     const Fixed px = n.destroy_at_source ? ctx.sx : ctx.tx, py = n.destroy_at_source ? ctx.sy : ctx.ty;
     int32_t left = n.destroy_count > 0 ? n.destroy_count : INT32_MAX;
     const size_t count = effect_state_.persistents.size();
     for (size_t i = 0; i < count && left > 0; ++i) {
         PersistentInstance& p = effect_state_.persistents[i];
-        if (p.count <= 0) continue;
+        if (p.count <= 0 && !(with_waiting && !p.expire_done && (p.expire_delay.raw() > 0 || p.initial_deferred >= 0))) continue;
         if (n.destroy_src != 0 && p.src != n.destroy_src) continue;
         if (n.destroy_own_only && p.owner != ctx.origin) continue;
         if (ctx.marker != 0 && p.marker != 0 && p.marker != ctx.marker) continue;
@@ -907,6 +934,7 @@ void World::effect_destroy_persistent(const EffectNode& n, const EffectContext& 
         }
         p.count = 0;
         p.expire_done = true;
+        if (with_waiting) p.initial_deferred = kNoEffect;
         --left;
         if (p.final_effect >= 0) {
             static const bool kPersistSourceOld = std::getenv("OMC_PERSIST_SOURCE_OLD") != nullptr;
@@ -964,7 +992,7 @@ void World::effect_modify_unit_flags(const EffectNode& n, const EffectContext& c
         Unit& iu = units_[impact];
         for (BehaviorInstance& bi : iu.behaviors)
             if (bi.innate && bi.fx_origin == iu.player) bi.fx_origin = to;
-        iu.player = to;
+        ScriptAccess::change_owner(*this, iu, to, true);
     }
     if (n.mod_mimic && launch < units_.size() && launch != impact) units_[launch].mimic_player = units_[impact].player;
     if (n.copy_orders > 0 && launch < units_.size() && launch != impact) {
@@ -1032,6 +1060,7 @@ void World::effect_remove_behavior(const EffectNode& n, const EffectContext& ctx
     }
     left = n.remove_count > 0 ? n.remove_count : INT32_MAX;
     bs.erase(std::remove_if(bs.begin(), bs.end(), take), bs.end());
+    sync_shields_max(units_[who]);
 }
 
 struct World::EffectRun {
@@ -1054,7 +1083,12 @@ struct World::EffectRun {
         for (const EffectFrame& fr : ctx.frames)
             if (fr.tag == n.ctx_frame) {
                 framed.target = n.ctx_frame_caster ? fr.caster : fr.unit;
-                if (framed.target < world.units_.size()) {
+                if (n.ctx_frame_point) {
+                    if (n.kind == EffectKind::Damage) framed.target = kNoTarget;
+                    if (n.kind == EffectKind::Force) framed.target = ctx.target;
+                    framed.tx = fr.x;
+                    framed.ty = fr.y;
+                } else if (framed.target < world.units_.size()) {
                     framed.tx = world.units_[framed.target].x;
                     framed.ty = world.units_[framed.target].y;
                 }
@@ -1075,9 +1109,13 @@ struct World::EffectRun {
     void modify_player() {
         const int32_t pl = ctx.source < world.units_.size() ? world.units_[ctx.source].player : ctx.origin;
         if (pl < 0) return;
-        world.player(pl).minerals += n.res_minerals;
-        world.player(pl).gas += n.res_gas;
-        if (world.stat_sink_) world.stat_sink_->on_income(pl, n.res_minerals, n.res_gas);
+        const auto share = [&](std::uint8_t which, int32_t base) {
+            return world.effect_field(ctx.origin, n.frame_tag, kFieldIncome, which, Fixed::from_int(base)).floor();
+        };
+        const int32_t minerals = share(0, n.res_minerals), gas = share(1, n.res_gas);
+        world.player(pl).minerals += minerals;
+        world.player(pl).gas += gas;
+        if (world.stat_sink_) world.stat_sink_->on_income(pl, minerals, gas);
     }
 
     void enum_transport() {
@@ -1100,7 +1138,7 @@ struct World::EffectRun {
     }
 
     void create_healer() {
-        if (world.start_heal(ctx.source, ctx.target, n.amount, n.heal_drain_factor, ctx.range, n.heal_vital))
+        if (start_folded_heal(world, n, ctx))
             for (EffectRef c : n.children) world.execute_effect(c, ctx, depth + 1);
     }
 
@@ -1150,12 +1188,14 @@ struct World::EffectRun {
     }
 
     void weapon_damage() {
-        const Fixed amt = ctx.has_weapon ? ctx.wpn_amount : n.amount;
+        const std::uint32_t hit = ctx.target < world.units_.size() ? world.units_[ctx.target].attributes & n.wpn_bonus_attr : 0;
+        const Fixed amt = ctx.has_weapon ? ctx.wpn_amount : folded_damage(world, ctx.origin, n);
         const std::uint32_t battr = ctx.has_weapon ? ctx.wpn_bonus_attr : n.wpn_bonus_attr;
-        const Fixed bamt = ctx.has_weapon ? ctx.wpn_bonus_amount : n.wpn_bonus_amount;
+        const Fixed bamt = ctx.has_weapon ? ctx.wpn_bonus_amount : hit ? folded_bonus(world, ctx.origin, n, hit) : n.wpn_bonus_amount;
         if (amt.raw() <= 0) return;
         const Fixed ar = ctx.has_weapon ? ctx.wpn_armor_reduction : Fixed::from_int(1);
         const std::uint8_t sd = world.combat_.firing_death;
+        const DamageSourceScope source_scope(world.combat_.damage_source, {n.frame_tag, world.combat_.damage_source.slot});
         if (n.death_code != 0) world.combat_.firing_death = n.death_code;
         world.apply_weapon_hit(ctx.target, amt, battr, bamt, ctx.source, ar);
         world.combat_.firing_death = sd;
@@ -1261,6 +1301,7 @@ void World::execute_effect(EffectRef ref, const EffectContext& ctx_in, int depth
     }
     EffectRun run{*this, n, ctx, depth};
     if (!run.allowed()) return;
+    const MarkAfter mark{n, ctx, units_, tick_};
     FxStop fx_stop;
     if (events_.presentation_log && n.fx_tag != 0 && n.kind != EffectKind::CreatePersistent) {
         fx_stop.start = log_effect_edge(n.fx_tag, false, 0, ctx);
@@ -1279,7 +1320,7 @@ void World::execute_effect(EffectRef ref, const EffectContext& ctx_in, int depth
         case EffectKind::Switch: run.switch_case(); return;
         case EffectKind::IssueOrder: effect_issue_order(n, ctx, depth); return;
         case EffectKind::CreateHealer: run.create_healer(); return;
-        case EffectKind::Teleport: effect_teleport(n, ctx); return;
+        case EffectKind::Teleport: teleport_then(*this, n, ctx, [&] { effect_teleport(n, ctx); }, [&](EffectRef r, const EffectContext& c) { execute_effect(r, c, depth + 1); }); return;
         case EffectKind::LaunchMissile: effect_launch_missile(n, ctx, depth); return;
         case EffectKind::CreatePersistent: effect_create_persistent(n, ctx, depth); return;
         case EffectKind::CreateUnit: effect_create_unit(n, ctx, depth); return;

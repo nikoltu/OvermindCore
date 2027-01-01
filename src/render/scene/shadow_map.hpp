@@ -21,8 +21,8 @@ struct ShadowMap {
     const Image& image() const { return lent ? *lent : own; }
     void create_image(const GpuContext& gpu, std::uint32_t dim);
     void create_framebuffer(const GpuContext& gpu, VkRenderPass pass, std::uint32_t dim, const char* what);
-    void resize(const GpuContext& gpu, const FrameSlots& slots, VkRenderPass pass, std::uint32_t dim, std::uint32_t binding = 1);
-    void bind(const GpuContext& gpu, const FrameSlots& slots, std::uint32_t binding) const;
+    void resize(const GpuContext& gpu, FrameSlots& slots, VkRenderPass pass, std::uint32_t dim, std::uint32_t binding = 1);
+    void bind(const GpuContext& gpu, FrameSlots& slots, std::uint32_t binding) const;
 };
 
 }

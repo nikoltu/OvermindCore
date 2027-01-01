@@ -7,9 +7,11 @@
 #include <cstdlib>
 #include <functional>
 #include <map>
+#include <memory>
 #include <optional>
 #include <set>
 #include <string>
+#include <string_view>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -21,8 +23,8 @@
 
 namespace omc::data {
 
-void Catalog::load_melee(const casc::Storage& store) {
-    load_files(store, {"UnitData.xml", "WeaponData.xml", "EffectData.xml", "AbilData.xml",
+static const std::vector<std::string>& melee_files() {
+    static const std::vector<std::string> files{"UnitData.xml", "WeaponData.xml", "EffectData.xml", "AbilData.xml",
                        "BehaviorData.xml", "UpgradeData.xml", "ValidatorData.xml", "MoverData.xml",
                        "FootprintData.xml", "ButtonData.xml", "RequirementData.xml",
                        "RequirementNodeData.xml", "ActorData.xml",
@@ -38,7 +40,12 @@ void Catalog::load_melee(const casc::Storage& store) {
                        "SoundtrackData.xml",
                        "TurretData.xml",
                        "FoWData.xml",
-                       "TargetSortData.xml"});
+                       "TargetSortData.xml"};
+    return files;
+}
+
+void Catalog::load_melee(const casc::Storage& store) {
+    load_files(store, melee_files());
     load_strings(store);
     load_hotkeys(store, {});
     load_assets(store);
@@ -158,7 +165,8 @@ void Catalog::load_missing_only(const casc::Storage& store, const std::vector<st
 }
 
 std::vector<std::string> Catalog::dependency_data_roots(const casc::Storage& store,
-                                                       const std::vector<std::string>& dependencies) {
+                                                       const std::vector<std::string>& dependencies,
+                                                       std::vector<std::string>* base_mods) {
     std::vector<std::string> roots;
     std::set<std::string> seen;
     std::function<void(const std::string&)> visit = [&](const std::string& dep) {
@@ -181,7 +189,66 @@ std::vector<std::string> Catalog::dependency_data_roots(const casc::Storage& sto
         roots.push_back(key + "/base.sc2data");
     };
     for (const std::string& d : dependencies) visit(d);
+    if (base_mods)
+        for (const char* mod : kMeleeMods)
+            if (mod == std::string_view("core") || seen.count(std::string("mods/") + mod + ".sc2mod")) base_mods->push_back(mod);
     return roots;
+}
+
+void Catalog::swap_data(DataSet& other) {
+    families_.swap(other.families);
+    family_order_.swap(other.family_order);
+    consts_.swap(other.consts);
+    singletons_.swap(other.singletons);
+    tag_defaults_.swap(other.tag_defaults);
+    tag_default_indexed_.swap(other.tag_default_indexed);
+    std::swap(strings_, other.strings);
+    std::swap(hotkeys_, other.hotkeys);
+}
+
+void Catalog::fill_from(const DataSet& other) {
+    for (const auto& [family, order] : other.family_order) {
+        const IdMap& from = other.families.at(family);
+        IdMap& to = families_[family];
+        std::vector<std::string>& ids = family_order_[family];
+        for (const std::string& id : order)
+            if (const auto it = from.find(id); it != from.end() && to.emplace(id, it->second).second) ids.push_back(id);
+    }
+    consts_.insert(other.consts.begin(), other.consts.end());
+    singletons_.insert(other.singletons.begin(), other.singletons.end());
+    tag_defaults_.insert(other.tag_defaults.begin(), other.tag_defaults.end());
+    tag_default_indexed_.insert(other.tag_default_indexed.begin(), other.tag_default_indexed.end());
+    strings_.fill_from(other.strings);
+    hotkeys_.fill_from(other.hotkeys);
+}
+
+void Catalog::load_campaign_chain(const casc::Storage& store, const std::vector<std::string>& mods, const std::vector<std::string>& roots) {
+    auto melee = std::make_shared<DataSet>();
+    swap_data(*melee);
+    try {
+        std::vector<std::string> base;
+        for (const std::string& mod : mods) base.push_back("mods/" + mod + ".sc2mod/base.sc2data");
+        load_root_files(store, base, melee_files());
+        load_root_files(store, roots, campaign_files());
+        base.insert(base.end(), roots.begin(), roots.end());
+        for (const std::string& root : base) {
+            const std::string text = strings_name(root);
+            try {
+                strings_.load(store.read_by_name(text));
+            } catch (const std::exception&) {
+            }
+            try {
+                hotkeys_.load(store.read_by_name(text.substr(0, text.rfind('/') + 1) + "GameHotkeys.txt"));
+            } catch (const std::exception&) {
+            }
+        }
+        fill_from(*melee);
+        mission_roots_ = std::move(base);
+    } catch (...) {
+        swap_data(*melee);
+        throw;
+    }
+    melee_data_ = std::move(melee);
 }
 
 static bool keep_dependencies() {
@@ -190,9 +257,22 @@ static bool keep_dependencies() {
     return kOld;
 }
 
-std::size_t Catalog::load_dependencies(const casc::Storage& store, const std::vector<std::string>& dependencies) {
-    std::vector<std::string> fresh;
-    for (const std::string& root : dependency_data_roots(store, dependencies))
+std::size_t Catalog::load_dependencies(const casc::Storage& store, const std::vector<std::string>& dependencies, bool mission,
+                                       const std::string& map_folder) {
+    std::vector<std::string> fresh, mods;
+    static const bool kMeleeDataOld = std::getenv("OMC_CAMPAIGN_DATA_OLD") != nullptr;
+    static const bool kMapDataOld = std::getenv("OMC_MISSION_MAP_DATA_OLD") != nullptr;
+    std::vector<std::string> roots = dependency_data_roots(store, dependencies, &mods);
+    if (mission && !roots.empty() && !map_folder.empty() && !kMapDataOld) roots.push_back(map_folder + "/base.sc2data");
+    if (mission && !roots.empty() && !kMeleeDataOld && !keep_dependencies()) {
+        if (dependency_roots_loaded_ == roots) return 0;
+        unload_dependencies();
+        load_campaign_chain(store, mods, roots);
+        dependency_roots_loaded_ = roots;
+        forget_derived();
+        return roots.size();
+    }
+    for (const std::string& root : roots)
         if (std::find(dependency_roots_loaded_.begin(), dependency_roots_loaded_.end(), root) ==
             dependency_roots_loaded_.end())
             fresh.push_back(root);
@@ -210,6 +290,15 @@ std::size_t Catalog::load_dependencies(const casc::Storage& store, const std::ve
 
 std::size_t Catalog::unload_dependencies() {
     if (keep_dependencies() || dependency_roots_loaded_.empty()) return 0;
+    if (melee_data_) {
+        const std::size_t removed = dependency_roots_loaded_.size();
+        swap_data(*melee_data_);
+        melee_data_.reset();
+        mission_roots_.clear();
+        dependency_roots_loaded_.clear();
+        forget_derived();
+        return removed;
+    }
     std::map<std::string, std::set<std::string>> added;
     for (const std::string& key : add_only_new_) {
         const std::size_t cut = key.find('\x1f');
@@ -328,7 +417,8 @@ std::optional<std::string> Catalog::console_skin_featured_image(const std::strin
 
 std::optional<std::string> Catalog::button_display_name(const std::string& button_id) const {
     if (button_id.empty()) return std::nullopt;
-    if (const std::string* v = strings_.find("Button/Name/" + button_id)) return *v;
+    if (const auto text = written_text(button_id, "Name")) return text;
+    if (const std::string* v = strings().find("Button/Name/" + button_id)) return *v;
     return std::nullopt;
 }
 
@@ -355,18 +445,18 @@ static std::optional<std::string> button_hotkey_walk(const Catalog& cat, const S
 }
 
 std::optional<std::string> Catalog::button_hotkey(const std::string& button_id, int row, int col) const {
-    if (button_id.empty() || hotkeys_.empty()) return std::nullopt;
+    if (button_id.empty() || hotkeys().empty()) return std::nullopt;
     if (hotkey_grid_ && row >= 0 && col >= 0) {
-        if (const std::string* v = hotkeys_.find("Button/Hotkey/" + button_id + hotkey_suffix_)) return *v;
+        if (const std::string* v = hotkeys().find("Button/Hotkey/" + button_id + hotkey_suffix_)) return *v;
         const int slot = row * 5 + col;
         if (slot < 15) {
             char key[64];
             std::snprintf(key, sizeof key, "UI/Hotkey/CommandButton%02d", slot);
-            if (const std::string* v = hotkeys_.find(std::string(key) + hotkey_suffix_)) return *v;
+            if (const std::string* v = hotkeys().find(std::string(key) + hotkey_suffix_)) return *v;
         }
     }
     std::vector<std::string> seen;
-    return button_hotkey_walk(*this, hotkeys_, button_id, seen, hotkey_suffix_);
+    return button_hotkey_walk(*this, hotkeys(), button_id, seen, hotkey_suffix_);
 }
 
 void Catalog::load_hotkeys(const casc::Storage& store, const std::vector<std::string>& roots) {
@@ -383,13 +473,26 @@ void Catalog::load_hotkeys(const casc::Storage& store, const std::vector<std::st
 
 std::optional<std::string> Catalog::unit_display_name(const std::string& unit_id) const {
     if (unit_id.empty()) return std::nullopt;
-    if (const std::string* v = strings_.find("Unit/Name/" + unit_id)) return *v;
+    if (const std::string* v = strings().find("Unit/Name/" + unit_id)) return *v;
+    static const bool kOwnNameOld = std::getenv("OMC_UNIT_PARENT_NAME_OLD") != nullptr;
+    if (kOwnNameOld) return std::nullopt;
+    if (const auto key = scalar("CUnit", unit_id, "Name"); key && !key->empty())
+        if (const std::string* v = strings().find(*key); v && !v->empty()) return *v;
+    std::string id = unit_id;
+    for (int depth = 0; depth < 8; ++depth) {
+        const Entry* e = find("CUnit", id);
+        if (!e || e->parent.empty()) break;
+        id = e->parent;
+        if (const std::string* v = strings().find("Unit/Name/" + id)) return *v;
+    }
     return std::nullopt;
 }
 
 std::optional<std::string> Catalog::button_tooltip(const std::string& button_id) const {
     if (button_id.empty()) return std::nullopt;
     const std::string* raw = strings().find("Button/Tooltip/" + button_id);
+    const auto written = written_text(button_id, "Tooltip");
+    if (written) raw = &*written;
     if (!raw || raw->empty()) return std::nullopt;
     std::string out;
     out.reserve(raw->size());
@@ -416,7 +519,7 @@ std::optional<std::string> Catalog::unit_life_armor_name(const std::string& unit
 
 std::optional<std::string> Catalog::ability_display_name(const std::string& ability_id) const {
     if (ability_id.empty()) return std::nullopt;
-    if (const std::string* v = strings_.find("Abil/Name/" + ability_id)) return *v;
+    if (const std::string* v = strings().find("Abil/Name/" + ability_id)) return *v;
     return std::nullopt;
 }
 
@@ -491,12 +594,20 @@ std::optional<std::string> Catalog::unit_wireframe_image(const std::string& unit
     return std::nullopt;
 }
 
+std::uint64_t Catalog::next_data_stamp() {
+    static std::atomic<std::uint64_t> last{0};
+    return ++last;
+}
+
 void Catalog::forget_derived() {
+    data_stamp_ = next_data_stamp();
     resolved_cache_.clear();
     resolved_copies_.clear();
     burrowed_forms_.clear();
+    weapon_switches_.clear();
     spawner_trained_.clear();
     calldown_ammo_.clear();
+    hangar_fighters_.clear();
     power_field_links_.clear();
     range_rings_.clear();
     abil_rings_.clear();
@@ -504,7 +615,7 @@ void Catalog::forget_derived() {
     actors_on_.clear();
     actor_by_unit_.clear();
     carded_cmds_.clear();
-    spawner_trained_built_ = calldown_ammo_built_ = power_field_links_built_ = range_rings_built_ = false;
+    spawner_trained_built_ = calldown_ammo_built_ = hangar_fighters_built_ = power_field_links_built_ = range_rings_built_ = false;
     actors_on_built_ = actor_by_unit_built_ = carded_cmds_built_ = false;
 }
 

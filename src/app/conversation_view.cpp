@@ -2,6 +2,7 @@
 
 #include <algorithm>
 
+#include "omc/app/shell_scale.hpp"
 #include "omc/ui/interact.hpp"
 
 namespace omc::app {
@@ -19,7 +20,9 @@ constexpr float kGap = 6.0f;
 
 void ConversationView::lay_out(const ConversationPlayer& talk, std::uint32_t view_w, std::uint32_t view_h) {
     scale_ = std::max(1.0f, float(view_h)) / kCanvasHeight;
-    const float canvas = float(view_w) / scale_, wide = std::min(look_.width, canvas), left = (canvas - wide) * 0.5f, floor = kCanvasHeight - look_.bottom;
+    const omc::platform::ScreenCover cover = menu_cover();
+    const float canvas = float(view_w) / scale_, open_x = cover.left * canvas, open_w = canvas * (1.0f - cover.left - cover.right), wide = std::min(look_.width, open_w),
+                left = open_x + (open_w - wide) * 0.5f, floor = kCanvasHeight - std::max(look_.bottom, cover.bottom * kCanvasHeight);
     panel_ = name_ = text_ = face_ = Rect{};
     face_image_ = {};
     cue_ = {};

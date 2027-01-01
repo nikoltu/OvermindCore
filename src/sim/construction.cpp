@@ -3,7 +3,10 @@
 #include <algorithm>
 #include <cstdlib>
 
+#include "omc/sim/addon_forms.hpp"
+#include "omc/sim/behavior_senses.hpp"
 #include "omc/sim/build.hpp"
+#include "omc/sim/rule_access.hpp"
 #include "omc/sim/weapon.hpp"
 #include "world_internal.hpp"
 
@@ -152,18 +155,20 @@ bool World::can_place_past_hidden(const TerrainMap& t, int fx, int fy, int fw, i
     return true;
 }
 
-bool World::worker_build_fits(uint32_t builder, Fixed x, Fixed y, const Unit& proto) {
+bool World::build_site_fits(uint32_t builder, Fixed x, Fixed y, const Unit& proto, CmdError& why) const {
+    static const bool kSilentOld = std::getenv("OMC_BUILD_SITE_OLD") != nullptr;
+    why = CmdError::None;
     if (builder >= units_.size() || !units_[builder].alive) return false;
     const int32_t bp = units_[builder].player;
     if (!unit_allowed(bp, proto.catalog_id)) {
-        refuse(bp, CmdError::TechRequirementsNotMet);
+        why = CmdError::TechRequirementsNotMet;
         return false;
     }
     if (!creep_placement_ok(proto, x, y)) {
-        refuse(bp, proto.requires_creep ? CmdError::CantBuildTooFarFromCreepSource : CmdError::CantBuildTooCloseToCreepSource);
+        why = proto.requires_creep ? CmdError::CantBuildTooFarFromCreepSource : CmdError::CantBuildTooCloseToCreepSource;
         return false;
     }
-    if (!resource_halo_ok(proto, x, y)) { refuse(bp, CmdError::CantBuildTooCloseToResources); return false; }
+    if (!resource_halo_ok(proto, x, y)) { why = CmdError::CantBuildTooCloseToResources; return false; }
     if (placement_.configured()) {
         int cx = 0, cy = 0;
         placement_.to_cell(x, y, cx, cy);
@@ -176,18 +181,20 @@ bool World::worker_build_fits(uint32_t builder, Fixed x, Fixed y, const Unit& pr
         }
         const int fx = cx + minx, fy = cy + miny;
         const int fw = maxx - minx + 1, fh = maxy - miny + 1;
-        if (!can_place_past_hidden(placement_, fx, fy, fw, fh, proto.requires_vespene))
+        if (!can_place_past_hidden(placement_, fx, fy, fw, fh, proto.requires_vespene)) {
+            if (!kSilentOld) why = CmdError::CantBuildLocationBlocked;
             return false;
+        }
         if (!footprint_clear_of_blockers(*this, placement_, fx, fy, fw, fh, builder,
                                          proto.requires_vespene)) {
-            refuse(bp, CmdError::CantBuildLocationBlocked);
+            why = CmdError::CantBuildLocationBlocked;
             return false;
         }
     }
-    if (!placement_.configured() && site_blocked(proto, x, y, builder)) { refuse(bp, CmdError::CantBuildLocationBlocked); return false; }
-    if (site_reserved(proto, x, y, bp, builder)) { refuse(bp, CmdError::CantBuildLocationBlocked); return false; }
+    if (!placement_.configured() && site_blocked(proto, x, y, builder)) { why = CmdError::CantBuildLocationBlocked; return false; }
+    if (site_reserved(proto, x, y, bp, builder)) { why = CmdError::CantBuildLocationBlocked; return false; }
     if (proto.needs_power && !powered_at(x, y, units_[builder].player)) {
-        refuse(bp, CmdError::CantBuildTooFarFromBuildPowerSource);
+        why = CmdError::CantBuildTooFarFromBuildPowerSource;
         return false;
     }
     if (proto.requires_vespene) {
@@ -201,9 +208,19 @@ bool World::worker_build_fits(uint32_t builder, Fixed x, Fixed y, const Unit& pr
                 break;
             }
         }
-        if (!on_node) return false;
+        if (!on_node) {
+            if (!kSilentOld) why = CmdError::CantBuildOnThat;
+            return false;
+        }
     }
     return true;
+}
+
+bool World::worker_build_fits(uint32_t builder, Fixed x, Fixed y, const Unit& proto) {
+    CmdError why = CmdError::None;
+    if (build_site_fits(builder, x, y, proto, why)) return true;
+    if (why != CmdError::None) refuse(units_[builder].player, why);
+    return false;
 }
 
 bool World::issue_worker_build(uint32_t builder, Fixed x, Fixed y, const Unit& proto,
@@ -232,11 +249,14 @@ bool World::issue_worker_build(uint32_t builder, Fixed x, Fixed y, const Unit& p
             o.lone = true;
         }
     }
+    std::vector<Order> before = units_[builder].orders;
+    for (const WorkerBuild& wb : production_.worker_builds)
+        if (wb.builder == builder && !wb.forgotten) before = wb.before;
     const bool was_internal = in_step_;
     in_step_ = true;
     issue(builder, o, false);
     in_step_ = was_internal;
-    production_.worker_builds.push_back(WorkerBuild{builder, x, y, proto, build_time, arrive, verb, mineral_cost, gas_cost});
+    production_.worker_builds.push_back(WorkerBuild{builder, x, y, proto, build_time, arrive, verb, mineral_cost, gas_cost, std::move(before), false});
     if (reporting()) {
         Command cmd;
         cmd.kind = CommandKind::WorkerBuild;
@@ -250,6 +270,31 @@ bool World::issue_worker_build(uint32_t builder, Fixed x, Fixed y, const Unit& p
         cmd.verb = verb;
         report_command(builder, cmd);
     }
+    return true;
+}
+
+bool World::has_worker_build(uint32_t builder) const {
+    return std::any_of(production_.worker_builds.begin(), production_.worker_builds.end(), [builder](const WorkerBuild& wb) { return wb.builder == builder; });
+}
+
+void World::forget_orders(uint32_t builder) {
+    for (WorkerBuild& wb : production_.worker_builds)
+        if (wb.builder == builder) {
+            wb.before.clear();
+            wb.forgotten = true;
+        }
+}
+
+bool World::give_back_orders(const WorkerBuild& wb) {
+    static const bool kOld = std::getenv("OMC_REFUSED_BUILD_ORDERS_OLD") != nullptr;
+    if (kOld || wb.before.empty()) return false;
+    Unit& u = units_[wb.builder];
+    std::vector<Order> rest = std::move(u.orders);
+    if (!rest.empty() && rest.front().type == OrderType::Move && rest.front().tx == wb.x && rest.front().ty == wb.y) rest.erase(rest.begin());
+    u.orders = wb.before;
+    u.orders.front().phase = 0;
+    u.orders.front().phase_left = Fixed();
+    u.orders.insert(u.orders.end(), rest.begin(), rest.end());
     return true;
 }
 
@@ -293,6 +338,7 @@ void World::step_worker_builds() {
                 rp.minerals += wb.mineral_cost;
                 rp.gas += wb.gas_cost;
                 refuse(b.player, CmdError::CantBuildLocationBlocked);
+                give_back_orders(wb);
                 production_.worker_builds.erase(production_.worker_builds.begin() + i);
                 continue;
             }
@@ -304,9 +350,11 @@ void World::step_worker_builds() {
             rp.minerals += wb.mineral_cost;
             rp.gas += wb.gas_cost;
             refuse(units_[wb.builder].player, CmdError::CantBuildLocationBlocked);
-            Unit& idle = units_[wb.builder];
-            idle.orders.clear();
-            if (idle.is_worker) issue(wb.builder, Order{OrderType::Gather, Fixed(), Fixed(), kNoTarget}, false);
+            if (!give_back_orders(wb)) {
+                Unit& idle = units_[wb.builder];
+                idle.orders.clear();
+                if (idle.is_worker) issue(wb.builder, Order{OrderType::Gather, Fixed(), Fixed(), kNoTarget}, false);
+            }
             production_.worker_builds.erase(production_.worker_builds.begin() + i);
             continue;
         }
@@ -408,7 +456,7 @@ bool World::site_reserved(const Unit& proto, Fixed x, Fixed y, int32_t pl, uint3
     return false;
 }
 
-void World::evict_from_site(const Unit& structure, uint32_t builder) {
+void World::evict_from_site(const Unit& structure, uint32_t builder, const std::vector<std::pair<int, int>>* closed) {
     static const double kR[6] = {0.375, 0.5, 0.5625, 0.875, 1.0, 1.375};
     static const double kD[6] = {4.07489, 4.07489, 4.1485, 4.9922, 4.4297, 5.26957};
     static const Fixed kRf[6] = {Fixed::parse("0.375"), Fixed::parse("0.5"), Fixed::parse("0.5625"),
@@ -427,7 +475,7 @@ void World::evict_from_site(const Unit& structure, uint32_t builder) {
         if (u.speed.raw() == 0) continue;
         const Fixed dx = u.x - structure.x, dy = u.y - structure.y;
         const Fixed ax = dx.raw() < 0 ? Fixed() - dx : dx, ay = dy.raw() < 0 ? Fixed() - dy : dy;
-        if (ax >= h || ay >= h) continue;
+        if (ax >= h || ay >= h || (closed && !DeadFootprints::stands_on(*this, u, *closed))) continue;
         Fixed D;
         if (evict_double_old) {
             const double r = u.radius.to_double();
@@ -480,53 +528,110 @@ bool World::assign_builder(uint32_t worker, uint32_t building) {
     if (!units_[worker].alive) return false;
     Unit& b = units_[building];
     if (!b.constructing || !b.needs_builder) return false;
-    if (b.builder < units_.size() && units_[b.builder].construct_target == building)
+    const bool joins = b.builder < units_.size() && units_[b.builder].alive && units_[b.builder].construct_target == building &&
+                       worker_research(b).crew > 1;
+    if (joins && (units_[worker].construct_target == building || !wants_builder(building))) return false;
+    if (!joins && b.builder < units_.size() && units_[b.builder].construct_target == building)
         units_[b.builder].construct_target = kNoTarget;
     Order o;
     o.type = OrderType::Move;
     o.tx = b.x;
     o.ty = b.y;
     issue(worker, o);
-    b.builder = worker;
+    if (!joins) b.builder = worker;
     units_[worker].construct_target = building;
     return true;
 }
 
+WorkerResearch World::worker_research(const Unit& u) const {
+    static const bool kOld = std::getenv("OMC_WORKER_RESEARCH_OLD") != nullptr;
+    return rules_.worker_research && !kOld ? rules_.worker_research(u) : WorkerResearch{};
+}
+
+int World::crew_size(uint32_t building) const {
+    int n = 0;
+    for (const Unit& w : units_)
+        if (w.alive && w.construct_target == building) ++n;
+    return n;
+}
+
+int World::builder_places(uint32_t id) const {
+    if (id >= units_.size() || !units_[id].constructing || !units_[id].needs_builder) return 0;
+    const int32_t crew = worker_research(units_[id]).crew;
+    const int free = crew > 1 && units_[id].alive ? std::max(0, crew - crew_size(id)) : 0;
+    return is_halted(id) ? std::max(1, free) : free;
+}
+
+bool World::work_on_site(const Unit& u, Unit& b, Fixed dt) {
+    if (!within_reach(nav_, b, u, u.radius + b.radius + Fixed::from_int(2))) return false;
+    if (!b.orders.empty()) b.orders.clear();
+    if (b.fidget_max.raw() <= 0 || u.requires_vespene) {
+        const Fixed h = site_half_extent(u);
+        Fixed ring = h - b.radius;
+        if (ring.raw() < 0) ring = Fixed();
+        Fixed sx = u.x, sy = u.y;
+        if (h <= Fixed::from_int(1)) sx = u.x + ring;
+        else if (h <= Fixed::from_ratio(3, 2)) sy = u.y - ring;
+        else { sx = u.x + ring; sy = u.y - ring; }
+        const Fixed gx = sx - b.x, gy = sy - b.y;
+        const Fixed gd = isqrt(gx * gx + gy * gy);
+        const Fixed stride = b.speed * dt;
+        if (gd.raw() > 0 && stride.raw() > 0) {
+            if (gd <= stride) { b.x = sx; b.y = sy; }
+            else { b.x = b.x + gx * stride / gd; b.y = b.y + gy * stride / gd; }
+        }
+    }
+    return true;
+}
+
+void World::leave_site(const Unit& u, uint32_t worker) {
+    units_[worker].construct_target = kNoTarget;
+    const Unit& w = units_[worker];
+    if (!w.alive || w.speed.raw() <= 0 || !w.orders.empty()) return;
+    const Fixed h = site_half_extent(u);
+    const Fixed wx = w.x - u.x, wy = w.y - u.y;
+    const Fixed ax = wx.raw() < 0 ? Fixed() - wx : wx, ay = wy.raw() < 0 ? Fixed() - wy : wy;
+    if (ax >= h || ay >= h) return;
+    const Fixed out = h + Fixed::from_ratio(1, 4) + arrival_near(w);
+    Order mv;
+    mv.type = OrderType::Move;
+    mv.tx = w.x;
+    mv.ty = w.y;
+    if (ax >= ay) mv.tx = u.x + (wx.raw() < 0 ? Fixed() - out : out);
+    else mv.ty = u.y + (wy.raw() < 0 ? Fixed() - out : out);
+    issue(worker, mv, false, false);
+}
+
 void World::step_construction(Unit& u, Fixed dt) {
+    int32_t crew = 1;
     if (u.needs_builder) {
+        const WorkerResearch research = worker_research(u);
+        crew = research.crew;
         if (u.builder >= units_.size() || !units_[u.builder].alive ||
             units_[u.builder].construct_target != u.id) {
             u.builder = kNoTarget;
-            return;
+            if (crew > 1)
+                for (const Unit& w : units_)
+                    if (w.alive && w.construct_target == u.id) { u.builder = w.id; break; }
+            if (u.builder == kNoTarget) return;
         }
-        Unit& b = units_[u.builder];
-        const Fixed dx = b.x - u.x, dy = b.y - u.y;
-        const Fixed reach = u.radius + b.radius + Fixed::from_int(2);
-        if (dx * dx + dy * dy > reach * reach) return;
-        if (!b.orders.empty()) b.orders.clear();
-        if (b.fidget_max.raw() <= 0 || u.requires_vespene) {
-            const Fixed h = site_half_extent(u);
-            Fixed ring = h - b.radius;
-            if (ring.raw() < 0) ring = Fixed();
-            Fixed sx = u.x, sy = u.y;
-            if (h <= Fixed::from_int(1)) sx = u.x + ring;
-            else if (h <= Fixed::from_ratio(3, 2)) sy = u.y - ring;
-            else { sx = u.x + ring; sy = u.y - ring; }
-            const Fixed gx = sx - b.x, gy = sy - b.y;
-            const Fixed gd = isqrt(gx * gx + gy * gy);
-            const Fixed stride = b.speed * dt;
-            if (gd.raw() > 0 && stride.raw() > 0) {
-                if (gd <= stride) { b.x = sx; b.y = sy; }
-                else { b.x = b.x + gx * stride / gd; b.y = b.y + gy * stride / gd; }
-            }
-        }
+        int32_t working = work_on_site(u, units_[u.builder], dt) ? 1 : 0;
+        if (crew > 1)
+            for (Unit& w : units_)
+                if (working < crew && w.alive && w.construct_target == u.id && w.id != u.builder && work_on_site(u, w, dt)) ++working;
+        if (working == 0) return;
+        if (working > 1) dt = dt + dt * research.crew_rate * Fixed::from_int(working - 1);
     }
+    dt = behavior_scaled(u, &BehaviorExtras::progress_rate, dt);
 
     if (u.build_time.raw() <= 0) {
         u.build_progress = Fixed::from_int(1);
         u.hp = u.hp_max;
         u.constructing = false;
         arm_spawner_on_completion(u);
+        if (crew > 1)
+            for (Unit& w : units_)
+                if (w.construct_target == u.id) w.construct_target = kNoTarget;
         if (u.builder < units_.size() && units_[u.builder].construct_target == u.id)
             units_[u.builder].construct_target = kNoTarget;
         u.builder = kNoTarget;
@@ -561,24 +666,11 @@ void World::step_construction(Unit& u, Fixed dt) {
         u.constructing = false;
         arm_spawner_on_completion(u);
         if (u.builder < units_.size() && units_[u.builder].construct_target == u.id) {
-            units_[u.builder].construct_target = kNoTarget;
-            Unit& w = units_[u.builder];
-            if (w.alive && w.speed.raw() > 0 && w.orders.empty()) {
-                const Fixed h = site_half_extent(u);
-                const Fixed wx = w.x - u.x, wy = w.y - u.y;
-                const Fixed ax = wx.raw() < 0 ? Fixed() - wx : wx, ay = wy.raw() < 0 ? Fixed() - wy : wy;
-                if (ax < h && ay < h) {
-                    const Fixed out = h + Fixed::from_ratio(1, 4) + arrival_near(w);
-                    Order mv;
-                    mv.type = OrderType::Move;
-                    mv.tx = w.x;
-                    mv.ty = w.y;
-                    if (ax >= ay) mv.tx = u.x + (wx.raw() < 0 ? Fixed() - out : out);
-                    else mv.ty = u.y + (wy.raw() < 0 ? Fixed() - out : out);
-                    issue(u.builder, mv, false, false);
-                }
-            }
+            leave_site(u, u.builder);
         }
+        if (crew > 1)
+            for (std::size_t i = 0; i < units_.size(); ++i)
+                if (units_[i].construct_target == u.id) leave_site(u, uint32_t(i));
         u.builder = kNoTarget;
         u.needs_builder = false;
     } else if (u.hp > u.hp_max) {
@@ -622,7 +714,7 @@ void World::attach_addon(uint32_t building, int32_t kind) {
     if (building >= units_.size()) return;
     units_[building].addon = kind;
     units_[building].train_slots =
-        (kind == kAddonReactor) ? std::max<int32_t>(1, units_[building].reactor_slots) : 1;
+        addon_has(kind, kAddonReactor) ? std::max<int32_t>(1, units_[building].reactor_slots) : 1;
     if (rules_.addon_body_factory && kind != kAddonNone && units_[building].addon_body == kNoTarget) {
         if (in_step_) production_.pending_addon_bodies.push_back(building);
         else spawn_addon_body(building);
@@ -656,7 +748,7 @@ bool World::build_addon(uint32_t building, int32_t kind, Fixed build_time) {
         return false;
     }
     if (b.addon != kAddonNone || b.addon_building != 0) return false;
-    if (kind != kAddonTechLab && kind != kAddonReactor) return false;
+    if (kind < kAddonTechLab || kind > kAddonBoth) return false;
     if (rules_.addon_body_factory) {
         Unit probe;
         if (rules_.addon_body_factory(b, kind, probe)) {
@@ -826,7 +918,7 @@ bool World::addon_slot_clear(uint32_t id, Fixed x, Fixed y, int32_t kind) const 
 
 bool World::order_land_addon(uint32_t id, Fixed x, Fixed y, int32_t kind, Fixed build_time, int32_t minerals,
                       int32_t gas) {
-    if (kind != kAddonTechLab && kind != kAddonReactor) return false;
+    if (kind < kAddonTechLab || kind > kAddonBoth) return false;
     if (!addon_slot_clear(id, x, y, kind)) return false;
     if (id >= units_.size()) return false;
     Player& pl = player(units_[id].player);
@@ -889,17 +981,52 @@ bool World::land(uint32_t id, Fixed x, Fixed y, bool finish) {
 }
 
 void World::finish_land(uint32_t id) {
-    const uint32_t take = free_addon_at_slot(id, units_[id].x, units_[id].y);
     if (events_.track_landings) events_.landed.push_back(id);
-    if (take != kNoTarget) {
-        Unit body;
-        const int32_t kind = units_[take].addon_body_kind;
-        if (rules_.addon_body_factory(units_[id], kind, body)) {
-            units_[take].catalog_id = body.catalog_id;
-            units_[take].addon_host = id;
-            units_[id].addon_body = take;
-            attach_addon(id, kind);
-        }
+    take_free_addon(id);
+}
+
+bool World::take_free_addon(uint32_t id) {
+    const uint32_t take = free_addon_at_slot(id, units_[id].x, units_[id].y);
+    if (take == kNoTarget) return false;
+    Unit body;
+    const int32_t kind = units_[take].addon_body_kind;
+    if (!rules_.addon_body_factory(units_[id], kind, body)) return false;
+    if (!body.catalog_id.empty()) units_[take].catalog_id = body.catalog_id;
+    units_[take].addon_host = id;
+    units_[id].addon_body = take;
+    attach_addon(id, kind);
+    return true;
+}
+
+void RuleAccess::keep_addon_link(World& w, Unit& u, std::uint32_t host, std::int32_t kind) {
+    if (kind == World::kAddonNone || addon_forms_old() || !w.rules_.addon_kind_of) return;
+    u.addon_body_kind = w.rules_.addon_kind_of(u.catalog_id);
+    if (host >= w.units_.size() || w.units_[host].addon_body != u.id) return;
+    u.addon_host = host;
+    w.attach_addon(host, u.addon_body_kind);
+}
+
+void RuleAccess::keep_own_addon(World& w, std::uint32_t id, std::uint32_t body) {
+    static const bool kOld = std::getenv("OMC_ADDON_HOST_FORM_OLD") != nullptr;
+    if (kOld || body >= w.units_.size() || !w.units_[body].alive || w.units_[body].constructing || w.units_[body].addon_host != id) return;
+    w.units_[body].addon_host = kNoTarget;
+    if (!w.units_[id].flying) w.take_free_addon(id);
+}
+
+void World::adopt_placed_addons(const std::function<int32_t(const std::string&)>& kind_of) {
+    rules_.addon_kind_of = kind_of;
+    bool any = false;
+    for (Unit& u : units_) {
+        if (!u.alive || u.constructing || (u.attributes & kAttrStructure) == 0 || u.addon_body_kind != kAddonNone) continue;
+        u.addon_body_kind = kind_of(u.catalog_id);
+        any = any || u.addon_body_kind != kAddonNone;
+    }
+    if (!any) return;
+    for (uint32_t id = 0; id < units_.size(); ++id) {
+        const Unit& u = units_[id];
+        if (!u.alive || u.constructing || u.flying || u.addon_body_kind != kAddonNone || (u.attributes & kAttrStructure) == 0) continue;
+        if (u.addon_dx.raw() == 0 && u.addon_dy.raw() == 0) continue;
+        take_free_addon(id);
     }
 }
 
@@ -966,122 +1093,6 @@ bool World::set_creep_generation(uint32_t id, bool engage) {
     }
     u.creep_gen_on = engage;
     return u.creep_gen_on;
-}
-
-std::uint16_t* World::nav_claim_slot(int x, int y) {
-    if (!nav_.in_bounds(x, y)) return nullptr;
-    const std::size_t n = std::size_t(nav_.width()) * std::size_t(nav_.height());
-    if (map_.nav_claims.size() != n) map_.nav_claims.assign(n, 0);
-    return &map_.nav_claims[std::size_t(y) * std::size_t(nav_.width()) + std::size_t(x)];
-}
-
-bool World::claim_nav_cell(int x, int y, bool over_ff) {
-    if (!nav_.in_bounds(x, y)) return false;
-    std::uint16_t* c = nav_claim_slot(x, y);
-    if (*c == 0) {
-        if (nav_.is_blocked_cell(x, y)) return false;
-        nav_.set_blocked(x, y, true);
-    } else if (over_ff && !(nav_.has_ff() && nav_.is_ff_cell(x, y))) {
-        return false;
-    } else if (!over_ff && nav_.has_ff() && nav_.is_ff_cell(x, y)) {
-        nav_.mark_ff(x, y, false);
-    }
-    ++*c;
-    return true;
-}
-
-bool World::release_nav_cell(int x, int y) {
-    if (!nav_.in_bounds(x, y)) return false;
-    std::uint16_t* c = nav_claim_slot(x, y);
-    if (*c > 1) {
-        --*c;
-        return false;
-    }
-    *c = 0;
-    nav_.set_blocked(x, y, false);
-    if (nav_.has_cuts()) nav_.set_corner_cut(x, y, 0, Fixed());
-    return true;
-}
-
-void World::mark_footprint_corners(const std::vector<std::pair<int, int>>& cells, Fixed cut) {
-    if (cells.empty()) return;
-    int x0 = cells[0].first, x1 = x0, y0 = cells[0].second, y1 = y0;
-    for (const auto& [x, y] : cells) {
-        x0 = std::min(x0, x);
-        x1 = std::max(x1, x);
-        y0 = std::min(y0, y);
-        y1 = std::max(y1, y);
-    }
-    if (cells.size() != std::size_t((x1 - x0 + 1) * (y1 - y0 + 1))) return;
-    for (int k = 0; k < 4; ++k) {
-        const int x = (k & 1) ? x1 : x0, y = (k & 2) ? y1 : y0;
-        uint8_t corners = uint8_t(1u << k);
-        if (x0 == x1) corners |= uint8_t(1u << (k ^ 1));
-        if (y0 == y1) corners |= uint8_t(1u << (k ^ 2));
-        if (x0 == x1 && y0 == y1) corners = 15;
-        nav_.set_corner_cut(x, y, corners, cut);
-    }
-    if (cut <= Fixed::from_int(1)) return;
-    const int w = x1 - x0 + 1, h = y1 - y0 + 1;
-    for (int k = 0; k < 4; ++k) {
-        const int sx = (k & 1) ? -1 : 1, sy = (k & 2) ? -1 : 1;
-        const int cx0 = (k & 1) ? x1 : x0, cy0 = (k & 2) ? y1 : y0;
-        for (int j = 0; j < h; ++j)
-            for (int i = 0; i < w; ++i) {
-                if (i + j == 0) continue;
-                const Fixed c = cut - Fixed::from_int(i + j);
-                if (c.raw() <= 0) continue;
-                if (i * 2 >= w || j * 2 >= h) continue;
-                nav_.set_corner_cut(cx0 + sx * i, cy0 + sy * j, uint8_t(1u << k), c);
-            }
-    }
-}
-
-void World::register_destructible(uint32_t unit_id, int cx0, int cy0, int cx1, int cy1) {
-    Destructible d;
-    d.id = unit_id;
-    for (int y = cy0; y <= cy1; ++y)
-        for (int x = cx0; x <= cx1; ++x)
-            if (claim_nav_cell(x, y)) d.cells.emplace_back(x, y);
-    map_.destructibles.push_back(std::move(d));
-}
-
-void World::register_destructible_cells(uint32_t unit_id, const std::vector<std::pair<int, int>>& cells) {
-    Destructible d;
-    d.id = unit_id;
-    for (const auto& [x, y] : cells)
-        if (claim_nav_cell(x, y)) d.cells.emplace_back(x, y);
-    map_.destructibles.push_back(std::move(d));
-}
-
-void World::register_footprint_block(uint32_t id) {
-    if (id >= units_.size() || !nav_.configured()) return;
-    const Unit& u = units_[id];
-    if (!u.footprint_offsets.empty()) {
-        int ocx, ocy;
-        nav_.to_cell(u.x, u.y, ocx, ocy);
-        std::vector<std::pair<int, int>> cells;
-        cells.reserve(u.footprint_offsets.size());
-        for (const auto& [dx, dy] : u.footprint_offsets)
-            cells.emplace_back(ocx + int(dx), ocy + int(dy));
-        register_destructible_cells(id, cells);
-        if (u.footprint_cut.raw() > 0 && !wall_corner_old()) {
-            mark_footprint_corners(map_.destructibles.back().cells, u.footprint_cut);
-        } else if (!wall_corner_old() && rules_.wall_contour && u.footprint_cuts4.size() == u.footprint_offsets.size()) {
-            const std::vector<std::pair<int, int>>& mine = map_.destructibles.back().cells;
-            for (std::size_t i = 0; i < cells.size(); ++i) {
-                if (!u.footprint_cuts4[i] || std::find(mine.begin(), mine.end(), cells[i]) == mine.end()) continue;
-                Fixed c4[4];
-                for (int k = 0; k < 4; ++k) c4[k] = Fixed::from_raw(int32_t((u.footprint_cuts4[i] >> (8 * k)) & 255u) << 8);
-                nav_.set_corner_cuts4(cells[i].first, cells[i].second, c4);
-            }
-        }
-    } else if (u.radius.raw() > 0) {
-        int cx0, cy0, cx1, cy1;
-        nav_.to_cell(u.x - u.radius, u.y - u.radius, cx0, cy0);
-        nav_.to_cell(u.x + u.radius, u.y + u.radius, cx1, cy1);
-        register_destructible(id, cx0, cy0, cx1, cy1);
-    }
 }
 
 }

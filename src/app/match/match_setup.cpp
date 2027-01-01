@@ -1,10 +1,64 @@
 #include "match_internal.hpp"
+#include "omc/rules/behavior_switch.hpp"
+#include "omc/rules/upgrade_levels.hpp"
+#include "omc/rules/worker_research.hpp"
+#include <set>
 #include "omc/render/actor_support.hpp"
+#include "omc/sim/script_access.hpp"
 
 namespace omc::app {
 
 MatchContext::MatchContext(MeleeGameConfig config)
     : cfg(std::move(config)), match(MatchConfig{cfg.human_player, cfg.seed, cfg.ai_period_ticks, cfg.mission, cfg.human_slots}) {}
+
+static bool holds_its_cells(const sim::Unit& u) {
+    if (!u.alive) return false;
+    if (u.catalog_id.find("Destructible") != std::string::npos) return true;
+    if (u.player < 0 && u.resource_left > 0) return true;
+    return u.speed.raw() == 0 && (u.attributes & sim::kAttrStructure) != 0 && u.resource_left <= 0 && !u.is_gas;
+}
+
+static void open_ground_under_bodies(sim::World& world) {
+    static const bool kOld = std::getenv("OMC_BODY_GROUND_OLD") != nullptr;
+    sim::TerrainMap& ground = world.placement();
+    if (!kOld && ground.configured())
+        for (const sim::Unit& u : world.units()) {
+            if (!holds_its_cells(u)) continue;
+            int cx = 0, cy = 0;
+            ground.to_cell(u.x, u.y, cx, cy);
+            for (const auto& [dx, dy] : u.footprint_offsets)
+                if (ground.test(cx + int(dx), cy + int(dy), sim::kUnderBody)) ground.set_flag(cx + int(dx), cy + int(dy), sim::kBuildable);
+        }
+    for (int y = 0; y < ground.height(); ++y)
+        for (int x = 0; x < ground.width(); ++x) ground.clear_flag(x, y, sim::kUnderBody);
+}
+
+static bool is_path_blocker(const sim::Unit& u) {
+    static const bool kOld = std::getenv("OMC_BLOCKER_GROUND_OLD") != nullptr;
+    return !kOld && u.alive && !holds_its_cells(u) && u.speed.raw() == 0 && !u.flying && u.resource_left <= 0 && !u.is_gas &&
+           (u.attributes & sim::kAttrStructure) == 0 && !u.footprint_offsets.empty();
+}
+
+static std::vector<std::uint32_t> hand_cells_to_bodies(sim::World& world, const std::vector<std::pair<int, int>>& cells) {
+    static const bool kOld = std::getenv("OMC_BODY_CELLS_OLD") != nullptr;
+    std::vector<std::uint32_t> blockers;
+    if (kOld || cells.empty() || !world.nav().configured()) return blockers;
+    const std::set<std::pair<int, int>> closed(cells.begin(), cells.end());
+    for (const sim::Unit& u : world.units()) {
+        const bool blocker = is_path_blocker(u);
+        if (!blocker && !holds_its_cells(u)) continue;
+        int cx = 0, cy = 0;
+        world.nav().to_cell(u.x, u.y, cx, cy);
+        bool held = false;
+        for (const auto& [dx, dy] : u.footprint_offsets)
+            if (closed.count({cx + int(dx), cy + int(dy)})) {
+                world.nav().set_blocked(cx + int(dx), cy + int(dy), false);
+                held = true;
+            }
+        if (blocker && held) blockers.push_back(u.id);
+    }
+    return blockers;
+}
 
 MeleeGame::MeleeGame(MeleeGameConfig cfg)
     : ctx_(std::move(cfg)) {
@@ -44,6 +98,9 @@ void MeleeGame::setup(const MeleeSetup& setup, MeleeModels* models,
             world_.register_watchtower(u.id, sim::Fixed::from_double(2.5));
     if (nav) world_.nav() = *nav;
     if (placement) world_.placement() = *placement;
+    const std::vector<std::uint32_t> blockers = hand_cells_to_bodies(world_, setup.body_cells);
+    open_ground_under_bodies(world_);
+    for (const std::uint32_t id : blockers) world_.register_footprint_block(id);
     if (world_.nav().configured())
         for (const sim::Unit& u : world_.units()) {
             if (!u.alive || u.catalog_id.find("Destructible") == std::string::npos) continue;
@@ -56,7 +113,8 @@ void MeleeGame::setup(const MeleeSetup& setup, MeleeModels* models,
         }
     if (world_.nav().configured())
         for (const sim::Unit& u : world_.units()) {
-            if (!u.alive || u.player < 0) continue;
+            static const bool kUnownedOld = std::getenv("OMC_BODY_CELLS_OLD") != nullptr;
+            if (!u.alive || (u.player < 0 && (kUnownedOld || u.catalog_id.find("Destructible") != std::string::npos))) continue;
             if (u.speed.raw() != 0 || (u.attributes & sim::kAttrStructure) == 0) continue;
             if (u.resource_left > 0 || u.is_gas) continue;
             world_.register_footprint_block(u.id);
@@ -200,9 +258,10 @@ void MeleeGame::setup(const MeleeSetup& setup, MeleeModels* models,
 
 void MeleeGame::watch_statistics() {
     static const bool kOld = std::getenv("OMC_MATCH_STATS_OLD") != nullptr;
-    if (kOld) return;
-    world_.set_stat_sink(&replay_.statistics);
+    if (!kOld) world_.set_stat_sink(&replay_.statistics);
     ctx_.match.set_tick_watcher([this] {
+        if (!score_by_frame()) observe_score();
+        if (kOld) return;
         replay_.statistics.observe(world_);
         if (replay_drive_) replay_.statistics.observe_orders(world_, replay_.source.orders, replay_.cursor);
         else replay_.statistics.observe_orders(world_, replay_.log.orders, replay_.log.orders.size());
@@ -213,34 +272,38 @@ void MeleeGame::enable_research(const data::Catalog& cat, const data::UpgradeCat
                                 std::vector<MeleeResearchDriver::ProtoNames> proto_names) {
     ctx_.research = std::make_unique<MeleeResearchDriver>(cat, up);
     ctx_.research->set_world(&world_);
+    ctx_.player_catalogs.set_upgrades(ctx_.research->upgrades());
+    if (cast_policy_) cast_policy_->set_upgrades(ctx_.research->upgrades());
     cat_ = &cat;
     world_.set_unit_refold([this](sim::Unit& u) {
         if (!order_rules_.upgrade_on_create || !ctx_.upgrade_fold_new || !ctx_.research || !cat_ ||
             !ctx_.research->upgrades()) return;
+        const std::string first = u.wpn_id, second = u.wpn2_id;
         fold_unit_lagging(world_, *cat_, *ctx_.research->upgrades(), u);
+        if (u.wpn_id != first || u.wpn2_id != second) world_.assign_weapon_side_fx(u);
     });
+    sim::RuleAccess::set_upgrade_change(world_, [this](const std::vector<std::string>& had, const std::vector<std::string>& left, sim::Unit& u) {
+        if (cat_ && ctx_.research && ctx_.research->upgrades()) change_upgrades_of(*cat_, *ctx_.research->upgrades(), had, left, u);
+    });
+    world_.set_worker_research(worker_research_of(cat, up, world_));
     if (!std::getenv("OMC_EFFECT_UPGRADE_OLD")) {
-        auto names = std::make_shared<std::unordered_map<std::uint32_t, std::string>>();
+        auto names = std::make_shared<std::unordered_map<std::uint32_t, std::string>>(upgrade_field_entries(up));
         std::unordered_set<std::uint32_t> tags;
-        for (const std::string& id : up.ids())
-            for (const data::UpgradeEffect& e : up.resolve(id))
-                if (e.catalog == "Effect" && !e.entry.empty()) {
-                    const std::uint32_t h = behavior_id_hash(e.entry);
-                    (*names)[h] = e.entry;
-                    tags.insert(h);
-                }
+        for (const auto& kv : *names) tags.insert(kv.first);
         world_.set_effect_field_fold(
             [this, names](std::int32_t player, std::uint32_t tag, std::uint8_t field, std::uint8_t index,
                           sim::Fixed base) {
-                const auto it = names->find(tag);
-                if (it == names->end() || !ctx_.research || !ctx_.research->upgrades()) return base;
+                if (!ctx_.research || !ctx_.research->upgrades()) return base;
                 const std::vector<std::string>& done = world_.researched(player);
                 if (done.empty()) return base;
-                const std::string f = field == 0 ? "AreaArray[" + std::to_string(int(index)) + "].Radius" : "PeriodCount";
-                const double b = base.to_double();
-                const double v = data::fold_upgrade_whole_field(*ctx_.research->upgrades(), done, "Effect",
-                    it->second, f, b);
-                return v == b ? base : sim::Fixed::from_double(v);
+                const auto it = names->find(tag);
+                std::string entry = it == names->end() ? std::string() : it->second;
+                for (std::size_t k = 0; entry.empty() && k < done.size(); ++k) {
+                    if (!data::is_script_write(done[k])) continue;
+                    const std::string& written = ctx_.research->upgrades()->resolve(done[k]).front().entry;
+                    if (behavior_id_hash(written) == tag) entry = written;
+                }
+                return entry.empty() ? base : fold_effect_upgrade(*ctx_.research->upgrades(), done, entry, field, index, base);
             },
             std::move(tags));
     }
@@ -273,7 +336,8 @@ void MeleeGame::bind_actor_rules(const data::Catalog& cat) {
         return out;
     };
     scene_.driver.unit_rules = [&cat, convert](const std::string& id) {
-        static std::unordered_map<std::string, std::vector<render::ActorEventRule>> cache;
+        static data::DataCache<std::vector<render::ActorEventRule>> held;
+        auto& cache = held.of(cat);
         auto it = cache.find(id);
         if (it == cache.end()) {
             std::vector<render::ActorEventRule> rules = convert(cat.actor_rules(id));
@@ -306,7 +370,8 @@ void MeleeGame::bind_actor_rules(const data::Catalog& cat) {
         return it->second;
     };
     scene_.driver.unit_lookats = [this, &cat](const std::string& id) {
-        static std::unordered_map<std::string, std::vector<render::LookAtDef>> cache;
+        static data::DataCache<std::vector<render::LookAtDef>> held;
+        auto& cache = held.of(cat);
         auto it = cache.find(id);
         if (it == cache.end())
             it = cache.emplace(id, render::lookat_defs_for(cat, scene_.driver.unit_rules
@@ -327,7 +392,8 @@ void MeleeGame::bind_actor_rules(const data::Catalog& cat) {
             return met == find ? 1 : 0;
         };
     scene_.driver.sub_actor_rules = [&cat, convert](const std::string& id) {
-        static std::unordered_map<std::string, std::vector<render::ActorEventRule>> cache;
+        static data::DataCache<std::vector<render::ActorEventRule>> held;
+        auto& cache = held.of(cat);
         auto it = cache.find(id);
         if (it == cache.end()) {
             std::vector<render::ActorEventRule> rules = convert(cat.actor_rules(id, "CActorSound"));
@@ -337,7 +403,8 @@ void MeleeGame::bind_actor_rules(const data::Catalog& cat) {
         return it->second;
     };
     scene_.driver.harvest_ability = [&cat](const std::string& id) {
-        static std::unordered_map<std::string, std::string> cache;
+        static data::DataCache<std::string> held;
+        auto& cache = held.of(cat);
         auto it = cache.find(id);
         if (it != cache.end()) return it->second;
         std::string found;
@@ -349,7 +416,8 @@ void MeleeGame::bind_actor_rules(const data::Catalog& cat) {
         return cache.emplace(id, found).first->second;
     };
     scene_.driver.burrow_pair = [&cat](const std::string& id) {
-        static std::unordered_map<std::string, render::ActorDriver::BurrowPair> cache;
+        static data::DataCache<render::ActorDriver::BurrowPair> held;
+        auto& cache = held.of(cat);
         auto it = cache.find(id);
         if (it != cache.end()) return it->second;
         render::ActorDriver::BurrowPair bp;
@@ -369,12 +437,16 @@ void MeleeGame::bind_actor_rules(const data::Catalog& cat) {
         return cache.emplace(id, bp).first->second;
     };
     scene_.driver.depot_pair = [&cat](const std::string& id) {
-        static std::unordered_map<std::string, render::ActorDriver::BurrowPair> cache;
+        static data::DataCache<render::ActorDriver::BurrowPair> held;
+        auto& cache = held.of(cat);
         auto it = cache.find(id);
         if (it == cache.end()) it = cache.emplace(id, depot_morph_pair(cat, id)).first;
         return it->second;
     };
     scene_.driver.catalog = &cat;
+    scene_.floor_height = [this](const sim::Unit& unit, float x, float y) {
+        return mission_view_.story_view && cat_ ? room_floor_.height(*cat_, unit, world_.units(), scene_.pick_pose, x, y, ground_z_at(x, y)) : 0.0f;
+    };
     scene_.driver.unit_height = [this](const sim::Unit& u) {
         const float x = float(u.x.to_double()), y = float(u.y.to_double());
         float z = u.flying ? air_z_at(x, y) : ground_z_at(x, y);
@@ -384,6 +456,7 @@ void MeleeGame::bind_actor_rules(const data::Catalog& cat) {
             if (h > 0.0f) z = air_z_at(x, y) + h;
             const float lh = scene_.lift_air_height(u);
             if (lh >= 0.0f) z = ground_z_at(x, y) + lh;
+            z += scene_.floor_height(u, x, y);
         }
         return z;
     };
@@ -487,7 +560,8 @@ void MeleeGame::enable_interceptors(const data::Catalog& cat) {
     std::unordered_map<std::string, int32_t> proto_idx;
     for (const std::string& id : cat.ids("CUnit")) {
         const auto spec = cat.interceptor_magazine_of(id);
-        if (!spec || spec->count <= 0 || spec->count_max <= 0) continue;
+        static const bool kEmptyOld = std::getenv("OMC_HANGAR_EMPTY_OLD") != nullptr || std::getenv("OMC_MAGAZINE_EMPTY_START_OLD") != nullptr;
+        if (!spec || spec->count_max <= 0 || (kEmptyOld ? spec->count <= 0 : spec->count < 0 || cat.calldown_magazine(spec->ability))) continue;
         static const bool kEscortOld = std::getenv("OMC_BROOD_ESCORT_OLD") != nullptr;
         const bool escorts = !kEscortOld && spec->external && !spec->external_angles.empty();
         if (cat.attack_spawn_of(id) && !escorts) continue;
@@ -504,7 +578,8 @@ void MeleeGame::enable_interceptors(const data::Catalog& cat) {
         world_.register_interceptor_arm(id, idx, spec->count, spec->count_max,
                                         sim::Fixed::from_double(spec->leash),
                                         sim::Fixed::from_double(spec->build_time),
-                                        sim::Fixed::from_double(spec->launch_range));
+                                        sim::Fixed::from_double(spec->launch_range), sim::Fixed::from_double(spec->launch_scan));
+        sim::ScriptAccess::set_hangar_limits(world_, id, spec->limit_upgrades);
         static const bool kLaunchOld = std::getenv("OMC_CARRIER_LAUNCH_OLD") != nullptr;
         if (!kLaunchOld && !spec->launch_periods.empty()) {
             std::vector<sim::Fixed> base, up;
@@ -618,12 +693,14 @@ std::array<float, 4> MeleeGame::unit_team_colour(std::uint32_t id, bool selected
 
 void MeleeGame::publish_alliance_tint() const {
     AllianceTint& t = g_alliance_tint;
-    t.on = hud_ui_.minimap.alliance_colors && cat_ && cfg_.human_player >= 0;
+    t.on = hud_ui_.minimap.alliance_colors && !mission_view_.hooks.menu_items.own_colours && cat_ && cfg_.human_player >= 0;
     if (!t.on) return;
-    if (t.cat != cat_) {
+    const bool blind = player_options().color_blind;
+    if (t.cat != cat_ || t.blind != blind) {
         t.cat = cat_;
+        t.blind = blind;
         const char* kIndex[4] = {"Self", "Ally", "Hostile", "Neutral"};
-        for (int k = 0; k < 4; ++k) t.colour[k] = cat_->override_color(kIndex[k]);
+        for (int k = 0; k < 4; ++k) t.colour[k] = blind ? blind_colour(SideColour(k)) : cat_->override_color(kIndex[k]);
     }
     const int n = int(layout_.players.size());
     t.rel.assign(std::size_t(n > 0 ? n : 0), 2);
@@ -661,7 +738,10 @@ bool MeleeGame::viewer_defeated() const {
 }
 
 void MeleeGame::wire_addon_bodies() {
-    if (cat_) world_.set_addon_body_factory(addon_body_factory(*cat_));
+    if (!cat_) return;
+    world_.set_addon_body_factory(addon_body_factory(*cat_));
+    if (std::getenv("OMC_PLACED_ADDON_OLD")) return;
+    world_.adopt_placed_addons([this](const std::string& id) { return OrderRules::addon_kind_of(*cat_, id); });
 }
 
 void MeleeGame::enable_ai_tech_gate(const data::Catalog& cat) {
@@ -705,10 +785,9 @@ std::uint32_t MeleeGame::spawn(sim::Unit proto, const std::string& token,
     return id;
 }
 
-void MeleeGame::set_unit_facing(std::uint32_t id, float facing) {
-    if (id >= world_.units().size()) return;
-    world_.unit(id).facing = sim::Fixed::from_double(double(facing));
-    scene_.driver.set_spawn_facing(id, facing);
+void MeleeGame::set_worker_transfer(bool on) {
+    for (auto& a : ctx_.match.ais())
+        if (a) a->set_worker_transfer(on);
 }
 
 bool MeleeGame::debug_create(const std::string& unit_id_in, float x, float y, float facing) {
@@ -851,6 +930,11 @@ void MeleeGame::bind_catalog(const data::Catalog& cat) {
     build_actor_catalog(cat);
     camera_.follow.p = camera_follow_params(cat, melee_camera_profile(cat));
     order_rules_.production.build(cat);
+    app::enable_train_rows(world_, cat, [this] { return ctx_.research ? ctx_.research->upgrades() : nullptr; });
+    app::enable_death_unload(world_, cat);
+    app::enable_behavior_switches(world_, cat);
+    app::enable_cargo_behaviors(world_, cat);
+    wire_restocks();
     AlertWatcher::Overlap ov;
     auto num = [&](const char* f, float& out) {
         if (auto v = cat.scalar_num("CAlert", "Attack", f)) out = float(*v);
@@ -861,6 +945,16 @@ void MeleeGame::bind_catalog(const data::Catalog& cat) {
     if (auto v = cat.scalar_num("CAlert", "Attack", "OverlapLocalCount")) ov.local_count = int(*v);
     if (auto v = cat.scalar_num("CAlert", "Attack", "OverlapGlobalCount")) ov.global_count = int(*v);
     sound_.alerts.set_overlap(ov);
+}
+
+void MeleeGame::set_ai_stock_gas(bool on) {
+    for (auto& a : ctx_.match.ais())
+        if (a) a->set_stock_gas(on);
+}
+
+void MeleeGame::set_hunt_gas(bool on) {
+    for (auto& a : ctx_.match.ais())
+        if (a) a->set_hunt_gas(on);
 }
 
 }

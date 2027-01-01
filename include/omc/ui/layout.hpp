@@ -9,6 +9,8 @@
 #include <unordered_map>
 #include <vector>
 
+#include "omc/ui/curve.hpp"
+
 namespace omc::core {
 struct XmlNode;
 }
@@ -144,6 +146,7 @@ struct SolvedFrame {
     std::string visible;
     std::string accepts_mouse;
     std::string shortcut;
+    float room[4] = {};
 };
 
 int measure_text(const std::string& text, int scale = 1);
@@ -179,6 +182,8 @@ struct StateChoice {
     std::string state;
 };
 
+bool layout_line_old();
+
 struct SolveOptions {
     TextResolver text;
     FrameCollapsed collapsed;
@@ -195,16 +200,12 @@ struct PaintLayer {
     bool tiled = false;
     bool alpha_mask = false;
     float alpha = 1.0f;
-    float u_off = 0.0f;
+    float u_off = 0.0f, v_off = 0.0f, turn = 0.0f;
     float left = 0.0f, top = 0.0f, right = 1.0f, bottom = 1.0f;
     bool whole() const { return left == 0.0f && top == 0.0f && right == 1.0f && bottom == 1.0f; }
 };
 
 enum class LoopKind { Fade, X, Y, LayerU };
-
-struct LoopKey {
-    float t = 0.0f, v = 0.0f;
-};
 
 struct LoopTrack {
     LoopKind kind = LoopKind::Fade;
@@ -215,15 +216,21 @@ struct LoopTrack {
 
 float loop_value(const LoopTrack& track, double t_ms);
 
-enum class AnimChannel : std::uint8_t { Fade, Left, Right, Top, Bottom, LayerU, Visible };
+enum class AnimChannel : std::uint8_t {
+    Fade, Left, Right, Top, Bottom, LayerU, Visible, Blur,
+    LeftAt, RightAt, TopAt, BottomAt, Width, Height, Red, Green, Blue, Grey, LayerV, LayerLeft, LayerRight, LayerTop, LayerBottom, Texture, Style, Event, Turn, LayerTurn, Text, Enabled, Sound, Speed
+};
 
 struct AnimTrack {
     AnimChannel channel = AnimChannel::Fade;
     int layer = 0;
     float base = 0.0f;
     bool loop = false;
+    bool percent = false, added = false;
     std::string frame;
     std::vector<LoopKey> keys;
+    std::vector<std::string> words;
+    std::string style[2], other;
 };
 
 enum class AnimAct : std::uint8_t { Play, Reset, Forward, Reverse };
@@ -254,6 +261,17 @@ struct ActiveState {
 
 inline constexpr unsigned kAnchorLeft = 1, kAnchorRight = 2, kAnchorTop = 4, kAnchorBottom = 8, kAnchorAll = 15;
 
+struct AnchorPull {
+    unsigned side = 0;
+    float at = 0.0f, offset = 0.0f;
+    std::string frame;
+};
+
+struct SizeRule {
+    std::vector<AnchorPull> pulls;
+    bool wide = false, tall = false;
+};
+
 struct PaintProps {
     static constexpr int kLayers = 4;
     PaintLayer layer[kLayers];
@@ -267,6 +285,7 @@ struct PaintProps {
     std::string style;
     int priority = -1;
     bool hidden = false;
+    bool underlay = false;
     float hover_alpha = -1.0f;
     bool hover_image = false;
     float toggle_alpha = -1.0f;
@@ -279,11 +298,19 @@ struct PaintProps {
     std::shared_ptr<const std::vector<AnimClip>> clips;
     std::vector<ActiveState> states;
     unsigned anchored = 0;
+    std::shared_ptr<const SizeRule> size_rule;
+    bool grey = false, disabled = false, turns = false;
+    std::string style_to;
+    float style_mix = 0.0f, turn = 0.0f;
     float group_alpha = 1.0f;
     bool hover_driven = false;
+    bool blur = false;
+    bool blur_driven = false;
+    float blur_amount = 0.0f;
 };
 
 bool layers_old();
+bool controllers_old();
 
 bool loop_anim_old();
 bool animate_loops(std::vector<SolvedFrame>& frames, std::vector<PaintProps>& props, double t_ms);

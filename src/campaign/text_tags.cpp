@@ -16,13 +16,13 @@ constexpr std::int64_t kSecond = script::Vm::kTicksPerSecond;
 std::int32_t gone(std::int32_t rate, std::int64_t ticks) { return std::int32_t(std::int64_t(rate) * ticks / kSecond); }
 
 void settle(TextTag& t, std::int64_t tick) {
-    const std::int64_t n = std::max<std::int64_t>(0, tick - t.moving_since);
+    const std::int64_t n = std::max<std::int64_t>(0, t.clock(tick) - t.moving_since);
     t.moved.x = t.moved.x + sim::Fixed::from_raw(gone(t.velocity.x.raw(), n));
     t.moved.y = t.moved.y + sim::Fixed::from_raw(gone(t.velocity.y.raw(), n));
     t.moved.z = t.moved.z + sim::Fixed::from_raw(gone(t.velocity.z.raw(), n));
     t.screen_moved.x += gone(t.screen_velocity.x, n);
     t.screen_moved.y += gone(t.screen_velocity.y, n);
-    t.moving_since = tick;
+    t.moving_since = t.clock(tick);
 }
 
 }
@@ -42,19 +42,20 @@ static auto state_fields(S& o) {
 static int state_most(DialogImageShape) { return int(DialogImageShape::Border); }
 
 void TextTag::drift(double tick, double& x, double& y, double& z) const {
-    const double s = std::max(0.0, tick - double(moving_since)) / double(kSecond);
+    const double s = std::max(0.0, clock(tick) - double(moving_since)) / double(kSecond);
     x = moved.x.to_double() + velocity.x.to_double() * s;
     y = moved.y.to_double() + velocity.y.to_double() * s;
     z = moved.z.to_double() + velocity.z.to_double() * s;
 }
 
 void TextTag::screen_drift(double tick, double& x, double& y) const {
-    const double s = std::max(0.0, tick - double(moving_since)) / double(kSecond);
+    const double s = std::max(0.0, clock(tick) - double(moving_since)) / double(kSecond);
     x = double(offset.x) + double(screen_moved.x) + double(screen_velocity.x) * s;
     y = double(offset.y) + double(screen_moved.y) + double(screen_velocity.y) * s;
 }
 
 float TextTag::alpha(double tick) const {
+    tick = clock(tick);
     double a = 1.0 - double(transparency) / 100.0;
     if (end_tick > 0 && tick >= double(end_tick)) return 0.0f;
     if (end_tick > 0 && fade_ticks > 0) a *= std::clamp((double(end_tick) - tick) / double(fade_ticks), 0.0, 1.0);
@@ -210,7 +211,7 @@ bool TextTags::set_visible(std::int32_t tag, PlayerMask players, bool on) {
 
 bool TextTags::set_life(std::int32_t tag, std::int64_t ticks, std::int64_t tick) {
     TextTag* t = find(tag);
-    if (t) t->end_tick = ticks > 0 ? tick + ticks : 0;
+    if (t) t->end_tick = ticks > 0 ? t->clock(tick) + ticks : 0;
     return t != nullptr;
 }
 
@@ -218,6 +219,28 @@ bool TextTags::set_fade(std::int32_t tag, std::int64_t ticks) {
     TextTag* t = find(tag);
     if (t) t->fade_ticks = std::max<std::int64_t>(0, ticks);
     return t != nullptr;
+}
+
+bool TextTags::set_border(std::int32_t tag, std::int32_t width, std::int32_t height) {
+    TextTag* t = find(tag);
+    if (!t) return false;
+    t->border_set = true;
+    t->border = {std::max(width, 0), std::max(height, 0)};
+    return true;
+}
+
+bool TextTags::pause(std::int32_t tag, bool on, std::int64_t tick) {
+    TextTag* t = find(tag);
+    if (!t || t->paused == on) return t != nullptr;
+    if (on) t->paused_at = tick;
+    else {
+        const std::int64_t rest = std::max<std::int64_t>(0, tick - t->paused_at);
+        t->created += rest;
+        t->moving_since += rest;
+        if (t->end_tick > 0) t->end_tick += rest;
+    }
+    t->paused = on;
+    return true;
 }
 
 bool TextTags::fade_out(std::int32_t tag, std::int64_t ticks, std::int64_t tick) {
@@ -238,18 +261,38 @@ void TextTags::unit_gone(std::uint32_t unit, bool keep, const TagPoint& where) {
 void TextTags::advance(std::int64_t tick) {
     for (auto it = tags_.begin(); it != tags_.end();) {
         const std::int32_t id = it->first;
-        const bool over = it->second.end_tick > 0 && tick >= it->second.end_tick;
+        const bool over = it->second.end_tick > 0 && it->second.clock(tick) >= it->second.end_tick;
         ++it;
         if (over) destroy(id);
     }
 }
 
 void TextTags::write(script::StateWriter& w) const {
+    [[maybe_unused]] const auto& [
+        tags_, next_id_, last_] = *this;
     w.u32(kStateVersion);
     w.i32(next_id_);
     w.i32(last_);
     w.count(tags_.size());
     for (const auto& [id, t] : tags_) StateIo::put(w, t);
+    std::map<std::int32_t, std::int64_t> paused;
+    for (const auto& [id, t] : tags_)
+        if (t.paused) paused.emplace(id, t.paused_at);
+    const std::size_t borders = std::size_t(std::count_if(tags_.begin(), tags_.end(), [](const auto& t) { return t.second.border_set; }));
+    if (paused.empty() && !borders) return;
+    w.count(paused.size());
+    for (const auto& [id, at] : paused) {
+        w.i32(id);
+        w.i64(at);
+    }
+    if (!borders) return;
+    w.count(borders);
+    for (const auto& [id, t] : tags_) {
+        if (!t.border_set) continue;
+        w.i32(id);
+        w.i32(t.border.x);
+        w.i32(t.border.y);
+    }
 }
 
 bool TextTags::read(script::StateReader& r) {
@@ -262,6 +305,19 @@ bool TextTags::read(script::StateReader& r) {
         StateIo::get(r, t);
         const std::int32_t id = t.id;
         if (id <= 0 || id >= in.next_id_ || !in.tags_.emplace(id, std::move(t)).second) r.reject();
+    }
+    for (std::size_t n = r.ok() && !r.at_end() ? r.count(1) : 0; n > 0 && r.ok(); --n) {
+        TextTag* t = in.find(r.i32());
+        if (!t || t->paused) {
+            r.reject();
+            break;
+        }
+        t->paused = true;
+        t->paused_at = r.i64();
+    }
+    for (std::size_t n = r.ok() && !r.at_end() ? r.count(1) : 0; n > 0 && r.ok(); --n) {
+        const std::int32_t id = r.i32(), wide = r.i32(), tall = r.i32();
+        if (wide < 0 || tall < 0 || !in.set_border(id, wide, tall)) r.reject();
     }
     if (in.last_ && !in.tags_.count(in.last_)) r.reject();
     if (!r.ok()) return false;

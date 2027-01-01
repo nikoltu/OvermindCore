@@ -13,8 +13,6 @@ using script::Value;
 
 namespace {
 
-constexpr int kAreaChat = 1;
-constexpr int kAreaDebug = 7, kAreaCheat = 9;
 constexpr int kCustomQuery = 1;
 constexpr int kResultYes = 1, kResultNo = 2;
 
@@ -64,13 +62,13 @@ void MissionScript::show_custom_dialog(PlayerMask players, int type, const std::
         line(kTop, kTitle, title.empty() ? text : title, "StandardDialogTitle_Terr");
         if (words) line(kTop + kTitle + 10, words - 10, text, "StandardDialogMessage_Terr");
         const auto button = [&](DialogAnchor anchor, int x, const std::string& said) {
-            const std::int32_t id = add_label(d.dialog, players, DialogItemType::Button, anchor, x, -50, kButtonW, kButtonH, said);
+            const std::int32_t id = add_label(d.dialog, players, DialogItemType::Button, anchor, x, 50, kButtonW, kButtonH, said);
             dialogs_.set_style(id, players, "StandardButton");
             return id;
         };
         if (type == kCustomQuery) {
             d.yes = button(DialogAnchor::BottomLeft, 50, external_or("UI/Yes", "Yes"));
-            d.no = button(DialogAnchor::BottomRight, -50, external_or("UI/No", "No"));
+            d.no = button(DialogAnchor::BottomRight, 50, external_or("UI/No", "No"));
         } else {
             d.yes = button(DialogAnchor::Bottom, 0, external_or("UI/Ok", "Ok"));
         }
@@ -81,10 +79,10 @@ void MissionScript::show_custom_dialog(PlayerMask players, int type, const std::
     add_label(d.dialog, players, DialogItemType::Label, DialogAnchor::Top, 0, 24, 640, 48, title);
     add_label(d.dialog, players, DialogItemType::Label, DialogAnchor::Center, 0, 0, 640, 240, text);
     if (type == kCustomQuery) {
-        d.yes = add_label(d.dialog, players, DialogItemType::Button, DialogAnchor::Bottom, -130, -28, 220, 56, external_or("UI/Yes", "Yes"));
-        d.no = add_label(d.dialog, players, DialogItemType::Button, DialogAnchor::Bottom, 130, -28, 220, 56, external_or("UI/No", "No"));
+        d.yes = add_label(d.dialog, players, DialogItemType::Button, DialogAnchor::Bottom, -130, 28, 220, 56, external_or("UI/Yes", "Yes"));
+        d.no = add_label(d.dialog, players, DialogItemType::Button, DialogAnchor::Bottom, 130, 28, 220, 56, external_or("UI/No", "No"));
     } else {
-        d.yes = add_label(d.dialog, players, DialogItemType::Button, DialogAnchor::Bottom, 0, -28, 220, 56, external_or("UI/Ok", "Ok"));
+        d.yes = add_label(d.dialog, players, DialogItemType::Button, DialogAnchor::Bottom, 0, 28, 220, 56, external_or("UI/Ok", "Ok"));
     }
     dialogs_.set_dialog_visible(d.dialog, players, true);
 }
@@ -92,6 +90,30 @@ void MissionScript::show_custom_dialog(PlayerMask players, int type, const std::
 void MissionScript::close_custom_dialog() {
     if (hub_.custom_dialog.dialog) dialogs_.destroy_dialog(hub_.custom_dialog.dialog);
     hub_.custom_dialog = {};
+}
+
+void MissionScript::show_message(PlayerMask players, std::int64_t area, const std::string& text) {
+    const bool areas = !native_switch("OMC_MESSAGE_AREAS_OLD");
+    if (area == kAreaChat && room_rules_ && !native_switch("OMC_SCRIPT_CHAT_TEXT_OLD")) {
+        room_.say(std::uint32_t(players), text);
+        if (areas) return;
+    }
+    for (int p = 0; p < 16; ++p) {
+        if (!(players & player_bit(p))) continue;
+        ScriptAlert a;
+        a.seq = ++natives_.alert_seq;
+        a.player = p;
+        a.message = text;
+        if (areas) marks_.messages[a.seq] = {std::int32_t(area), rt_.vm().now()};
+        natives_.alerts.push_back(std::move(a));
+        if (natives_.alerts.size() > 64) natives_.alerts.erase(natives_.alerts.begin());
+        marks_.messages.erase(marks_.messages.begin(), marks_.messages.lower_bound(natives_.alerts.front().seq));
+    }
+}
+
+bool MissionScript::question_holds_time(int player) const {
+    const CustomDialog& d = hub_.custom_dialog;
+    return d.paused && dialogs_.shown(d.yes, player) && !dialogs_.queued() && !native_switch("OMC_QUESTION_PAUSE_OLD");
 }
 
 bool MissionScript::custom_dialog_pressed(const DialogEvent& e) {
@@ -247,17 +269,7 @@ void MissionScript::bind_hub_view_natives() {
         const std::int64_t area = c.i(1);
         rt_.log("message", std::to_string(area) + " " + c.s(2));
         if (area == kAreaDebug || area == kAreaCheat) return Value{};
-        const PlayerMask players = players_of(c.i(0));
-        if (area == kAreaChat && room_rules_ && !native_switch("OMC_SCRIPT_CHAT_TEXT_OLD")) room_.say(std::uint32_t(players), c.s(2));
-        for (int p = 0; p < 16; ++p) {
-            if (!(players & player_bit(p))) continue;
-            ScriptAlert a;
-            a.seq = ++natives_.alert_seq;
-            a.player = p;
-            a.message = c.s(2);
-            natives_.alerts.push_back(std::move(a));
-            if (natives_.alerts.size() > 64) natives_.alerts.erase(natives_.alerts.begin());
-        }
+        show_message(players_of(c.i(0)), area, c.s(2));
         return Value{};
     });
 
@@ -371,7 +383,17 @@ void MissionScript::bind_hub_scene_natives() {
     });
     bind("CameraLookAt", [this](NativeCall& c) {
         const script::PointObj* p = rt_.vm().as<script::PointObj>(c.i(1));
-        if (p) hub_.looks[id32(c, 0)] = {p->x, p->y, c.f(2), c.f(3), c.f(4), rt_.vm().now(), true};
+        if (!p) return Value{};
+        hub_.looks[id32(c, 0)] = {p->x, p->y, c.f(2), c.f(3), c.f(4), rt_.vm().now(), true};
+        if (c.i(0) == 1 && !native_switch("OMC_CAMERA_LOOK_AT_OLD")) {
+            CameraStep s;
+            s.kind = CameraStepKind::LookAt;
+            s.x = p->x;
+            s.y = p->y;
+            s.seconds = c.f(2);
+            s.slow_part = c.f(4) / 100.0;
+            step_camera(std::move(s));
+        }
         return Value{};
     });
 
@@ -391,6 +413,15 @@ void MissionScript::bind_hub_scene_natives() {
         if (it != hub_.videos.end()) it->second.playing = false;
         return Value::of_string(video_message("TextureVideoStop", c.s(0), c.i(1)));
     });
+    if (!native_switch("OMC_TEXTURE_SLOT_MESSAGE_OLD"))
+        bind("MakeMsgTextureSelectBySlot", [this](NativeCall& c) {
+            const script::Program& program = rt_.vm().program();
+            const std::vector<int>& types = program.natives[std::size_t(c.native)].params;
+            std::string message = "TextureSelectBySlot";
+            for (int k = 0; k < c.argc && k < int(types.size()); ++k)
+                message += " " + (program.types[std::size_t(types[std::size_t(k)])].kind == script::TypeKind::String ? c.s(k) : std::to_string(c.i(k)));
+            return Value::of_string(message);
+        });
     bind("ActorTextureGroupApplyGlobal", [this](NativeCall& c) {
         hub_.texture_groups.push_back(c.s(0));
         if (hub_.texture_groups.size() > 32) hub_.texture_groups.erase(hub_.texture_groups.begin());

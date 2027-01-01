@@ -1,4 +1,5 @@
 #include "frame_record.hpp"
+#include "clip_blend.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -80,8 +81,7 @@ static float child_alpha_now(const SceneInstance& inst, const Draw& cd) {
         const formats::M3CompositeChild& cc = inst.model->composites[std::size_t(cd.composite)].children[std::size_t(cd.child)];
         child_alpha = composite_child_static_alpha(cc);
         if (inst.seq >= 0)
-            animated_layer_field(*inst.model, std::uint32_t(inst.seq), cc.alpha_interp, cc.alpha_flags, cc.alpha_id, inst.time_ms, 1, &cc.alpha, &child_alpha,
-                                 glayers(inst));
+            layer_field_now(inst, cc.alpha_interp, cc.alpha_flags, cc.alpha_id, 1, &cc.alpha, &child_alpha);
         if (!(child_alpha > 0.0f)) return -1.0f;
         child_alpha = std::min(child_alpha, 1.0f);
     }
@@ -113,6 +113,24 @@ static VkPipeline blended_pipeline(const ScenePipelines& pipes, const formats::M
                             : mat.blend_mode == formats::kBlendAlphaAdd    ? (mesh_glow ? pipes.alpha_add_glow.get() : pipes.alpha_add.get())
                             : mat.blend_mode == formats::kBlendAlphaBlend ? pipes.blend_over(cam.transparent_clear)
                                                                           : (mesh_glow ? pipes.add_glow.get() : pipes.add.get());
+}
+
+static PixelBlend pixel_blend(const ScenePipelines& pipes, VkPipeline want) {
+    const auto one_of = [want](std::initializer_list<VkPipeline> list) { return std::find(list.begin(), list.end(), want) != list.end(); };
+    if (want == pipes.depth_prepass.get()) return PixelBlend::None;
+    if (want == pipes.modulate.get()) return PixelBlend::Mod;
+    if (want == pipes.modulate_2x.get()) return PixelBlend::Mod2x;
+    if (one_of({pipes.add.get(), pipes.add_glow.get(), pipes.add_equal.get(), pipes.add_glow_equal.get()})) return PixelBlend::Add;
+    if (one_of({pipes.alpha_add.get(), pipes.alpha_add_glow.get(), pipes.alpha_add_equal.get(), pipes.alpha_add_glow_equal.get()})) return PixelBlend::AlphaAdd;
+    return PixelBlend::Alpha;
+}
+
+static PixelPass pixel_pass(const ScenePipelines& pipes, VkPipeline want) {
+    if (want == pipes.depth_prepass.get()) return PixelPass::Depth;
+    for (const VkPipeline p : {pipes.add_equal.get(), pipes.add_glow_equal.get(), pipes.alpha_add_equal.get(), pipes.alpha_add_glow_equal.get(), pipes.alpha_blend_equal.get(),
+                               pipes.alpha_blend_equal_cover.get()})
+        if (want == p) return PixelPass::OverEqual;
+    return PixelPass::Over;
 }
 
 static float blended_add_alpha(const SceneInstance& inst, const formats::M3Material& mat, const BlendedLook& look, float team) {
@@ -205,7 +223,7 @@ static void blended_constants(const FrameRecord& fr, const SceneInstance& inst, 
     if (mat.displace > 0.0f) {
         float s = mat.displace;
         if (inst.seq >= 0)
-            animated_layer_field(*inst.model, std::uint32_t(inst.seq), mat.displace_interp, mat.displace_flags, mat.displace_id, inst.time_ms, 1, &mat.displace, &s, &inst.global_layers);
+            layer_field_now(inst, mat.displace_interp, mat.displace_flags, mat.displace_id, 1, &mat.displace, &s);
         static const float kDisplaceScale = std::getenv("OMC_DISPLACE_SCALE") ? float(std::atof(std::getenv("OMC_DISPLACE_SCALE"))) : 0.05f;
         mpc[1] = 100.0f + std::clamp(s, 0.0f, 50.0f);
         mpc[2] = kDisplaceScale;
@@ -213,6 +231,11 @@ static void blended_constants(const FrameRecord& fr, const SceneInstance& inst, 
         static const bool kDisplaceVSignOld = std::getenv("OMC_DISPLACE_VSIGN_OLD") != nullptr;
         if (record_switches().displace_depth_fix) mpc[3] += 2.0f;
         if (!kDisplaceVSignOld) mpc[3] += 4.0f;
+        static const bool kDisplacePointOld = std::getenv("OMC_DISPLACE_POINT_OLD") != nullptr;
+        if (kDisplacePointOld) mpc[3] += 8.0f;
+        mpc[3] += 16.0f * float(formats::displacement_strength_channel(mat));
+        static const bool kDisplaceFresnelOld = std::getenv("OMC_DISPLACE_FRESNEL_OLD") != nullptr;
+        if (kDisplaceFresnelOld) mpc[3] += 64.0f;
     }
     if (bd.lit_body) std::memcpy(mpc, bd.body_mpc, sizeof(bd.body_mpc));
     if (look.child_alpha < 1.0f && mat.displace <= 0.0f) mpc[3] = mpc[3] > 0.0f ? mpc[3] * look.child_alpha : look.child_alpha;
@@ -234,6 +257,11 @@ void SceneRenderer::draw_blended(FrameRecord& fr, const BlendedDraw& bd, VkPipel
     static const formats::M3Material kNoMaterial{};
     const formats::M3Material& mat = (mi >= 0 && std::size_t(mi) < inst.model->materials.size())
                                          ? inst.model->materials[std::size_t(mi)] : kNoMaterial;
+    if (mat.volume) {
+        if (!depth_only) draw_volume(fr, bd.inst, bd.draw);
+        bound = VK_NULL_HANDLE;
+        return;
+    }
     const bool refractive = inst.fx.kind == FxKind::Cloak || inst.fx.kind == FxKind::Water || inst.fx.kind == FxKind::Creep;
     look.inst_alpha = (inst.opacity < 1.0f || refractive) && !formats::material_is_additive(mat);
     look.overlay = mesh.draws[bd.draw].overlay && mat.blend_mode == formats::kBlendAlphaBlend && !look.inst_alpha;
@@ -270,21 +298,19 @@ void SceneRenderer::draw_blended(FrameRecord& fr, const BlendedDraw& bd, VkPipel
                          double(bd.draw < mesh.draw_masklv.size() ? mesh.draw_masklv[bd.draw][1] : -99.0f), double(pc[16]), double(pc[17]), double(pc[18]), double(pc[19]),
                          mesh.draw_tex[bd.draw][0], mesh.draw_tex[bd.draw][4]);
     }
-    vkCmdPushConstants(cmd, pipes_.layout.get(), VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 80, 16, mpc);
-    float apc[4];
-    material_anim(*inst.model, mi, inst.seq, inst.time_ms, apc, &inst.global_layers);
-    apc[3] = diffuse_layer_packed(*inst.model, mi, apc[3]);
-    vkCmdPushConstants(cmd, pipes_.layout.get(), VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 96, 16, apc);
-    const float tpc[4] = {inst.tint[0], inst.tint[1], inst.tint[2],
-                          float(scratch_.draw_fx_at[bd.inst] == UINT32_MAX ? scratch_.fx_index[bd.inst] : scratch_.draw_fx[scratch_.draw_fx_at[bd.inst] + bd.draw])};
-    vkCmdPushConstants(cmd, pipes_.layout.get(), VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 112, 16, tpc);
+    push_draw(cmd, pipes_.layout.get(), mpc, scratch_.draw_row[bd.inst] + std::uint32_t(bd.draw));
     VkDeviceSize off = 0;
     VkBuffer vb = mesh.vbuf.buf.get();
     vkCmdBindVertexBuffers(cmd, 0, 1, &vb, &off);
     vkCmdBindIndexBuffer(cmd, mesh.ibuf.buf.get(), 0, VK_INDEX_TYPE_UINT32);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipes_.layout.get(), 1, 1, &scratch_.bone_set[bd.inst], 0, nullptr);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipes_.layout.get(), 0, 1, &mesh.draw_set[bd.draw], 0, nullptr);
-    if ((mat.flags & 0x100u) != 0 && want == pipes_.blend_over(cam.transparent_clear) && !look.inst_alpha && !fr.env.no_depth_prepass) {
+    const bool depth_before = (mat.flags & 0x100u) != 0 && want == pipes_.blend_over(cam.transparent_clear) && !look.inst_alpha && !fr.env.no_depth_prepass;
+    if (fr.tap) {
+        if (depth_before) tap_surface(fr, PixelPass::Depth, PixelBlend::None, bd.inst, bd.draw, pc + 16, mpc);
+        tap_surface(fr, depth_before ? PixelPass::OverEqual : pixel_pass(pipes_, want), pixel_blend(pipes_, want), bd.inst, bd.draw, pc + 16, mpc);
+    }
+    if (depth_before) {
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, fitting(pipes_.depth_prepass.get()));
         vkCmdDrawIndexed(cmd, mesh.draws[bd.draw].index_count, 1, mesh.draws[bd.draw].first_index, 0, 0);
         bound = fitting(pipes_.blend_over_equal(cam.transparent_clear));
@@ -293,26 +319,29 @@ void SceneRenderer::draw_blended(FrameRecord& fr, const BlendedDraw& bd, VkPipel
     vkCmdDrawIndexed(cmd, mesh.draws[bd.draw].index_count, 1, mesh.draws[bd.draw].first_index, 0, 0);
 }
 
-void SceneRenderer::record_blended(FrameRecord& fr) {
-    const VkCommandBuffer cmd = fr.cmd;
-    if (!fr.blended.empty()) {
-        order_blended(fr);
-        VkPipeline bound = VK_NULL_HANDLE;
-        bool recopied = false;
-        std::unordered_set<std::size_t> depth_done;
-        for (const BlendedDraw& bd : fr.blended) {
-            if (depth_first_light(fr, bd) && depth_done.insert(bd.inst).second)
-                for (const BlendedDraw& part : fr.blended)
-                    if (part.inst == bd.inst && depth_first_light(fr, part)) draw_blended(fr, part, bound, true);
-            if (record_switches().displace_copy_after && fr.need_copy && !recopied && displaces(fr, bd)) {
-                recopied = true;
-                copy_for_displacers(fr);
-                bound = VK_NULL_HANDLE;
-            }
-            draw_blended(fr, bd, bound);
+void SceneRenderer::draw_blended_list(FrameRecord& fr, bool backdrop) {
+    if (fr.blended.empty()) return;
+    order_blended(fr);
+    VkPipeline bound = VK_NULL_HANDLE;
+    bool recopied = false;
+    std::unordered_set<std::size_t> depth_done;
+    for (const BlendedDraw& bd : fr.blended) {
+        if (backdrop && displaces(fr, bd)) continue;
+        if (depth_first_light(fr, bd) && depth_done.insert(bd.inst).second)
+            for (const BlendedDraw& part : fr.blended)
+                if (part.inst == bd.inst && depth_first_light(fr, part)) draw_blended(fr, part, bound, true);
+        if (record_switches().displace_copy_after && fr.need_copy && !recopied && displaces(fr, bd)) {
+            recopied = true;
+            copy_for_displacers(fr);
+            bound = VK_NULL_HANDLE;
         }
+        draw_blended(fr, bd, bound);
     }
-    now().timer.mark(cmd, "gpu.blended");
+}
+
+void SceneRenderer::record_blended(FrameRecord& fr) {
+    draw_blended_list(fr, false);
+    now().timer.mark(fr.cmd, "gpu.blended");
 }
 
 }

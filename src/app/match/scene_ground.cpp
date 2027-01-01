@@ -1,5 +1,7 @@
 #include "scene_emitter.hpp"
 
+#include "omc/render/clip_clock.hpp"
+
 namespace omc::app {
 
 std::size_t SceneEmitter::tag_pass(std::size_t from, render::PassGroup g) {
@@ -9,12 +11,15 @@ std::size_t SceneEmitter::tag_pass(std::size_t from, render::PassGroup g) {
 }
 
 void SceneEmitter::emit_ground() {
+    if (!scene_.script_ground.shows(campaign::GroundState::kTerrain)) return;
+    const GroundCuts* cuts = scene_.ground_cuts;
     if (scene_.ground) {
         render::SceneInstance g;
         g.model = scene_.ground;
         g.world = render::Mat4::identity();
         g.team = {0, 0, 0, -1.0f};
         g.seq = -1;
+        if (cuts && cuts->ground == scene_.ground) g.mesh_version = cuts->ground_cut.version();
         scene.push_back(g);
     }
     if (scene_.roads && !scene_.roads->regions.empty() && scene_.roads->vertex_count) {
@@ -23,6 +28,7 @@ void SceneEmitter::emit_ground() {
         r.world = render::Mat4::identity();
         r.team = {0.0f, 0.0f, 0.0f, -1.0f};
         r.seq = -1;
+        if (cuts && cuts->roads == scene_.roads) r.mesh_version = cuts->roads_cut.version();
         scene.push_back(r);
     }
 }
@@ -53,7 +59,7 @@ void SceneEmitter::resolve_water_look() {
     }
 }
 
-void SceneEmitter::water_caustics(render::SceneInstance& w) {
+void SceneEmitter::water_caustics(render::SceneInstance& w, MatchScene::WaterBody& body) {
     static const bool kCaustics = std::getenv("OMC_NO_WATER_CAUSTICS") == nullptr;
     if (kCaustics && OMC_ENV_ONCE("OMC_WATER_CAUSTICS_TRACE")) {
         static bool once = false;
@@ -66,9 +72,9 @@ void SceneEmitter::water_caustics(render::SceneInstance& w) {
         }
     }
     if (kCaustics && scene_.water_look.caustics_falloff > 0.0f && scene_.water_look.caustics_tiling > 0.0f) {
-        if (scene_.water_caustics_models.empty()) {
+        if (body.caustics.empty()) {
             for (int k = 1; k <= 32; ++k) {
-                formats::Model fm = scene_.water_fx_model;
+                formats::Model fm = body.fx;
                 formats::M3Layer dl;
                 static const bool caus_srgb = std::getenv("OMC_WATER_CAUSTICS_SRGB") != nullptr;
                 dl.usage = caus_srgb ? "Diffuse" : "AlphaMask";
@@ -76,35 +82,35 @@ void SceneEmitter::water_caustics(render::SceneInstance& w) {
                 std::snprintf(nm, sizeof nm, "Assets/Textures/DefaultWaterCaustics_%03d.dds", k);
                 dl.image_path = nm;
                 fm.materials[0].layers.push_back(dl);
-                scene_.water_caustics_models.push_back(std::move(fm));
+                body.caustics.push_back(std::move(fm));
             }
         }
         const float fps = scene_.water_look.caustics_fps > 0.0f ? scene_.water_look.caustics_fps : 15.0f;
-        const std::size_t frame = std::size_t(std::floor(clock_ms_ * 0.001 * fps)) % scene_.water_caustics_models.size();
-        w.model = &scene_.water_caustics_models[frame];
+        const std::size_t frame = std::size_t(std::floor(clock_ms_ * 0.001 * fps)) % body.caustics.size();
+        w.model = &body.caustics[frame];
         w.fx.emis_uv[0] = scene_.water_look.caustics_tiling;
         w.fx.emis_uv[1] = scene_.water_look.caustics_falloff;
         w.fx.emis_uv[2] = OMC_ENV_ONCE("OMC_WATER_CAUSTICS_SRGB") ? 0.0f : 1.0f;
     }
 }
 
-void SceneEmitter::water_look(render::SceneInstance& w) {
-    if (scene_.water_fx_source != scene_.water) {
-        scene_.water_fx_source = scene_.water;
-        scene_.water_fx_model = *scene_.water;
+void SceneEmitter::water_look(render::SceneInstance& w, MatchScene::WaterBody& body, const formats::Model& model) {
+    if (body.source != &model) {
+        body.source = &model;
+        body.fx = model;
         formats::M3Material mat;
         mat.name = "CWater";
         formats::M3Layer nl;
         nl.usage = "Normal";
         nl.image_path = "Assets/Textures/DefaultWater.dds";
         mat.layers.push_back(nl);
-        scene_.water_fx_model.materials.assign(1, mat);
-        scene_.water_fx_model.region_material.assign(scene_.water_fx_model.regions.size(), 0);
+        body.fx.materials.assign(1, mat);
+        body.fx.region_material.assign(body.fx.regions.size(), 0);
     }
-    w.model = &scene_.water_fx_model;
-    water_caustics(w);
+    w.model = &body.fx;
+    water_caustics(w, body);
     static const bool shadow_always = std::getenv("OMC_WATER_SHADOW_ALWAYS") != nullptr;
-    w.team = {(scene_.water_look.receive_shadows || shadow_always) ? 1.0f : 0.0f, 0.0f, 0.0f, -1.0f};
+    w.team = {((scene_.water_look.receive_shadows && render::render_quality().water_shadows()) || shadow_always) ? 1.0f : 0.0f, 0.0f, 0.0f, -1.0f};
     w.fx.kind = render::FxKind::Water;
     w.fx.t = float(clock_ms_ * 0.001);
     for (int k = 0; k < 4; ++k) w.fx.p0[k] = scene_.water_rgba[std::size_t(k)];
@@ -121,16 +127,97 @@ void SceneEmitter::water_look(render::SceneInstance& w) {
     for (int k = 0; k < 4; ++k) w.fx.team_emissive[k] = scene_.water_look.scroll[k];
 }
 
-void SceneEmitter::emit_water() {
-    if (!scene_.water || scene_.water->regions.empty() || !scene_.water->vertex_count) return;
+void SceneEmitter::emit_water_body(MatchScene::WaterBody& body, const formats::Model& model, const std::array<float, 4>& rgba, float lift) {
     render::SceneInstance w;
-    w.model = scene_.water;
-    w.world = render::Mat4::identity();
-    w.team = {scene_.water_rgba[0], scene_.water_rgba[1], scene_.water_rgba[2], 2.0f};
+    w.model = &model;
+    w.world = lift == 0.0f ? render::Mat4::identity() : render::translation(0.0f, 0.0f, lift);
+    w.team = {rgba[0], rgba[1], rgba[2], 2.0f};
     w.seq = -1;
     if (ui_store_ && !scene_.water_look.resolved) resolve_water_look();
-    if (scene_.water_look.has) water_look(w);
+    if (scene_.water_look.has) {
+        water_look(w, body, model);
+        for (int k = 0; k < 4; ++k) w.fx.p0[k] = rgba[std::size_t(k)];
+    }
     scene.push_back(w);
+}
+
+void SceneEmitter::build_water_parts() {
+    const formats::Model& whole = *scene_.water;
+    if (ui_store_) scene_.water_states = water_type_states(*ui_store_, scene_.map_water_xml.empty() ? nullptr : &scene_.map_water_xml);
+    for (std::size_t r = 0; r < whole.regions.size(); ++r) {
+        const formats::M3Region& region = whole.regions[r];
+        const std::string& type = scene_.water_types[r];
+        const float z = whole.positions[std::size_t(region.first_vertex) * 3 + 2];
+        MatchScene::WaterPart* part = nullptr;
+        for (const auto& p : scene_.water_parts)
+            if (p->type == type && p->z == z) part = p.get();
+        if (!part) {
+            scene_.water_parts.push_back(std::make_unique<MatchScene::WaterPart>());
+            part = scene_.water_parts.back().get();
+            part->type = type;
+            part->z = z;
+            part->start = {z + scene_.water_z_offset, scene_.water_rgba};
+            const auto it = scene_.water_states.find(type);
+            if (it != scene_.water_states.end() && !it->second.empty()) {
+                if (it->second.front().has_height) part->start.height = it->second.front().height;
+                if (it->second.front().has_color) part->start.color = it->second.front().color;
+            }
+            part->model = whole;
+            part->model.regions.clear();
+            part->model.region_material.clear();
+        }
+        part->model.regions.push_back(region);
+        part->model.region_material.push_back(r < whole.region_material.size() ? whole.region_material[r] : -1);
+    }
+}
+
+void SceneEmitter::emit_water() {
+    if (!scene_.water || scene_.water->regions.empty() || !scene_.water->vertex_count) return;
+    const campaign::GroundState& ground = scene_.script_ground;
+    if (!ground.shows(campaign::GroundState::kWater)) return;
+    if (ground.water.empty() || scene_.water_types.size() != scene_.water->regions.size())
+        return emit_water_body(scene_.water_body, *scene_.water, scene_.water_rgba, 0.0f);
+    if (scene_.water_parts.empty()) build_water_parts();
+    for (const auto& p : scene_.water_parts) {
+        const auto run = ground.water.find(p->type);
+        const auto states = scene_.water_states.find(p->type);
+        if (run == ground.water.end() || states == scene_.water_states.end()) {
+            emit_water_body(p->body, p->model, scene_.water_rgba, 0.0f);
+            continue;
+        }
+        const WaterLevel level = water_level_at(states->second, p->start, run->second, scene_.script_ground_tick - 1.0 + double(alpha));
+        emit_water_body(p->body, p->model, level.color, level.height - scene_.water_z_offset - p->z);
+    }
+}
+
+void MeleeGame::set_air_floor(float z) {
+    camera_.air_floor = z;
+    rebuild_air_layer();
+}
+
+void MeleeGame::set_water(const formats::Model* water, const std::array<float, 4>& rgba) {
+    scene_.water = water;
+    scene_.water_rgba = rgba;
+}
+
+void MeleeGame::set_script_ground_target(GroundCuts* cuts, std::vector<std::string> water_types, float z_offset) {
+    scene_.ground_cuts = cuts;
+    scene_.water_types = std::move(water_types);
+    scene_.water_z_offset = z_offset;
+}
+
+void MeleeGame::set_map_water_xml(const std::vector<std::uint8_t>& xml) {
+    scene_.map_water_xml = xml;
+    scene_.water_look = MatchScene::WaterLook{};
+}
+
+void MeleeGame::set_script_ground(const campaign::GroundState& state) {
+    const bool cells = state.hidden_cells != scene_.script_ground.hidden_cells;
+    scene_.script_ground = state;
+    if (!cells) return;
+    if (scene_.ground_cuts) scene_.ground_cuts->apply(state);
+    scene_.cliffs_shown.clear();
+    if (scene_.cliffs) scene_.cliffs_shown = cliffs_left(*scene_.cliffs, state);
 }
 
 bool SceneEmitter::fog_hides_enemy(int player, float x, float y, int fv) const {
@@ -231,8 +318,7 @@ void SceneEmitter::emit_warp_ghost() {
                      render::scaling(gs[0], gs[1], gs[2]);
         inst.seq = render::select_sequence(*wgm, {"Stand"}, 0);
         if (inst.seq >= 0 && std::size_t(inst.seq) < wgm->sequences.size()) {
-            const float len = float(wgm->sequences[std::size_t(inst.seq)].length_ms());
-            inst.time_ms = len > 0.0f ? float(std::fmod(clock_ms_, double(len))) : 0.0f;
+            render::show_clip(inst, render::clip_clock(clock_ms_, double(wgm->sequences[std::size_t(inst.seq)].length_ms())));
         }
         inst.team = team_colour_for(cat_, cfg_.human_player, false);
         inst.team_emissive = team_emissive_for(cat_, cfg_.human_player);

@@ -2,6 +2,8 @@
 
 #include "match_internal.hpp"
 
+#include "omc/render/source_id.hpp"
+
 namespace omc::app {
 
 bool self_lit_model(std::unordered_map<std::uint64_t, bool>& cache, const formats::Model* m);
@@ -90,8 +92,10 @@ private:
     float air_z_at(float x, float y) const { return camera_.air_z_at(ctx_, x, y); }
 
     void resolve_water_look();
-    void water_caustics(render::SceneInstance& w);
-    void water_look(render::SceneInstance& w);
+    void water_caustics(render::SceneInstance& w, MatchScene::WaterBody& body);
+    void water_look(render::SceneInstance& w, MatchScene::WaterBody& body, const formats::Model& model);
+    void emit_water_body(MatchScene::WaterBody& body, const formats::Model& model, const std::array<float, 4>& rgba, float lift);
+    void build_water_parts();
     bool fog_hides_enemy(int player, float x, float y, int fv) const;
 
     void build_creep(const sim::CreepGrid& cg);
@@ -129,6 +133,7 @@ private:
     void unit_effect(UnitFrame& uf);
     void unit_highlights(UnitFrame& uf);
     void unit_morph_show(UnitFrame& uf);
+    const formats::Model* dressed(render::ActorInstance& actor, const Unit& u, const formats::Model& body);
     void emit_unit_body(UnitFrame& uf);
     void emit_unit_blob(UnitFrame& uf);
     void emit_unit_glazes(UnitFrame& uf);
@@ -146,6 +151,8 @@ private:
 
     void start_child_clip(UnitFrame& uf, render::ActorChild& ch, const formats::Model* sm);
     void start_child_addition(UnitFrame& uf, render::ActorChild& ch);
+    void start_plain_child(UnitFrame& uf, render::ActorChild& ch);
+    void start_host_owned(render::ActorChild& ch);
     void start_child_bracket(UnitFrame& uf, render::ActorChild& ch, const formats::Model* sm);
     bool start_child(UnitFrame& uf, render::ActorChild& ch);
     render::Mat4 site_child(UnitFrame& uf, render::ActorChild& ch, float scale);
@@ -165,6 +172,7 @@ private:
     void emit_unit_ranges(UnitFrame& uf);
     void emit_lift_tethers(UnitFrame& uf);
     void emit_unit_marks(UnitFrame& uf);
+    void emit_flyer_helper(UnitFrame& uf);
 
     void scale_effect_actor(const EffectActor& a, const Unit& hu, float (&fx_scale)[3]);
     void place_effect_actor(const EffectActor& a, float (&p)[3], float& fx_yaw, float (&fx_scale)[3]);

@@ -6,6 +6,7 @@
 #include <exception>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <utility>
 #include <vector>
@@ -35,11 +36,11 @@ constexpr float kAspectSteps = 4096.0f;
 
 }
 
-const HudPauseRects* hud_pause_rects(casc::Storage& store, float aspect, bool replay) {
+const HudPauseRects* hud_pause_rects(casc::Storage& store, float aspect, bool replay, bool end_page, const EndPageItems& items) {
     if (!(aspect > 0.1f) || aspect > 10.0f) return nullptr;
     const int akey = int(std::lround(aspect * kAspectSteps));
     static std::map<std::pair<const casc::Storage*, int>, std::unique_ptr<HudPauseRects>> cache;
-    auto key = std::make_pair(static_cast<const casc::Storage*>(&store), (akey + ui_scale_key() * 1000000) * 2 + (replay ? 1 : 0));
+    auto key = std::make_pair(static_cast<const casc::Storage*>(&store), (akey + ui_scale_key() * 1000000) * 24 + (end_page ? 2 + 3 * items.key() : replay ? 1 : 0));
     auto it = cache.find(key);
     if (it != cache.end()) return it->second && it->second->ok ? it->second.get() : nullptr;
     if (cache.size() >= 32) cache.clear();
@@ -53,8 +54,8 @@ const HudPauseRects* hud_pause_rects(casc::Storage& store, float aspect, bool re
         const float cw = ch * (float(akey) / kAspectSteps);
         ui::Frame inst = set->instantiate(*dlg);
         const bool old = pause_menu_old();
-        if (!old) pause_menu_edit(inst, PauseMenuState{false, replay ? PauseQuitText::QuitReplay : PauseQuitText::Surrender});
-        const std::vector<ui::SolvedFrame> solved = ui::solve_layout(inst, ui::Rect{0, 0, cw, ch});
+        if (!old) pause_menu_edit(inst, PauseMenuState{false, end_page ? PauseQuitText::EndGamePage : replay ? PauseQuitText::QuitReplay : PauseQuitText::Surrender, items, 0});
+        const std::vector<ui::SolvedFrame> solved = ui::solve_layout(inst, ui::Rect{0, 0, cw, ch}, ui::TextResolver{}, ui::FrameCollapsed{}, ui::DataResolver{}, layout_line_heights(store));
         auto r = std::make_unique<HudPauseRects>();
         r->canvas_w = cw;
         std::size_t i0 = solved.size();
@@ -76,6 +77,9 @@ const HudPauseRects* hud_pause_rects(casc::Storage& store, float aspect, bool re
                     else if (f.name == "PauseControl") r->pause = b;
                     else if (f.name == "AchievementsControl") r->achievements = b;
                     else if (f.name == "MessageLogControl") r->messages = b;
+                    else if (f.name == "RestartMenuControl") r->restart = b;
+                    else if (f.name == "QuitCampaignControl") r->quit_campaign = b;
+                    else if (f.name == kLevelsControl) r->levels = b;
                     continue;
                 }
                 if (f.name != "Button" || f.rect.w <= 0 || f.rect.h <= 0) continue;
@@ -104,7 +108,7 @@ const HudPauseRects* hud_pause_rects(casc::Storage& store, float aspect, bool re
             place(r->resume, index++);
             r->panel.y1 = std::max(r->panel.y1, r->resume.y1 + 30.0f);
         }
-        r->ok = r->panel.ok() && r->resume.ok() && r->quit.ok();
+        r->ok = r->panel.ok() && r->resume.ok() && (r->quit.ok() || (end_page && !items.abort));
         slot = std::move(r);
     } catch (const std::exception&) {
         slot.reset();
@@ -112,9 +116,16 @@ const HudPauseRects* hud_pause_rects(casc::Storage& store, float aspect, bool re
     return slot && slot->ok ? slot.get() : nullptr;
 }
 
+static ui::StyleHeight hud_lines(casc::Storage& store) {
+    static const bool old = std::getenv("OMC_HUD_LINE_OLD") != nullptr;
+    return old ? ui::StyleHeight{} : layout_line_heights(store);
+}
+
 const MeleeGameUiSolve* melee_gameui_solve(casc::Storage& store, float aspect) {
     if (!(aspect > 0.1f) || aspect > 10.0f) return nullptr;
     const int akey = int(std::lround(aspect * kAspectSteps));
+    static std::mutex lock;
+    const std::lock_guard<std::mutex> held(lock);
     static std::map<std::pair<const casc::Storage*, int>, std::unique_ptr<MeleeGameUiSolve>> cache;
     auto key = std::make_pair(static_cast<const casc::Storage*>(&store), akey + ui_scale_key() * 1000000);
     auto it = cache.find(key);
@@ -142,8 +153,8 @@ const MeleeGameUiSolve* melee_gameui_solve(casc::Storage& store, float aspect) {
             return false;
         };
         const ui::StyleSet* styles = style_namespace(store);
-        ui::StyleHeight style_height;
-        if (styles)
+        ui::StyleHeight style_height = hud_lines(store);
+        if (styles && !style_height)
             style_height = [styles](const std::string& name) {
                 return styles->resolve(name).height;
             };
@@ -395,6 +406,8 @@ void resource_rects(const GameUi& s, HudAuthoredRects& r) {
 const HudAuthoredRects* hud_authored_rects(casc::Storage& store, float aspect) {
     if (!(aspect > 0.1f) || aspect > 10.0f) return nullptr;
     const int akey = int(std::lround(aspect * kAspectSteps));
+    static std::mutex lock;
+    const std::lock_guard<std::mutex> held(lock);
     static std::map<std::pair<const casc::Storage*, int>, std::unique_ptr<HudAuthoredRects>> cache;
     auto key = std::make_pair(static_cast<const casc::Storage*>(&store), akey + ui_scale_key() * 1000000);
     auto it = cache.find(key);
@@ -542,7 +555,7 @@ CommandTooltipBox command_tooltip_box(casc::Storage& store, const std::vector<Co
     const ui::FrameCollapsed collapsed = [&](const ui::Frame& f) { return sized(f.name) == nullptr; };
     std::vector<ui::SolvedFrame> solved;
     try {
-        solved = ui::solve_layout(root, ui::Rect{0, 0, w0, h0}, ui::TextResolver{}, collapsed);
+        solved = ui::solve_layout(root, ui::Rect{0, 0, w0, h0}, ui::TextResolver{}, collapsed, ui::DataResolver{}, hud_lines(store));
     } catch (const std::exception&) {
         return out;
     }

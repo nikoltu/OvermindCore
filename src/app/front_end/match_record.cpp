@@ -1,3 +1,4 @@
+#include "omc/app/setting_trouble.hpp"
 #include "omc/app/front_end.hpp"
 
 #include <algorithm>
@@ -43,19 +44,26 @@ void FrontEnd::capture_players() {
 std::string FrontEnd::save_game() {
     if (!skirmish_ || skirmish_->replay_active() || recordings_.saves_dir.empty()) return std::string();
     if (const std::string problem = mission_save_problem(); !problem.empty()) {
-        fx_.toast(problem, true);
+        fx_.warn(problem);
         return std::string();
     }
     const std::string path = ReplaySaves::new_file(recordings_.saves_dir);
-    return write_match_log(path) ? path : std::string();
+    bool good = false;
+    if (write_match_log(path, [&good](bool written) { good = written; })) recordings_.writer.wait();
+    return good ? path : std::string();
 }
 
-bool FrontEnd::load_save(const std::string& path, std::string* why) {
+bool FrontEnd::load_save(const std::string& path, std::string* why, bool anyway) {
     OrderLog log;
+    recordings_.writer.wait();
     if (const LogRead read = check_order_log_file(path, log); read != LogRead::Ok) {
         if (why) *why = std::string("That saved game could not be read. ") + log_read_text(read);
         return false;
     }
+    return resume_log(std::move(log), path, why, anyway);
+}
+
+bool FrontEnd::resume_log(OrderLog log, const std::string& path, std::string* why, bool anyway) {
     int map_index = (log.map_id.empty() && arena_) || (log.has_mission && mission_map_present(log.map_id)) ? 0 : -1;
     if (!log.map_id.empty())
         for (std::size_t i = 0; i < setup_.maps.size(); ++i)
@@ -64,10 +72,19 @@ bool FrontEnd::load_save(const std::string& path, std::string* why) {
         if (why) *why = "Its map is not in the map library.";
         return false;
     }
+    std::string problem;
+    const LeftGame left = anyway ? LeftGame{} : keep_before_load(problem);
+    if (!problem.empty() && !campaign::native_switch("OMC_LOAD_ASK_OLD")) {
+        recordings_.load_question = "The running game could not be saved first. " + problem + "\nIf you load now, it is lost.";
+        recordings_.load_asked_for = path;
+        return true;
+    }
     if (skirmish_) end_match();
+    recordings_.left_to_load = !left.save.empty() && keep_left_game(left) ? left.save : std::string();
     leave_mission();
     if (log.has_mission) restore_mission_choice(log);
     recordings_.queue(std::move(log), true);
+    recordings_.loading_path = path;
     setup_.sel_map = map_index;
     slots_from_log(recordings_.replay_log_pending);
     load_.match_error.clear();
@@ -83,7 +100,7 @@ bool FrontEnd::load_save(const std::string& path, std::string* why) {
     return true;
 }
 
-bool FrontEnd::write_match_log(const std::string& path, std::string* why) {
+bool FrontEnd::write_match_log(const std::string& path, std::function<void(bool)> done, std::string* why, bool view) {
     stamp_replay_meta(*skirmish_, load_.match_map_path, lobby_.slots, load_.match_any_pair);
     if (lobby_.net_seat >= 0) {
         std::vector<std::string> names;
@@ -91,25 +108,41 @@ bool FrontEnd::write_match_log(const std::string& path, std::string* why) {
             names.push_back(lobby_.slots[p].controller == MeleeSlot::Controller::Human ? seat_name(int(p)) : std::string());
         skirmish_->set_replay_players(std::move(names), lobby_.net_seat);
     }
-    OrderLog log = skirmish_->current_replay_log();
+    SaveJob job;
+    job.log = skirmish_->replay_log_head(job.live);
+    OrderLog& log = job.log;
     std::string problem;
     if (log.has_mission && campaign_.mission_match && !campaign_.mission_match->seal(log, problem)) {
         if (why) *why = problem;
         return false;
     }
+    if (log.has_mission) campaign_.note_page(log.mission);
+    if (view) skirmish_->note_view(log);
     log.has_session = true;
     log.session = local_session_identity();
     log.session.map_id = log.map_id;
-    if (write_order_log_file(log, path)) return true;
-    if (why) *why = kFileNotWritten;
-    return false;
+    job.last = std::move(log.orders);
+    job.orders = job.live->size();
+    job.path = path;
+    job.done = std::move(done);
+    recordings_.writer.add(std::move(job));
+    return true;
 }
 
 void FrontEnd::record_match_replay() {
     recordings_.last_recorded_replay.clear();
     if (!skirmish_ || skirmish_->replay_active() || recordings_.replays_dir.empty()) return;
     const std::string path = ReplaySaves::new_file(recordings_.replays_dir);
-    if (write_match_log(path)) recordings_.last_recorded_replay = path;
+    recordings_.last_recorded_replay = path;
+    const auto done = [this, path](bool good) {
+        if (good) return;
+        if (recordings_.last_recorded_replay == path) recordings_.last_recorded_replay.clear();
+        ShellSettings::LastMatch last = settings_.last_match();
+        if (last.replay != path) return;
+        last.replay.clear();
+        settings_.set_last_match(last);
+    };
+    if (!write_match_log(path, done)) done(false);
 }
 
 void FrontEnd::remember_last_match() {
@@ -163,7 +196,7 @@ void FrontEnd::remember_last_match() {
         const sim::World& world = skirmish_->world();
         const auto alliance = [&world](int p) { return int(world.alliance_key(p)); };
         if (match_entry_from_slots(lobby_.slots, skirmish_->human_player(), alliance, o, settings_.ai_difficulty(), entry) && !save_match(settings_, entry))
-            fx_.toast("The match history could not be saved", true);
+            fx_.toast(setting_trouble("The match history could not be saved"), true);
     }
 }
 

@@ -24,6 +24,8 @@ public:
 
     void replace(uint32_t from, uint32_t to);
 
+    void drop(uint32_t id);
+
 private:
     static bool valid(int slot) { return slot >= 0 && slot < kSlotCount; }
 

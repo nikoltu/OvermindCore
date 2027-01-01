@@ -246,6 +246,8 @@ bool MeleeAI::place_structure(sim::World& w, const BuildItem& item) {
         const Fixed below = lo + (half && frac > h ? Fixed::from_int(1) : Fixed());
         return away < 0 ? below : below + Fixed::from_int(1);
     };
+    bool only_power_missing = false;
+    static const bool kLastSiteOld = std::getenv("OMC_AI_POWER_LAST_SITE_OLD") != nullptr;
     const int r0 = int((w.unit(base_.depot).radius + item.proto.radius).to_double()) + 2;
     for (int r = r0; r <= r0 + 14; ++r) {
         for (int dy = -r; dy <= r; ++dy)
@@ -271,9 +273,13 @@ bool MeleeAI::place_structure(sim::World& w, const BuildItem& item) {
                     site_builds_.push_back({item.proto.catalog_id, builder});
                     return true;
                 }
+                sim::CmdError why = sim::CmdError::None;
+                if (!kLastSiteOld && item.proto.needs_power && !only_power_missing && !w.build_site_fits(builder, x, y, proto, why))
+                    only_power_missing = why == sim::CmdError::CantBuildTooFarFromBuildPowerSource;
             }
     }
-    if (item.proto.needs_power && w.last_error() == sim::CmdError::CantBuildTooFarFromBuildPowerSource && cfg_.has_supply &&
+    if (kLastSiteOld) only_power_missing = item.proto.needs_power && w.last_error() == sim::CmdError::CantBuildTooFarFromBuildPowerSource;
+    if (only_power_missing && cfg_.has_supply &&
         cfg_.supply_unit.proto.power_radius.raw() > 0 && !std::getenv("OMC_AI_NO_POWER_FIRST")) {
         bool rising = false;
         for (const Unit& o : w.units())

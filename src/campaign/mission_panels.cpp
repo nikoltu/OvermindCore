@@ -24,6 +24,11 @@ bool lone_old() {
     return e && *e && *e != '0';
 }
 
+bool dismiss_old() {
+    const char* e = std::getenv("OMC_PLANET_DISMISS_OLD");
+    return e && *e && *e != '0';
+}
+
 bool frames_old() {
     const char* e = std::getenv("OMC_STORY_FRAMES_OLD");
     return e && *e && *e != '0';
@@ -47,11 +52,33 @@ MissionScript::Planet* MissionScript::planet(std::int64_t id) {
     return nullptr;
 }
 
+void MissionScript::pick_planet(int id) {
+    if (planet_panel_.selected != id) {
+        planet_panel_.contact_model.clear();
+        planet_panel_.contact_tint = PlanetPanel::kNoTint;
+    }
+    planet_panel_.selected = id;
+}
+
+bool MissionScript::panel_portrait_model(std::int64_t portrait, const std::string& model) {
+    if (portrait != kPlanetPortrait || native_switch("OMC_PLANET_PORTRAIT_OLD")) return false;
+    planet_panel_.contact_model = model;
+    return true;
+}
+
+bool MissionScript::panel_portrait_tint(std::int64_t portrait, const DialogColor& color) {
+    if (portrait != kPlanetPortrait || native_switch("OMC_PLANET_PORTRAIT_OLD")) return false;
+    planet_panel_.contact_tint = std::uint32_t(color.r) << 16 | std::uint32_t(color.g) << 8 | color.b;
+    return true;
+}
+
 bool MissionScript::launch_planet(int id, int difficulty) {
     const Planet* p = planet(id);
     if (!p || (!input_old() && (!planet_panel_shown() || (p->state == kPlanetHidden && (lone_old() || planet_panel_.selected != id)) || question_open()))) return false;
-    planet_panel_.selected = id;
+    if (!planet_panel_.dismiss_enabled && !dismiss_old()) return false;
+    pick_planet(id);
     panel_difficulty_ = difficulty;
+    note_window_left();
     script::EventContext ev;
     ev.player = 1;
     ev.target = id;
@@ -63,7 +90,7 @@ bool MissionScript::select_planet(int id) {
     const Planet* p = planet(id);
     if (!planet_panel_shown() || !p) return false;
     if (!input_old() && (p->state == kPlanetHidden || planet_panel_.selected == id || question_open())) return false;
-    planet_panel_.selected = id;
+    pick_planet(id);
     script::EventContext ev;
     ev.player = 1;
     ev.target = id;
@@ -88,11 +115,13 @@ bool MissionScript::planet_panel_ready() {
 }
 
 bool MissionScript::planet_panel_shown() const {
-    return !planet_panel_.planets.empty() && panel_frame_shown("c_syncFrameTypePlanetPanel", 8);
+    if (!panel_frame_shown("c_syncFrameTypePlanetPanel", 8)) return false;
+    return !planet_panel_.planets.empty() || (!native_switch("OMC_STAR_WINDOW_EMPTY_OLD") && ui_frames_named_.count(1000 + panel_frame("c_syncFrameTypePlanetPanel", 8)));
 }
 
 bool MissionScript::cancel_planet_panel() {
     if (!planet_panel_shown() || !planet_panel_.back_enabled || (!input_old() && question_open())) return false;
+    note_window_left();
     script::EventContext ev;
     ev.player = 1;
     if (rt_.fire("PlanetPanelCanceled", [](const script::EventReg&) { return true; }, ev) == 0)
@@ -121,14 +150,15 @@ void MissionScript::bind_panels() {
     });
     vm.bind_since(script::kRunVersion, "PlanetDestroyAll", [this](NativeCall&) {
         planet_panel_.planets.clear();
-        planet_panel_.selected = 0;
+        planet_panel_.selected = -1;
+        pick_planet(0);
         return Value{};
     });
     vm.bind_since(script::kRunVersion, "PlanetDestroy", [this](NativeCall& c) {
         const std::int64_t id = c.i(0);
         auto& all = planet_panel_.planets;
         all.erase(std::remove_if(all.begin(), all.end(), [id](const Planet& p) { return p.id == id; }), all.end());
-        if (planet_panel_.selected == id) planet_panel_.selected = 0;
+        if (planet_panel_.selected == id) pick_planet(0);
         return Value{};
     });
     vm.bind_since(script::kRunVersion, "PlanetSetState", [this](NativeCall& c) {
@@ -136,11 +166,11 @@ void MissionScript::bind_panels() {
         return Value{};
     });
     vm.bind_since(script::kRunVersion, "PlanetSetSelected", [this](NativeCall& c) {
-        if (input_old() || c.i(1) == 0 || planet(c.i(1))) planet_panel_.selected = int(c.i(1));
+        if (input_old() || c.i(1) == 0 || planet(c.i(1))) pick_planet(int(c.i(1)));
         return Value{};
     });
     vm.bind_since(script::kRunVersion, "PlanetClearSelected", [this](NativeCall&) {
-        planet_panel_.selected = 0;
+        pick_planet(0);
         return Value{};
     });
     vm.bind_since(script::kRunVersion, "PlanetGetSelected", [this](NativeCall&) { return Value::of_int(planet_panel_.selected); });

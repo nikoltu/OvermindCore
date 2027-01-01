@@ -1,3 +1,4 @@
+#include "omc/app/plain_child.hpp"
 #include "scene_emitter.hpp"
 
 namespace omc::app {
@@ -73,6 +74,10 @@ void SceneEmitter::start_child_addition(UnitFrame& uf, render::ActorChild& ch) {
     } else {
         return;
     }
+    start_host_owned(ch);
+}
+
+void SceneEmitter::start_host_owned(render::ActorChild& ch) {
     ch.addition = true;
     ch.rig->host_owned = true;
     ch.rig->event_rules = ch.rules;
@@ -80,6 +85,18 @@ void SceneEmitter::start_child_addition(UnitFrame& uf, render::ActorChild& ch) {
     ch.rig->pump(0.0f);
     for (const auto& pm : ch.pending) ch.rig->send(pm.first, pm.second);
     ch.pending.clear();
+}
+
+void SceneEmitter::start_plain_child(UnitFrame& uf, render::ActorChild& ch) {
+    if (site_ops_old() || ch.addition || uf.u.constructing || !ch.ladder.empty()) return;
+    auto ops = plain_child_ops(*cat_, ch.name, ch.rules, ch.finishing);
+    if (!ops) return;
+    ch.site_run->ops = std::move(ops);
+    if (ch.finishing) {
+        ch.sited = true;
+        return;
+    }
+    start_host_owned(ch);
 }
 
 void SceneEmitter::start_child_bracket(UnitFrame& uf, render::ActorChild& ch, const formats::Model* sm) {
@@ -158,6 +175,7 @@ bool SceneEmitter::start_child(UnitFrame& uf, render::ActorChild& ch) {
     start_child_clip(uf, ch, sm);
     start_child_addition(uf, ch);
     start_child_bracket(uf, ch, sm);
+    start_plain_child(uf, ch);
     return true;
 }
 
@@ -177,6 +195,7 @@ render::Mat4 SceneEmitter::site_child(UnitFrame& uf, render::ActorChild& ch, flo
     render::SiteWorld site;
     site_clock(site);
     site.host.model = inst.model;
+    site.host.face = uf.u.id + 1;
     site.host.seq = inst.seq;
     site.host.time_ms = inst.time_ms;
     site.host.turret_bone = inst.turret_bone;
@@ -187,7 +206,10 @@ render::Mat4 SceneEmitter::site_child(UnitFrame& uf, render::ActorChild& ch, flo
     site.seed = ch.rig->seed;
     for (std::size_t k = 0; k < 3; ++k) site.caster_at[k] = site.target_at[k] = inst.world.m[12 + k];
     const render::SiteFrame& at = ch.site_run->run(site);
-    const float own[3] = {at.scale[0] * ch.scale[0] * scale, at.scale[1] * ch.scale[1] * scale, at.scale[2] * ch.scale[2] * scale};
+    static const bool kHostedScaleOld = std::getenv("OMC_HOSTED_SCALE_OLD") != nullptr;
+    const bool alone = ch.own_scale && !kHostedScaleOld;
+    float own[3];
+    for (int k = 0; k < 3; ++k) own[k] = (alone ? 1.0f : at.scale[k]) * ch.scale[k] * scale;
     return at.world(own);
 }
 
@@ -199,6 +221,15 @@ static bool child_look(const UnitFrame& uf, const render::ActorChild& ch, render
     return tie.apply(c);
 }
 
+static std::uint64_t child_source(const Unit& u, const render::ActorChild& ch) {
+    return render::source_id(render::SourceKind::Child, u.id, render::source_part(ch.name), render::source_part(ch.site));
+}
+
+void MatchScene::note_part(std::uint32_t unit, const render::SceneInstance& inst) {
+    if (inst.model && inst.model->vertex_count && inst.opacity > 0.0f)
+        pick_parts.push_back({unit, PickPose{inst.model, inst.world, inst.seq, inst.time_ms, pick_frame, inst.tint, inst.opacity}});
+}
+
 bool SceneEmitter::emit_child_addition(UnitFrame& uf, render::ActorChild& ch) {
     const Unit& u = uf.u;
     render::SceneInstance& inst = uf.inst;
@@ -206,8 +237,13 @@ bool SceneEmitter::emit_child_addition(UnitFrame& uf, render::ActorChild& ch) {
     if (!u.alive) {
         return false;
     }
+    if (ch.ending && std::none_of(rig.slots.begin(), rig.slots.end(), [&](const auto& s) {
+            return s.name == "BSD" && rig.model && s.sequence >= 0 && std::size_t(s.sequence) < rig.model->sequences.size() &&
+                s.time_ms + 0.5f < float(rig.model->sequences[std::size_t(s.sequence)].length_ms());
+        })) return false;
     render::SceneInstance c;
     c.model = rig.model;
+    c.source_id = child_source(uf.u, ch);
     static const bool kAttachScaleOld = std::getenv("OMC_SCRIPT_ATTACH_SCALE_OLD") != nullptr;
     const bool script_state = !kAttachScaleOld && !script_actors_.attach_keys.empty() &&
         script_actors_.attach_keys.count({u.id, ch.name}) != 0;
@@ -221,6 +257,7 @@ bool SceneEmitter::emit_child_addition(UnitFrame& uf, render::ActorChild& ch) {
     c.world = site_child(uf, ch, rig_k);
     c.seq = rig.current_sequence();
     c.time_ms = rig.current_time();
+    c.looped = rig.looped() ? 1 : 0;
     c.team = inst.team;
     c.team_emissive = inst.team_emissive;
     if (ch.look_sent && rig.bus_opacity_set) c.opacity = rig.bus_opacity;
@@ -234,6 +271,7 @@ bool SceneEmitter::emit_child_addition(UnitFrame& uf, render::ActorChild& ch) {
         }
     }
     if (!child_look(uf, ch, c)) return true;
+    scene_.note_part(uf.u.id, c);
     scene.push_back(c);
     return true;
 }
@@ -294,6 +332,7 @@ bool SceneEmitter::advance_child(UnitFrame& uf, render::ActorChild& ch) {
             if (life_s > 0.0f) {
                 MatchScene::SpentFx sf;
                 sf.inst.model = rig.model;
+                sf.inst.source_id = child_source(u, ch);
                 sf.inst.world = render::translation(uf.wx, uf.wy,
                     uf.wz) * render::rotation_z(ch.yaw) * render::scaling(ch.scale[0], ch.scale[1], ch.scale[2]);
                 sf.inst.seq = rig.current_sequence();
@@ -315,14 +354,17 @@ void SceneEmitter::emit_child(UnitFrame& uf, render::ActorChild& ch) {
     render::ActorInstance& rig = *ch.rig;
     render::SceneInstance c;
     c.model = rig.model;
+    c.source_id = child_source(uf.u, ch);
     static const float kChildYawAdd = std::getenv("OMC_CHILD_YAW_ADD")
         ? float(std::atof(std::getenv("OMC_CHILD_YAW_ADD"))) * 0.01745329252f : 0.0f;
     static const float kChildScale = std::getenv("OMC_CHILD_SCALE")
         ? float(std::atof(std::getenv("OMC_CHILD_SCALE"))) : 1.0f;
     c.world = render::translation(uf.wx, uf.wy, uf.wz) * render::rotation_z(ch.yaw + kChildYawAdd) *
               render::scaling(ch.scale[0] * kChildScale, ch.scale[1] * kChildScale, ch.scale[2] * kChildScale);
+    if (ch.sited) c.world = site_child(uf, ch, kChildScale);
     c.seq = rig.current_sequence();
     c.time_ms = rig.current_time();
+    c.looped = rig.looped() ? 1 : 0;
     c.alive_ms = ch.alive_ms;
     if (const render::AnimSlot* ts = rig.top_slot(); ts && ts->rate > 0.0f) c.clip_rate = ts->rate;
     c.team = inst.team;
@@ -335,6 +377,7 @@ void SceneEmitter::emit_child(UnitFrame& uf, render::ActorChild& ch) {
         c.team = {0.0f, 0.0f, 0.0f, -1.0f};
         c.team_emissive = {0.0f, 0.0f, 0.0f, -1.0f};
     }
+    scene_.note_part(uf.u.id, c);
     scene.push_back(c);
 }
 
@@ -449,6 +492,7 @@ bool SceneEmitter::emit_unit_carry(UnitFrame& uf) {
     if (kCarryTrace) trace_carry(u, cm, att, ms, {uf.wx, uf.wy}, {fx, fy}, cs, {ox, oy, oz});
     render::SceneInstance chunk;
     chunk.model = cm;
+    chunk.source_id = render::source_id(render::SourceKind::Carry, u.id);
     chunk.world = render::translation(uf.wx + ox, uf.wy + oy, uf.wz + oz) *
                   render::scaling(cs, cs, cs);
     static const bool kCarryTurn = std::getenv("OMC_CARRY_UNTURNED") == nullptr;

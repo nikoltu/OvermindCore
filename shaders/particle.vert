@@ -1,4 +1,7 @@
 #version 450
+#ifdef PIXEL_IDS
+#extension GL_GOOGLE_include_directive : require
+#endif
 layout(push_constant) uniform PC { mat4 mvp; } pc;
 layout(location = 0) in vec3 inPos;
 layout(location = 1) in vec2 inUV;
@@ -17,3 +20,6 @@ void main() {
     vColor = inColor;
     vFog = inFog;
 }
+#ifdef PIXEL_IDS
+#include "pixel_ids.glsl"
+#endif

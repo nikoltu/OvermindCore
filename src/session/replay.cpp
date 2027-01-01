@@ -1,6 +1,7 @@
 #include "omc/session/replay.hpp"
 #include "omc/platform/file.hpp"
 #include "omc/sim/ruleset.hpp"
+#include "omc/sim/set_down.hpp"
 #include "omc/sim/world.hpp"
 
 #include <cstdlib>
@@ -40,7 +41,8 @@ bool execute_timed_order(sim::World& w, const TimedOrder& t) {
         case sim::CommandKind::Addon:
             return w.build_addon(t.unit_id, c.addon_kind, c.build_time);
         case sim::CommandKind::RallySet:
-            w.set_rally(t.unit_id, c.x, c.y);
+            if (t.queued) sim::SetDown::rally(w, t.unit_id, sim::kNoTarget, c.x, c.y, true, c.addon_kind);
+            else w.set_rally(t.unit_id, c.x, c.y, c.addon_kind);
             return true;
         case sim::CommandKind::RallyClear:
             w.clear_rally(t.unit_id);
@@ -691,7 +693,8 @@ constexpr uint8_t kPartPlayers = 64;
 constexpr uint8_t kPartMissionMore = 128;
 constexpr uint32_t kMoreRoomRules = 1;
 constexpr uint32_t kMoreAttach = 2;
-constexpr uint32_t kMoreKnown = kMoreRoomRules | kMoreAttach;
+constexpr uint32_t kMorePage = 4;
+constexpr uint32_t kMoreKnown = kMoreRoomRules | kMoreAttach | kMorePage;
 constexpr uint8_t kPartsKnown = kPartMissionMore | kPartPlayers | kPartScriptRun | kPartMission | kPartColours | kPartRevision | kPartScriptSpeed | kPartSpeeds;
 constexpr int32_t kSpeedLast = 4;
 
@@ -700,7 +703,7 @@ bool revision_old() {
     return old;
 }
 
-uint32_t more_of(const MissionRecord& m) { return (m.room_rules ? kMoreRoomRules : 0) | (m.attach_answers.empty() ? 0 : kMoreAttach); }
+uint32_t more_of(const MissionRecord& m) { return (m.room_rules ? kMoreRoomRules : 0) | (m.attach_answers.empty() ? 0 : kMoreAttach) | (m.page ? kMorePage : 0); }
 
 uint8_t parts_of(const OrderLog& log) {
     uint8_t parts = 0;
@@ -804,6 +807,10 @@ void write_order_log(const OrderLog& log, std::vector<uint8_t>& out) {
             put_fx(out, a.y);
             put_fx(out, a.z);
         }
+        if (const auto& p = log.mission.page) {
+            for (const std::string* s : {&p->image, &p->title, &p->subtitle, &p->summary, &p->text, &p->help}) put_str(out, *s);
+            for (const int32_t v : {p->scale, p->anchor, p->x, p->y, p->w, p->h}) put_i32(out, v);
+        }
     }
     put_i32(out, log.total_ticks);
     put_u32(out, uint32_t(log.initial_units.size()));
@@ -811,6 +818,7 @@ void write_order_log(const OrderLog& log, std::vector<uint8_t>& out) {
     put_u32(out, uint32_t(log.orders.size()));
     for (const TimedOrder& t : log.orders) put_timed(out, t, version);
     if (version >= kOrderLogVersionExact) put_u64(out, order_log_checksum(out.data() + begin, out.size() - begin));
+    if (version >= kOrderLogVersionExact && log.state) out.insert(out.end(), log.state->begin(), log.state->end());
 }
 
 const char* log_read_text(LogRead r) {
@@ -915,6 +923,11 @@ LogRead read_head(Reader& r, uint32_t version, OrderLog& log) {
                 a.z = r.fx();
                 log.mission.attach_answers.push_back(a);
             }
+            if (more & kMorePage) {
+                LoadingNote& p = log.mission.page.emplace();
+                for (std::string* s : {&p.image, &p.title, &p.subtitle, &p.summary, &p.text, &p.help}) *s = r.str();
+                for (int32_t* v : {&p.scale, &p.anchor, &p.x, &p.y, &p.w, &p.h}) *v = r.i32();
+            }
         }
     }
     log.total_ticks = r.i32();
@@ -929,14 +942,15 @@ LogRead check_order_log(const uint8_t* data, size_t len, OrderLog& out) {
     uint32_t version = r.u32();
     if (version > kOrderLogVersionParts) return LogRead::NewerVersion;
     if (version < 1) return LogRead::Damaged;
+    bool whole = true;
     if (version >= kOrderLogVersionExact) {
         if (len < 20) return LogRead::Damaged;
         Reader tail{data + len - 8, data + len};
-        if (tail.u64() != order_log_checksum(data, len - 8)) return LogRead::Damaged;
-        r.end -= 8;
+        whole = tail.u64() == order_log_checksum(data, len - 8);
+        if (whole) r.end -= 8;
     }
     OrderLog log;
-    if (const LogRead head = read_head(r, version, log); head != LogRead::Ok) return head;
+    if (const LogRead head = read_head(r, version, log); head != LogRead::Ok) return whole ? head : LogRead::Damaged;
     uint32_t nu = r.u32();
     for (uint32_t i = 0; i < nu && r.ok; ++i) log.initial_units.push_back(get_unit(r, version));
     uint32_t no = r.u32();
@@ -944,6 +958,12 @@ LogRead check_order_log(const uint8_t* data, size_t len, OrderLog& out) {
     if (!r.ok || log.total_ticks < 0) return LogRead::Damaged;
     for (const TimedOrder& t : log.orders)
         if (t.player >= kMaxLogPlayer || t.command.player >= kMaxLogPlayer) return LogRead::Damaged;
+    if (!whole) {
+        const size_t at = size_t(r.p - data);
+        if (r.u64() != order_log_checksum(data, at) || !r.ok) return LogRead::Damaged;
+        log.state = std::make_shared<const std::vector<uint8_t>>(r.p, r.end);
+        r.p = r.end;
+    }
     if (version >= kOrderLogVersionExact) {
         if (r.p != r.end || log.exact_from < -1) return LogRead::Damaged;
         int last = 0;
@@ -961,6 +981,8 @@ bool read_order_log(const uint8_t* data, size_t len, OrderLog& out) { return che
 bool write_order_log_file(const OrderLog& log, const std::string& path) {
     std::vector<uint8_t> buf;
     write_order_log(log, buf);
+    static const bool unflushed = std::getenv("OMC_SAVE_FLUSH_OLD") != nullptr;
+    if (!unflushed) return platform::replace_file(omc::platform::u8path(path), std::string(buf.begin(), buf.end()));
     const std::filesystem::path target = omc::platform::u8path(path), part = omc::platform::u8path(path + ".tmp");
     std::error_code ec;
     bool ok = false;

@@ -9,6 +9,7 @@
 #include "omc/app/casc_maps.hpp"
 #include "omc/casc/blte.hpp"
 #include "omc/casc/storage.hpp"
+#include "omc/core/frame_prof.hpp"
 #include "omc/formats/map_archive.hpp"
 #include "omc/formats/mpq.hpp"
 
@@ -131,6 +132,7 @@ std::vector<platform::MapEntry> scan_store_maps(const casc::Storage& store, int 
 StartJob::StartJob(std::function<void(StartProgress&)> work, int steps) {
     progress_.total.store(steps);
     thread_ = std::thread([this, work = std::move(work)] {
+        render::frame_prof_muted() = true;
         try {
             work(progress_);
         } catch (...) {

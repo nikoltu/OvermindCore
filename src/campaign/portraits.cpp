@@ -12,7 +12,7 @@ namespace omc::campaign {
 
 namespace {
 
-constexpr std::uint32_t kStateVersion = 2;
+constexpr std::uint32_t kStateVersion = 6;
 
 template <typename T>
 bool assign(Portrait* p, T Portrait::*field, const T& value) {
@@ -48,12 +48,12 @@ static int state_most(PortraitEventType) { return int(PortraitEventType::FilmFin
 std::optional<PortraitTalk> talk_of(const ConversationPlayer& talk) {
     if (!talk.line_active()) return std::nullopt;
     const ConversationCue c = talk.line();
-    return PortraitTalk{c.speaker, c.bound.portrait, c.animation, c.start_tick};
+    return PortraitTalk{c.speaker, c.bound.portrait, c.animation, c.start_tick, c.sound, c.bound.has_unit ? std::int64_t(c.bound.unit) : -1};
 }
 
 std::vector<PortraitTalk> talks_of(const MissionScript& script) {
     std::vector<PortraitTalk> out;
-    for (const MissionScript::Caption& c : script.captions()) out.push_back({c.speaker, c.portrait.model, c.portrait.animation, c.start_tick});
+    for (const MissionScript::Caption& c : script.captions()) out.push_back({c.speaker, c.portrait.model, c.portrait.animation, c.start_tick, c.sound});
     return out;
 }
 
@@ -129,7 +129,10 @@ std::vector<const Portrait*> Portraits::draw_order() const {
 void Portraits::start(Portrait& p, const std::string& animation, bool loop, std::int64_t tick) {
     p.animation = animation;
     p.animation_loops = loop;
+    p.holds = false;
+    p.clip.clear();
     p.animation_start = tick;
+    if (p.paused_at >= 0) p.paused_at = tick;
     const std::int64_t n = loop || animation.empty() ? 0 : lengths_.animation_ticks(p.model, animation);
     p.animation_end = n > 0 ? tick + n : 0;
 }
@@ -142,6 +145,7 @@ bool Portraits::set_model(std::int32_t id, const std::string& model, std::int64_
     p->model = model;
     p->film = {};
     p->film_length = 0;
+    if (p->turns) p->turned_at = tick;
     start(*p, p->animation, p->animation_loops, tick);
     reload(*p);
     return true;
@@ -197,6 +201,13 @@ bool Portraits::set_visible(std::int32_t id, PlayerMask players, bool on) {
     p->visible = on ? p->visible | players : p->visible & ~players;
     return true;
 }
+bool Portraits::set_turns(std::int32_t id, bool on) { return assign(find(id), &Portrait::turns, on); }
+bool Portraits::turn(std::int32_t id, std::int64_t tick) { return assign(find(id), &Portrait::turned_at, tick); }
+bool Portraits::appear(std::int32_t id, PlayerMask players, bool on, std::int64_t tick) {
+    const Portrait* p = find(id);
+    if (p && on && p->turns && !p->visible) turn(id, tick);
+    return set_visible(id, players, on);
+}
 bool Portraits::set_border(std::int32_t id, const DialogImage& image) { return assign(find(id), &Portrait::border, image); }
 bool Portraits::set_border_shown(std::int32_t id, bool on) { return assign(find(id), &Portrait::border_shown, on); }
 bool Portraits::set_background(std::int32_t id, const DialogImage& image, const DialogColor& color) {
@@ -214,9 +225,28 @@ bool Portraits::set_muted(std::int32_t id, bool on) { return assign(find(id), &P
 
 bool Portraits::set_offscreen(std::int32_t id, bool on) { return assign(find(id), &Portrait::offscreen, on); }
 
+bool Portraits::set_paused(std::int32_t id, bool on, std::int64_t tick) {
+    Portrait* p = find(id);
+    if (!p) return false;
+    play_film(id, !on, tick);
+    if (on == (p->paused_at >= 0)) return true;
+    if (!on) {
+        const std::int64_t held = tick - p->paused_at;
+        p->animation_start += held;
+        p->base.start += held;
+        if (p->animation_end > 0) p->animation_end += held;
+    }
+    p->paused_at = on ? tick : -1;
+    return true;
+}
+
+bool Portraits::set_light(std::int32_t id, const std::string& light) { return assign(find(id), &Portrait::light, light); }
+
 bool Portraits::play(std::int32_t id, const std::string& animation, bool loop, std::int64_t tick) {
     Portrait* p = find(id);
     if (!p || p->source != PortraitSource::Model) return false;
+    p->base = {};
+    p->closing.clear();
     start(*p, animation, loop, tick);
     return true;
 }
@@ -277,10 +307,11 @@ void Portraits::advance(std::int64_t tick, const std::vector<PortraitTalk>& talk
             p.load = PortraitLoad::Ready;
             events_.push_back({PortraitEventType::Loaded, id, {}});
         }
-        if (p.animation_end > 0 && tick >= p.animation_end) {
+        if (p.animation_end > 0 && p.paused_at < 0 && tick >= p.animation_end) {
             events_.push_back({PortraitEventType::AnimationFinished, id, p.animation});
             p.animation_end = 0;
-            if (!p.idle.empty()) start(p, p.idle, true, tick);
+            if (!p.base.animation.empty()) resume_base(p, tick);
+            else if (!p.idle.empty()) start(p, p.idle, true, tick);
         }
         if (p.source == PortraitSource::Film && !p.film.loop && !p.film_reported && p.film_length > 0 && p.film.position(tick) >= p.film_length) {
             p.film_reported = true;
@@ -309,6 +340,16 @@ void Portraits::write(script::StateWriter& w) const {
     StateIo::put(w, std::vector<PortraitEvent>(events_.begin(), events_.end()));
     w.count(portraits_.size());
     for (const auto& [id, p] : portraits_) w.flag(p.offscreen);
+    for (const auto& [id, p] : portraits_) w.text(p.light);
+    for (const auto& [id, p] : portraits_) w.i64(p.paused_at);
+    for (const auto& [id, p] : portraits_) {
+        w.flag(p.holds);
+        for (const std::string* text : {&p.clip, &p.closing, &p.base.name, &p.base.animation}) w.text(*text);
+        w.flag(p.base.holds);
+        w.i64(p.base.start);
+        w.flag(p.turns);
+        w.i64(p.turned_at);
+    }
 }
 
 bool Portraits::read(script::StateReader& r) {
@@ -334,6 +375,26 @@ bool Portraits::read(script::StateReader& r) {
         for (auto& [id, p] : in.portraits_)
             if (r.ok()) p.offscreen = r.flag();
     }
+    if (version > 2)
+        for (auto& [id, p] : in.portraits_)
+            if (r.ok()) p.light = r.text();
+    if (version > 3)
+        for (auto& [id, p] : in.portraits_)
+            if (r.ok()) p.paused_at = r.i64();
+    if (version > 4)
+        for (auto& [id, p] : in.portraits_) {
+            if (!r.ok()) break;
+            p.holds = r.flag();
+            for (std::string* text : {&p.clip, &p.closing, &p.base.name, &p.base.animation}) *text = r.text();
+            p.base.holds = r.flag();
+            p.base.start = r.i64();
+        }
+    if (version > 5)
+        for (auto& [id, p] : in.portraits_)
+            if (r.ok()) {
+                p.turns = r.flag();
+                p.turned_at = r.i64();
+            }
     if (in.last_ && !in.portraits_.count(in.last_)) r.reject();
     if (!r.ok()) return false;
     portraits_ = std::move(in.portraits_);

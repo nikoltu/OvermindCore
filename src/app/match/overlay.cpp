@@ -1,11 +1,14 @@
 #include "match_internal.hpp"
 
+#include "omc/app/player_options.hpp"
+
 namespace omc::app {
 
 std::optional<TooltipInfo> MeleeGame::hovered_card_tooltip(std::uint32_t view_w, std::uint32_t view_h,
                                                            float mx, float my,
                                                            const ConsolePanel* console) {
-    if (cfg_.human_player < 0 || !view_w || !view_h || mission_view_.presentation.hides(UiFrame::CommandCard)) return std::nullopt;
+    const PlayerView view(ctx_, cfg_.human_player);
+    if (cfg_.human_player < 0 || !view_w || !view_h || !mission_view_.presentation.hud_drawn() || mission_view_.presentation.hides(UiFrame::CommandCard)) return std::nullopt;
     static const bool kComposeAlways = std::getenv("OMC_CARD_TOOLTIP_COMPOSE_ALWAYS") != nullptr;
     if (!kComposeAlways) {
         bool over_cell = false;
@@ -37,7 +40,8 @@ std::optional<TooltipInfo> MeleeGame::hovered_card_tooltip(std::uint32_t view_w,
                 if (cat_)
                     if (auto d = cat_->button_tooltip(e.unit)) t.description = std::move(*d);
                 if (cat_ && !OMC_ENV_ONCE("OMC_CARD_TOOLTIP_BOX_OLD")) {
-                    const double food = data::unit_cost(*cat_, e.unit).supply.to_double();
+                    static const bool one_old = std::getenv("OMC_SQUAD_SUPPLY_TIP_OLD") != nullptr;
+                    const double food = data::unit_cost(*cat_, e.unit).supply.to_double() * (one_old ? 1 : e.count);
                     if (food > 0 && std::fabs(food - std::round(food)) < 1e-6) t.supply = int(std::lround(food));
                 }
                 break;
@@ -83,8 +87,17 @@ std::optional<TooltipInfo> MeleeGame::hovered_card_tooltip(std::uint32_t view_w,
                                 t.gas = mag->gas;
                                 t.build_time = float(mag->build_time);
                             }
+                    } else if (tag == "CAbilSpecialize") {
+                        if (const auto row = cat_->ability_info_row(e.ability, e.command)) {
+                            t.minerals = row->minerals;
+                            t.gas = row->gas;
+                            t.build_time = float(row->time);
+                        }
                     } else if (e.command != "Cancel") {
-                        t.energy = int(ability_energy_cost(*cat_, e.ability).to_double() + 0.5);
+                        const std::uint32_t lead = human_lead_caster();
+                        const sim::Fixed cost = lead < world_.units().size() ? order_rules_.unit_energy_cost(ctx_, world_.units()[lead], e.ability)
+                                                                             : order_rules_.player_energy_cost(ctx_, cfg_.human_player, e.ability);
+                        t.energy = int(cost.to_double() + 0.5);
                     }
                     if (!e.requirement_met)
                         unmet_req = data::unmet_requirement_text(*cat_, cat_->button_requirement(e.ability, e.command),
@@ -136,6 +149,7 @@ std::vector<EquipmentEntry> MeleeGame::equipment_for(int player, const sim::Unit
     if (player < 0 || !cat_) return out;
     const data::UpgradeCatalog* ups = ctx_.research ? ctx_.research->upgrades() : nullptr;
     auto line_covers_body = [body, ups](const std::string& up_id) {
+        if (data::is_script_write(up_id)) return false;
         if (!body || !ups) return true;
         for (const data::UpgradeEffect& e : ups->resolve(up_id)) {
             if ((e.catalog == "Unit" || e.catalog == "Actor") && e.entry == body->catalog_id) return true;
@@ -217,7 +231,7 @@ std::vector<EquipmentEntry> MeleeGame::equipment_for(int player, const sim::Unit
 void MeleeGame::pause_menu_rects(std::uint32_t view_w, std::uint32_t view_h, PauseRect& resume,
                                  PauseRect& quit) const {
     if (ui_store_ && view_w && view_h) {
-        if (const HudPauseRects* pr = hud_pause_rects(*ui_store_, float(view_w) / float(view_h), replay_drive_)) {
+        if (const HudPauseRects* pr = hud_pause_rects(*ui_store_, float(view_w) / float(view_h), replay_drive_, end_game_.open, end_items())) {
             const PauseMenuView v = pause_menu_view(pr->panel, view_w, view_h, pause_menu_finger_px(view_h));
             const double sc = double(v.k), ox = double(v.x) + 0.5, oy = double(v.y) + 0.5;
             auto at = [sc, ox, oy](const HudAuthoredRects::R& r) {
@@ -241,7 +255,7 @@ MeleeGame::PauseRects MeleeGame::pause_rects_all(std::uint32_t view_w, std::uint
     pause_menu_rects(view_w, view_h, out.resume, out.quit);
     bool settings_placed = false;
     if (ui_store_ && view_w && view_h)
-        if (const HudPauseRects* pr = hud_pause_rects(*ui_store_, float(view_w) / float(view_h), replay_drive_)) {
+        if (const HudPauseRects* pr = hud_pause_rects(*ui_store_, float(view_w) / float(view_h), replay_drive_, end_game_.open, end_items())) {
             const PauseMenuView v = pause_menu_view(pr->panel, view_w, view_h, pause_menu_finger_px(view_h));
             const double sc = double(v.k), ox = double(v.x) + 0.5, oy = double(v.y) + 0.5;
             auto at = [sc, ox, oy](const HudAuthoredRects::R& r) {
@@ -252,6 +266,12 @@ MeleeGame::PauseRects MeleeGame::pause_rects_all(std::uint32_t view_w, std::uint
             if (pr->pause.ok()) { out.pause = at(pr->pause); out.has_pause = true; }
             if (pr->messages.ok()) { out.messages = at(pr->messages); out.has_messages = true; }
             if (pr->achievements.ok() && on_achievements_) { out.achievements = at(pr->achievements); out.has_achievements = true; }
+            if (pr->levels.ok()) out.levels = at(pr->levels);
+            if (pr->quit_campaign.ok()) {
+                if (pr->restart.ok()) out.restart = at(pr->restart);
+                out.quit_campaign = at(pr->quit_campaign);
+                out.has_end_rows = true;
+            }
             if (pr->settings.ok() && at(pr->resume).y0 == out.resume.y0) {
                 out.settings = at(pr->settings);
                 settings_placed = true;
@@ -262,7 +282,7 @@ MeleeGame::PauseRects MeleeGame::pause_rects_all(std::uint32_t view_w, std::uint
         const int gap = std::max(4, (out.quit.y0 - out.resume.y1) > 0 ? out.quit.y0 - out.resume.y1 : 20);
         out.settings = {out.resume.x0, out.resume.y0 - gap - h, out.resume.x1, out.resume.y0 - gap};
     }
-    out.has_settings = bool(on_settings_);
+    out.has_settings = bool(on_settings_) && !end_game_.open;
     return out;
 }
 HudPass MeleeGame::hud_pass(std::uint32_t view_w, std::uint32_t view_h, std::vector<std::uint8_t>& out, render::FrameProfLap& lap) {
@@ -270,12 +290,15 @@ HudPass MeleeGame::hud_pass(std::uint32_t view_w, std::uint32_t view_h, std::vec
                  scene_.driver, layout_, mission_view_.presentation, messages_, groups_, hud_buttons_, hud_ui_, mouse_x_, mouse_y_, alt_held_, warming_,
                  std::max(0, cfg_.human_player), human_race(), outcome_};
     pass.info_off = mission_view_.presentation.hides(UiFrame::Info);
-    pass.alerts_off = mission_view_.presentation.hides(UiFrame::Alerts);
+    pass.alerts_off = mission_view_.presentation.hides(UiFrame::Alerts) || !player_options().alerts;
     pass.alert_panel = cfg_.human_player >= 0 && ui_store_ && cat_ && hud_authored_ && hud_authored_->alert.ok();
     if (selection_.size() != 1 || selection_[0] >= world_.units().size()) return pass;
     pass.single = selection_[0];
     const sim::Unit& u = world_.unit(pass.single);
-    if (u.alive && u.player == cfg_.human_player) pass.own_single = pass.single;
+    static const bool kForeignOld = std::getenv("OMC_FOREIGN_PANE_OLD") != nullptr;
+    const bool seen = fog_view_.reveal || !fog_view_.ground_on || fog_view_.vision.width() <= 0 || fog_view_.vision.state_at(u.x, u.y) == sim::Visibility::Visible;
+    pass.foreign = !kForeignOld && u.alive && u.player != cfg_.human_player && cfg_.human_player >= 0 && (u.player >= 0 || u.resource_left <= 0) && seen;
+    if (pass.foreign || (u.alive && u.player == cfg_.human_player)) pass.own_single = pass.single;
     return pass;
 }
 
@@ -294,12 +317,12 @@ void MeleeGame::overlay_counts(HudPass& pass) {
     if (mission_view_.presentation.hides(UiFrame::IdleWorkers)) content.idle_workers = 0;
     if (mission_view_.presentation.hides(UiFrame::ArmySelect)) content.army_units = 0;
     if (mission_view_.presentation.hides(UiFrame::WarpIn)) content.warp_gates_ready = 0;
-    if (const std::uint32_t lead = cast_lead(); lead < world_.units().size()) {
+    if (const std::uint32_t lead = pass.foreign ? pass.single : cast_lead(); lead < world_.units().size()) {
         const Unit& lu = world_.unit(lead);
         content.equipment = equipment_for(lu.player, &lu);
-        if (selection_.size() == 1 && !pane_queue(lead).empty()) content.equipment.clear();
+        if (selection_.size() == 1 && !pass.foreign && !pane_queue(lead).empty()) content.equipment.clear();
         if (selection_.size() > 1 && !OMC_ENV_ONCE("OMC_NO_GROUP_PORTRAIT")) content.equipment.clear();
-        clear_undrawn_equipment(content.equipment, ui_store_ && selection_.size() == 1 && lu.alive && lu.player == cfg_.human_player,
+        clear_undrawn_equipment(content.equipment, ui_store_ && selection_.size() == 1 && lu.alive && (pass.foreign || lu.player == cfg_.human_player),
                                 [this](const std::string& icon) { return icons_.get(*ui_store_, icon).ok(); });
         if (pass.info_off) content.equipment.clear();
         hud_.equipment = content.equipment;
@@ -343,7 +366,7 @@ void MeleeGame::overlay_map(HudPass& pass, const std::vector<std::uint32_t>& ord
     hud_.lay_out(ctx_, pass, ordered);
     hud_.render_frame(ctx_, pass, cam, backdrop);
     if (pass.own_single == sim::kNoTarget || pass.info_off) return;
-    pass.queue = pane_queue(pass.own_single);
+    if (!pass.foreign) pass.queue = pane_queue(pass.own_single);
     pass.attributes = unit_attribute_names(world_.unit(pass.own_single));
 }
 
@@ -370,7 +393,7 @@ void MeleeGame::overlay_hover(HudPass& pass, std::vector<std::uint32_t>& shown) 
         if (hov == sim::kNoTarget && OMC_ENV_ONCE("OMC_CLICK_PICK_OLD")) hov = hctrl.pick_target(world_, mp);
         if (hov < world_.units().size() && !overlay_hover_hidden(hov)) {
             pointer_.hover_unit = hov;
-            if (!world_.units()[hov].unselectable && std::find(shown.begin(), shown.end(), hov) == shown.end()) shown.push_back(hov);
+            if (!world_.units()[hov].no_select() && std::find(shown.begin(), shown.end(), hov) == shown.end()) shown.push_back(hov);
         }
     }
     pass.lap.lap("ov.hover");
@@ -384,10 +407,10 @@ void MeleeGame::overlay_world(HudPass& pass) {
     hud_.render_status(ctx_, pass, shown, scene_.display_h_cache);
     const Control ctrl = overlay_control(pass);
     const bool veil = HudView::veiled(ctx_, pass);
-    const bool banded = !pass.pen.blit_old && !veil && mission_view_.presentation.fade <= 0.0f && !mission_view_.presentation.world_hidden && mission_view_.marks.empty();
+    const bool banded = !pass.pen.blit_old && !veil && !mission_view_.presentation.covers() && mission_view_.marks.empty();
     if (banded) out.resize(std::size_t(view_w) * view_h * 4);
     else { OMC_PROF_SCOPE("ov.clear"); out.assign(std::size_t(view_w) * view_h * 4, 0); }
-    if (mission_view_.presentation.fade > 0.0f || mission_view_.presentation.world_hidden) presentation_draw(view_w, view_h, out, true);
+    if (mission_view_.presentation.covers()) presentation_draw(view_w, view_h, out, true);
     if (veil) HudView::draw_veil(ctx_, pass, ctrl);
     pass.lap.lap("ov.fog");
     if (banded) {
@@ -418,7 +441,7 @@ void MeleeGame::overlay_panes(HudPass& pass, const std::vector<HudView::HarvestS
     hud_.draw_progress(ctx_, pass);
     pass.lap.lap("ov.unit_pane");
     hud_.draw_resource_icons(ctx_, pass);
-    hud_.draw_harvest_labels(ctx_, pass, spots);
+    if (player_options().worker_status) hud_.draw_harvest_labels(ctx_, pass, spots);
     pass.lap.lap("ov.resources");
     refresh_hud_buttons(view_w, view_h);
     hud_.draw_console_widgets(ctx_, pass);
@@ -444,7 +467,7 @@ HudCardMark MeleeGame::card_mark(int slot, const CommandButton& btn, const std::
         if (hud_catalog_.autocast_offered(*cat_, ab.ability))
             for (std::uint32_t id : selection_)
                 if (autocast_state(id, ab.ability)) { mark.autocast = true; break; }
-        mark.cooldown = std::max(mark.cooldown, card_cooldown_shown(ab.ability));
+        mark.cooldown = std::max({mark.cooldown, card_cooldown_shown(ab.ability), script_orders_.cooldown_shown(ctx_, selection_, ab.ability, ab.command)});
         break;
     }
     return mark;
@@ -460,9 +483,12 @@ void MeleeGame::overlay_card(HudPass& pass) {
         pass.lap.lap("ov.card_compose");
         std::array<HudCardMark, CommandCard::kSlots> marks;
         const int shown = mission_view_.presentation.hides(UiFrame::CommandCard) ? 0 : CommandCard::kSlots;
-        for (int i = 0; i < shown; ++i) marks[std::size_t(i)] = card_mark(i, card.slots[i], abils);
+        for (int i = 0; i < shown; ++i) {
+            marks[std::size_t(i)] = card_mark(i, card.slots[i], abils);
+            marks[std::size_t(i)].lit = card_button_lit(i, card.slots[i]);
+        }
         hud_.draw_card(ctx_, pass, card, marks);
-        if (!pause_menu_open_)
+        if (!pause_menu_open_ && player_options().tooltips)
             hud_.draw_tooltip(ctx_, pass, hovered_card_tooltip(pass.pen.view_w, pass.pen.view_h, mouse_x_, mouse_y_, &pass.console));
     }
     pass.lap.lap("ov.command_card");
@@ -477,7 +503,7 @@ void MeleeGame::pause_menu_draw(std::uint32_t view_w, std::uint32_t view_h, std:
     const int top_row = all.has_settings ? std::min(resume.y0, all.settings.y0) : resume.y0;
     int px0 = resume.x0 - 30, py0 = top_row - 90, px1 = resume.x1 + 30, py1 = quit.y1 + 30;
     if (ui_store_ && view_w && view_h)
-        if (const HudPauseRects* pr = hud_pause_rects(*ui_store_, float(view_w) / float(view_h), replay_drive_)) {
+        if (const HudPauseRects* pr = hud_pause_rects(*ui_store_, float(view_w) / float(view_h), replay_drive_, end_game_.open, end_items())) {
             const PauseMenuView v = pause_menu_view(pr->panel, view_w, view_h, pause_menu_finger_px(view_h));
             px0 = int(pr->panel.x0 * v.k + v.x + 0.5f); py0 = int(pr->panel.y0 * v.k + v.y + 0.5f);
             px1 = int(pr->panel.x1 * v.k + v.x + 0.5f); py1 = int(pr->panel.y1 * v.k + v.y + 0.5f);
@@ -523,6 +549,10 @@ void MeleeGame::pause_menu_draw(std::uint32_t view_w, std::uint32_t view_h, std:
     draw::set_forced_font_px(saved_pause_px);
 }
 
+void MeleeGame::pause_overlay(std::uint32_t view_w, std::uint32_t view_h, std::vector<std::uint8_t>& out) {
+    if (pause_menu_open_ && !shell_covers_menu_ && !pause_dialog_draw(view_w, view_h, out)) pause_menu_draw(view_w, view_h, out);
+}
+
 void MeleeGame::overlay_menus(HudPass& pass) {
     const std::uint32_t view_w = pass.pen.view_w, view_h = pass.pen.view_h;
     std::vector<std::uint8_t>& out = pass.pen.out;
@@ -532,12 +562,13 @@ void MeleeGame::overlay_menus(HudPass& pass) {
         const int tw = draw::text_w(rb, 2);
         pass.pen.text((int(view_w) - tw) / 2, 6, rb, 2, 255, 210, 90);
     }
+    ping_text_draw(view_w, view_h, out);
     hud_chat_draw(view_w, view_h, out, [&pass](const IconAtlas::Icon& ic, int x0, int y0, int x1, int y1) { pass.pen.icon(ic, x0, y0, x1, y1); });
     hud_help_draw(view_w, view_h, out);
     mission_text_draw(view_w, view_h, out);
     if (mission_view_.presentation.letterbox > 0.0f) presentation_draw(view_w, view_h, out, false);
     hud_menu_draw(view_w, view_h, out);
-    if (pause_menu_open_ && !shell_covers_menu_ && !pause_dialog_draw(view_w, view_h, out)) pause_menu_draw(view_w, view_h, out);
+    pause_overlay(view_w, view_h, out);
     message_log_draw(view_w, view_h, out);
 }
 
@@ -555,11 +586,12 @@ void MeleeGame::build_overlay(std::uint32_t view_w, std::uint32_t view_h, std::v
     }
     if (!warming_) hud_.prefetch_queued(ctx_);
     hud_.begin_frame(ctx_);
+    if (mission_view_.presentation.console_hidden && mission_view_.hooks.window_covers) return room_overlay(view_w, view_h, out);
     if (mission_view_.presentation.console_hidden) {
         out.assign(std::size_t(view_w) * view_h * 4, 0);
         presentation_draw(view_w, view_h, out, false);
         room_overlay(view_w, view_h, out);
-        if (pause_menu_open_ && !shell_covers_menu_ && !pause_dialog_draw(view_w, view_h, out)) pause_menu_draw(view_w, view_h, out);
+        pause_overlay(view_w, view_h, out);
         message_log_draw(view_w, view_h, out);
         return;
     }
@@ -577,11 +609,31 @@ void MeleeGame::build_overlay(std::uint32_t view_w, std::uint32_t view_h, std::v
     overlay_menus(pass);
 }
 
+std::uint64_t MeleeGame::standing_hud(std::uint32_t view_w, std::uint32_t view_h) const {
+    if (!menu_stops_clock() || hud_ui_.chat.open || !hud_ui_.chat.lines.empty()) return 0;
+    ui::PaintHash h;
+    std::uint64_t ms = 0;
+    std::memcpy(&ms, &clock_ms_, sizeof ms);
+    h.add(view_w, view_h, ms, world_.tick(), mission_view_.hooks.bar_on_top, selection_.size());
+    h.reals(mouse_x_, mouse_y_);
+    for (const std::uint32_t id : selection_) h.add(id);
+    return h.h | 1u;
+}
+
 void MeleeGame::ensure_console_texture(std::uint32_t view_w, std::uint32_t view_h) {
     static const bool kFromHallOld = std::getenv("OMC_HUD_RACE_FROM_HALL_OLD") != nullptr;
     const bool race_open = console_race_assets() && cfg_.human_player >= 0 && world_.tick() < sim::World::kTicksPerSecond && hall_race() < 0 &&
                            (kFromHallOld || std::size_t(cfg_.human_player) >= replay_.log.player_races.size());
     hud_.ensure_console(ctx_, human_race(), race_open, view_w, view_h);
+}
+
+void MeleeGame::make_hud_ahead(int race, std::uint32_t view_w, std::uint32_t view_h) {
+    if (!ui_store_ || !view_w || !view_h || cfg_.human_player < 0) return;
+    if (race < 0 || race > 2) race = human_race();
+    hud_.ensure_console(ctx_, race, false, view_w, view_h);
+    refresh_hud_layout(view_w, view_h);
+    hud_.make_ahead(ctx_, race);
+    icons_.get(*ui_store_, cues().path.texture);
 }
 
 }

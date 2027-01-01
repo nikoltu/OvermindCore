@@ -28,11 +28,11 @@ struct StateIo {
         w.count(v.size());
         for (const T& one : v) put(w, one);
     }
-    template <typename T>
-    static void put(script::StateWriter& w, const std::map<std::string, T>& v) {
+    template <typename K, typename T>
+    static void put(script::StateWriter& w, const std::map<K, T>& v) {
         w.count(v.size());
         for (const auto& [key, one] : v) {
-            w.text(key);
+            put(w, key);
             put(w, one);
         }
     }
@@ -68,12 +68,13 @@ struct StateIo {
         v.clear();
         for (std::size_t i = 0; i < n && r.ok(); ++i) get(r, v.emplace_back());
     }
-    template <typename T>
-    static void get(script::StateReader& r, std::map<std::string, T>& v) {
+    template <typename K, typename T>
+    static void get(script::StateReader& r, std::map<K, T>& v) {
         const std::size_t n = r.count(1);
         v.clear();
         for (std::size_t i = 0; i < n && r.ok(); ++i) {
-            const std::string key = r.text();
+            K key{};
+            get(r, key);
             T one{};
             get(r, one);
             if (!v.emplace(key, std::move(one)).second) r.reject();

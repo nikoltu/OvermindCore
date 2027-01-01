@@ -12,8 +12,9 @@ namespace omc::campaign {
 
 namespace {
 
-constexpr std::uint32_t kStateVersion = 1;
+constexpr std::uint32_t kStateVersion = 2;
 constexpr int kMostSteps = 20000;
+const std::string kInRoom = "in room|";
 
 bool find_path(const ConversationNode& in, const std::string& id, std::vector<std::int32_t>& path) {
     for (std::size_t i = 0; i < in.children.size(); ++i) {
@@ -48,7 +49,7 @@ static auto state_fields(S& o) {
     using T = std::remove_const_t<S>;
     if constexpr (std::is_same_v<T, ConversationSpeaker>) return std::tie(o.name_text, o.portrait, o.camera, o.unit, o.has_unit);
     else if constexpr (std::is_same_v<T, ConversationInput>) return std::tie(o.kind, o.player, o.run, o.serial, o.index);
-    else if constexpr (std::is_same_v<T, ConversationRun>) return std::tie(o.blocking, o.can_skip, o.viewers, o.deciders);
+    else if constexpr (std::is_same_v<T, ConversationRun>) return std::tie(o.blocking, o.can_skip, o.by_line, o.viewers, o.deciders);
     else if constexpr (std::is_same_v<T, ConversationPlayer::Active>)
         return std::tie(o.run, o.conversation, o.how, o.phase, o.path, o.choices, o.serial, o.start_tick, o.end_tick, o.fast, o.chosen);
     else
@@ -126,10 +127,17 @@ bool ConversationPlayer::eligible(const std::string& conversation, const Convers
     return std::all_of(n.tests.begin(), n.tests.end(), [this](const ConversationTest& t) { return passes(t); });
 }
 
+bool ConversationPlayer::leads_on(const std::string& conversation, const ConversationNode& n) const {
+    if (!eligible(conversation, n)) return false;
+    if (n.kind != ConversationNodeKind::Group && n.kind != ConversationNodeKind::Choices) return true;
+    return std::any_of(n.children.begin(), n.children.end(), [&](const ConversationNode& c) { return leads_on(conversation, c); });
+}
+
 bool ConversationPlayer::can_run(const std::string& id) const {
     const auto def = defs_.find(id);
     if (running() || def == defs_.end() || next_run_ == std::numeric_limits<std::int32_t>::max()) return false;
     const ConversationNode& root = def->second;
+    if (!std::getenv("OMC_TALK_EMPTY_GROUP_OLD")) return leads_on(id, root);
     return eligible(id, root) &&
            std::any_of(root.children.begin(), root.children.end(), [&](const ConversationNode& n) { return eligible(id, n); });
 }
@@ -411,6 +419,25 @@ void ConversationPlayer::bind_speaker_unit(const std::string& speaker, std::uint
     ConversationSpeaker& s = speakers_[speaker];
     s.unit = unit;
     s.has_unit = true;
+    speakers_.erase(kInRoom + speaker);
+}
+
+void ConversationPlayer::unbind_speaker_unit(const std::string& speaker) {
+    speakers_.erase(kInRoom + speaker);
+    if (const auto it = speakers_.find(speaker); it != speakers_.end()) it->second.has_unit = false;
+}
+
+void ConversationPlayer::bind_speaker_portrait(const std::string& speaker, bool on) {
+    const std::string kept = kInRoom + speaker;
+    const auto it = speakers_.find(speaker);
+    if (it == speakers_.end()) return;
+    if (on && it->second.has_unit) {
+        speakers_[kept] = it->second;
+        it->second.has_unit = false;
+    } else if (const auto room = speakers_.find(kept); !on && room != speakers_.end()) {
+        it->second = room->second;
+        speakers_.erase(room);
+    }
 }
 
 const ConversationSpeaker* ConversationPlayer::speaker(const std::string& speaker) const {
@@ -435,8 +462,16 @@ void ConversationPlayer::write(script::StateWriter& w) const {
 
 bool ConversationPlayer::read(script::StateReader& r) {
     Data d;
-    if (r.u32() != kStateVersion) r.reject();
-    StateIo::get(r, d);
+    const std::uint32_t version = r.u32();
+    if (version != 1 && version != kStateVersion) r.reject();
+    if (version == 1) {
+        const auto each = [&r](auto&... f) { (StateIo::get(r, f), ...); };
+        Active& a = d.active;
+        each(d.next_run, d.now, a.run, a.conversation, a.how.blocking, a.how.can_skip, a.how.viewers, a.how.deciders, a.phase, a.path, a.choices, a.serial, a.start_tick,
+             a.end_tick, a.fast, a.chosen, d.node, d.values, d.played, d.speakers, d.cameras, d.queue);
+    } else {
+        StateIo::get(r, d);
+    }
     if (!r.ok()) return false;
     const Active kept = active_;
     active_ = d.active;

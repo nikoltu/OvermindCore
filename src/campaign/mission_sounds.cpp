@@ -2,9 +2,10 @@
 #include <cmath>
 #include <cstdlib>
 #include <string>
+#include <utility>
 
-#include "omc/audio/mixer.hpp"
 #include "omc/campaign/mission_script.hpp"
+#include "omc/campaign/room_noises.hpp"
 #include "omc/campaign/script_sounds.hpp"
 
 namespace omc::campaign {
@@ -25,11 +26,7 @@ struct InstallSounds : ScriptSoundSource {
 
     int variations(const std::string& sound) override { return int(lengths->files(sound).size()); }
     std::int64_t length(const std::string& sound, int variation) override {
-        double s = lengths->seconds(sound, variation);
-        if (s <= 0.0) {
-            audio::WavData wav;
-            if (audio::decode_wav(lengths->bytes(sound, variation), wav) && wav.rate) s = double(wav.frames()) / double(wav.rate);
-        }
+        const double s = lengths->any_seconds(sound, variation);
         return std::int64_t(std::llround(std::max(0.0, s) * double(kSoundSecond)));
     }
     std::string channel(const std::string& sound) override { return lengths->attr(sound, "Category"); }
@@ -60,9 +57,51 @@ bool MissionScript::mute_heard(int player, int channel, bool muted) {
     return named;
 }
 
+bool MissionScript::level_heard(int player, int channel, double volume, double seconds) {
+    static const std::string prefix = "c_soundCategory";
+    if (!heard_ || native_switch("OMC_CHANNEL_VOLUME_OLD")) return false;
+    for (const script::GlobalInfo& g : rt_.vm().program().globals) {
+        if (g.name.size() <= prefix.size() || g.name.compare(0, prefix.size(), prefix) != 0) continue;
+        if (const Value* v = rt_.vm().global(g.name); v && v->i == channel)
+            heard_->set_channel_volume(player_bit(player), g.name.substr(prefix.size()), percent(std::clamp(volume, 0.0, 100.0)), std::int64_t(std::llround(std::max(0.0, seconds) * double(kSoundSecond))));
+    }
+    return true;
+}
+
 void MissionScript::mute_heard_again(bool muted) {
     if (!heard_) return;
+    for (const auto& [at, v] : natives_.channels) level_heard(at.first, at.second, v.to * 100.0, 0.0);
     for (const auto& [player, channel] : natives_.muted_channels) mute_heard(player, channel, muted);
+}
+
+void MissionScript::start_room_noises(bool again) {
+    ActorRefs& refs = natives_.refs;
+    const auto& units = world_.units();
+    if (heard_ && !heard_->noises().empty())
+        heard_->end_noises([&](const SoundNoise& n) { return n.host > 0 && (std::size_t(n.host) > units.size() || !units[std::size_t(n.host - 1)].alive); });
+    if (!cat_ || global_refs_old() || (refs.begun && refs.units == units.size())) return;
+    BirthRoom in{cat_, heard_.get(), room_.whole_map, again};
+    BirthLog told;
+    const bool first = !refs.begun;
+    refs.begun = true;
+    if (first)
+        for (const auto& [id, type] : std::map<int, std::string>(doodads_.begin(), doodads_.end()))
+            if (const auto at = doodad_pos_.find(id); at != doodad_pos_.end())
+                bear_actors(in, refs, {-std::int64_t(id), type, sim::Fixed::from_double(at->second[0]), sim::Fixed::from_double(at->second[1]), 0.0}, told);
+    for (std::size_t k = std::exchange(refs.units, units.size()); k < units.size(); ++k) {
+        const sim::Unit& u = units[k];
+        if (!u.alive || u.catalog_id.empty()) continue;
+        const double facing = (u.attributes & sim::kAttrStructure) != 0 && !u.flying ? double(cat_->unit_facing_radians(u.catalog_id)) : u.facing.to_double();
+        bear_actors(in, refs, {unit_handle(std::uint32_t(k)), u.catalog_id, u.x, u.y, facing}, told);
+    }
+    if (again) {
+        if (heard_) heard_->end_noises([](const SoundNoise& n) { return n.host == 0; });
+        return;
+    }
+    if (first)
+        for (const std::string& name : rt_.vm().program().strings)
+            if (!global_actor(name).empty() && !refs.find(name)) told.emplace_back("noise_missing", global_actor(name) + " is named by the script and set by no actor at the start");
+    for (const auto& [kind, text] : told) rt_.log(kind, text);
 }
 
 void MissionScript::bind_sound_mute() {
@@ -80,8 +119,10 @@ void MissionScript::bind_sound_mute() {
 }
 
 void MissionScript::step_sounds(std::int64_t tick) {
+    start_room_noises(false);
     if (scene_.seq && !scene_.path.empty() && tick >= scene_.start_tick + scene_.length) scene_.path.clear();
     if (!heard_) return;
+    for (const NoiseWord& word : std::exchange(natives_.noise_words, {})) heard_->tell_noise(word.host, word.actor, word.message);
     heard_->advance(kSoundSecond / script::Vm::kTicksPerSecond);
     SoundEvent ignored;
     while (heard_->next_event(ignored)) {
@@ -116,7 +157,27 @@ void MissionScript::hear_sound(const std::string& native, NativeCall& c, std::in
         how.volume = percent(c.f(c.argc - 2));
         how.offset = std::int64_t(std::llround(std::max(0.0, c.f(c.argc - 1)) * double(kSoundSecond)));
     }
-    if (const std::int32_t id = heard_->play(how)) heard_ids_[played] = id;
+    const std::int32_t id = heard_->play(how);
+    if (!id) return;
+    heard_ids_[played] = id;
+    if (scene_file) heard_->note_waited(id);
+}
+
+void MissionScript::prepare_sounds() {
+    if (sounds_) sounds_->read_ahead(rt_.vm().program().strings);
+}
+
+std::vector<SoundRead> MissionScript::voice_readers(const std::string& sound, int variation) const {
+    std::vector<SoundRead> out;
+    const int all = sounds_ ? int(sounds_->files(sound).size()) : 0;
+    const int first = variation >= 0 && variation < all ? variation : 0;
+    for (int k = 0; k < all; ++k) out.push_back([from = sounds_, sound, i = (first + k) % all] { return from->bytes(sound, i); });
+    return out;
+}
+
+void MissionScript::note_sound_wait(std::int64_t played) {
+    const auto it = heard_ids_.find(played);
+    if (heard_ && it != heard_ids_.end()) heard_->note_waited(it->second);
 }
 
 void MissionScript::stop_heard(std::int64_t played, bool fade) {

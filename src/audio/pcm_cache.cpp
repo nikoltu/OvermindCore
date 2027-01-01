@@ -49,6 +49,27 @@ PcmRef PcmCache::get(const std::string& key, const std::function<PcmClip()>& mak
     return out;
 }
 
+PcmRef PcmCache::find(const std::string& key) {
+    std::lock_guard<std::mutex> lock(mtx_);
+    const auto it = entries_.find(key);
+    if (it == entries_.end()) return nullptr;
+    it->second.used = ++clock_;
+    return it->second.clip;
+}
+
+void PcmCache::put(const std::string& key, const PcmRef& clip) {
+    std::vector<PcmRef> dropped;
+    std::lock_guard<std::mutex> lock(mtx_);
+    const auto [it, added] = entries_.try_emplace(key);
+    it->second.used = ++clock_;
+    if (added) {
+        it->second.clip = clip;
+        it->second.bytes = clip->samples.size() * sizeof(std::int16_t) + key.size() + kEntryBytes;
+        bytes_ += it->second.bytes;
+    }
+    trim(dropped);
+}
+
 void PcmCache::trim(std::vector<PcmRef>& dropped) {
     if (bytes_ <= limit_) return;
     std::vector<std::pair<std::uint64_t, const std::string*>> idle;

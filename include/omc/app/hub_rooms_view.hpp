@@ -15,6 +15,8 @@
 
 namespace omc::app {
 
+class RetailGlue;
+
 using HubOutline = std::vector<std::pair<float, float>>;
 
 struct HubUnit {
@@ -67,6 +69,7 @@ struct HubTemplate {
     ui::Frame root;
     std::vector<HubBinding> bindings;
     ui::SolveOptions options;
+    RetailGlue* glue = nullptr;
     std::function<ui::PaintImage(const std::string& ref)> image;
     decltype(ui::PaintEnv::label) label;
     float ref_height = 1200.0f;

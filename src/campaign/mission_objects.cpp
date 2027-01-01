@@ -92,14 +92,19 @@ bool load_bank(BankObj& o, StateReader& r) {
     return r.ok();
 }
 
+constexpr int kGroupTarget = 4;
+
 void save_order(const OrderObj& o, StateWriter& w) {
     w.text(o.ability);
     w.i32(o.cmd);
-    w.i32(o.kind);
+    w.i32(o.targets.empty() ? o.kind : kGroupTarget);
     w.bits(o.x);
     w.bits(o.y);
     w.i64(o.target);
     w.i32(o.autocast);
+    if (o.targets.empty()) return;
+    w.count(o.targets.size());
+    for (std::int64_t h : o.targets) w.i64(h);
 }
 
 bool load_order(OrderObj& o, StateReader& r) {
@@ -110,6 +115,11 @@ bool load_order(OrderObj& o, StateReader& r) {
     o.y = r.bits();
     o.target = r.i64();
     o.autocast = r.i32();
+    if (o.kind == kGroupTarget) {
+        o.kind = 2;
+        o.targets.resize(r.count(8));
+        for (std::int64_t& h : o.targets) h = r.i64();
+    }
     return r.ok();
 }
 

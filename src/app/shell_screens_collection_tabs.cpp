@@ -4,6 +4,7 @@
 #include <cstdlib>
 #include <map>
 
+#include "omc/app/setting_trouble.hpp"
 #include "omc/app/portrait_catalog.hpp"
 #include "omc/app/shell_retail.hpp"
 #include "omc/app/shell_screens.hpp"
@@ -120,7 +121,7 @@ void retail_label(Ui& ui, ShellCtx& ctx, const Rect& r, const std::string& text,
     RetailGlue* rg = ctx.retail();
     std::vector<std::uint8_t>* out = ui.canvas();
     if (!rg || !out) return;
-    rg->draw_label(*out, ui.view_w(), ui.view_h(), r.x0, r.y0, r.x1, r.y1, text, style, float(ui.view_h()) / RetailGlue::kRefH, ui::FrameLook{}, 1.0f);
+    rg->draw_label(*out, ui.view_w(), ui.view_h(), r.x0, r.y0, r.x1, r.y1, text, style, RetailGlue::tall(ui.view_w(), ui.view_h()) / RetailGlue::kRefH, ui::FrameLook{}, 1.0f);
 }
 
 void wrapped(Ui& ui, const std::string& text, const Rect& r, theme::Type role, theme::Rgb c, int max_lines, Align a, int line_h) {
@@ -230,7 +231,7 @@ std::string equipped_id(ShellCtx& ctx, const std::string& key, const std::string
 }
 
 void equip(ShellCtx& ctx, const std::string& key, const std::string& id) {
-    if (!ctx.settings.set(key, id)) ctx.fx.toast("Setting could not be saved", true);
+    if (!ctx.settings.set(key, id)) ctx.fx.toast(setting_trouble(), true);
 }
 
 const char* const kRaces[3] = {"TERRAN", "ZERG", "PROTOSS"};
@@ -765,7 +766,7 @@ struct CollectionPages {
         eo.hint = "Use the chosen item.";
         if (ui.button("collection/equip", ui.at(rp(84, 772, 200, 42)), "EQUIP", ButtonKind::Primary, eo)) {
             const bool ok = portraits ? ctx.settings.set_profile_portrait(sel) : ctx.settings.set("collection.equipped." + std::to_string(kind), sel);
-            if (!ok) ctx.fx.toast("Setting could not be saved", true);
+            if (!ok) ctx.fx.toast(setting_trouble(), true);
         }
         if (is_equipped) info_row(303, "CURRENTLY EQUIPPED");
         else if (sel_index >= 0 && !tiles[std::size_t(sel_index)].owned) info_row(303, collection_free_only() ? collection_unavailable_text() : "SOLD IN THE STORE");

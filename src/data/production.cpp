@@ -30,6 +30,21 @@ void Production::build(const Catalog& cat) {
     }
 }
 
+void Production::follow_forms(const Catalog& cat) {
+    reached_.clear();
+    std::vector<std::string> open;
+    const auto reach = [&](const std::string& type) {
+        if (!type.empty() && reached_.insert(type).second) open.push_back(type);
+    };
+    for (const ProductInfo& e : edges_)
+        if (!e.from_morph) reach(e.product);
+    while (!open.empty()) {
+        const std::string type = open.back();
+        open.pop_back();
+        for (const std::string& form : cat.next_forms(type)) reach(form);
+    }
+}
+
 static const std::vector<ProductInfo> kEmpty;
 
 const std::vector<ProductInfo>& Production::products_of(
@@ -51,9 +66,16 @@ bool Production::can_produce(const Catalog& cat, const std::string& ability,
     if (it == by_ability_.end()) return false;
     for (const ProductInfo& pi : it->second) {
         if (pi.product != product) continue;
-        if (pi.requirement.empty()) return true;
-        return eval_requirement(cat, pi.requirement, "Use", st);
+        const std::string needs = cat.layered_on() ? cat.button_requirement(ability, pi.index) : pi.requirement;
+        if (needs.empty()) return true;
+        return eval_requirement(cat, needs, "Use", st);
     }
+    if (cat.layered_on())
+        for (const Catalog::AbilInfoRow& r : cat.ability_info_rows(ability)) {
+            if (r.unit != product || r.self_macro) continue;
+            const std::string needs = cat.button_requirement(ability, r.index);
+            return needs.empty() || eval_requirement(cat, needs, "Use", st);
+        }
     return false;
 }
 

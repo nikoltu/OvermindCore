@@ -1,3 +1,4 @@
+#include "omc/app/melee_commands.hpp"
 #include "omc/app/melee_game.hpp"
 
 #include <cstdlib>
@@ -51,10 +52,10 @@ bool MeleeGame::group_research_open(std::uint32_t lead, const std::string& abili
     return false;
 }
 
-bool MeleeGame::refuse_supply(const std::string& unit) {
+bool MeleeGame::refuse_supply(const std::string& unit, int count) {
     static const bool kOld = std::getenv("OMC_CARD_SUPPLY_REFUSAL_OLD") != nullptr;
     if (kOld || card_refusal_old() || !cat_ || cfg_.human_player < 0) return false;
-    if (world_.supply_room(cfg_.human_player, make_unit(*cat_, unit, cfg_.human_player).supply_uses)) return false;
+    if (world_.supply_room(cfg_.human_player, make_unit(*cat_, unit, cfg_.human_player).supply_uses, squad_supply(count))) return false;
     world_.report_error(cfg_.human_player, sim::CmdError::NotEnoughFood);
     return true;
 }

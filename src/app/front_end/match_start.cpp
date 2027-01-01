@@ -5,8 +5,13 @@
 #include <cstdio>
 #include <cstdlib>
 
+#include "omc/app/campaign_shelf.hpp"
+#include "omc/app/map_doodads.hpp"
+#include "omc/app/plan_hand.hpp"
 #include "omc/app/race_melee_setup.hpp"
 #include "omc/app/shipping_wiring.hpp"
+#include "omc/campaign/mission_natives_state.hpp"
+#include "omc/data/audio.hpp"
 #include "omc/render/creep_layer.hpp"
 #include "omc/core/frame_prof.hpp"
 
@@ -96,6 +101,8 @@ bool FrontEnd::start_setup(MatchStart& st) {
     st.saved_mission = recordings_.replay_pending && recordings_.replay_log_pending.has_mission;
     campaign_.resumed_decided = false;
     campaign_.bank_failure_shown = false;
+    campaign_.purchases_kept = 0;
+    campaign_.purchase_wait_ms = 0.0f;
     st.mission_world = !st.synthetic && (!recordings_.replay_pending || st.saved_mission) && load_.api_map_bytes.empty() &&
                                is_mission_map_path(st.mission_path) && !mission_match_old();
     if (st.mission_path.empty() && setup_.sel_map > 0 && std::size_t(setup_.sel_map) < setup_.maps.size() && setup_.maps[std::size_t(setup_.sel_map)].casc)
@@ -123,13 +130,13 @@ bool FrontEnd::start_on_arena(MatchStart& st) {
     std::vector<const ArenaMap::Base*> sites;
     if (!arena_) {
         load_.match_error = "no map selected";
-        router_.replace(lobby_.setup_screen);
+        load_.worker.on_frame([this] { router_.replace(lobby_.setup_screen); });
         return false;
     }
     if (!arena_sites(*arena_, lobby_.slots, sites)) {
         load_.match_error = "the built-in arena seats 2 to 4 players (its two mains and two naturals); this st.setup has " +
                        std::to_string(lobby_.slots.size());
-        router_.replace(lobby_.setup_screen);
+        load_.worker.on_frame([this] { router_.replace(lobby_.setup_screen); });
         return false;
     }
     for (std::size_t p = 0; p < lobby_.slots.size(); ++p) {
@@ -167,10 +174,15 @@ bool FrontEnd::start_on_arena(MatchStart& st) {
     return true;
 }
 
+int FrontEnd::mission_level(const MatchStart& st) const {
+    if (st.saved_mission) return recordings_.replay_log_pending.mission.difficulty;
+    return campaign_.camp_active ? campaign_.camp_difficulty : plan_level();
+}
+
 bool FrontEnd::start_on_map(MatchStart& st) {
     for (int phase = 0; phase < kMapPhases; ++phase) {
         if (!build_real_map_phase(phase)) {
-            router_.replace(lobby_.setup_screen);
+            load_.worker.on_frame([this] { router_.replace(lobby_.setup_screen); });
             return false;
         }
         static const char* const kPhase[] = {"map: phase 0 (archive, terrain)", "map: phase 1", "map: phase 2", "map: phase 3", "map: phase 4", "map: phase 5"};
@@ -180,6 +192,8 @@ bool FrontEnd::start_on_map(MatchStart& st) {
     const bool any_pair = recordings_.replay_pending ? recordings_.replay_log_pending.any_start_pair : true;
     load_.match_any_pair = any_pair && lobby_.slots.size() == 2 && map_melee_any_pair_rule(*load_.real_map);
     if (st.mission_world) {
+        const int level = mission_level(st);
+        if (!placed_level_old()) formats::settle_level(load_.real_map->objects, level > 0 ? level : 2);
         st.setup = mission_setup_for_map(*load_.real_map, cat_);
     } else if (lobby_.slots.size() == 2 && lobby_.slots[0].team == -1 && lobby_.slots[1].team == -1) {
         st.setup = melee_setup_for_map(*load_.real_map, cat_, lobby_.slots[0].race, lobby_.slots[1].race, -1, 8, start_seed, any_pair, st.revision);
@@ -188,14 +202,18 @@ bool FrontEnd::start_on_map(MatchStart& st) {
             st.setup = melee_setup_for_map(*load_.real_map, cat_, lobby_.slots, -1, 8, start_seed, any_pair, st.revision);
         } catch (const std::exception& e) {
             load_.match_error = std::string("this map cannot seat the st.setup: ") + e.what();
-            router_.replace(lobby_.setup_screen);
+            load_.worker.on_frame([this] { router_.replace(lobby_.setup_screen); });
             return false;
         }
     }
+    load_.ground_cuts.restore();
+    load_.ground_cuts.ground = &load_.real_ground;
+    load_.ground_cuts.roads = &load_.real_roads;
     st.ground = &load_.real_ground;
     st.map_w = float(load_.real_map->width);
     st.map_h = float(load_.real_map->height);
     st.nav = &load_.real_map->nav;
+    st.setup.body_cells = load_.real_map->cells_of_bodies();
     st.placement = &load_.real_map->placement;
     if (load_.real_map->info.has_players) {
         std::array<int, 16> slots;
@@ -256,6 +274,7 @@ void FrontEnd::start_game(const MatchStart& st) {
     if (console_renderer_) skirmish_->set_console_renderer(console_renderer_);
     if (portrait_renderer_) skirmish_->set_portrait_renderer(portrait_renderer_);
     skirmish_->set_ui_storage(&store_);
+    skirmish_->mission_hooks().unit_model = [this](const std::string& unit, int w, int h, float ms, float turn) { return planet_window_unit(unit, w, h, ms, turn); };
     if (cfg.human_player >= 0 && skirmish_->player_name(cfg.human_player).empty()) skirmish_->set_player_name(cfg.human_player, settings_.profile_name());
     finish_match_setup();
     skirmish_->set_build_verb(sim::BuildVerb::Committed);
@@ -283,6 +302,7 @@ void FrontEnd::give_map_heights(MatchStart& st) {
     std::uint32_t gw = 0, gh = 0;
     std::vector<float> gh_grid = !load_.real_map->cliff.empty() ? formats::bake_ground_heights_vertex(*load_.real_map, gw, gh)
                                                                  : formats::bake_ground_heights(*load_.real_map, gw, gh);
+    raise_bridge_decks(cat_, *load_.real_map, gh_grid, gw, gh, false);
     if (!gh_grid.empty()) skirmish_->set_ground_heights(std::move(gh_grid), gw, gh);
     if (!load_.real_map->cliff.empty()) {
         const float voff = st.z_offset;
@@ -291,6 +311,7 @@ void FrontEnd::give_map_heights(MatchStart& st) {
         for (std::uint32_t r = 0; r < vh; ++r)
             for (std::uint32_t c = 0; c < vw; ++c) vgrid[std::size_t(r) * vw + c] = formats::vertex_ground_z(*load_.real_map, st.tiers, voff, c, r);
         if (const char* box = std::getenv("OMC_GROUND_TRACE")) load_.trace_heights(box, voff);
+        raise_bridge_decks(cat_, *load_.real_map, vgrid, vw, vh, true);
         skirmish_->set_vertex_heights(std::move(vgrid), vw, vh);
     }
     skirmish_->set_minimap_image(load_.real_map->minimap_rgba, load_.real_map->minimap_w,
@@ -316,13 +337,17 @@ void FrontEnd::start_world(MatchStart& st) {
 }
 
 void FrontEnd::start_mission_script(const MatchStart& st) {
+    if (load_.real_map && !campaign::native_switch("OMC_AMBIENCE_TERRAIN_OLD")) skirmish_->mission_hooks().terrain_ambience = data::terrain_ambience(cat_, load_.real_map->tileset);
     if (!load_.real_map || !st.mission_world) return;
     skirmish_->name_mission_player(recordings_.replay_pending ? &recordings_.replay_log_pending : nullptr, settings_.profile_name());
+    scene_films_prepare();
     campaign_.mission_match = MissionMatch::open(store_, cat_, st.mission_path, load_.real_map->objects, *skirmish_,
-                                        st.saved_mission ? recordings_.replay_log_pending.mission.difficulty : campaign_.camp_active ? campaign_.camp_difficulty : 0, mission_start());
+                                        mission_level(st), mission_start());
     if (!campaign_.mission_match) skirmish_->drop_mission_record();
     if (campaign_.mission_match) {
         std::shared_ptr<MissionMatch> mm = campaign_.mission_match;
+        if (campaign_.camp_active) read_achievements();
+        awards_fresh_ = true;
         skirmish_->set_tick_hook([mm](int tick) { mm->on_tick(tick); });
         skirmish_->set_mission_text([mm](int) { return mm->text(); });
         skirmish_->set_speed_lock([mm] { return mm->script().runtime().speed_locked(); });
@@ -335,6 +360,7 @@ void FrontEnd::start_scenery(const MatchStart& st) {
     if (!load_.real_map) return;
     skirmish_->set_water(&load_.real_water, load_.real_water_rgba);
     if (const std::vector<std::uint8_t>* wx = load_.real_map->game_data_file("WaterData.xml")) skirmish_->set_map_water_xml(*wx);
+    skirmish_->set_script_ground_target(&load_.ground_cuts, water_region_types(load_.real_map->water), formats::engine_z_offset(*load_.real_map));
     skirmish_->set_roads(&load_.real_roads);
     load_.settle_doodads(cat_, st.tiers, st.z_offset);
     if (std::getenv("OMC_SHORELINE") && !std::getenv("OMC_NO_SHORELINE")) load_.add_shoreline(store_);
@@ -350,13 +376,32 @@ void FrontEnd::start_scenery(const MatchStart& st) {
         skirmish_->set_camera_bounds_y(float(load_.real_map->info.camera_bottom));
     }
     skirmish_->set_cliffs(&load_.real_cliffs.instances, load_.ground_piece_region);
+    prepare_match_models(*skirmish_);
+}
+
+void FrontEnd::read_upgrades_ahead() {
+    if (research_up_ && research_up_->roots() == cat_.mission_roots()) return;
+    load_.upgrades_ahead = std::async(std::launch::async, [&store = store_, roots = cat_.mission_roots()] {
+        auto made = std::make_unique<data::UpgradeCatalog>();
+        try {
+            if (roots.empty()) made->load_melee(store);
+            else made->load_roots(store, roots);
+        } catch (const std::exception&) {
+        }
+        return made;
+    });
 }
 
 void FrontEnd::start_upgrades() {
-    if (research_up_) return;
+    if (research_up_ && research_up_->roots() == cat_.mission_roots()) return;
+    if (load_.upgrades_ahead.valid()) {
+        research_up_ = load_.upgrades_ahead.get();
+        if (research_up_->roots() == cat_.mission_roots()) return;
+    }
     research_up_ = std::make_unique<data::UpgradeCatalog>();
     try {
-        research_up_->load_melee(store_);
+        if (cat_.mission_roots().empty()) research_up_->load_melee(store_);
+        else research_up_->load_roots(store_, cat_.mission_roots());
     } catch (const std::exception&) {
     }
 }
@@ -368,7 +413,7 @@ void FrontEnd::start_rules(MatchStart& st) {
     apply_shipping_wiring(*skirmish_, cat_, research_up_.get(), &st.setup, &races);
     render::mem_mark("match: shipping wiring");
     if (portrait_full_rate_) skirmish_->set_portrait_hz(0.0f);
-    apply_performance_settings();
+    load_.worker.on_frame([this] { apply_performance_settings(); });
     for (std::size_t p = 0; p < lobby_.slots.size(); ++p) {
         const RaceUnits u = race_units(lobby_.slots[p].race);
         skirmish_->set_spawn_models(int(p), models_.model_for(u.worker), models_.model_for(u.army),
@@ -391,6 +436,10 @@ bool FrontEnd::start_finish(const MatchStart& st) {
         if (ok || !mission) skirmish_->show_save_result(ok);
     }, [this] { recordings_.load_pending_path = newest_save(); });
     skirmish_->set_mission_match(campaign_.mission_match != nullptr);
+    campaign_.end_choice = EndGameChoice::None;
+    skirmish_->end_page().level = campaign_.camp_difficulty;
+    if (offers_end_game(campaign_.mission_match && campaign_.camp_active && campaign_.picked(), recordings_.replay_pending && !recordings_.resume_pending, campaign_.story_match))
+        skirmish_->set_end_game_action([this](EndGameChoice choice) { campaign_.end_choice = choice; });
     if (!shell_v1()) skirmish_->set_pause_settings_action([this] { settings_from_match_ = true; });
     lobby_.countdown_ms = 0.0f;
     if (recordings_.replay_pending) {
@@ -399,7 +448,11 @@ bool FrontEnd::start_finish(const MatchStart& st) {
         if (router_.top() == ScreenId::Loading) router_.follow("load complete");
         else router_.replace(ScreenId::InGame);
         if (lobby_.start_countdown && !campaign_.mission_match && !lobby_.net_match) lobby_.countdown_ms = kCountdownMs;
-        if (campaign_.mission_match) autosave("start");
+        if (campaign_.mission_match) {
+            const bool room = is_story_map(store_, load_.match_map_path) && !campaign::native_switch("OMC_ROOM_AUTOSAVE_OLD");
+            forget_left_game();
+            autosave(room ? "room" : "start");
+        }
     }
     net_attach();
     return true;
@@ -412,19 +465,30 @@ bool FrontEnd::start_replay() {
         recordings_.resume_pending = false;
         if (campaign_.mission_match) {
             campaign_.rerun.start(*skirmish_, campaign_.mission_match.get(), recordings_.replay_log_pending);
+            if (campaign_.camp_active && !campaign_shelf_old()) campaign_.rerun.before_live([this] {
+                campaign_.read_flows(store_);
+                if (campaign_.camp_sel < 0 || std::size_t(campaign_.camp_sel) >= campaign_.camp_flows.size()) return true;
+                return bring_campaign(campaign_, campaign_.camp_flows[std::size_t(campaign_.camp_sel)], recordings_.replay_log_pending.mission.banks);
+            });
             return false;
         }
         skirmish_->run_replay_to_end();
-        if (skirmish_->replay_diverged()) fx_.toast("This saved game no longer plays the same way as when it was saved.", true);
+        if (skirmish_->replay_diverged()) fx_.warn("This saved game no longer plays the same way as when it was saved.");
         skirmish_->resume_live();
+        drop_kept_before_load();
         if (router_.top() == ScreenId::Loading) router_.follow("load complete");
         else router_.replace(ScreenId::InGame);
     } else {
-        if (const char* warning = replay_revision_warning(recordings_.replay_log_pending)) fx_.toast(warning, true);
+        if (const char* warning = replay_revision_warning(recordings_.replay_log_pending)) fx_.warn(warning);
         if (router_.top() == ScreenId::Loading) router_.follow("replay load complete");
         else router_.replace(ScreenId::ReplayControls);
     }
     return true;
+}
+
+static bool mission_before_rules_old() {
+    static const bool kOld = campaign::native_switch("OMC_MISSION_BEFORE_RULES_OLD");
+    return kOld;
 }
 
 bool FrontEnd::start_stage(MatchStart& st, StartStage stage) {
@@ -436,10 +500,15 @@ bool FrontEnd::start_stage(MatchStart& st, StartStage stage) {
             if (load_.real_map) give_map_heights(st);
             break;
         case StartStage::World: start_world(st); break;
-        case StartStage::Mission: start_mission_script(st); break;
+        case StartStage::Mission:
+            if (mission_before_rules_old()) start_mission_script(st);
+            break;
         case StartStage::Doodads: start_scenery(st); break;
         case StartStage::Upgrades: start_upgrades(); break;
-        case StartStage::Rules: start_rules(st); break;
+        case StartStage::Rules:
+            start_rules(st);
+            if (!mission_before_rules_old()) start_mission_script(st);
+            break;
         case StartStage::Finish: return start_finish(st);
         default: break;
     }

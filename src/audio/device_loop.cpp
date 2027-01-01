@@ -42,9 +42,9 @@ void DeviceLoop::stop() {
 }
 
 void DeviceLoop::pull(std::int16_t* out, std::size_t frames) {
-    const bool open = !(options_.paused && options_.paused());
+    const bool open = !closing_.load() && !(options_.paused && options_.paused());
     std::lock_guard<std::mutex> lk(pull_mtx_);
-    gate_.pull(fill_, out, frames, open);
+    clock_.pulled(frames, gate_.pull(fill_, out, frames, open));
 }
 
 void DeviceLoop::reset_gate() {
@@ -64,6 +64,19 @@ void DeviceLoop::wait_silent(std::uint32_t pause_ms, std::vector<std::int16_t>& 
     for (std::uint32_t waited = 0; waited < pause_ms; waited += slice_ms) {
         if (!sleep(slice_ms)) return;
         pull(scratch.data(), frames);
+        clock_.nothing_waits();
+    }
+}
+
+void DeviceLoop::play_out(OutputBackend& backend) {
+    const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(options_.play_out_ms);
+    closing_.store(true);
+    PumpResult r = PumpResult::Ok;
+    std::uint32_t turns = 0;
+    while ((r == PumpResult::Ok || r == PumpResult::Played) && std::chrono::steady_clock::now() < end && (turns++ < 2 || !clock_.all_heard())) {
+        r = backend.pump();
+        clock_.played(backend.played_frames(), backend.rate());
+        if (!sleep(std::min<std::uint32_t>(10, backend.pump_interval_ms()))) break;
     }
 }
 
@@ -74,6 +87,7 @@ void DeviceLoop::run() {
     DeviceRetry retry;
 
     reset_gate();
+    clock_.opened();
     bool live = backend->open(0, feed);
     std::uint32_t mix_rate = 0;
     {
@@ -88,7 +102,9 @@ void DeviceLoop::run() {
     while (running_.load()) {
         if (live && backend->rate() != mix_rate) {
             backend->close();
+            clock_.closed();
             reset_gate();
+            clock_.opened();
             live = backend->open(mix_rate, feed);
         }
         PumpResult r = PumpResult::Lost;
@@ -96,14 +112,19 @@ void DeviceLoop::run() {
             opened_.store(true);
             do {
                 r = backend->pump();
+                if (r == PumpResult::Ok || r == PumpResult::Played) clock_.played(backend->played_frames(), backend->rate());
                 if (r == PumpResult::Played) retry.played();
             } while ((r == PumpResult::Ok || r == PumpResult::Played) && sleep(backend->pump_interval_ms()));
         }
         if (!running_.load()) break;
+        if (r == PumpResult::Moved && options_.play_out_ms > 0) play_out(*backend);
         backend->close();
+        closing_.store(false);
+        clock_.closed();
         if (r == PumpResult::Lost) wait_silent(retry.failed(), scratch);
         if (!running_.load()) break;
         reset_gate();
+        clock_.opened();
         live = backend->open(mix_rate, feed);
     }
     backend->close();

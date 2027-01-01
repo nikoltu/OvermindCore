@@ -1,3 +1,4 @@
+#include "omc/app/setting_trouble.hpp"
 #include "omc/app/shell_screens.hpp"
 
 #include <algorithm>
@@ -89,7 +90,7 @@ bool versus_page(Ui& ui, ShellCtx& ctx, Kind kind) {
             o.hint = i == 3 ? "A race drawn at the start of the match." : std::string("Play as ") + kRaceName[i] + ".";
             Ui::BareLook bl;
             if (ui.bare_button(std::string("versus/race/") + kRaceName[i], r, kRaceName[i], o, &bl) && !ctx.settings.set_profile_race(kRaceCell[i]))
-                ctx.fx.toast("Setting could not be saved", true);
+                ctx.fx.toast(setting_trouble(), true);
             ui.fill(r, theme::Rgb{4, 22, 46}, 235);
             ui.edge(r, i == race ? theme::Rgb{120, 200, 255} : (bl.hover > 0.01f ? theme::Rgb{70, 150, 230} : theme::Rgb{30, 100, 170}), i == race ? 2.0f : 1.0f);
             const int pad = p(30.0f * 0.72f);
@@ -161,7 +162,7 @@ bool versus_page(Ui& ui, ShellCtx& ctx, Kind kind) {
             Opts ho;
             ho.hint = kind == Kind::Ai ? "Play a series of matches against the computer; its level follows your results." : "Details of this mode.";
             Ui::BareLook hb;
-            ui.bare_button("versus/help", help, "?", ho, &hb);
+            if (undrawn_answers_old() || (rg && rg->image("@UI/Glues_Icons_GenericInfo").ok())) ui.bare_button("versus/help", help, "?", ho, &hb);
             emblem(ui, rg, "@UI/Glues_Icons_GenericInfo", help);
         }
         page_label(ui, rg, p.r(268.0f, 462.0f, 620.0f, 482.0f), sub, "MatchmakingLeaguePanel_Subtitle");
@@ -176,7 +177,7 @@ bool versus_page(Ui& ui, ShellCtx& ctx, Kind kind) {
                 Ui::BareLook bl;
                 if (ui.bare_button("versus/tier/" + std::to_string(s + 1), seg, ShellSettings::difficulty_name(s + 1), o, &bl) &&
                     !ctx.settings.set(ShellSettings::kAiDifficultyKey, std::to_string(s + 1)))
-                    ctx.fx.toast("Setting could not be saved", true);
+                    ctx.fx.toast(setting_trouble(), true);
                 ui.fill(seg, s < tier ? theme::Rgb{20, 119, 217} : theme::Rgb{8, 40, 80});
             }
         }

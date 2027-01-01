@@ -6,6 +6,8 @@
 #include <string>
 #include <vector>
 
+#include "omc/platform/key_move.hpp"
+
 namespace omc::platform {
 
 enum class WindowKind { Game, Model };
@@ -13,6 +15,7 @@ enum class WindowKind { Game, Model };
 struct WindowInput {
     float mouse_x = 0, mouse_y = 0;
     bool left = false, right = false, middle = false, shift = false;
+    bool side[2] = {};
     bool pan_left = false, pan_right = false, pan_up = false, pan_down = false;
     bool orbit_left = false, orbit_right = false;
     bool train = false;
@@ -27,7 +30,9 @@ struct WindowInput {
     bool quit = false;
     bool esc = false;
     char key_char = 0;
+    std::vector<std::string> key_again;
     std::vector<std::string> key_tokens;
+    std::vector<KeyMove> key_moves;
     bool alt = false;
     std::string text;
     bool resized = false;
@@ -35,6 +40,17 @@ struct WindowInput {
     bool active = true;
     bool screen_changed = false;
 };
+
+struct KeyPress {
+    std::string token;
+    std::string name;
+    char letter = 0;
+    bool escape = false;
+    bool down = false;
+    bool again = false;
+};
+
+void take_key(WindowInput& in, KeyPress key);
 
 struct NativeHandle {
     void* system = nullptr;

@@ -4,6 +4,63 @@
 
 namespace omc::render {
 
+bool particle_bursts_old() {
+    static const bool old = std::getenv("OMC_PARTICLE_BURSTS_OLD") != nullptr;
+    return old;
+}
+
+bool particle_rate_old() {
+    static const bool old = std::getenv("OMC_PARTICLE_RATE_OLD") != nullptr;
+    return old;
+}
+
+static float track_value(const formats::M3Track& track, std::uint16_t interp, float at, float fallback) {
+    float v = fallback;
+    return sample_track(track, at, interp, 1, &v) ? v : fallback;
+}
+
+static float track_peak(const formats::M3Track& track, std::uint16_t interp, float from, float to) {
+    float peak = std::max(track_value(track, interp, from, 0.0f), track_value(track, interp, to, 0.0f));
+    for (std::size_t k = 0; k < track.keys.size() && k < track.values.size(); ++k)
+        if (float(track.keys[k]) > from && float(track.keys[k]) < to) peak = std::max(peak, track.values[k]);
+    return peak;
+}
+
+static void clip_bursts(const formats::M3Track& track, std::uint16_t interp, float length_ms, int cap, std::vector<ClipBurst>& out) {
+    constexpr float kFires = 0.5f;
+    out.clear();
+    float peak = 0.0f, before = 0.0f, before_at = 0.0f;
+    bool high = false;
+    const auto close = [&] {
+        if (high) out.back().count = std::min(int(peak + 0.5f), cap);
+        high = false;
+        peak = 0.0f;
+    };
+    const auto see = [&](float at, float v) {
+        if (v < kFires) close();
+        else {
+            if (!high) {
+                const bool climbs = interp != 0 && at > before_at && v > before;
+                out.push_back({climbs ? before_at + (at - before_at) * (kFires - before) / (v - before) : at, 0, 0});
+                high = true;
+            }
+            peak = std::max(peak, v);
+        }
+        before = v;
+        before_at = at;
+    };
+    see(0.0f, track_value(track, interp, 0.0f, 0.0f));
+    for (std::size_t k = 0; k < track.keys.size() && k < track.values.size(); ++k)
+        if (float(track.keys[k]) > 0.0f && float(track.keys[k]) <= length_ms) see(float(track.keys[k]), track.values[k]);
+    close();
+    if (out.size() > 1 && out.front().at_ms <= 0.0f && out.back().at_ms >= length_ms) out.pop_back();
+    int first = 0;
+    for (ClipBurst& b : out) {
+        b.first = first;
+        first += b.count;
+    }
+}
+
 static void live_rate_now(const ParticleSource& src, Emitter& em) {
     const SceneInstance& inst = src.inst;
     const formats::Model& m = src.m;
@@ -113,6 +170,21 @@ static void rate_history(const ParticleSource& src, Emitter& em) {
     rate.h_one_shot = rate.hlayer ? (m.sequences[rate.hseq].flags & 0x1u) != 0 : rate.one_shot;
     rate.h_len = rate.hlayer ? float(m.sequences[rate.hseq].length_ms()) : rate.clip_len_ms;
     rate.rate_max = rate.live_rate;
+    const formats::M3Track* const track = particle_rate_old() || !rate.history || !pe.rate_anim_flags ? nullptr : find_track(m, rate.hseq, pe.rate_anim_id);
+    if (track && rate.h_len > 0.0f) {
+        const float from = rate.htime - rate.life_max * 1000.0f * em.pace;
+        rate.rate_max = std::max(rate.live_rate, track_peak(*track, pe.rate_interp, std::max(from, 0.0f), rate.htime));
+        if (from < 0.0f && !rate.h_one_shot) rate.rate_max = std::max(rate.rate_max, track_peak(*track, pe.rate_interp, std::max(from + rate.h_len, 0.0f), rate.h_len));
+        float peak = std::max(rate.rate_max, track_peak(*track, pe.rate_interp, 0.0f, rate.h_len));
+        if (pe.lifetime > 0.0f && peak * pe.lifetime > float(formats::particle_cap(pe))) peak = float(formats::particle_cap(pe)) / pe.lifetime;
+        rate.n = formats::particle_count_at_rate(pe, peak);
+        if (particle_switches().range && pe.rand_life2 && pe.lifetime2 > 0.0f && pe.lifetime > 0.0f)
+            rate.n = int(float(rate.n) * 0.5f * (pe.lifetime + pe.lifetime2) / pe.lifetime + 0.5f);
+        rate.n_steady = rate.n;
+        if (rate.rate_max <= 0.0f) rate.n = 0;
+        else rate.rate_max = peak;
+        return;
+    }
     if (rate.history && pe.rate_anim_flags) {
         constexpr int kSteps = 32;
         for (int k = 0; k <= kSteps; ++k) {
@@ -128,6 +200,37 @@ static void rate_history(const ParticleSource& src, Emitter& em) {
             if (particle_switches().range && pe.rand_life2 && pe.lifetime2 > 0.0f && pe.lifetime > 0.0f)
                 rate.n = int(float(rate.n) * 0.5f * (pe.lifetime + pe.lifetime2) / pe.lifetime + 0.5f);
         }
+    }
+}
+
+static void every_burst(const ParticleSource& src, Emitter& em, std::vector<ClipBurst>& layer_bursts) {
+    const SceneInstance& inst = src.inst;
+    const formats::Model& m = src.m;
+    const formats::M3Particle& pe = em.pe;
+    EmitterRate& rate = em.rate;
+    rate.n_main = rate.n;
+    if (!pe.burst_flags) return;
+    const int cap = formats::particle_cap(pe);
+    static const bool kBurstWithRateOld = std::getenv("OMC_PAR_BURST_WITH_RATE_OLD") != nullptr;
+    if (kBurstWithRateOld && (rate.live_rate > 0.0f || rate.rate_max > 0.0f)) return;
+    if (inst.seq >= 0 && rate.clip_len_ms > 0.0f)
+        if (const formats::M3Track* track = find_track(m, src.seq, pe.burst_id)) clip_bursts(*track, pe.burst_interp, rate.clip_len_ms, cap, rate.bursts);
+    if (!rate.bursts.empty() || rate.live_rate > 0.0f || rate.rate_max > 0.0f) return;
+    for (const ClipLayer& L : inst.global_layers) {
+        if (L.seq >= m.sequences.size() || L.weight > 0.0f) continue;
+        const formats::M3Track* track = find_track(m, L.seq, pe.burst_id);
+        const float len = float(m.sequences[L.seq].length_ms());
+        if (!track || len <= 0.0f) continue;
+        clip_bursts(*track, pe.burst_interp, len, cap, layer_bursts);
+        for (const ClipBurst& b : layer_bursts) {
+            for (int back = 0; back <= L.turns; ++back) {
+                const float since = L.time_ms - b.at_ms + float(back) * len;
+                if (since >= rate.life_max * 1000.0f * em.pace) break;
+                if (since >= 0.0f) rate.bursts.push_back({inst.time_ms - since, b.count, b.first});
+            }
+        }
+        rate.bursts_once = true;
+        if (!rate.bursts.empty()) return;
     }
 }
 
@@ -208,13 +311,14 @@ static void trace_emission(const char* et, const ParticleSource& src, const Emit
     }
 }
 
-void emitter_rate(ParticleFrame& pf, const ParticleSource& src, Emitter& em) {
+void emitter_rate(const ParticleFrame& pf, const ParticleSource& src, Emitter& em, ParticleScratch& scratch) {
     const formats::M3Particle& pe = em.pe;
     live_rate_now(src, em);
     trace_active(pf, src, em);
     trace_emitter(pf, src, em);
     rate_history(src, em);
-    rate_bursts(src, em);
+    if (particle_bursts_old()) rate_bursts(src, em);
+    else every_burst(src, em, scratch.layer_bursts);
     if (const char* et = OMC_ENV_ONCE("OMC_PAR_EMIT_TRACE"); et && (pe.rate_anim_flags || pe.burst_flags)) trace_emission(et, src, em);
 }
 

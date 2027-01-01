@@ -79,6 +79,8 @@ struct GlobalsUBO {
     float lampVP[kMaxLampShadows][16];
     float lampLight[4];
     float lampMeta[4];
+    std::uint32_t lampKinds[4];
+    std::uint32_t lampShade[4];
 };
 
 std::vector<Mat4> instance_bones_world(const SceneInstance& inst, const std::vector<Mat4>& bw);
@@ -99,8 +101,8 @@ struct ModelTexReq {
     bool normal = false, tri = false, env = false;
 };
 
-std::vector<ModelTexReq> model_texture_reqs(const formats::Model& m, uint32_t max_dim, bool top_off);
-std::vector<std::string> model_texture_keys(const formats::Model& m, uint32_t max_dim, bool top_off);
+std::vector<ModelTexReq> model_texture_reqs(const formats::Model& m, uint32_t max_dim, int top_off);
+std::vector<std::string> model_texture_keys(const formats::Model& m, uint32_t max_dim, int top_off);
 float diffuse_layer_packed(const formats::Model& m, int mi, float mult);
 
 inline const ClipLayers* glayers(const SceneInstance& inst) {
@@ -114,6 +116,8 @@ const char* second_mask_usage(const formats::Model& m, int mi);
 bool planar_map_old();
 int glow_plane(const formats::M3Layer& L);
 bool emis_op_old();
+bool lacks_diffuse(const formats::M3Material& mat);
+bool black_base(const formats::Model& m, int mi, bool diffuse_gone = false);
 bool weighted_glow(const formats::M3Material& mat);
 bool glow_on_surface(const formats::M3Material& mat);
 bool has_second_glow(const formats::M3Material& mat);
@@ -123,11 +127,16 @@ bool layer_uv_centred();
 void layer_uv_shift(const float til[2], float angle, const float off[2], float out[2]);
 void layer_uv_place(const float til[2], float angle, const float off[2], float out[2]);
 bool diffuse_uv_centred(const formats::M3Layer& L);
+std::uint32_t decal_rules(const formats::Model& m, int mi);
+bool decal_changes(const formats::M3Layer& L);
+void decal_bake(const formats::M3Layer& L, std::vector<std::uint8_t>& rgba);
 bool material_uv_xform(const formats::Model& m, int mi, int seq, float time_ms, float out[3], const ClipLayers* gl = nullptr);
 static constexpr float kTerrainBumpGain = 1.0f;
 float cutout_threshold(const formats::M3Material& mm, const SceneInstance* inst = nullptr);
 bool material_cutout_without_team(const formats::M3Material& mm);
 int cutout_mask_channel(const formats::M3Material& mm);
+
+struct FaceWorn;
 
 struct BoneAsk {
     bool blending = false, second = false, billboarded = false, shareable = false;
@@ -141,7 +150,7 @@ struct BoneWorlds {
     const std::vector<Mat4>*main = nullptr, *plain = nullptr, *reach = nullptr, *prev = nullptr, *prev2 = nullptr;
 };
 
-void skin_instance(const SceneInstance& inst, const Camera& cam, const BoneAsk& ask, const BoneWorlds& w, std::vector<Mat4>& bone_mats);
+void skin_instance(const SceneInstance& inst, const Camera& cam, const BoneAsk& ask, const BoneWorlds& w, std::vector<Mat4>& bone_mats, const FaceWorn* face = nullptr);
 
 inline bool bone_upload_old() {
     static const bool old = std::getenv("OMC_BONE_UPLOAD_OLD") != nullptr;

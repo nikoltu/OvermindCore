@@ -1,5 +1,6 @@
 #include "omc/audio/vorbis.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdlib>
@@ -836,6 +837,11 @@ WindowShape window_shape(int n, int bs0, bool blockflag, bool prev_flag, bool ne
     return w;
 }
 
+bool trim_old() {
+    static const bool old = std::getenv("OMC_VORBIS_TRIM_OLD") != nullptr;
+    return old;
+}
+
 const std::vector<float>& window_slope(int n, bool falling) {
     thread_local std::map<int, std::vector<float>> slopes[2];
     std::vector<float>& t = slopes[falling][n];
@@ -857,11 +863,25 @@ VorbisIdent probe_ogg_vorbis(const std::vector<std::uint8_t>& ogg_bytes) {
     return id;
 }
 
-VorbisPcm decode_ogg_vorbis(const std::vector<std::uint8_t>& ogg_bytes) {
-    ogg::Demux dm = ogg::demux(ogg_bytes);
-    if (dm.packets.size() < 3) throw VorbisError("vorbis: missing header packets");
-
+struct VorbisReader::Impl {
+    ogg::Demux dm;
     VorbisSetup s;
+    int ch = 0, bs0 = 0, mode_bits = 0;
+    std::size_t next = 3;
+    std::vector<std::vector<double>> acc;
+    std::int64_t base = 0, wpos = 0, prev_wpos = 0, prev_rws = 0;
+    bool have_prev = false;
+    std::int64_t from = 0, to = 0, sent = 0;
+
+    explicit Impl(const std::vector<std::uint8_t>& bytes);
+    int block(const ogg::Packet& pk) const;
+    void measure();
+    void step(const ogg::Packet& pk);
+    void give(std::int64_t upto, std::vector<std::int16_t>& out);
+};
+
+VorbisReader::Impl::Impl(const std::vector<std::uint8_t>& bytes) : dm(ogg::demux(bytes)) {
+    if (dm.packets.size() < 3) throw VorbisError("vorbis: missing header packets");
     decode_ident(dm.packets[0], s.ident);
     {
         BitReader br(dm.packets[1].data.data(), dm.packets[1].data.size());
@@ -869,171 +889,205 @@ VorbisPcm decode_ogg_vorbis(const std::vector<std::uint8_t>& ogg_bytes) {
         if (!check_vorbis_tag(br)) throw VorbisError("vorbis: bad comment tag");
     }
     decode_setup(dm.packets[2], s);
+    ch = s.ident.channels;
+    bs0 = s.ident.blocksize0;
+    mode_bits = ilog(static_cast<std::uint32_t>(s.modes.size()) - 1);
+    acc.resize(std::size_t(ch));
+    measure();
+}
 
-    const int ch = s.ident.channels;
-    const int bs0 = s.ident.blocksize0;
-    const int mode_bits = ilog(static_cast<std::uint32_t>(s.modes.size()) - 1);
+int VorbisReader::Impl::block(const ogg::Packet& pk) const {
+    BitReader br(pk.data.data(), pk.data.size());
+    if (br.eof() || br.read1() != 0) return 0;
+    const std::size_t mode = br.read(mode_bits);
+    if (mode >= s.modes.size()) return 0;
+    return s.modes[mode].blockflag ? s.ident.blocksize1 : bs0;
+}
 
-    VorbisPcm pcm;
-    pcm.channels = ch;
-    pcm.rate = s.ident.rate;
-    pcm.final_granule = dm.last_granule;
+void VorbisReader::Impl::measure() {
+    std::int64_t blocks = 0, made = 0, first_page = -1, first_made = 0, pages = 0;
+    int first = 0, before = 0;
+    for (std::size_t i = 3; i < dm.packets.size(); ++i) {
+        const int n = block(dm.packets[i]);
+        if (n) {
+            blocks += n;
+            if (before) made += before / 4 + n / 4;
+            else first = n;
+            before = n;
+        }
+        if (dm.packets[i].granule <= 0 || !before) continue;
+        if (pages++ == 0) {
+            first_page = dm.packets[i].granule;
+            first_made = made;
+        }
+    }
+    if (blocks * ch > kMaxBlockSamples) throw VorbisError("vorbis: stream too long");
+    from = first / 2;
+    to = from + made;
+    if (trim_old()) {
+        if (dm.last_granule > 0) to = from + std::min<std::int64_t>(dm.last_granule, made + before / 2);
+        return;
+    }
+    if (dm.last_granule <= 0) return;
+    const std::int64_t shift = pages > 1 ? first_page - first_made : 0;
+    if (shift < 0) from = std::min(to, from - shift);
+    to = std::min(to, from + std::max<std::int64_t>(0, dm.last_granule - std::max<std::int64_t>(0, shift)));
+}
 
-    std::vector<std::vector<double>> acc(ch);
-    int wpos = 0;
-    int prev_wpos = 0;
-    int prev_n = 0, prev_rws = 0;
-    bool have_prev = false;
-    int first_center = 0;
-    int last_center = 0;
+void VorbisReader::Impl::give(std::int64_t upto, std::vector<std::int16_t>& out) {
+    const std::int64_t begin = std::max(from + sent, base), end = std::min({to, upto, base + std::int64_t(acc[0].size())});
+    if (end > begin) {
+        out.reserve(out.size() + std::size_t(end - begin) * std::size_t(ch));
+        for (std::int64_t i = begin; i < end; ++i)
+            for (int c = 0; c < ch; ++c) {
+                const double v = acc[c][std::size_t(i - base)] * 32768.0;
+                double r = (v >= 0.0) ? std::floor(v + 0.5) : std::ceil(v - 0.5);
+                if (r != r) r = 0.0;
+                if (r > 32767.0) r = 32767.0;
+                if (r < -32768.0) r = -32768.0;
+                out.push_back(static_cast<std::int16_t>(r));
+            }
+        sent = end - from;
+    }
+    const std::int64_t gone = std::clamp<std::int64_t>(upto - base, 0, std::int64_t(acc[0].size()));
+    for (std::vector<double>& a : acc) a.erase(a.begin(), a.begin() + std::ptrdiff_t(gone));
+    base += gone;
+}
 
-    auto ensure = [&](int upto) {
+void VorbisReader::Impl::step(const ogg::Packet& pk) {
+    BitReader br(pk.data.data(), pk.data.size());
+    if (br.read1() != 0) return;
+
+    int mode_number = static_cast<int>(br.read(mode_bits));
+    if (mode_number < 0 || mode_number >= static_cast<int>(s.modes.size()))
+        throw VorbisError("vorbis: bad mode number");
+    const Mode& mode = s.modes[mode_number];
+    bool blockflag = mode.blockflag != 0;
+    int n = blockflag ? s.ident.blocksize1 : s.ident.blocksize0;
+    int half = n / 2;
+
+    bool prev_flag = false, next_flag = false;
+    if (blockflag) {
+        prev_flag = br.read1() != 0;
+        next_flag = br.read1() != 0;
+    }
+
+    const Mapping& map = s.mappings[mode.mapping];
+
+    std::vector<std::vector<float>> curves(ch);
+    std::vector<char> no_residue(ch, 0);
+    for (int c = 0; c < ch; ++c) {
+        int submap = map.mux[c];
+        int fnum = map.submap_floor[submap];
+        if (s.floor_types[fnum] != 1)
+            throw VorbisUnsupported("vorbis: floor type 0 selected (LSP not modeled)");
+        bool used = floor1_decode(br, s.floor1s[fnum], s.codebooks, curves[c], half);
+        if (!used) {
+            no_residue[c] = 1;
+            curves[c].assign(half, 0.0f);
+        }
+    }
+
+    for (int i = 0; i < map.coupling_steps; ++i) {
+        if (!no_residue[map.mag[i]] || !no_residue[map.ang[i]]) {
+            no_residue[map.mag[i]] = 0;
+            no_residue[map.ang[i]] = 0;
+        }
+    }
+
+    std::vector<std::vector<float>> residue(ch, std::vector<float>(half, 0.0f));
+    for (int sm = 0; sm < map.submaps; ++sm) {
+        std::vector<int> chlist;
         for (int c = 0; c < ch; ++c)
-            if (static_cast<int>(acc[c].size()) < upto) acc[c].resize(upto, 0.0);
-    };
-
-    std::int64_t block_samples = 0;
-    for (std::size_t pi = 3; pi < dm.packets.size(); ++pi) {
-        BitReader br(dm.packets[pi].data.data(), dm.packets[pi].data.size());
-        if (br.eof() || br.read1() != 0) continue;
-        const std::size_t mode = br.read(mode_bits);
-        if (mode < s.modes.size()) block_samples += s.modes[mode].blockflag ? s.ident.blocksize1 : bs0;
+            if (map.mux[c] == sm) chlist.push_back(c);
+        if (chlist.empty()) continue;
+        std::vector<std::vector<float>> sub(chlist.size());
+        std::vector<char> dnd(chlist.size());
+        for (std::size_t k = 0; k < chlist.size(); ++k) {
+            sub[k].assign(half, 0.0f);
+            dnd[k] = no_residue[chlist[k]];
+        }
+        const Residue& r = s.residues[map.submap_residue[sm]];
+        decode_residue(br, r, s.codebooks, sub, dnd, half);
+        for (std::size_t k = 0; k < chlist.size(); ++k) residue[chlist[k]].swap(sub[k]);
     }
-    if (block_samples * ch > kMaxBlockSamples) throw VorbisError("vorbis: stream too long");
 
-    for (std::size_t pi = 3; pi < dm.packets.size(); ++pi) {
-        const ogg::Packet& pk = dm.packets[pi];
+    for (int i = map.coupling_steps - 1; i >= 0; --i) {
+        std::vector<float>& M = residue[map.mag[i]];
+        std::vector<float>& A = residue[map.ang[i]];
+        for (int k = 0; k < half; ++k) {
+            float m = M[k], a = A[k], nm, na;
+            if (m > 0) {
+                if (a > 0) { nm = m; na = m - a; }
+                else { na = m; nm = m + a; }
+            } else {
+                if (a > 0) { nm = m; na = m + a; }
+                else { na = m; nm = m - a; }
+            }
+            M[k] = nm;
+            A[k] = na;
+        }
+    }
+
+    WindowShape wsh = window_shape(n, bs0, blockflag, prev_flag, next_flag);
+
+    if (have_prev) {
+        wpos = prev_wpos + prev_rws - wsh.lws;
+    } else {
+        wpos = 0;
+    }
+    for (std::vector<double>& a : acc)
+        if (std::int64_t(a.size()) < wpos + n - base) a.resize(std::size_t(wpos + n - base), 0.0);
+
+    std::vector<float> spec(half), time;
+    for (int c = 0; c < ch; ++c) {
+        if (no_residue[c]) {
+            continue;
+        }
+        for (int k = 0; k < half; ++k) spec[k] = curves[c][k] * residue[c][k];
+        imdct(spec, time, n);
+        const std::vector<float>& rise = window_slope(wsh.left_n, false);
+        const std::vector<float>& fall = window_slope(wsh.right_n, true);
+        for (int i = int(std::max<std::int64_t>(wsh.lws, base - wpos)); i < wsh.rwe; ++i) {
+            const float gain = i < wsh.lwe ? rise[i - wsh.lws] : i < wsh.rws ? 1.0f : fall[i - wsh.rws];
+            acc[c][std::size_t(wpos + i - base)] += static_cast<double>(time[i]) * gain;
+        }
+    }
+
+    prev_wpos = wpos;
+    prev_rws = wsh.rws;
+    have_prev = true;
+}
+
+VorbisReader::VorbisReader(const std::vector<std::uint8_t>& ogg_bytes) : impl_(new Impl(ogg_bytes)) {}
+VorbisReader::~VorbisReader() = default;
+int VorbisReader::channels() const { return impl_->ch; }
+std::uint32_t VorbisReader::rate() const { return impl_->s.ident.rate; }
+std::int64_t VorbisReader::final_granule() const { return impl_->dm.last_granule; }
+std::size_t VorbisReader::frames() const { return std::size_t(std::max<std::int64_t>(0, impl_->to - impl_->from)); }
+
+bool VorbisReader::read(std::vector<std::int16_t>& out, std::size_t frames) {
+    Impl& d = *impl_;
+    const std::int64_t want = d.sent + std::int64_t(frames);
+    while (d.next < d.dm.packets.size() && d.sent < want) {
+        const ogg::Packet& pk = d.dm.packets[d.next++];
         if (pk.data.empty()) continue;
-        BitReader br(pk.data.data(), pk.data.size());
-        if (br.read1() != 0) continue;
-
-        int mode_number = static_cast<int>(br.read(mode_bits));
-        if (mode_number < 0 || mode_number >= static_cast<int>(s.modes.size()))
-            throw VorbisError("vorbis: bad mode number");
-        const Mode& mode = s.modes[mode_number];
-        bool blockflag = mode.blockflag != 0;
-        int n = blockflag ? s.ident.blocksize1 : s.ident.blocksize0;
-        int half = n / 2;
-
-        bool prev_flag = false, next_flag = false;
-        if (blockflag) {
-            prev_flag = br.read1() != 0;
-            next_flag = br.read1() != 0;
-        }
-
-        const Mapping& map = s.mappings[mode.mapping];
-
-        std::vector<std::vector<float>> curves(ch);
-        std::vector<char> no_residue(ch, 0);
-        for (int c = 0; c < ch; ++c) {
-            int submap = map.mux[c];
-            int fnum = map.submap_floor[submap];
-            if (s.floor_types[fnum] != 1)
-                throw VorbisUnsupported("vorbis: floor type 0 selected (LSP not modeled)");
-            bool used = floor1_decode(br, s.floor1s[fnum], s.codebooks, curves[c], half);
-            if (!used) {
-                no_residue[c] = 1;
-                curves[c].assign(half, 0.0f);
-            }
-        }
-
-        for (int i = 0; i < map.coupling_steps; ++i) {
-            if (!no_residue[map.mag[i]] || !no_residue[map.ang[i]]) {
-                no_residue[map.mag[i]] = 0;
-                no_residue[map.ang[i]] = 0;
-            }
-        }
-
-        std::vector<std::vector<float>> residue(ch, std::vector<float>(half, 0.0f));
-        for (int sm = 0; sm < map.submaps; ++sm) {
-            std::vector<int> chlist;
-            for (int c = 0; c < ch; ++c)
-                if (map.mux[c] == sm) chlist.push_back(c);
-            if (chlist.empty()) continue;
-            std::vector<std::vector<float>> sub(chlist.size());
-            std::vector<char> dnd(chlist.size());
-            for (std::size_t k = 0; k < chlist.size(); ++k) {
-                sub[k].assign(half, 0.0f);
-                dnd[k] = no_residue[chlist[k]];
-            }
-            const Residue& r = s.residues[map.submap_residue[sm]];
-            decode_residue(br, r, s.codebooks, sub, dnd, half);
-            for (std::size_t k = 0; k < chlist.size(); ++k) residue[chlist[k]].swap(sub[k]);
-        }
-
-        for (int i = map.coupling_steps - 1; i >= 0; --i) {
-            std::vector<float>& M = residue[map.mag[i]];
-            std::vector<float>& A = residue[map.ang[i]];
-            for (int k = 0; k < half; ++k) {
-                float m = M[k], a = A[k], nm, na;
-                if (m > 0) {
-                    if (a > 0) { nm = m; na = m - a; }
-                    else { na = m; nm = m + a; }
-                } else {
-                    if (a > 0) { nm = m; na = m + a; }
-                    else { na = m; nm = m - a; }
-                }
-                M[k] = nm;
-                A[k] = na;
-            }
-        }
-
-        WindowShape wsh = window_shape(n, bs0, blockflag, prev_flag, next_flag);
-
-        if (have_prev) {
-            wpos = prev_wpos + prev_rws - wsh.lws;
-        } else {
-            wpos = 0;
-            first_center = n / 2;
-        }
-        ensure(wpos + n);
-
-        std::vector<float> spec(half), time;
-        for (int c = 0; c < ch; ++c) {
-            if (no_residue[c]) {
-                continue;
-            }
-            for (int k = 0; k < half; ++k) spec[k] = curves[c][k] * residue[c][k];
-            imdct(spec, time, n);
-            const std::vector<float>& rise = window_slope(wsh.left_n, false);
-            const std::vector<float>& fall = window_slope(wsh.right_n, true);
-            for (int i = std::max(wsh.lws, -wpos); i < wsh.rwe; ++i) {
-                const float gain = i < wsh.lwe ? rise[i - wsh.lws] : i < wsh.rws ? 1.0f : fall[i - wsh.rws];
-                acc[c][wpos + i] += static_cast<double>(time[i]) * gain;
-            }
-        }
-
-        last_center = wpos + n / 2;
-        prev_wpos = wpos;
-        prev_n = n;
-        prev_rws = wsh.rws;
-        have_prev = true;
-        (void)prev_n;
+        d.step(pk);
+        if (d.have_prev) d.give(d.prev_wpos + d.prev_rws, out);
     }
+    if (d.next < d.dm.packets.size()) return true;
+    if (d.have_prev) d.give(d.to, out);
+    return false;
+}
 
-    if (!have_prev) return pcm;
-
-    int start = first_center;
-    long long T;
-    if (dm.last_granule > 0)
-        T = dm.last_granule;
-    else
-        T = static_cast<long long>(last_center) - start;
-    if (T < 0) T = 0;
-    int avail = (ch > 0 && !acc[0].empty()) ? static_cast<int>(acc[0].size()) - start : 0;
-    if (avail < 0) avail = 0;
-    if (T > avail) T = avail;
-
-    pcm.interleaved.resize(static_cast<std::size_t>(T) * ch);
-    for (long long i = 0; i < T; ++i) {
-        for (int c = 0; c < ch; ++c) {
-            double v = acc[c][start + i] * 32768.0;
-            double r = (v >= 0.0) ? std::floor(v + 0.5) : std::ceil(v - 0.5);
-            if (r != r) r = 0.0;
-            if (r > 32767.0) r = 32767.0;
-            if (r < -32768.0) r = -32768.0;
-            pcm.interleaved[static_cast<std::size_t>(i) * ch + c] = static_cast<std::int16_t>(r);
-        }
+VorbisPcm decode_ogg_vorbis(const std::vector<std::uint8_t>& ogg_bytes) {
+    VorbisReader reader(ogg_bytes);
+    VorbisPcm pcm;
+    pcm.channels = reader.channels();
+    pcm.rate = reader.rate();
+    pcm.final_granule = reader.final_granule();
+    pcm.interleaved.reserve(reader.frames() * std::size_t(pcm.channels));
+    while (reader.read(pcm.interleaved, std::size_t(1) << 20)) {
     }
     return pcm;
 }

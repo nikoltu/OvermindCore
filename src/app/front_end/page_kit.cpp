@@ -1,6 +1,7 @@
 #include "omc/app/front_end.hpp"
 
 #include <algorithm>
+#include <cstdlib>
 
 #include "omc/app/shell_emblem.hpp"
 #include "omc/core/client_identity.hpp"
@@ -273,6 +274,11 @@ void compose_controls(const Board& b, const std::vector<Ctl>& ctls) {
     for (const Ctl& c : ctls) button_menu(b, c.x0, c.y0, c.x1, c.y1, c.label, false, c.live, c.look);
 }
 
+theme::Rgb toast_edge(bool error) {
+    static const bool red_old = std::getenv("OMC_TOAST_EDGE_OLD") != nullptr;
+    return error ? theme::kErr : red_old ? theme::kBorderStrong : theme::v2::kLine3;
+}
+
 void draw_toasts(const Board& b, const std::vector<ShellFx::Toast>& toasts) {
     if (toasts.empty()) return;
     const int th = draw::text_h_em(type_px(b, theme::kTypeBody)) + b.s(theme::kPagePad);
@@ -284,11 +290,11 @@ void draw_toasts(const Board& b, const std::vector<ShellFx::Toast>& toasts) {
         const int x0 = (int(b.w) - tw) / 2, y0 = y1 - th;
         draw::fill_a(b.out, b.w, b.h, x0, y0, x0 + tw, y1, theme::kSurfaceRaised.r, theme::kSurfaceRaised.g,
                      theme::kSurfaceRaised.b, std::uint8_t(float(theme::kAlphaBand) * fade));
-        const theme::Rgb edge = t.error ? theme::kErr : theme::kBorderStrong;
+        const theme::Rgb edge = t.warning ? theme::kWarn : toast_edge(t.error);
         draw::box_a(b.out, b.w, b.h, x0, y0, x0 + tw, y1, edge.r, edge.g, edge.b, std::uint8_t(255.0f * fade));
         draw::fill_a(b.out, b.w, b.h, x0, y0, x0 + b.s(theme::kVersionRimW), y1, edge.r, edge.g, edge.b,
                      std::uint8_t(255.0f * fade));
-        text_box(b, x0, y0, x0 + tw, y1, t.text, theme::kTypeBody, t.error ? theme::kErr : theme::kTextBody);
+        text_box(b, x0, y0, x0 + tw, y1, t.text, theme::kTypeBody, t.error ? theme::kErr : t.warning ? theme::kWarn : theme::kTextBody);
         y1 = y0 - b.s(theme::kMapRowGap);
     }
 }

@@ -3,9 +3,11 @@
 #include <vulkan/vulkan.h>
 
 #include <cstdint>
+#include <vector>
 
 #include "frame_scratch.hpp"
 #include "gpu_context.hpp"
+#include "omc/render/frame_ring.hpp"
 #include "omc/render/vk_helpers.hpp"
 #include "omc/render/vk_raii.hpp"
 #include "scene_pipelines.hpp"
@@ -13,6 +15,19 @@
 namespace omc::render {
 
 struct SceneTargets;
+
+struct VolumeSums {
+    std::uint32_t width = 0, height = 0, divisor = 1;
+    struct Sum {
+        Image image;
+        Unique<VkFramebuffer> fb;
+        Unique<VkDescriptorPool> pool;
+        VkDescriptorSet set = VK_NULL_HANDLE;
+    };
+    std::vector<Sum> at;
+
+    void fit(const GpuContext& gpu, FrameRing& frames, const ScenePipelines& pipes, std::uint32_t w, std::uint32_t h, std::size_t count);
+};
 
 struct RenderTargets {
     std::uint32_t width = 0, height = 0;
@@ -33,11 +48,11 @@ struct RenderTargets {
 
     void create_tonemap_set(const GpuContext& gpu, VkDescriptorSetLayout layout, VkImageView fog);
     void create_bloom_sets(const GpuContext& gpu, VkDescriptorSetLayout layout);
-    void create(const GpuContext& gpu, UploadQueue& uploads, const ScenePipelines& pipes, const FrameSlots& slots, SceneTargets* shared);
+    void create(const GpuContext& gpu, UploadQueue& uploads, const ScenePipelines& pipes, FrameSlots& slots, SceneTargets* shared);
 
 private:
-    void create_colour(const GpuContext& gpu, UploadQueue& uploads, const FrameSlots& slots, const SceneTargets* from);
-    void create_depth(const GpuContext& gpu, UploadQueue& uploads, const FrameSlots& slots, const SceneTargets* from);
+    void create_colour(const GpuContext& gpu, UploadQueue& uploads, FrameSlots& slots, const SceneTargets* from);
+    void create_depth(const GpuContext& gpu, UploadQueue& uploads, FrameSlots& slots, const SceneTargets* from);
     void create_framebuffers(const GpuContext& gpu, const ScenePipelines& pipes);
     void create_bloom(const GpuContext& gpu, UploadQueue& uploads, const ScenePipelines& pipes, const SceneTargets* from);
     void write_sets(const GpuContext& gpu);

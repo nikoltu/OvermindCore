@@ -1,3 +1,4 @@
+#include "omc/app/graphics_locks.hpp"
 #include "omc/app/shell_ui.hpp"
 
 #include <algorithm>
@@ -7,6 +8,7 @@
 #include <cstdlib>
 
 #include "omc/ai/difficulty.hpp"
+#include "omc/app/player_options.hpp"
 #include "omc/app/player_variables.hpp"
 #include "omc/app/ui_settings.hpp"
 
@@ -47,15 +49,29 @@ int ShellSettings::get_int(const std::string& key, int dflt) const { return pars
 const std::vector<ShellSettings::Bus>& ShellSettings::buses() {
     static const std::vector<Bus> k = {
         {"sound.master", "Master Volume", {}},
-        {"sound.music", "Music", {"Music"}},
+        {"sound.music", "Music", {"Music"}, 0.5f},
         {"sound.effects", "Sound Effects",
-         {"Build", "Combat", "Death", "Flames", "Foley", "Gather", "Movement", "Spell", "SPieces", "SEmitters", "Other"}},
+         {"Build", "Combat", "Death", "Flames", "Foley", "Gather", "Movement", "Spell", "SPieces", "SEmitters", "Other"}, 0.8f},
         {"sound.voice", "Voices", {"Voice", "Dialogue", "Ready"}},
-        {"sound.ui", "Interface Sounds", {"UI", "Alert"}},
-        {"sound.ambient", "Ambient Sounds", {"Ambient", "SAmbient", "Doodad"}},
+        {"sound.ui", "Interface Sounds", {"UI", "Alert"}, 0.8f},
+        {"sound.ambient", "Ambient Sounds", {"Ambient", "SAmbient", "Doodad"}, 0.8f},
     };
     return k;
 }
+
+float ShellSettings::bus_gain(const Bus& b) const {
+    static const bool old = std::getenv("OMC_VOLUME_DEFAULTS_OLD") != nullptr;
+    return get_float(b.key, old ? 1.0f : b.usual);
+}
+
+float ShellSettings::heard_gain(const Bus& b) const {
+    static const bool old = std::getenv("OMC_MENU_SOUND_OLD") != nullptr;
+    if (sound_bus_switched_off(*this, b.key)) return 0.0f;
+    const Bus& master = buses().front();
+    return old || &b == &master ? bus_gain(b) : bus_gain(b) * bus_gain(master);
+}
+
+float ShellSettings::heard_gain(const Bus& b, const std::string& category) const { return sound_bus_switched_off(*this, category) ? 0.0f : heard_gain(b); }
 
 bool ShellSettings::set_bus_gain(const Bus& b, float g) {
     g = std::max(0.0f, std::min(1.0f, g));
@@ -222,6 +238,11 @@ const std::vector<ShellSettings::Level>& ShellSettings::doodad_density_levels() 
     return k;
 }
 
+const std::vector<ShellSettings::Level>& ShellSettings::frame_limit_levels() {
+    static const std::vector<Level> k = {{"30", "30 / s", 30}, {"60", "60 / s", 60}, {"screen", "Screen", 0}};
+    return k;
+}
+
 const std::vector<std::string>& ShellSettings::preset_names() {
     static const std::vector<std::string> k = [] {
         std::vector<std::string> v;
@@ -276,7 +297,18 @@ render::RenderQuality ShellSettings::scene_quality() const {
         if (effects >= 0) q.effects_level = std::uint8_t(effects);
         if (shaders >= 0) q.shader_level = std::uint8_t(shaders);
     }
-    if (!render::blob_shadow_old() && q.shadows == render::ShadowQuality::Off && picked("gfx.shadows", 3) == 0) q.blob_shadows = true;
+    if (!render::graphics_rows_old()) {
+        const int texture = picked("gfx.texture", 3), lighting = picked("gfx.lighting", 3), post = picked("gfx.post", 3), ssao = picked("gfx.ssao", 3);
+        const int films = picked("gfx.movies", 3), reflections = picked("gfx.reflections", 1), portraits = picked("gfx.portraits", 2);
+        if (texture >= 0) q.texture_level = std::uint8_t(texture);
+        if (lighting >= 0) q.lighting_level = std::uint8_t(lighting);
+        if (post >= 0) q.post_level = std::uint8_t(post);
+        if (ssao >= 0) q.ssao_level = std::uint8_t(ssao);
+        if (films >= 0) q.film_level = std::uint8_t(films);
+        if (reflections >= 0) q.reflections = reflections != 0;
+        if (portraits >= 0) q.portraits = render::PortraitView(portraits);
+    }
+    if (!render::blob_shadow_old() && q.shadows == render::ShadowQuality::Off && picked("gfx.shadows", 3) == 0 && (shell::touch_shadow_row_old() || get("gfx.shadows") != "-1") && (shell::graphics_locks_old() || q.shader_level == 0)) q.blob_shadows = true;
     return q;
 }
 
@@ -400,6 +432,10 @@ bool ShellSettings::earn_achievement(const std::string& id, long long when) {
     set("ach.count", std::to_string(get_int("ach.count", 0) + 1));
     return true;
 }
+long long ShellSettings::award_count(const std::string& term) const { return std::atoll(get("ach.term." + term).c_str()); }
+void ShellSettings::keep_award_count(const std::string& term, long long n) {
+    if (!term.empty() && n > award_count(term)) set("ach.term." + term, std::to_string(n));
+}
 int ShellSettings::achievements_earned() const { return get_int("ach.count", 0); }
 void ShellSettings::log_match(const MatchRecord& m) {
     const auto clean = [](std::string s) {
@@ -519,9 +555,21 @@ float ShellFx::pulse() const {
 
 void ShellFx::toast(std::string text, bool error) {
     for (Toast& t : toasts_)
-        if (t.text == text) { t.ttl_ms = kToastMs; t.error = error; return; }
+        if (t.text == text) { t.ttl_ms = kToastMs; t.error = error; t.warning = false; return; }
     if (int(toasts_.size()) >= kMaxToasts) toasts_.erase(toasts_.begin());
     toasts_.push_back({std::move(text), kToastMs, error});
+}
+
+void ShellFx::hint(std::string text) {
+    static const bool old = std::getenv("OMC_TOAST_HINT_OLD") != nullptr;
+    toast(std::move(text), old);
+}
+
+void ShellFx::warn(std::string text) {
+    static const bool old = std::getenv("OMC_TOAST_WARNING_OLD") != nullptr;
+    toast(text, old);
+    for (Toast& t : toasts_)
+        if (t.text == text) t.warning = !old;
 }
 
 void ShellFx::focus_tab(int count, int dir) {
@@ -574,7 +622,11 @@ ShellKeys ShellKeys::read(const render::InputState& in) {
     k.right = in.key_pan_right;
     k.up = in.key_pan_up;
     k.down = in.key_pan_down;
-    k.letter = in.key_char;
+    k.letter = k.typed = in.key_char;
+    for (const std::string& t : in.key_again) {
+        if (t == "Backspace") k.backspace = true;
+        if (t.size() == 1 && !k.typed) k.typed = t[0];
+    }
     for (const std::string& t : in.key_tokens)
         if (t == "Enter" || t == "Return") k.enter = true;
     return k;
@@ -582,7 +634,7 @@ ShellKeys ShellKeys::read(const render::InputState& in) {
 
 bool ShellKeys::any() const {
     return tab || shift_tab || enter || space || backspace || page_up || page_down || home || end || del || f5 || ctrl_v || ctrl_r ||
-           letter != 0 || !text.empty();
+           letter != 0 || typed != 0 || !text.empty();
 }
 
 const char* shell_tooltip(const std::string& key) {

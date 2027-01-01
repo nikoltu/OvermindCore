@@ -79,7 +79,7 @@ static std::vector<std::size_t> objectives_that_fit(const std::vector<MissionObj
     return kept;
 }
 
-std::vector<ObjectiveLine> objective_layout(const std::vector<MissionObjective>& rows, std::uint32_t view_h) {
+std::vector<ObjectiveLine> objective_layout(const std::vector<MissionObjective>& rows, std::uint32_t view_h, int left) {
     const bool old = mission_hud_old();
     const int em = std::max(8, mission_hud_px(view_h, kObjectiveTextSize)), width = mission_hud_px(view_h, kObjectiveTextW);
     const float bottom = kPortraitTop - kObjectivesPortraitGap;
@@ -138,6 +138,11 @@ std::vector<ObjectiveLine> objective_layout(const std::vector<MissionObjective>&
         more.text_y = mission_hud_px(view_h, y);
         lines.push_back(more);
     }
+    for (ObjectiveLine& l : lines) {
+        l.text_x += left;
+        l.box.x0 += left;
+        l.box.x1 += left;
+    }
     return lines;
 }
 
@@ -149,10 +154,10 @@ std::string objective_heading(const data::StringTable* strings, bool primary) {
 }
 
 void objectives_draw(std::vector<std::uint8_t>& out, std::uint32_t view_w, std::uint32_t view_h,
-                     const std::vector<MissionObjective>& rows, const data::StringTable* strings) {
+                     const std::vector<MissionObjective>& rows, const data::StringTable* strings, int left) {
     const int em = std::max(8, mission_hud_px(view_h, kObjectiveTextSize));
     const int edge = std::max(1, mission_hud_px(view_h, kObjectiveBoxLine));
-    for (const ObjectiveLine& l : objective_layout(rows, view_h)) {
+    for (const ObjectiveLine& l : objective_layout(rows, view_h, left)) {
         if (l.heading) {
             draw::text_em(out, view_w, view_h, l.text_x, l.text_y, objective_heading(strings, l.primary), em, 0.0f, kHeadingRgb[0],
                           kHeadingRgb[1], kHeadingRgb[2]);
@@ -184,11 +189,11 @@ void objectives_draw(std::vector<std::uint8_t>& out, std::uint32_t view_w, std::
     }
 }
 
-HudRect mission_portrait_rect(std::uint32_t view_h) {
+HudRect mission_portrait_rect(std::uint32_t view_h, int left) {
     HudRect r;
-    r.x0 = mission_hud_px(view_h, kPortraitX);
+    r.x0 = left + mission_hud_px(view_h, kPortraitX);
     r.y0 = mission_hud_px(view_h, kPortraitTop);
-    r.x1 = mission_hud_px(view_h, kPortraitX + kPortraitW);
+    r.x1 = left + mission_hud_px(view_h, kPortraitX + kPortraitW);
     r.y1 = mission_hud_px(view_h, kPortraitTop + kPortraitH);
     return r;
 }

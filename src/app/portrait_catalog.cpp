@@ -3,10 +3,14 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <iterator>
 #include <map>
+#include <memory>
 
+#include "omc/app/menu_ahead.hpp"
 #include "omc/casc/storage.hpp"
 #include "omc/data/catalog.hpp"
+#include "omc/platform/memory_size.hpp"
 
 namespace omc::app {
 
@@ -103,6 +107,16 @@ std::string trimmed(const std::string& s) {
     while (e > b && (s[e - 1] == ' ' || s[e - 1] == '\t' || s[e - 1] == '\r')) --e;
     return s.substr(b, e - b);
 }
+data::StringTable read_hero_text(casc::Storage& store) {
+    data::StringTable out;
+    for (const char* f : kHeroTextFiles) {
+        try {
+            out.load(store.read_by_name(f));
+        } catch (const std::exception&) {
+        }
+    }
+    return out;
+}
 const char* const kHeroRoots[] = {
     "campaigns/liberty.sc2campaign/base.sc2assets/Assets/Textures/", "campaigns/swarm.sc2campaign/base.sc2assets/Assets/Textures/",
     "campaigns/void.sc2campaign/base.sc2assets/Assets/Textures/",    "mods/liberty.sc2mod/base.sc2assets/Assets/Textures/",
@@ -166,10 +180,69 @@ std::string PortraitCatalog::unit_texture(const data::Catalog& cat, const std::s
     return lf.substr(slash + 1, lf.size() - slash - 4) + "_static";
 }
 
+PortraitCatalog::PortraitCatalog() {
+    constexpr std::uint64_t kSmall = 8000000000ull;
+    const std::uint64_t memory = platform::memory_bytes();
+    kept_limit_ = std::size_t(memory && memory < kSmall ? 16 : 32) << 20;
+}
+
+void PortraitCatalog::keep(const std::string& name, IconAtlas::Icon icon) {
+    Kept& k = kept_[name];
+    if (k.there) return;
+    k.icon = std::move(icon);
+    k.used = IconAtlas::frame();
+    k.there = true;
+    kept_bytes_ += k.icon.rgba.size();
+}
+
+void PortraitCatalog::trim(casc::Storage& store) {
+    const auto drop = [this](Kept& k) {
+        kept_bytes_ -= k.icon.rgba.size();
+        k.icon = IconAtlas::Icon{};
+        k.there = false;
+    };
+    if (store.opened_id() != opened_ || store.overlay_id() != overlay_) {
+        opened_ = store.opened_id();
+        overlay_ = store.overlay_id();
+        for (auto& kv : kept_) drop(kv.second);
+    }
+    const std::uint64_t now = IconAtlas::frame();
+    if (now == trimmed_at_) return;
+    trimmed_at_ = now;
+    if (kept_bytes_ <= kept_limit_) return;
+    constexpr std::uint64_t kRests = 120;
+    std::vector<Kept*> old;
+    for (auto& kv : kept_)
+        if (!kv.second.icon.rgba.empty() && kv.second.used + kRests <= now) old.push_back(&kv.second);
+    std::stable_sort(old.begin(), old.end(), [](const Kept* a, const Kept* b) { return a->used < b->used; });
+    for (Kept* k : old) {
+        if (kept_bytes_ <= kept_limit_) return;
+        drop(*k);
+    }
+}
+
 const IconAtlas::Icon* PortraitCatalog::texture(casc::Storage& store, const std::string& name) {
     if (name.empty()) return nullptr;
-    const IconAtlas::Icon& ic = atlas_.get(store, name);
-    return ic.ok() ? &ic : nullptr;
+    if (!ahead || window_whole_old()) {
+        const IconAtlas::Icon& ic = atlas_.get(store, name);
+        return ic.ok() ? &ic : nullptr;
+    }
+    trim(store);
+    const auto read = [name](casc::Storage& from) { return IconAtlas(IconAtlas::Own{}).get(from, name); };
+    Kept* k = &kept_[name];
+    if (!k->there && ahead->on) {
+        ahead->ask("picture|" + name, [this, name, read, &store, opened = opened_, overlay = overlay_](RetailGlue&) -> MenuAhead::Adopt {
+            auto got = std::make_shared<IconAtlas::Icon>(read(store));
+            return [this, name, got, opened, overlay] {
+                if (opened == opened_ && overlay == overlay_) keep(name, std::move(*got));
+            };
+        });
+        waits_ = true;
+        return nullptr;
+    }
+    if (!k->there) keep(name, read(store));
+    k->used = IconAtlas::frame();
+    return k->icon.ok() ? &k->icon : nullptr;
 }
 
 IconAtlas::Size PortraitCatalog::measured(casc::Storage& store, const std::string& name) {
@@ -180,22 +253,33 @@ IconAtlas::Size PortraitCatalog::measured(casc::Storage& store, const std::strin
 }
 
 const IconAtlas::Icon* PortraitCatalog::resolve(const data::Catalog& cat, casc::Storage& store, const PortraitRef& ref, Race race, std::string* key) {
+    waits_ = false;
     if (ref.kind == PortraitRef::Kind::Unit) {
-        const std::string t = unit_texture(cat, ref.id);
+        const std::string t = held_on_ ? held_[ref.id] : unit_texture(cat, ref.id);
         if (const IconAtlas::Icon* ic = texture(store, t)) {
             if (key) *key = lower(t);
             return ic;
         }
+        if (waits_) return nullptr;
     } else if (ref.kind == PortraitRef::Kind::Hero) {
-        for (const char* root : kHeroRoots)
+        for (const char* root : kHeroRoots) {
             if (const IconAtlas::Icon* ic = texture(store, std::string(root) + ref.id + ".dds")) {
                 if (key) *key = lower(ref.id);
                 return ic;
             }
+            if (waits_) return nullptr;
+        }
     }
-    const std::string t = unit_texture(cat, unit_portrait_model(cat, worker_unit(race)));
+    const std::string t = held_on_ ? held_[worker_unit(race)] : unit_texture(cat, unit_portrait_model(cat, worker_unit(race)));
     if (key) *key = lower(t);
     return texture(store, t);
+}
+
+void PortraitCatalog::hold(const data::Catalog& cat, const PortraitRef& ref) {
+    held_.clear();
+    for (const Race race : {Race::Terran, Race::Zerg, Race::Protoss}) held_[worker_unit(race)] = unit_texture(cat, unit_portrait_model(cat, worker_unit(race)));
+    if (ref.kind == PortraitRef::Kind::Unit) held_[ref.id] = unit_texture(cat, ref.id);
+    held_on_ = true;
 }
 
 const IconAtlas::Icon* PortraitCatalog::image(const data::Catalog& cat, casc::Storage& store, const PortraitRef& ref, Race race) {
@@ -335,59 +419,83 @@ void PortraitCatalog::plan(const data::Catalog& cat) {
     }
 }
 
+void PortraitCatalog::look(const Todo& t, const Measure& measure, Found& out) {
+    const auto add = [&t](std::vector<Entry>& to, PortraitRef::Kind kind, const std::string& id, const std::string& texture, IconAtlas::Size size) {
+        Entry e;
+        e.ref.kind = kind;
+        e.ref.id = id;
+        e.name = t.name;
+        e.race = t.race;
+        e.texture = texture;
+        e.w = size.w;
+        e.h = size.h;
+        to.push_back(std::move(e));
+    };
+    if (!t.hero) {
+        if (const IconAtlas::Size size = measure(t.texture); size.ok()) add(out.units, PortraitRef::Kind::Unit, t.id, t.texture, size);
+        return;
+    }
+    for (std::size_t start = 0; start <= t.id.size();) {
+        std::size_t bar = t.id.find('|', start);
+        if (bar == std::string::npos) bar = t.id.size();
+        const std::string stem = t.id.substr(start, bar - start);
+        start = bar + 1;
+        for (const char* root : kHeroRoots) {
+            const std::string path = std::string(root) + stem + ".dds";
+            if (const IconAtlas::Size size = measure(path); size.ok()) {
+                add(out.heroes, PortraitRef::Kind::Hero, stem, path, size);
+                return;
+            }
+        }
+    }
+}
+
+void PortraitCatalog::take(Found&& found, std::size_t count) {
+    std::move(found.units.begin(), found.units.end(), std::back_inserter(units_));
+    std::move(found.heroes.begin(), found.heroes.end(), std::back_inserter(heroes_));
+    cursor_ += count;
+    scan_done_ = cursor_ >= todo_.size();
+}
+
+void PortraitCatalog::ask_scan(const data::Catalog& cat, casc::Storage& store) {
+    if (!planned_) {
+        ahead->ask("portrait names", [this, &cat, &store](RetailGlue&) -> MenuAhead::Adopt {
+            auto got = std::make_shared<data::StringTable>(read_hero_text(store));
+            return [this, &cat, got] {
+                if (planned_) return;
+                hero_text_ = std::move(*got);
+                plan(cat);
+            };
+        }, false);
+        return;
+    }
+    constexpr std::size_t kAtOnce = 24;
+    const std::size_t from = cursor_, count = std::min(kAtOnce, todo_.size() - cursor_);
+    auto some = std::make_shared<std::vector<Todo>>(todo_.begin() + std::ptrdiff_t(from), todo_.begin() + std::ptrdiff_t(from + count));
+    ahead->ask("portraits|" + std::to_string(from), [this, &store, from, count, some](RetailGlue&) -> MenuAhead::Adopt {
+        IconAtlas own{IconAtlas::Own{}};
+        auto found = std::make_shared<Found>();
+        for (const Todo& t : *some) look(t, [&](const std::string& name) { return name.empty() ? IconAtlas::Size{} : own.measure(store, name); }, *found);
+        return [this, from, count, found] {
+            if (cursor_ == from) take(std::move(*found), count);
+        };
+    }, false);
+}
+
 bool PortraitCatalog::scan(const data::Catalog& cat, casc::Storage& store, int budget) {
     if (scan_done_) return true;
+    if (ahead && ahead->on && !window_whole_old()) {
+        ask_scan(cat, store);
+        return false;
+    }
     if (!planned_) {
-        for (const char* f : kHeroTextFiles) {
-            try {
-                hero_text_.load(store.read_by_name(f));
-            } catch (const std::exception&) {
-            }
-        }
+        hero_text_ = read_hero_text(store);
         plan(cat);
     }
-    for (; cursor_ < todo_.size() && budget > 0; ++cursor_, --budget) {
-        const Todo& t = todo_[cursor_];
-        if (!t.hero) {
-            if (const IconAtlas::Size size = measured(store, t.texture); size.ok()) {
-                Entry e;
-                e.ref.kind = PortraitRef::Kind::Unit;
-                e.ref.id = t.id;
-                e.name = t.name;
-                e.race = t.race;
-                e.texture = t.texture;
-                e.w = size.w;
-                e.h = size.h;
-                units_.push_back(std::move(e));
-            }
-            continue;
-        }
-        bool found = false;
-        std::size_t start = 0;
-        while (!found && start <= t.id.size()) {
-            std::size_t bar = t.id.find('|', start);
-            if (bar == std::string::npos) bar = t.id.size();
-            const std::string stem = t.id.substr(start, bar - start);
-            start = bar + 1;
-            for (const char* root : kHeroRoots) {
-                const std::string path = std::string(root) + stem + ".dds";
-                if (const IconAtlas::Size size = measured(store, path); size.ok()) {
-                    Entry e;
-                    e.ref.kind = PortraitRef::Kind::Hero;
-                    e.ref.id = stem;
-                    e.name = t.name;
-                    e.race = t.race;
-                    e.texture = path;
-                    e.w = size.w;
-                    e.h = size.h;
-                    heroes_.push_back(std::move(e));
-                    found = true;
-                    break;
-                }
-            }
-        }
-    }
-    scan_done_ = cursor_ >= todo_.size();
+    const std::size_t count = std::min(todo_.size() - cursor_, std::size_t(std::max(0, budget)));
+    Found found;
+    for (std::size_t i = 0; i < count; ++i) look(todo_[cursor_ + i], [&](const std::string& name) { return measured(store, name); }, found);
+    take(std::move(found), count);
     return scan_done_;
 }
 

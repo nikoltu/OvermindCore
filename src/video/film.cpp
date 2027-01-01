@@ -2,8 +2,11 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <exception>
+#include <iterator>
+#include <map>
 #include <utility>
 
 #include <ogg/ogg.h>
@@ -14,6 +17,7 @@ namespace omc::video {
 struct FilmStreams {
     std::vector<std::uint8_t> bytes;
     int film_serial = 0;
+    std::vector<std::int64_t> whole;
 };
 
 namespace {
@@ -127,6 +131,32 @@ std::vector<std::uint8_t> sound_group(Packets& packets, std::size_t from, std::s
     return out;
 }
 
+class SideStreams {
+public:
+    void add(int serial, const ogg_packet& head, std::unique_ptr<Stream> stream, FilmInfo& info) {
+        info.notes.push_back("stream " + std::to_string(serial) + " begins '" + film_words(head.packet, std::size_t(head.bytes)) + "'");
+        streams_[serial] = std::move(stream);
+    }
+    void put(int serial, ogg_page& page, double seconds, FilmInfo& info) {
+        const auto at = streams_.find(serial);
+        if (at == streams_.end() || !at->second->put(page)) return;
+        ogg_packet packet;
+        while (at->second->next(packet) == 1 && info.marks.size() < kMostMarks) {
+            std::string words = film_words(packet.packet, std::size_t(packet.bytes));
+            if (!words.empty()) info.marks.push_back({seconds, serial, std::move(words)});
+        }
+    }
+
+private:
+    static constexpr std::size_t kMostMarks = 4096;
+    std::map<int, std::unique_ptr<Stream>> streams_;
+};
+
+void note_comments(const th_comment& from, FilmInfo& info) {
+    for (int i = 0; i < from.comments; ++i)
+        info.notes.push_back("comment '" + film_words(reinterpret_cast<const std::uint8_t*>(from.user_comments[i]), std::size_t(from.comment_lengths[i])) + "'");
+}
+
 std::uint8_t clamp8(int v) { return std::uint8_t(v < 0 ? 0 : v > 255 ? 255 : v); }
 
 }
@@ -165,12 +195,16 @@ struct FilmPlayer::Decoder {
 
 void FilmFrame::to_rgba(std::vector<std::uint8_t>& out) const {
     out.resize(std::size_t(width) * height * 4);
+    write_rgba(out.data());
+}
+
+void FilmFrame::write_rgba(std::uint8_t* out) const {
     for (std::uint32_t y = 0; y < height; ++y) {
         const std::uint8_t* luma = planes[0].pixels.data() + std::size_t(y) * planes[0].width;
         const std::size_t row = std::size_t((y + chroma_skip_y) >> chroma_shift_y) * planes[1].width;
         const std::uint8_t* cb = planes[1].pixels.data() + row;
         const std::uint8_t* cr = planes[2].pixels.data() + row;
-        std::uint8_t* to = out.data() + std::size_t(y) * width * 4;
+        std::uint8_t* to = out + std::size_t(y) * width * 4;
         for (std::uint32_t x = 0; x < width; ++x, to += 4) {
             const std::uint32_t cx = (x + chroma_skip_x) >> chroma_shift_x;
             const int l = 298 * (int(luma[x]) - 16) + 128, b = int(cb[cx]) - 128, r = int(cr[cx]) - 128;
@@ -205,6 +239,7 @@ bool FilmPlayer::open(std::vector<std::uint8_t> bytes, const FilmLimits& limits)
         };
         bool heads = true;
         Headers headers;
+        SideStreams side;
         ogg_page page;
         ogg_packet packet;
         int got;
@@ -224,6 +259,8 @@ bool FilmPlayer::open(std::vector<std::uint8_t> bytes, const FilmLimits& limits)
                     sound_serial = serial;
                     keep_sound(packet);
                     sound = std::move(probe);
+                } else {
+                    side.add(serial, packet, std::move(probe), info);
                 }
                 continue;
             }
@@ -236,6 +273,7 @@ bool FilmPlayer::open(std::vector<std::uint8_t> bytes, const FilmLimits& limits)
                         if (!headers.take(packet)) return fail("film: damaged picture header"), false;
                         ++film_headers;
                     } else {
+                        if (th_packet_iskeyframe(&packet) > 0) streams->whole.push_back(info.frames);
                         ++info.frames;
                     }
                 }
@@ -246,10 +284,13 @@ bool FilmPlayer::open(std::vector<std::uint8_t> bytes, const FilmLimits& limits)
                 while ((n = sound->next(packet)) == 1) keep_sound(packet);
                 if (n < 0) return fail("film: missing sound page"), false;
                 sound_end = std::max<std::int64_t>(sound_end, ogg_page_granulepos(&page));
+            } else {
+                side.put(serial, page, headers.info.fps_numerator ? double(info.frames) * headers.info.fps_denominator / headers.info.fps_numerator : 0.0, info);
             }
         }
         if (got < 0) return fail("film: damaged or cut container"), false;
         if (!film || film_headers < 3 || !info.frames) return fail("film: no pictures"), false;
+        note_comments(headers.comment, info);
         info.width = headers.info.pic_width;
         info.height = headers.info.pic_height;
         info.rate_num = headers.info.fps_numerator;
@@ -283,6 +324,8 @@ bool FilmPlayer::open(std::vector<std::uint8_t> bytes, const FilmLimits& limits)
     info_ = info;
     streams_ = std::move(streams);
     stop_ = false;
+    if (!limits_.play) return true;
+    wanted_ = std::max(0.0, limits_.from);
     pcm_ = std::move(pcm);
     sound_ready_ = 0;
     sound_pending_ = info_.has_sound;
@@ -357,7 +400,7 @@ void FilmPlayer::run_video() {
     const double step = double(info_.rate_den) / double(info_.rate_num);
     std::unique_ptr<Decoder> dec;
     std::uint64_t generation = 0, serial = 0;
-    std::int64_t index = 0, loop = 0;
+    std::int64_t index = 0, loop = 0, whole = 0;
     int skipped = 0;
     {
         const std::lock_guard<std::mutex> hold(lock_);
@@ -387,12 +430,24 @@ void FilmPlayer::run_video() {
             }
             idle_ = false;
             wanted = wanted_;
+            if (limits_.jump) {
+                const std::int64_t to = std::int64_t(std::floor(wanted / step + 1.0e-6));
+                if (loop_ && to / info_.frames > loop) {
+                    loop = to / info_.frames;
+                    index = 0;
+                    dec.reset();
+                }
+                const auto after = std::upper_bound(streams->whole.begin(), streams->whole.end(), to - loop * info_.frames);
+                whole = after == streams->whole.begin() ? 0 : *std::prev(after);
+            }
         }
         if (!dec) {
             dec = std::make_unique<Decoder>(*streams);
             if (!dec->start()) return fail("film: decoder refused the stream");
         }
         ogg_packet packet;
+        for (; index < whole; ++index)
+            if (!dec->packet(packet)) return fail("film: missing picture");
         if (!dec->packet(packet)) return fail("film: missing picture");
         const int got = th_decode_packetin(dec->ctx, &packet, nullptr);
         if (got != 0 && got != TH_DUPFRAME) return fail("film: damaged picture");
@@ -492,6 +547,11 @@ void FilmPlayer::set_loop(bool on) {
 bool FilmPlayer::ended(double seconds) const {
     const std::lock_guard<std::mutex> hold(lock_);
     return !streams_ || (!loop_ && idle_ && ahead_.empty() && (!current_ || seconds >= current_->seconds + double(info_.rate_den) / double(info_.rate_num)));
+}
+
+bool FilmPlayer::failed() const {
+    const std::lock_guard<std::mutex> hold(lock_);
+    return failed_;
 }
 
 std::shared_ptr<const audio::VorbisPcm> FilmPlayer::sound() const {

@@ -1,3 +1,4 @@
+#include "omc/app/campaign_shelf.hpp"
 #include "omc/app/shell_screens.hpp"
 
 #include <cctype>
@@ -293,7 +294,7 @@ constexpr float kPatternAlpha = 0.4f, kPulldownTextInset = 16.0f;
 
 void more_face(Ui& ui, RetailGlue& rg, Rect r, float hk, const std::string& label, float hover) {
     const bool fit = !details_old();
-    const float k = float(ui.view_h()) / RetailGlue::kRefH;
+    const float k = RetailGlue::tall(ui.view_w(), ui.view_h()) / RetailGlue::kRefH;
     const int x0 = r.x0 + int(std::lround(kPulldownTextInset * hk));
     const int x1 = x0 + int(std::lround(rg.text_width(label, "BattlenetStandardButton", k) * k)) + 2;
     if (fit) ui.publish_region("campaign/more_label", Rect{x0, r.y0, x1, r.y1}, label);
@@ -307,7 +308,9 @@ void more_face(Ui& ui, RetailGlue& rg, Rect r, float hk, const std::string& labe
 }
 
 std::string hub_progress(ShellCtx& ctx, const campaign::CampaignFlow& flow) {
-    if (const campaign::CampaignShown* told = ctx.campaign_shown(flow.name); told && !plain_text(told->text).empty()) return plain_text(told->text);
+    static const bool told_old = std::getenv("OMC_HUB_TOLD_TEXT_OLD") != nullptr;
+    if (const campaign::CampaignShown* told = told_old ? ctx.campaign_shown(flow.name) : nullptr; told && !plain_text(told->text).empty())
+        return plain_text(told->text);
     campaign::CompletedSet done;
     int total = 0, won = 0;
     for (const campaign::MissionInfo& m : flow.missions) {
@@ -343,7 +346,7 @@ void custom_outline(Ui& ui, RetailGlue& rg, float k) {
 
 void subnav_row(Ui& ui, RetailGlue& rg) {
     std::vector<std::uint8_t>* out = ui.canvas();
-    const float k = float(ui.view_h()) / RetailGlue::kRefH;
+    const float k = RetailGlue::tall(ui.view_w(), ui.view_h()) / RetailGlue::kRefH;
     const int y0 = int(std::lround(72.0f * k)), y1 = int(std::lround(124.0f * k));
     ui.publish_region("campaign/subnav", Rect{0, y0, int(ui.view_w()), y1});
     if (!out) return;
@@ -412,7 +415,36 @@ bool new_campaign_old() {
     return old;
 }
 
+bool new_campaign_asks_old() {
+    static const bool old = std::getenv("OMC_NEW_CAMPAIGN_ASK_OLD") != nullptr;
+    return old;
+}
+
 constexpr const char* kNewCampaign = "campaign/new";
+constexpr const char* kNewCampaignAsk = "campaign/new/ask";
+
+int missions_won(ShellCtx& ctx) {
+    int won = 0;
+    const std::vector<campaign::CampaignFlow>& flows = ctx.campaign_flows();
+    if (const int sel = ctx.selected_campaign(); sel >= 0 && std::size_t(sel) < flows.size())
+        for (const campaign::MissionInfo& m : flows[std::size_t(sel)].missions) won += m.mission && !m.map_path.empty() && ctx.mission_done(m.id) ? 1 : 0;
+    return won;
+}
+
+void start_new_campaign(ShellCtx& ctx, int level) {
+    if (!ctx.begin_campaign(level)) ctx.fx.toast(campaign_trouble("The campaign could not be started."), true);
+}
+
+void new_campaign_question(Ui& ui, ShellCtx& ctx) {
+    if (ui.state().modal != kNewCampaignAsk) return;
+    const int won = missions_won(ctx);
+    const std::string lost = won == 0 ? "ends it: the place where it was left," : "ends it: " + std::to_string(won) + (won == 1 ? " mission won, credits" : " missions won, credits");
+    const std::string aside = "puts it aside" + (won == 0 ? std::string(".") : " with " + std::to_string(won) + (won == 1 ? " mission won." : " missions won."));
+    const std::string words = campaign_shelf_old() ? lost + "\nand purchases are lost. Saved games stay." : aside + "\nLoading one of its saved games brings it back.";
+    if (confirm(ui, kNewCampaignAsk, "NEW CAMPAIGN", "A campaign is under way. A new one\n" + words,
+                "Keep", "Begin anew", true) == Confirm::Yes)
+        start_new_campaign(ctx, ui.state().num["campaign/new_level"]);
+}
 
 void hexagon(Ui& ui, int cx, int cy, float radius, theme::Rgb c, std::uint8_t alpha) {
     for (int y = -int(radius); y <= int(radius); ++y) {
@@ -476,7 +508,10 @@ void new_campaign_dialog(Ui& ui, ShellCtx& ctx, RetailGlue& rg, float hk) {
     ui.modal_end();
     if (!go && !cancel) return;
     ui.close_modal();
-    if (go && !ctx.begin_campaign(chosen + 1)) ctx.fx.toast("The campaign could not be started.", true);
+    if (!go) return;
+    ui.state().num["campaign/new_level"] = chosen + 1;
+    if (!new_campaign_asks_old() && (missions_won(ctx) > 0 || !ctx.left_game().empty() || !ctx.campaign_room().empty())) ui.open_modal(kNewCampaignAsk);
+    else start_new_campaign(ctx, chosen + 1);
 }
 
 void more_menu(Ui& ui, ShellCtx& ctx, RetailGlue& rg, Rect r, float hk, const campaign::MissionInfo* first) {
@@ -658,7 +693,7 @@ bool screen_campaign_page(Ui& ui, ShellCtx& ctx) {
     const campaign::CampaignFlow& flow = flows[std::size_t(sel)];
     const std::string title = std::size_t(sel) < ctx.campaign_titles().size() ? ctx.campaign_titles()[std::size_t(sel)] : std::string("Campaign");
     const float k = page->scale();
-    const float hk = float(ui.view_h()) / 864.0f;
+    const float hk = RetailGlue::tall(ui.view_w(), ui.view_h()) / 864.0f;
 
     int total = 0, done = 0;
     const campaign::MissionInfo* next = nullptr;
@@ -749,17 +784,19 @@ bool screen_campaign_page(Ui& ui, ShellCtx& ctx) {
     c.why_disabled = "Every mission of this campaign is done. Pick one from the list.";
     c.hint = "Choose the difficulty and start the next mission.";
     const Rect cont{side + at(85.0f), at(559.0f), side + at(286.0f), at(601.0f)};
-    const bool resume = !mission_archive_old() && (done > 0 || !new_campaign_old()) && !ctx.campaign_room().empty();
+    const bool left_open = !mission_archive_old() && !ctx.left_game().empty();
+    const bool resume = left_open || (!mission_archive_old() && (done > 0 || !new_campaign_old()) && !ctx.campaign_room().empty());
     const bool fresh = !new_campaign_old() && !mission_archive_old() && done == 0 && !resume;
     const std::string cont_label = rg->text(fresh ? "@UI/CampaignPanelNewCampaign_Control" : "@UI/CampaignPanelContinue_Control");
     if (!mission_archive_old()) {
         c.enabled = shown != nullptr;
         c.trigger = resume ? "Continue to story" : "select mission";
-        c.hint = resume ? "Back to the room between missions." : fresh ? "Choose the difficulty and begin." : "Go on with the campaign.";
+        c.hint = left_open ? "Go on where the game was left." : resume ? "Back to the room between missions." : fresh ? "Choose the difficulty and begin." : "Go on with the campaign.";
         if (fresh) c.trigger = "Continue to story";
     }
     if (ui.button("campaign/continue", cont, cont_label.empty() || cont_label[0] == '@' ? "CONTINUE" : cont_label, ButtonKind::Primary, c) && c.enabled) {
         if (fresh) ui.open_modal(kNewCampaign);
+        else if (left_open && ctx.continue_left_game()) c.trigger.clear();
         else if (!resume || !ctx.continue_to_room()) ctx.router.follow("select mission");
     }
     Opts ch;
@@ -776,6 +813,7 @@ bool screen_campaign_page(Ui& ui, ShellCtx& ctx) {
     } else {
         more_menu(ui, ctx, *rg, more_r, hk, first);
         new_campaign_dialog(ui, ctx, *rg, hk);
+        new_campaign_question(ui, ctx);
     }
     toasts(ui, ctx);
     return true;

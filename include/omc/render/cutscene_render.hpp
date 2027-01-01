@@ -26,6 +26,7 @@ struct CutsceneActorPose {
     const formats::Model* model = nullptr;
     render::Mat4 world = render::Mat4::identity();
     float time_ms = 0.0f;
+    double run_ms = -1.0;
     std::string anim;
     std::array<float, 3> tint = {1.0f, 1.0f, 1.0f};
     float opacity = 1.0f;

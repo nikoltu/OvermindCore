@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <cstdlib>
+#include <array>
 #include <string>
 #include <vector>
 
@@ -14,8 +15,16 @@ struct PlacedUnit {
     int player = 0;
     int variation = -1;
     int id = 0;
+    int resources = -1;
+    std::array<int, 5> resources_at{-1, -1, -1, -1, -1};
+    std::array<bool, 5> absent_at{};
+    bool absent = false;
+    std::array<int, 5> rebuild_at{-1, -1, -1, -1, -1};
+    int rebuild = -1;
+    bool static_guard = false;
     bool no_create = false;
     bool hidden = false;
+    std::string look, decal;
 };
 
 struct PlacedDoodad {
@@ -38,6 +47,7 @@ struct PlacedPoint {
     std::string name;
     float x = 0, y = 0, z = 0;
     float rotation = 0;
+    float no_fly = 0;
     int id = 0;
 };
 
@@ -49,6 +59,9 @@ struct PlacedCamera {
     float rotation = 0;
     std::vector<std::pair<std::string, float>> values;
 };
+
+inline constexpr char kCameraHeightAbsolute[] = "HeightAbsolute";
+inline constexpr char kCameraPlacedZ[] = "PlacedZ", kCameraTargetZ[] = "TargetZ";
 
 struct PlacedObjects {
     int version = 0;
@@ -81,6 +94,7 @@ inline void parse_vec3(const std::string& s, float& x, float& y, float& z) {
 }
 
 PlacedObjects parse_placed_objects(const std::vector<std::uint8_t>& objects_xml);
+void settle_level(PlacedObjects& objects, int level);
 
 inline bool is_resource_type(const std::string& t) {
     auto has = [&](const char* s) { return t.find(s) != std::string::npos; };

@@ -357,6 +357,11 @@ void write_thread(StateWriter& w, const Thread& t) {
         w.u32(t.waits_for);
         w.flag(t.ai_time);
     }
+    if (w.version() >= kCatalogRunVersion) {
+        w.flag(t.by_event);
+        w.flag(t.listed);
+        w.u32(t.event_batch);
+    }
 }
 
 bool frames_fit(const Thread& t, const Program& p) {
@@ -396,6 +401,11 @@ std::unique_ptr<Thread> read_thread(StateReader& r, const Program& p) {
         t->waits_for = r.u32();
         t->ai_time = r.flag();
     }
+    if (r.version() >= kCatalogRunVersion) {
+        t->by_event = r.flag();
+        t->listed = r.flag();
+        t->event_batch = r.u32();
+    }
     const bool live = t->state != ThreadState::Done && t->state != ThreadState::Failed;
     if (r.ok() && ((live && t->frames.empty()) || !frames_fit(*t, p))) r.reject();
     return t;
@@ -404,6 +414,10 @@ std::unique_ptr<Thread> read_thread(StateReader& r, const Program& p) {
 }
 
 bool Vm::write_state(StateWriter& w, std::string& error) const {
+    [[maybe_unused]] const auto& [
+        prog_, natives_, native_since_, guards_, older_natives_, run_version_, globals_, strings_, objects_, next_object_, threads_,
+        next_thread_, begun_, next_seq_, now_, op_budget_, current_, stats_, unbound_calls_, unbound_seen_, call_hook_, done_hook_,
+        begin_hook_, end_hook_, actions_hook_, pending_, object_types_] = *this;
     if (current_) {
         error = "script state cannot be saved while a script thread is running";
         return false;

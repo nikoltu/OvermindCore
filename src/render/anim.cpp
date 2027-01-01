@@ -248,6 +248,18 @@ struct ClipAt {
     float time = 0.0f, weight = 0.0f;
 };
 
+bool track_holds(const formats::M3Track& t, int comps, std::uint16_t interp) {
+    const std::size_t n = t.keys.size();
+    if (n == 0 || t.values.size() < n * std::size_t(comps) || n == 1) return true;
+    for (std::size_t k = std::size_t(comps); k < n * std::size_t(comps); ++k)
+        if (std::memcmp(&t.values[k], &t.values[k - std::size_t(comps)], sizeof(float)) != 0) return false;
+    float first[4] = {}, between[4] = {};
+    if (interp == 0 || !(t.keys[0] < t.keys[1])) return interp == 0;
+    sample(t, float(t.keys[0]), interp, comps, first);
+    sample(t, 0.5f * (float(t.keys[0]) + float(t.keys[1])), interp, comps, between);
+    return std::memcmp(first, between, sizeof(float) * std::size_t(comps)) == 0;
+}
+
 const formats::M3Track* bone_track(const formats::Model& m, uint32_t seq, const ClipTracks* clip, size_t bone, size_t channel, const formats::M3AnimRef& a,
                                    bool& ordered) {
     ordered = false;
@@ -340,6 +352,36 @@ void pose_world_fast(const formats::Model& m, uint32_t seq, float time_ms, int y
     if (look && !look->empty()) apply_look_aims(m, *look, yaw_bone, yaw_rad, local, world, compose);
 }
 
+bool holds(const formats::Model& m, std::uint32_t seq, const ClipTracks* clip) {
+    static constexpr int kComps[] = {3, 4, 3, 1};
+    for (std::size_t b = 0; b < m.bones.size(); ++b) {
+        const formats::M3Bone& bone = m.bones[b];
+        const formats::M3AnimRef* const refs[] = {&bone.location, &bone.rotation, &bone.scale, &bone.visibility};
+        for (std::size_t c = 0; c < 4; ++c) {
+            if (refs[c]->anim_flags == 0 && !m.unflagged_tracks) continue;
+            bool ordered = false;
+            const formats::M3Track* t = bone_track(m, seq, clip, b, c, *refs[c], ordered);
+            if (t && !track_holds(*t, kComps[c], refs[c]->interp)) return false;
+        }
+    }
+    return true;
+}
+
+}
+
+bool pose_holds(const formats::Model& m, std::uint32_t seq) {
+    struct Known {
+        std::shared_ptr<const ClipTracks> clip;
+        std::uint64_t model = 0;
+        bool holds = false;
+    };
+    static thread_local std::array<Known, 512> known;
+    const std::shared_ptr<const ClipTracks> clip = clip_bone_tracks(m, seq);
+    if (!clip) return true;
+    const std::uint64_t id = m.identity.value();
+    Known& k = known[std::size_t((id * 31 + seq) & 511)];
+    if (k.clip != clip || k.model != id) k = {clip, id, holds(m, seq, clip.get())};
+    return k.holds;
 }
 
 void pose_world_into(const formats::Model& m, uint32_t seq, float time_ms, int yaw_bone, float yaw_rad, const ClipLayers* global, const LookAims* look,
@@ -747,10 +789,11 @@ void animated_layer_field(const formats::Model& model, uint32_t seq, uint16_t in
 
 float emissive_uv_spin(const formats::Model& model, int material, int seq, float time_ms, const ClipLayers* global) {
     static const bool kOld = std::getenv("OMC_EMIS_UV_SPIN_OLD") != nullptr;
-    if (kOld || seq < 0 || material < 0 || std::size_t(material) >= model.materials.size()) return 0.0f;
+    static const bool kStillOld = std::getenv("OMC_EMIS_UV_STILL_OLD") != nullptr;
+    if (kOld || (kStillOld && seq < 0) || material < 0 || std::size_t(material) >= model.materials.size()) return 0.0f;
     for (const formats::M3Layer& L : model.materials[std::size_t(material)].layers) {
         if (L.usage != "Emissive") continue;
-        if (L.anim.uv_angle_flags == 0) return 0.0f;
+        if (kStillOld && L.anim.uv_angle_flags == 0) return 0.0f;
         float ang[3] = {L.anim.uv_angle[0], L.anim.uv_angle[1], L.anim.uv_angle[2]};
         animated_layer_field(model, std::uint32_t(seq), L.anim.uv_angle_interp, L.anim.uv_angle_flags, L.anim.uv_angle_id, time_ms, 3, L.anim.uv_angle, ang,
                              global);

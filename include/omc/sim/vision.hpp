@@ -5,6 +5,10 @@
 
 #include "omc/core/fixed.hpp"
 
+namespace omc::app {
+struct MatchBytes;
+}
+
 namespace omc::sim {
 
 class World;
@@ -21,6 +25,7 @@ struct Bounds {
 };
 
 class VisionGrid {
+    friend struct app::MatchBytes;
 public:
     void compute(const World& world, int32_t player, Fixed sight_radius,
                  Fixed cell_size, const Bounds& bounds, const TerrainMap* terrain = nullptr);

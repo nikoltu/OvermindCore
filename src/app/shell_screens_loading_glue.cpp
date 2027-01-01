@@ -81,7 +81,7 @@ void blit_map(std::vector<std::uint8_t>& out, std::uint32_t w, std::uint32_t h, 
 
 void player_card(ShellCtx& ctx, RetailGlue& rg, std::vector<std::uint8_t>& out, std::uint32_t w, std::uint32_t h, const MeleeSlot& slot, int index, bool right,
                  float top, float done) {
-    const float k = float(h) / RetailGlue::kRefH, centre = float(w) * 0.5f;
+    const float k = RetailGlue::tall(w, h) / RetailGlue::kRefH, centre = float(w) * 0.5f;
     const auto box = [&](float x0, float y0, float x1, float y1) {
         const float a = right ? -x1 : x0, b = right ? -x0 : x1;
         return ui::Rect{centre + a * k, (top + y0) * k, (b - a) * k, (y1 - y0) * k};
@@ -161,7 +161,7 @@ bool screen_loading_glue(Ui& ui, ShellCtx& ctx) {
         return -1;
     }();
     const int map_name = rg->find(s, "MapNameLabel", "MultiplayerLoadingPanel");
-    const float frac = v.total ? std::clamp(float(v.done) / float(v.total), 0.0f, 1.0f) : 0.0f;
+    const float frac = std::clamp(v.bar, 0.0f, 1.0f);
     int bar_frame = -1, bar_fill = -1;
     for (std::size_t j = 0; j < s.frames.size(); ++j) {
         ui::SolvedFrame& f = s.frames[j];

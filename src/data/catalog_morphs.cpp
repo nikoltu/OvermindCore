@@ -58,6 +58,13 @@ std::optional<Catalog::MorphSpec> Catalog::morph_spec(const std::string& abil_id
     return morph_spec(abil_id, MorphFieldFold());
 }
 
+std::vector<std::string> Catalog::next_forms(const std::string& unit_id) const {
+    std::vector<std::string> out;
+    for (const std::string& ability : array_links("CUnit", unit_id, "AbilArray"))
+        if (const auto spec = ability.empty() ? std::nullopt : morph_spec(ability); spec) out.insert(out.end(), spec->chain.begin(), spec->chain.end());
+    return out;
+}
+
 std::optional<Catalog::MorphSpec> Catalog::morph_spec(const std::string& abil_id, const MorphFieldFold& fold) const {
     const Entry* e = find("CAbil", abil_id);
     if (!e || (e->tag != "CAbilMorph" && e->tag != "CAbilMorphPlacement")) return std::nullopt;
@@ -312,6 +319,13 @@ std::string Catalog::land_ability(const std::string& unit_id) const {
         if (auto k = scalar("CAbil", ab, "ActorKey"); k && *k == "LiftOffLand") return ab;
     }
     return {};
+}
+
+std::string Catalog::landed_form(const std::string& unit_id) const {
+    const std::string land = land_ability(unit_id);
+    if (land.empty()) return {};
+    const auto spec = morph_spec(land);
+    return spec && spec->target != unit_id && liftoff_target(spec->target) == unit_id ? spec->target : std::string();
 }
 
 std::string Catalog::liftoff_target(const std::string& unit_id) const {

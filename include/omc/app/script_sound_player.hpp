@@ -6,15 +6,19 @@
 #include <string>
 
 #include "omc/audio/mixer.hpp"
-#include "omc/audio/pcm_cache.hpp"
+#include "omc/audio/pcm_loader.hpp"
 #include "omc/campaign/script_sounds.hpp"
 
 namespace omc::app {
 
 struct ScriptSoundHost {
     std::function<void(const std::function<void(audio::Mixer&)>&)> mixer;
-    std::function<audio::PcmRef(const std::string& sound, int variation)> clip;
+    std::function<audio::PcmSource(const std::string& sound, int variation)> clip;
     std::function<float(const std::string& sound, int variation)> gain;
+    std::function<bool(audio::Mixer& mixer, const std::string& sound, float loudness, bool pinned, bool only_free)> admit;
+    std::function<void(int id, const std::string& sound, bool pinned)> enter;
+    std::function<void(int id, bool pinned)> pin;
+    std::function<float(const campaign::ScriptSound& s, const campaign::SoundNoise& n)> reach;
 };
 
 class ScriptSoundPlayer {
@@ -30,13 +34,18 @@ public:
 
 private:
     struct Track {
-        audio::PcmRef clip;
+        audio::PcmSource from;
+        std::int64_t first = 0;
+        const audio::PcmClip* clip() const;
+        bool failed() const;
         int voice = -1;
-        float gain = 1.0f;
+        float gain = 1.0f, own_gain = 1.0f;
         std::uint32_t moves = 0;
         std::uint32_t volume_changes = 0;
         double pitch = 1.0;
         bool over = false;
+        bool dropped = false;
+        bool pinned = false;
         bool runs_out = false;
     };
     struct Channel {
@@ -44,7 +53,9 @@ private:
         bool muted = false;
         bool paused = false;
     };
-    void begin(audio::Mixer& mixer, const campaign::ScriptSound& s, Track& t) const;
+    void begin(audio::Mixer& mixer, const campaign::ScriptSound& s, Track& t, bool only_free = false) const;
+    float loudness(const campaign::ScriptSounds& sounds, const campaign::ScriptSound& s, const Track& t) const;
+    bool pinned(const campaign::ScriptSounds& sounds, const campaign::ScriptSound& s) const;
     void end(audio::Mixer& mixer, Track& t) const;
 
     int player_;

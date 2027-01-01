@@ -46,6 +46,7 @@ void SceneEmitter::emit_addon_body(const Unit& host, const std::string& aid, dou
     if (const formats::Model* am = models_->ensure(*ui_store_, aid)) {
         render::SceneInstance inst;
         inst.model = am;
+        inst.source_id = render::source_id(render::SourceKind::Addon, host.id);
         const std::array<float, 3> s = data::resolve_unit_model_scale(*cat_, data::unit_actor_id(*cat_, aid));
         inst.world = render::translation(fx, fy, fz) * render::rotation_z(face + 1.5707963f) * render::scaling(s[0],
             s[1], s[2]);
@@ -70,6 +71,7 @@ void SceneEmitter::emit_addon_frame(const Unit& host, const std::string& aid, do
             }
         render::SceneInstance c;
         c.model = sm;
+        c.source_id = render::source_id(render::SourceKind::AddonFrame, host.id);
         float cyaw = 0.0f;
         if (auto f = cat_->actor_host_forward(child)) cyaw = std::atan2(f->second, f->first) + 1.5707963f;
         c.world = render::translation(fx, fy, fz) * render::rotation_z(cyaw) * render::scaling(sc3[0], sc3[1], sc3[2]);

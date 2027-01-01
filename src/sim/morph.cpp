@@ -1,8 +1,13 @@
+#include "omc/sim/custom_resource.hpp"
+#include "omc/sim/lifted_marks.hpp"
+#include "omc/sim/rule_access.hpp"
+#include "omc/sim/script_access.hpp"
 #include "omc/sim/world.hpp"
 
 #include <algorithm>
 #include <cstdlib>
 
+#include "omc/sim/set_down.hpp"
 #include "omc/sim/transport.hpp"
 #include "omc/sim/weapon.hpp"
 
@@ -47,6 +52,7 @@ void World::morph_become(Unit& u, int32_t proto, bool vitals) {
     const Fixed keep_hp = u.hp, keep_shields = u.shields;
     const Fixed keep_hp_max = u.hp_max, keep_shields_max = u.shields_max;
     const Fixed keep_innate_life = held_life(u, true);
+    const Fixed keep_shields_added = u.shields_added;
     const int32_t keep_sp = u.spawner_proto, keep_scap = u.spawner_cap;
     const int32_t keep_shard = u.spawner_hard_cap;
     const Fixed keep_sper = u.spawner_period, keep_stimer = u.spawner_timer;
@@ -71,6 +77,13 @@ void World::morph_become(Unit& u, int32_t proto, bool vitals) {
             keep_life = keep_life + b.life_max;
         }
     const Fixed keep_atk = u.atk_speed_mult;
+    const std::uint16_t keep_script = u.script_states;
+    static const bool kHeldOld = std::getenv("OMC_MORPH_HELD_OLD") != nullptr;
+    static const bool kOwnerOld = std::getenv("OMC_MORPH_OWNER_UPGRADES_OLD") != nullptr;
+    const bool keep_hidden = u.hidden && !kHeldOld;
+    const bool keep_paused = u.script_paused && !kHeldOld;
+    const bool keep_named = u.upgrades_named && !kOwnerOld;
+    std::vector<std::string> keep_held = std::move(u.upgrades_held);
     const Fixed keep_chrono = u.chrono_timer, keep_chrono_mult = u.chrono_mult;
     const CreepHold creep_was = creep_hold(u);
     const LiftPose keep_lift = lift_pose(u);
@@ -79,7 +92,19 @@ void World::morph_become(Unit& u, int32_t proto, bool vitals) {
     if (keep_orders_flag) keep_orders = std::move(u.orders);
     std::vector<Order> keep_parked;
     if (!queue_behind_land_old()) keep_parked = std::move(u.after_build);
+    const bool reshaped = ScriptAccess::leave_ground_to_change(*this, u, spawn_protos_[size_t(proto)]);
+    const RallyRows keep_rally = SetDown::rows(u);
+    const uint32_t keep_host = u.addon_host, keep_body = u.addon_body;
+    const int32_t keep_kind = u.addon_body_kind;
     u = spawn_protos_[size_t(proto)];
+    SetDown::keep_rows(keep_rally, u);
+    u.script_states = keep_script;
+    if (keep_hidden) u.hidden = true;
+    if (keep_paused) u.script_paused = true;
+    if (keep_named) {
+        u.upgrades_named = u.upgrades_owed = true;
+        u.upgrades_held = std::move(keep_held);
+    }
     u.after_build = std::move(keep_parked);
     if (keep_orders_flag) {
         u.orders = std::move(keep_orders);
@@ -96,6 +121,9 @@ void World::morph_become(Unit& u, int32_t proto, bool vitals) {
     u.player = keep_player;
     u.x = keep_x;
     u.y = keep_y;
+    if (reshaped) register_footprint_block(u.id);
+    RuleAccess::keep_addon_link(*this, u, keep_host, keep_kind);
+    RuleAccess::keep_own_addon(*this, u.id, keep_body);
     creep_follow_type(u, creep_was);
     if (keep_sp >= 0) {
         u.spawner_proto = keep_sp;
@@ -121,6 +149,7 @@ void World::morph_become(Unit& u, int32_t proto, bool vitals) {
     static const bool kLiftOld = std::getenv("OMC_MORPH_LIFT_OLD") != nullptr;
     if (!kLiftOld) carry_lift(u, keep_lift);
     if (!effect_state_.innate_behaviors.empty()) apply_innate_behaviors(u);
+    keep_lifted(u);
     if (!combat_.weapon_side_fx.empty() || !combat_.strike_index.empty() || !combat_.weapon_delay.empty()) assign_weapon_side_fx(u);
     if (keep_mproto >= 0) u.morph_beh_off = std::move(keep_beh_off);
     if (keep_staged) {
@@ -140,6 +169,7 @@ void World::morph_become(Unit& u, int32_t proto, bool vitals) {
         if (u.hp > u.hp_max) u.hp = u.hp_max;
         u.shields = keep_shields;
         u.shields_max = keep_shields_max;
+        u.shields_added = keep_shields_added;
         const Fixed hp = u.hp, hp_max = u.hp_max;
         if (rules_.unit_refold) rules_.unit_refold(u);
         static const bool kUpgradeOld = std::getenv("OMC_MORPH_VITALS_UPGRADE_OLD") != nullptr;
@@ -153,6 +183,7 @@ void World::morph_become(Unit& u, int32_t proto, bool vitals) {
         return;
     }
     if (rules_.unit_refold) rules_.unit_refold(u);
+    sync_shields_max(u);
     u.hp = keep_hp < u.hp_max ? keep_hp : u.hp_max;
     u.shields = keep_shields < u.shields_max ? keep_shields : u.shields_max;
     if (rules_.morph_vital_fraction) {
@@ -178,6 +209,8 @@ void World::morph_vitals(Unit& u, int32_t proto) {
     const Fixed keep_hp_max = u.hp_max, keep_shields_max = u.shields_max;
     u.hp_max = p.hp_max + held_life(u, false);
     u.shields_max = p.shields_max;
+    u.shields_added = Fixed();
+    sync_shields_max(u);
     u.hp = keep_hp < u.hp_max ? keep_hp : u.hp_max;
     u.shields = keep_shields < u.shields_max ? keep_shields : u.shields_max;
     if (rules_.morph_vital_fraction) {
@@ -190,12 +223,56 @@ void World::morph_vitals(Unit& u, int32_t proto) {
     }
 }
 
+void ScriptAccess::set_value(Unit& u, ScriptValue which, Fixed value) {
+    const auto at = std::find_if(u.script_values.begin(), u.script_values.end(), [&](const auto& v) { return v.first == which; });
+    if (at == u.script_values.end()) u.script_values.emplace_back(which, value);
+    else at->second = value;
+}
+
+void ScriptAccess::change_form(World& w, Unit& u, std::int32_t proto, bool type, bool vitals) {
+    static const bool kOld = std::getenv("OMC_MORPH_WRITTEN_OLD") != nullptr;
+    const Fixed hp = u.hp, hp_max = u.hp_max - World::held_life(u, true), shields = u.shields, shields_max = u.shields_max, energy = u.energy, energy_max = u.energy_max;
+    const Fixed whole_life = u.whole_life, lowered_life = u.lowered_life, whole_shields = u.whole_shields, lowered_shields = u.lowered_shields;
+    const std::vector<std::pair<std::uint8_t, Fixed>> values = u.script_values;
+    if (type) w.morph_become(u, proto, vitals);
+    else w.morph_vitals(u, proto);
+    if (kOld) return;
+    u.script_values = values;
+    bool keep_life = !vitals, keep_shields = !vitals, keep_energy = false;
+    for (const auto& [which, value] : values) {
+        keep_life = keep_life || which == kScriptLifeMax;
+        keep_shields = keep_shields || which == kScriptShieldsMax;
+        keep_energy = keep_energy || which == kScriptEnergyMax;
+        if (which == kScriptSpeed && type && u.speed.raw() > 0) u.speed = value;
+        if (which == kScriptLifeRegen && type) u.life_regen = value;
+        if (which == kScriptShieldRegen && type) u.shield_regen_rate = value;
+        if (which == kScriptEnergyRegen && type) u.energy_regen = value;
+    }
+    u.whole_life = u.lowered_life = u.whole_shields = u.lowered_shields = Fixed();
+    if (keep_life) {
+        if (vitals) u.hp_max = hp_max + World::held_life(u, true);
+        if (vitals) u.hp = hp < u.hp_max ? hp : u.hp_max;
+        u.whole_life = whole_life;
+        u.lowered_life = lowered_life;
+    }
+    if (keep_shields) {
+        if (vitals) u.shields_max = shields_max;
+        if (vitals) u.shields = shields < u.shields_max ? shields : u.shields_max;
+        u.whole_shields = whole_shields;
+        u.lowered_shields = lowered_shields;
+    }
+    if (!type) return;
+    if (keep_energy) u.energy_max = energy_max;
+    if (energy_max.raw() > 0 && u.energy_max.raw() > 0) u.energy = energy < u.energy_max ? energy : u.energy_max;
+}
+
 void World::morph_finish(Unit& u) {
     const Fixed heal_life = u.morph_heal_life_frac, heal_shield = u.morph_heal_shield_frac;
     const bool morph_pair = u.morph_pair;
     const int32_t morph_target = u.morph_proto;
     const uint32_t finish_beh = u.morph_finish_beh;
-    if (!u.morph_staged) morph_become(u, u.morph_proto, true);
+    ScriptAccess::tap_morph(*this, u, kStageMorphEnd);
+    if (!u.morph_staged) ScriptAccess::change_form(*this, u, u.morph_proto, true, true);
     grid_touch(u);
     drop_morph_behaviors(u);
     production_.morph_origin.erase(u.id);
@@ -242,12 +319,23 @@ void World::morph_finish(Unit& u) {
 bool World::cancel_morph(uint32_t id) {
     if (id >= units_.size() || units_[id].morph_proto < 0) return false;
     Unit& u = units_[id];
+    ScriptAccess::tap_morph(*this, u, kStageCancel);
     if (auto it = production_.morph_origin.find(id); it != production_.morph_origin.end()) {
         Unit o = it->second;
         production_.morph_origin.erase(it);
         const Fixed hp = u.hp, hp_max = u.hp_max, sh = u.shields, sh_max = u.shields_max;
         o.id = u.id;
-        o.player = u.player;
+        static const bool kScriptOld = std::getenv("OMC_CANCEL_MORPH_SCRIPT_OLD") != nullptr;
+        static const bool kOwnerOld = std::getenv("OMC_MORPH_OWNER_UPGRADES_OLD") != nullptr;
+        if (!kScriptOld) {
+            o.script_states = u.script_states;
+            o.script_paused = u.script_paused;
+            o.hidden = u.hidden;
+            o.abils_off = u.abils_off;
+            o.orders_off = u.orders_off;
+        }
+        const bool captured = o.player != u.player && !kOwnerOld;
+        if (!captured) o.player = u.player;
         o.x = u.x;
         o.y = u.y;
         if (rules_.morph_keep_behaviors) {
@@ -284,7 +372,14 @@ bool World::cancel_morph(uint32_t id) {
         if (o.hp > o.hp_max) o.hp = o.hp_max;
         if (o.shields > o.shields_max) o.shields = o.shields_max;
         const CreepHold creep_was = creep_hold(u);
+        const std::int32_t owner = u.player;
+        SetDown::keep_rows(SetDown::rows(u), o);
         u = std::move(o);
+        if (captured) {
+            const bool held = std::any_of(u.behaviors.begin(), u.behaviors.end(), [](const BehaviorInstance& b) { return b.ctrl_orig_owner != -2; });
+            ScriptAccess::change_owner(*this, u, owner, !held);
+        }
+        keep_lifted(u);
         creep_follow_type(u, creep_was);
     }
     drop_morph_behaviors(u);
@@ -372,6 +467,7 @@ void World::begin_morph(uint32_t id, int32_t proto, Fixed time, uint32_t finish_
     }
     u.morph_beh_off = std::move(extras.behaviors_off);
     production_.morph_origin.erase(id);
+    ScriptAccess::tap_morph(*this, u, kStageMorphStart);
 }
 
 void World::drop_morph_behaviors(Unit& u) {

@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <map>
 
+#include "omc/app/match_leave.hpp"
 #include "omc/app/menu_frame.hpp"
 #include "omc/app/shell_retail.hpp"
 #include "omc/platform/file.hpp"
@@ -100,12 +101,44 @@ void rewind_match(ShellCtx& ctx, const std::string& replay) {
     if (!ctx.watch_replay(replay, "WatchReplayButton")) ctx.fx.toast("That recording could not be read.", true);
 }
 
+struct LostRowText {
+    const char* id;
+    const char* ref;
+    const char* own;
+    const char* hint;
+};
+
+LostRowText lost_row_text(LostRow row) {
+    switch (row) {
+        case LostRow::Options: return {"result/options", "@UI/GameMenuOptions_Control", "Options", "Sound, graphics and controls."};
+        case LostRow::Load: return {"result/load", "@UI/GameMenuLoad_Control", "Load", "Go on from a saved game."};
+        case LostRow::Restart: return {"result/restart", "@UI/GameMenuRestart_Control", "Restart Mission", "Play this mission from the start."};
+        case LostRow::Abort: return {"result/abort", "@UI/GameMenuAbortMission_Control", "Abort Mission", "Leave this mission and go on with the campaign."};
+        case LostRow::QuitCampaign: break;
+    }
+    return {"result/quit_campaign", "@UI/GameMenuQuitCampaign_Control", "Quit Campaign", "Back to the campaign page."};
+}
+
+void lost_row_act(ShellCtx& ctx, LostRow row) {
+    bool done = true;
+    switch (row) {
+        case LostRow::Options: done = ctx.router.follow("Options"); break;
+        case LostRow::Load: done = ctx.open_saves_after_defeat(); break;
+        case LostRow::Restart: done = ctx.restart_mission(); break;
+        case LostRow::Abort: done = ctx.leave_mission("Return to campaign"); break;
+        case LostRow::QuitCampaign: done = ctx.quit_campaign(); break;
+    }
+    if (!done) ctx.fx.hint("This is not possible now.");
+}
+
 void lost_window(Ui& ui, ShellCtx& ctx, RetailGlue& rg, const ShellCtx::ResultView& v) {
-    const float k = float(ui.view_h()) / RetailGlue::kRefH;
-    const float w = std::min(kSmallW * k, float(ui.view_w())), h = (kSmallH + (rewind_old() ? 0.0f : kRow)) * k;
-    const ui::Rect panel{(float(ui.view_w()) - w) * 0.5f, kSmallTop * k, w, h};
+    const float k = RetailGlue::tall(ui.view_w(), ui.view_h()) / RetailGlue::kRefH;
+    const std::vector<LostRow> mission = lost_mission_rows(ctx.outcome(), v.mission != nullptr);
+    const float more_rows = !mission.empty() ? float(mission.size()) - 2.0f : rewind_old() ? 0.0f : 1.0f;
+    const float w = std::min(kSmallW * k, float(ui.view_w())), h = (kSmallH + more_rows * kRow) * k;
+    const ui::Rect panel{(float(ui.view_w()) - w) * 0.5f, kSmallTop * k + (float(ui.view_h()) - RetailGlue::kRefH * k) * 0.5f, w, h};
     const ui::Rect top{panel.x + kPictureSide * k, panel.y + kPictureTop * k, panel.w - 2.0f * kPictureSide * k, kPictureH * k};
-    if (ui.state().focus.empty()) ui.state().focus = "result/score_screen";
+    if (ui.state().focus.empty()) ui.state().focus = mission.empty() ? "result/score_screen" : "result/restart";
     ui.publish_region("result/dialog", box_of(panel), v.draw ? "DRAW" : "DEFEAT");
     if (std::vector<std::uint8_t>* out = ui.canvas()) {
         const MenuFrameTarget t{*out, ui.view_w(), ui.view_h()};
@@ -134,6 +167,17 @@ void lost_window(Ui& ui, ShellCtx& ctx, RetailGlue& rg, const ShellCtx::ResultVi
         if (std::vector<std::uint8_t>* out = ui.canvas()) paint_menu_button(&rg, {*out, ui.view_w(), ui.view_h()}, r, text, lk, hot);
         return hit;
     };
+    if (!mission.empty()) {
+        const LostRow* picked = nullptr;
+        for (std::size_t i = 0; i < mission.size(); ++i) {
+            const LostRowText t = lost_row_text(mission[i]);
+            if (row(int(i), t.id, text_or(rg, t.ref, t.own), "", t.hint, rg.hot_letter(t.ref))) picked = &mission[i];
+        }
+        if (ui.escape_pending()) ui.use_escape();
+        if (picked) lost_row_act(ctx, *picked);
+        toasts(ui, ctx);
+        return;
+    }
     const bool rewind = !rewind_old();
     if (row(0, "result/options", text_or(rg, rewind ? "@UI/GameMenuOptions_Control" : "@UI/Options", "Options"), "Options",
             "Sound, graphics and controls.", rewind ? rg.hot_letter("@UI/GameMenuOptions_Control") : -1))
@@ -149,7 +193,7 @@ void lost_window(Ui& ui, ShellCtx& ctx, RetailGlue& rg, const ShellCtx::ResultVi
 }
 
 void won_band(Ui& ui, ShellCtx& ctx, RetailGlue& rg, const ShellCtx::ResultView& v) {
-    const float k = float(ui.view_h()) / RetailGlue::kRefH, mid_x = float(ui.view_w()) * 0.5f, mid_y = float(ui.view_h()) * 0.5f;
+    const float k = RetailGlue::tall(ui.view_w(), ui.view_h()) / RetailGlue::kRefH, mid_x = float(ui.view_w()) * 0.5f, mid_y = float(ui.view_h()) * 0.5f;
     const float ms = ctx.result_dialog_ms();
     const bool full = ms >= kButtonsMs;
     const RetailGlue::Scene* base = rg.scene("GameResultDialog/GameResultDialogTemplate", ui.view_w(), ui.view_h());
@@ -293,7 +337,7 @@ bool screen_result_windows(Ui& ui, ShellCtx& ctx) {
     const ShellCtx::ResultView v = ctx.result();
     RetailGlue* rg = ctx.retail();
     if (!v.decided || !rg) return false;
-    const RetailGlue::SkinScope skin(*rg, skin_of(v.race[0]));
+    const RetailGlue::SkinScope skin(*rg, skin_of(v.mission ? ctx.match_race() : v.race[0]));
     if (v.victory) won_band(ui, ctx, *rg, v);
     else lost_window(ui, ctx, *rg, v);
     return true;

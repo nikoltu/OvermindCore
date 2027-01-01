@@ -3,6 +3,7 @@
 #include <cmath>
 #include <cstdlib>
 
+#include "omc/app/setting_trouble.hpp"
 #include "omc/app/portrait_catalog.hpp"
 #include "omc/app/shell_retail.hpp"
 #include "omc/app/shell_screens.hpp"
@@ -251,7 +252,7 @@ bool screen_collection(Ui& ui, ShellCtx& ctx) {
     eo.hint = "Use the chosen item.";
     if (ui.button("collection/equip", ui.at(rp(84, 772, 198, 42)), "EQUIP", ButtonKind::Primary, eo)) {
         const bool ok = portraits ? ctx.settings.set_profile_portrait(sel) : ctx.settings.set("collection.equipped." + std::to_string(kind), sel);
-        if (!ok) ctx.fx.toast("Setting could not be saved", true);
+        if (!ok) ctx.fx.toast(setting_trouble(), true);
     }
     if (is_equipped) ui.text(ui.at(rp(310, 780, 300, 26)), "CURRENTLY EQUIPPED", v2::kH3, v2::kTextHi);
     else if (sel_index >= 0 && !tiles[std::size_t(sel_index)].owned) ui.text(ui.at(rp(310, 780, 520, 26)), collection_free_only() ? collection_unavailable_text() : "Sold in the store, which needs a connection", v2::kSmall, kPale);

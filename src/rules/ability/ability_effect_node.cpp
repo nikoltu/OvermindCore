@@ -7,7 +7,9 @@
 #include <utility>
 
 #include "omc/core/env_once.hpp"
+#include "omc/sim/effect_shares.hpp"
 #include "omc/core/xml.hpp"
+#include "omc/rules/behavior_switch.hpp"
 #include "omc/sim/fixed_math.hpp"
 
 namespace omc::app {
@@ -35,7 +37,8 @@ void parse_search_tokens(const data::Catalog& cat, const std::string& eff, sim::
             if (t.empty() || t == "-") continue;
             if (t == "Self" || t == "Player" || t == "Ally" || t == "Enemy" || t == "Neutral") continue;
             static const bool kVisOld = std::getenv("OMC_SEARCH_VISIBLE_OLD") != nullptr;
-            if (t == "Visible" && !kVisOld) { n.search_visible = h == 0 ? 1 : 2; continue; }
+            if (t == "Visible" && !kVisOld) { n.search_visible = std::uint8_t((n.search_visible & 12u) | (h == 0 ? 1u : 2u)); continue; }
+            if (t == "Destructible" && !OMC_ENV_ONCE("OMC_DESTRUCTIBLE_TARGET_OLD")) { n.search_visible |= h == 0 ? 4 : 8; continue; }
             if (t == "Missile" || t == "Dead" || t == "Hidden" || t == "Visible" || t == "Stasis" || t == "Item" ||
                 t == "Destructible" || t == "RawResource" || t == "HarvestableResource" || t == "Invulnerable")
                 continue;
@@ -51,7 +54,7 @@ void parse_search_tokens(const data::Catalog& cat, const std::string& eff, sim::
 }
 
 void unread_modification(const data::Catalog& cat, const std::string& beh, std::vector<std::string>& out,
-                         std::vector<std::string>& tolerated) {
+                         std::vector<std::string>& tolerated, bool campaign) {
     static const char* const kAttrs[] = {"MoveSpeedMultiplier", "DecelerationMultiplier", "MoveSpeedMaximum",
                                          "WeaponRange", "AttackSpeedMultiplier", "LifeArmorBonus", "ShieldArmorBonus",
                                          "Food", "WeaponScanBonus"};
@@ -84,6 +87,7 @@ void unread_modification(const data::Catalog& cat, const std::string& beh, std::
         for (const auto& a : m.attrs)
             if (!kInertFiltersOld && ((a.first == "RadarFilters" && !has_radar) || (a.first == "DetectFilters" && !has_detect)))
                 continue;
+            else if (campaign && campaign_field(a.first, "", a.second, nullptr)) continue;
             else if (!in(a.first, kAttrs, n_attrs) &&
                 (kBlindOld || !in(a.first, kAttrsNew, sizeof(kAttrsNew) / sizeof(kAttrsNew[0]) - (std::getenv("OMC_SPEED_BONUS_OLD") ? 3 : 0))))
                 out.push_back("Modification." + a.first);
@@ -92,6 +96,7 @@ void unread_modification(const data::Catalog& cat, const std::string& beh, std::
             if (in(g.name, kAttrs, n_attrs) || g.name == "RateMultiplierArray" ||
                 g.name == "WeaponDisableArray" || g.name == "AbilLinkDisableArray")
                 continue;
+            if (campaign && campaign_field(g.name, idx, val, nullptr)) continue;
             if (g.name == "VitalMaxArray" && idx == "Life") continue;
             if (g.name == "DamageDealtAttributeScaled" && !OMC_ENV_ONCE("OMC_ATTR_SCALED_OLD")) continue;
             static const bool kWeaponRowOld = std::getenv("OMC_LOCK_ON_OLD") != nullptr;
@@ -117,7 +122,9 @@ void unread_modification(const data::Catalog& cat, const std::string& beh, std::
             } else if (g.name == "AbilClassDisableArray") {
                 if (val == "0" || in(idx, kAbilClass, n_abil_class)) continue;
             } else if (g.name == "BehaviorLinkDisableArray") {
-                if (val == "SpawnLarva") continue;
+                if (val == "SpawnLarva" || !behavior_switch_old()) continue;
+            } else if (g.name == "BehaviorClassDisableArray" || g.name == "BehaviorLinkEnableArray") {
+                if (!behavior_switch_old()) continue;
             }
             const std::string what = "Modification." + g.name + (idx.empty() ? std::string() : "[" + idx + "]");
             const bool soft = g.name == "AbilLinkEnableArray" || g.name == "AbilClassEnableArray" ||
@@ -255,6 +262,10 @@ int32_t create_unit_node(const data::Catalog& cat, const TreeBuild& tb, const st
                 continue;
             }
             if (ix == "SetFacing" && tb.weapon_tree && !std::getenv("OMC_BROOD_ESCORT_OLD")) {
+                n.spawn_face_source = true;
+                continue;
+            }
+            if (ix == "SetFacing" && tb.ability_tree) {
                 n.spawn_face_source = true;
                 continue;
             }
@@ -416,7 +427,7 @@ int32_t launch_missile_node(const data::Catalog& cat, const TreeBuild& tb, const
 int32_t enum_area_node(const data::Catalog& cat, const TreeBuild& tb, const std::string& eff,
                        AbilityBuild& b, int depth) {
     auto ea = cat.effect_enum_area(eff);
-    if (!ea) return -1;
+    if (!ea) return tb.ability_tree && search_without_child(cat, eff) ? nothing_node(b) : -1;
     const int32_t child = build_effect_rec(cat, tb, ea->child, b, depth + 1);
     if (child < 0) return -1;
     sim::EffectNode n;
@@ -426,6 +437,7 @@ int32_t enum_area_node(const data::Catalog& cat, const TreeBuild& tb, const std:
     n.search_exclude_target = ea->exclude_target;
     n.search_affiliation = cat.effect_search_affiliation(eff);
     n.search_exclude_structure = cat.effect_search_excludes_structure(eff);
+    n.search_visible = cat.effect_search_rocks(eff);
     if (b.full_tree) {
         std::vector<std::string> unknown;
         parse_search_tokens(cat, eff, n, unknown);
@@ -486,6 +498,12 @@ int32_t enum_area_node(const data::Catalog& cat, const TreeBuild& tb, const std:
                 if (known) n.search_sorts.push_back(key);
                 else b.tolerated.push_back("TargetSort " + sid + " on " + eff);
             }
+        }
+        static const bool kLeastOld = std::getenv("OMC_SEARCH_MINIMUM_OLD") != nullptr;
+        if (const int32_t least = int32_t(cat.scalar_num("CEffect", eff, "MinCount").value_or(0)); least > 1) {
+            if (kLeastOld || !tb.reads_effect_fields() || rows > 1) b.tolerated.push_back("MinCount on " + eff);
+            else n.search_min_count = least;
+            b.campaign_part = b.campaign_part || n.search_min_count > 0;
         }
         if (rows > 1 && !kRowsOld && (!sorted || !kSortsOld)) {
             struct Row { std::string effect; double radius = 0; int max_count = 0; bool removed = false; double bonus = 0; };
@@ -550,7 +568,8 @@ int32_t create_persistent_node(const data::Catalog& cat, const TreeBuild& tb, co
     static const bool kSpineOld = std::getenv("OMC_LURKER_SPINE_OLD") != nullptr;
     const bool spine = tb.weapon_tree && !kSpineOld && b.full_tree && persistent_steps_from_source(cat, eff);
     decltype(cat.effect_persistent(eff)) per;
-    if (!spine) per = cat.effect_persistent(eff);
+    if (!spine && !(tb.ability_tree && b.full_tree && field_filters(cat, eff))) per = cat.effect_persistent(eff);
+    const std::size_t first_child = b.tree.size();
     sim::EffectNode n;
     n.kind = sim::EffectKind::CreatePersistent;
     if (per) {
@@ -560,6 +579,7 @@ int32_t create_persistent_node(const data::Catalog& cat, const TreeBuild& tb, co
         n.amount = sim::Fixed::from_double(per->amount);
         n.persist_affiliation = per->affiliation;
         n.persist_excludes_structure = per->excludes_structure;
+        n.persist_rocks = per->rocks;
     } else {
         const auto pp = cat.array_links("CEffect", eff, "PeriodicPeriodArray");
         if (!pp.empty() && !pp[0].empty()) n.period = sim::Fixed::from_double(std::strtod(pp[0].c_str(), nullptr));
@@ -583,6 +603,7 @@ int32_t create_persistent_node(const data::Catalog& cat, const TreeBuild& tb, co
         std::string leaf = pe;
         if (auto ea = cat.effect_enum_area(pe); ea && !(b.full_tree && !per)) {
             leaf = ea->child;
+            if (cat.scalar_num("CEffect", pe, "MinCount").value_or(0) > 1) b.tolerated.push_back("MinCount on " + pe);
             if (b.full_tree) n.radius_bonus = sim::Fixed::from_double(area_radius_bonus(cat, pe));
         }
         const int32_t k = build_effect_rec(cat, tb, leaf, b, depth + 1);
@@ -600,7 +621,8 @@ int32_t create_persistent_node(const data::Catalog& cat, const TreeBuild& tb, co
     };
     if (!edge("InitialEffect", n.initial) || !edge("ExpireEffect", n.expire) || !edge("FinalEffect", n.final_effect))
         return -1;
-    if (!per && n.initial < 0 && n.expire < 0 && n.final_effect < 0 && !(b.full_tree && n.periodic >= 0)) {
+    const bool until_destroyed = tb.until_destroyed && cat.effect_flag_set(eff, "PersistUntilDestroyed");
+    if (!per && n.initial < 0 && n.expire < 0 && n.final_effect < 0 && !(b.full_tree && n.periodic >= 0) && !until_destroyed) {
         static const bool kRevealOld = std::getenv("OMC_REGEN_SUPPRESS_OLD") != nullptr;
         if (kRevealOld || !b.full_tree || !cat.scalar_num("CEffect", eff, "RevealRadius")) return -1;
         static const bool kScanVisionOld = std::getenv("OMC_SCAN_VISION_OLD") != nullptr;
@@ -622,6 +644,7 @@ int32_t create_persistent_node(const data::Catalog& cat, const TreeBuild& tb, co
         return int32_t(b.tree.size()) - 1;
     }
     n.persist_channeled = cat.effect_flag_set(eff, "Channeled");
+    n.persist_of_weapon = tb.weapon_tree || tb.weapon_tag != 0 || tb.effect_fields;
     static const bool kLockOnOld = std::getenv("OMC_LOCK_ON_OLD") != nullptr;
     n.persist_wait_first = !kLockOnOld && b.full_tree && !per && n.initial < 0 && n.periodic >= 0 && n.period.raw() > 0 &&
                            n.period_count > 0 && !n.periodic_validator_roots.empty();
@@ -659,14 +682,19 @@ int32_t create_persistent_node(const data::Catalog& cat, const TreeBuild& tb, co
         if (!kBlindCpOld && n.period_count <= 0 && cat.effect_flag_set(eff, "PersistUntilDestroyed") &&
             (!n.periodic_validator_roots.empty() || n.persist_follow_target))
             n.period_count = 1 << 28;
+        if (until_destroyed && n.period_count <= 0) n.period_count = 1 << 28;
         if (n.periodic >= 0 && n.period_count <= 0) b.unbuilt.push_back("PeriodCount absent on " + eff);
-        if (spine) {
+        n.persist_offsets_repeat = !spine && tb.ability_tree;
+        if (spine || n.persist_offsets_repeat) {
             for (const std::string& off : cat.array_links("CEffect", eff, "PeriodicOffsetArray")) {
                 const std::size_t c = off.find(',');
                 const double ox = std::strtod(off.c_str(), nullptr);
                 const double oy = c == std::string::npos ? 0.0 : std::strtod(off.c_str() + c + 1, nullptr);
                 n.persist_offsets.emplace_back(sim::Fixed::from_double(-oy), sim::Fixed::from_double(-ox));
             }
+            if (n.persist_offsets.empty()) n.persist_offsets_repeat = false;
+        }
+        if (spine || n.persist_offsets_repeat) {
             if (n.period_seq.empty())
                 for (const std::string& pp : cat.array_links("CEffect", eff, "PeriodicPeriodArray"))
                     n.period_seq.push_back(sim::Fixed::from_double(std::strtod(pp.c_str(), nullptr)));
@@ -677,62 +705,16 @@ int32_t create_persistent_node(const data::Catalog& cat, const TreeBuild& tb, co
         }
     }
     n.persist_src = behavior_id_hash(eff);
+    if (tb.reads_effect_fields() && read_edge_shifts(cat, eff, n)) b.campaign_part = true;
+    if (tb.ability_tree) read_period_steps(cat, eff, n, b);
+    if (tb.ability_tree) keep_frames(b, first_child, n);
     b.tree.push_back(std::move(n));
     return int32_t(b.tree.size()) - 1;
 }
 
-int32_t damage_node(const data::Catalog& cat, const TreeBuild& tb, const std::string& eff, AbilityBuild& b) {
-    auto d = cat.effect_damage(eff);
-    const double sb = cat.scalar_num("CEffect", eff, "ShieldBonus").value_or(0.0);
-    bool kill = false;
-    for (const core::XmlNode& f : cat.resolved("CEffect", eff))
-        if (f.name == "Flags" && f.attr_or("index", "") == "Kill" && f.attr_or("value", "1") != "0") kill = true;
-    double frac_cur[3] = {0, 0, 0};
-    bool unread_payload = false;
-    if (b.full_tree)
-        for (const core::XmlNode& f : cat.resolved("CEffect", eff)) {
-            const double v = std::strtod(f.attr_or("value", "0").c_str(), nullptr);
-            if (f.name == "VitalFractionCurrent") {
-                const std::string ix = f.attr_or("index", "");
-                const int k = ix == "Life" ? 0 : ix == "Shields" ? 1 : ix == "Energy" ? 2 : -1;
-                if (k >= 0) frac_cur[k] = v;
-            } else if ((f.name == "VitalFractionMax" || f.name == "VitalBonus" || f.name == "LeechFraction") && v != 0) {
-                unread_payload = true;
-                b.unbuilt.push_back(f.name + " on " + eff);
-            }
-        }
-    const bool has_frac = frac_cur[0] != 0 || frac_cur[1] != 0 || frac_cur[2] != 0;
-    if (!d && sb <= 0.0 && !kill && !has_frac && !unread_payload) {
-        static const bool kBlindDummyOld = std::getenv("OMC_BLIND_EFFECTS_OLD") != nullptr;
-        if (cat.effect_flag_set(eff, "Notification") || (!kBlindDummyOld && b.full_tree)) {
-            sim::EffectNode nn;
-            nn.kind = sim::EffectKind::Set;
-            b.tree.push_back(std::move(nn));
-            return int32_t(b.tree.size()) - 1;
-        }
-        return -1;
-    }
-    sim::EffectNode n;
-    n.kind = sim::EffectKind::Damage;
-    n.damage_kill = kill;
-    if (kill && (tb.weapon_tree || tb.launch_effect))
-        n.kill_source = names_caster_location(effect_cap_value(cat, eff, "ImpactLocation"));
-    static const bool kKillAtOld = std::getenv("OMC_DISGUISE_OLD") != nullptr;
-    if (kill && !tb.weapon_tree && !kKillAtOld && b.full_tree) {
-        const std::string at = effect_cap_value(cat, eff, "ImpactLocation");
-        if (at == "CasterUnit" || at == "Caster") n.kill_source = true;
-        else if (at == "SourceUnit" || at == "Source") n.kill_holder = true;
-    }
-    n.death_code = sim::death_code_of(cat.scalar("CEffect", eff, "Death").value_or(""));
-    if (tb.weapon_tree && !std::getenv("OMC_LURKER_SPINE_OLD") && !tb.weapon_display.empty() && eff == tb.weapon_display)
-        n.dmg_weapon_amount = true;
-    {
-        const std::string ks = cat.scalar("CEffect", eff, "Kind").value_or("");
-        n.damage_kind = ks == "Melee"    ? sim::kDamageKindMelee
-                        : ks == "Ranged" ? sim::kDamageKindRanged
-                        : ks == "Splash" ? sim::kDamageKindSplash
-                                         : sim::kDamageKindSpell;
-    }
+namespace {
+
+void read_damage_rings_old(const data::Catalog& cat, const std::string& eff, sim::EffectNode& n) {
     for (const core::XmlNode& r : cat.resolved("CEffect", eff)) {
         if (r.name == "AreaArray" && r.attr_or("removed", "") == "1" && !OMC_ENV_ONCE("OMC_DAMAGE_AREA_FILTERS_OLD")) {
             const std::size_t k = std::size_t(std::strtoul(r.attr_or("index", "0").c_str(), nullptr, 10));
@@ -750,15 +732,119 @@ int32_t damage_node(const data::Catalog& cat, const TreeBuild& tb, const std::st
             const std::string fr = r.attr_or("Fraction", "1");
             n.area_ring_frac[n.area_ring_count] = sim::Fixed::from_double(std::strtod(fr.c_str(), nullptr));
             ++n.area_ring_count;
-        } else if (r.name == "AttributeBonus") {
-            const std::uint32_t bit = filter_attr_bit(r.attr_or("index", ""));
-            const std::string v = r.attr_or("value", "");
-            if (bit && !v.empty()) {
-                n.wpn_bonus_attr = bit;
-                n.wpn_bonus_amount = sim::Fixed::from_double(std::strtod(v.c_str(), nullptr));
-            }
         }
     }
+}
+
+void read_damage_rings(const data::Catalog& cat, const std::string& eff, sim::EffectNode& n) {
+    if (OMC_ENV_ONCE("OMC_DAMAGE_AREA_ROWS_OLD")) return read_damage_rings_old(cat, eff, n);
+    struct Ring {
+        sim::Fixed radius, part{sim::Fixed::from_int(1)};
+    };
+    std::map<long, Ring> rows;
+    long next = 0;
+    for (const core::XmlNode& r : cat.resolved("CEffect", eff)) {
+        if (r.name != "AreaArray") continue;
+        const std::string ix = r.attr_or("index", "");
+        const long at = ix.empty() ? next : std::strtol(ix.c_str(), nullptr, 10);
+        next = std::max(next, at + 1);
+        if (r.attr_or("removed", "0") != "0") {
+            rows.erase(at);
+            continue;
+        }
+        Ring& row = rows[at];
+        if (const std::string v = r.attr_or("Radius", ""); !v.empty()) row.radius = sim::Fixed::from_double(std::strtod(v.c_str(), nullptr));
+        if (const std::string v = r.attr_or("Fraction", ""); !v.empty()) row.part = sim::Fixed::from_double(std::strtod(v.c_str(), nullptr));
+    }
+    for (const auto& [at, row] : rows) {
+        if (row.radius.raw() <= 0 || n.area_ring_count >= 3) continue;
+        n.area_ring_r[n.area_ring_count] = row.radius;
+        n.area_ring_frac[n.area_ring_count] = row.part;
+        ++n.area_ring_count;
+    }
+}
+
+void read_attribute_bonuses(const data::Catalog& cat, const std::string& eff, sim::EffectNode& n) {
+    std::vector<std::pair<std::uint32_t, sim::Fixed>> rows;
+    for (const core::XmlNode& r : cat.resolved("CEffect", eff)) {
+        if (r.name != "AttributeBonus") continue;
+        const std::uint32_t bit = filter_attr_bit(r.attr_or("index", ""));
+        const std::string v = r.attr_or("value", "");
+        if (!bit || v.empty()) continue;
+        rows.erase(std::remove_if(rows.begin(), rows.end(), [bit](const auto& e) { return e.first == bit; }), rows.end());
+        rows.emplace_back(bit, sim::Fixed::from_double(std::strtod(v.c_str(), nullptr)));
+    }
+    if (rows.empty()) return;
+    n.wpn_bonus_attr = rows.back().first;
+    n.wpn_bonus_amount = rows.back().second;
+    rows.pop_back();
+    if (!OMC_ENV_ONCE("OMC_ATTRIBUTE_BONUSES_OLD")) n.other_bonuses = std::move(rows);
+}
+
+}
+
+int32_t damage_node(const data::Catalog& cat, const TreeBuild& tb, const std::string& eff, AbilityBuild& b) {
+    auto d = cat.effect_damage(eff);
+    const double sb = cat.scalar_num("CEffect", eff, "ShieldBonus").value_or(0.0);
+    bool kill = false;
+    for (const core::XmlNode& f : cat.resolved("CEffect", eff))
+        if (f.name == "Flags" && f.attr_or("index", "") == "Kill" && f.attr_or("value", "1") != "0") kill = true;
+    double frac_cur[3] = {0, 0, 0}, frac_max[3] = {0, 0, 0};
+    bool unread_payload = false;
+    sim::EffectNode n;
+    if (b.full_tree)
+        for (const core::XmlNode& f : cat.resolved("CEffect", eff)) {
+            const double v = std::strtod(f.attr_or("value", "0").c_str(), nullptr);
+            const bool of_max = f.name == "VitalFractionMax" && tb.ability_tree;
+            if (f.name == "VitalFractionCurrent" || of_max) {
+                const std::string ix = f.attr_or("index", "");
+                const int k = ix == "Life" ? 0 : ix == "Shields" ? 1 : ix == "Energy" ? 2 : -1;
+                if (k >= 0) (of_max ? frac_max : frac_cur)[k] = v;
+            } else if (f.name == "LeechFraction" && tb.ability_tree && read_leech(f.attr_or("index", ""), v, n)) {
+                continue;
+            } else if ((f.name == "VitalFractionMax" || f.name == "VitalBonus" || f.name == "LeechFraction") && v != 0) {
+                unread_payload = true;
+                b.unbuilt.push_back(f.name + " on " + eff);
+            }
+        }
+    const bool has_frac = frac_cur[0] != 0 || frac_cur[1] != 0 || frac_cur[2] != 0 ||
+                          frac_max[0] != 0 || frac_max[1] != 0 || frac_max[2] != 0;
+    if (!d && sb <= 0.0 && !kill && !has_frac && !unread_payload) {
+        static const bool kBlindDummyOld = std::getenv("OMC_BLIND_EFFECTS_OLD") != nullptr;
+        if (cat.effect_flag_set(eff, "Notification") || (!kBlindDummyOld && b.full_tree)) {
+            sim::EffectNode nn;
+            nn.kind = sim::EffectKind::Set;
+            b.tree.push_back(std::move(nn));
+            return int32_t(b.tree.size()) - 1;
+        }
+        return -1;
+    }
+    n.kind = sim::EffectKind::Damage;
+    n.damage_kill = kill;
+    if (kill && (tb.weapon_tree || tb.launch_effect))
+        n.kill_source = names_caster_location(effect_cap_value(cat, eff, "ImpactLocation"));
+    static const bool kKillAtOld = std::getenv("OMC_DISGUISE_OLD") != nullptr;
+    if (kill && !tb.weapon_tree && !kKillAtOld && b.full_tree) {
+        const std::string at = effect_cap_value(cat, eff, "ImpactLocation");
+        if (at == "CasterUnit" || at == "Caster") n.kill_source = true;
+        else if (at == "SourceUnit" || at == "Source") n.kill_holder = true;
+    }
+    n.death_code = sim::death_code_of(cat.scalar("CEffect", eff, "Death").value_or(""));
+    if (tb.weapon_tree && !std::getenv("OMC_LURKER_SPINE_OLD") && !tb.weapon_display.empty() && eff == tb.weapon_display)
+        n.dmg_weapon_amount = true;
+    if (tb.weapon_tag != 0 && eff == tb.weapon_display) {
+        n.dmg_weapon_amount = true;
+        n.dmg_weapon_tag = tb.weapon_tag;
+    }
+    {
+        const std::string ks = cat.scalar("CEffect", eff, "Kind").value_or("");
+        n.damage_kind = ks == "Melee"    ? sim::kDamageKindMelee
+                        : ks == "Ranged" ? sim::kDamageKindRanged
+                        : ks == "Splash" ? sim::kDamageKindSplash
+                                         : sim::kDamageKindSpell;
+    }
+    read_damage_rings(cat, eff, n);
+    read_attribute_bonuses(cat, eff, n);
     if (n.area_ring_count > 0) {
         std::uint8_t mask = 31;
         const std::string sf = cat.scalar("CEffect", eff, "SearchFilters").value_or("");
@@ -781,6 +867,9 @@ int32_t damage_node(const data::Catalog& cat, const TreeBuild& tb, const std::st
         n.dmg_frac_cur_life = sim::Fixed::from_double(frac_cur[0]);
         n.dmg_frac_cur_shields = sim::Fixed::from_double(frac_cur[1]);
         n.dmg_frac_cur_energy = sim::Fixed::from_double(frac_cur[2]);
+        n.dmg_frac_max_life = sim::Fixed::from_double(frac_max[0]);
+        n.dmg_frac_max_shields = sim::Fixed::from_double(frac_max[1]);
+        n.dmg_frac_max_energy = sim::Fixed::from_double(frac_max[2]);
         if (n.area_ring_count > 0) {
             n.area_at_source = names_caster_location(effect_cap_value(cat, eff, "ImpactLocation"));
             sim::EffectNode probe;
@@ -807,15 +896,19 @@ int32_t damage_node(const data::Catalog& cat, const TreeBuild& tb, const std::st
                     if (const auto* d = cat.tag_default_indexed_nodes(ee->tag)) scan(*d);
                 scan(cat.resolved("CEffect", eff));
             }
+            const bool excluded = tb.ability_tree && read_area_excludes(cat, eff, n, b);
+            n.area_on_unit = tb.ability_tree && !OMC_ENV_ONCE("OMC_AREA_ON_UNIT_OLD");
+            n.area_spares_own = n.area_on_unit && !OMC_ENV_ONCE("OMC_AREA_SPARES_OWN_OLD") &&
+                                cat.scalar("CEffect", eff, "SearchFilters").value_or("").empty();
             for (const core::XmlNode& f : cat.resolved("CEffect", eff))
-                if (f.name == "ExcludeArray" && f.attr_or("Value", "") != "Outer" &&
+                if (!excluded && f.name == "ExcludeArray" && f.attr_or("Value", "") != "Outer" &&
                     (OMC_ENV_ONCE("OMC_DAMAGE_AREA_FILTERS_OLD") || f.attr_or("removed", "") != "1"))
                     b.unbuilt.push_back("Damage area ExcludeArray on " + eff);
         }
     }
     n.armor_reduction = sim::Fixed::from_double(cat.effect_armor_reduction(eff));
     n.damage_hidden = cat.effect_damage_hidden(eff);
-    n.gates = parse_effect_vital_gates(cat, eff);
+    n.gates = parse_effect_vital_gates(cat, eff, tb.outer_is_source);
     b.tree.push_back(std::move(n));
     return int32_t(b.tree.size()) - 1;
 }
@@ -878,8 +971,10 @@ int32_t apply_behavior_node(const data::Catalog& cat, const TreeBuild& tb, const
     n.beh_rate_mult = sim::Fixed::from_double(bb->rate_mult);
     n.beh_dmg_period = sim::Fixed::from_double(bb->dmg_period);
     n.behavior_tag = behavior_id_hash(*beh);
-    n.gates = parse_effect_vital_gates(cat, eff);
+    n.gates = parse_effect_vital_gates(cat, eff, tb.outer_is_source);
     if (!bb->initial_effect.empty()) n.initial = build_effect_rec(cat, tb, bb->initial_effect, b, depth + 1);
+    if (const std::string again = sim::buff_refresh_old() ? std::string() : cat.scalar("CBehavior", *beh, "RefreshEffect").value_or(""); !again.empty())
+        n.refresh = build_effect_rec(cat, tb, again, b, depth + 1);
     if (!bb->periodic_effect.empty() && bb->dmg_period > 0.0) {
         n.periodic = build_effect_rec(cat, tb, bb->periodic_effect, b, depth + 1);
         n.period = sim::Fixed::from_double(bb->dmg_period);
@@ -888,7 +983,9 @@ int32_t apply_behavior_node(const data::Catalog& cat, const TreeBuild& tb, const
     if (!bb->expire_effect.empty()) n.expire = build_effect_rec(cat, tb, bb->expire_effect, b, depth + 1);
     if (const data::Catalog::DamageResponse dr = cat.behavior_damage_response(*beh); !dr.handled.empty())
         n.resp_handled = build_effect_rec(cat, tb, dr.handled, b, depth + 1);
+    if (tb.ability_tree) read_death_response(cat, tb, *beh, n, b, depth);
     n.beh_resp_fatal = cat.behavior_damage_response(*beh).fatal;
+    n.beh_resp_chance = response_chance(cat.behavior_damage_response(*beh));
     if (!OMC_ENV_ONCE("OMC_CLOAK_STATE_OLD")) n.beh_cloak = bb->cloak;
     if (!OMC_ENV_ONCE("OMC_RESP_FRACTION_OLD") && cat.behavior_damage_response(*beh).present)
         n.beh_resp_fraction = sim::Fixed::from_double(cat.behavior_damage_response(*beh).fraction);
@@ -909,7 +1006,8 @@ int32_t apply_behavior_node(const data::Catalog& cat, const TreeBuild& tb, const
         n.beh_food = sim::Fixed::from_double(bb->food);
         n.beh_life_max = sim::Fixed::from_double(bb->life_max_bonus);
         std::vector<std::string> unread, soft;
-        unread_modification(cat, *beh, unread, soft);
+        if (tb.ability_tree) read_campaign_fields(cat, *beh, n);
+        unread_modification(cat, *beh, unread, soft, tb.ability_tree);
         if (tb.weapon_tree && !std::getenv("OMC_LOCUST_SWOOP_OLD"))
             for (std::size_t k = 0; k < unread.size();) {
                 if (unread[k] == "Modification.SightMaximum" || unread[k] == "Modification.StateFlags[SuppressFoodUsed]") {

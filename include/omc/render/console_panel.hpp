@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <cstdlib>
 #include <string>
 #include <vector>
 
@@ -52,6 +53,10 @@ inline float& portrait_time_ms() {
 struct PortraitDof {
     float focus = 0.0f, start = 0.0f, end = 0.0f, amount = 0.0f, px_scale = 1.0f;
 };
+inline bool portrait_dof_old() {
+    static const bool old = std::getenv("OMC_PORTRAIT_DOF_OLD") != nullptr;
+    return old;
+}
 inline PortraitDof& portrait_dof() {
     static thread_local PortraitDof d;
     return d;

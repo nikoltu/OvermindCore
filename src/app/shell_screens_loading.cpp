@@ -1,3 +1,4 @@
+#include "omc/app/panel_label.hpp"
 #include "omc/app/shell_mission_panel.hpp"
 #include "omc/app/shell_screens.hpp"
 
@@ -15,24 +16,46 @@ LobbyRace as_lobby(Race r) { return r == Race::Protoss ? LobbyRace::Protoss : (r
 }
 
 namespace {
+void loading_heading(Ui& ui, RetailGlue& rg, const RetailGlue::Scene& sc, const campaign::MissionInfo& m, Rect body) {
+    constexpr float kSubtitleGap = 20.0f, kTitleGap = 10.0f, kLine = 1.25f;
+    const Align centre = Align::Centre;
+    float bottom = float(body.y0) - kSubtitleGap * sc.scale();
+    const auto line = [&](const char* label, const std::string& s) {
+        std::string style;
+        if (s.compare(0, 8, "<s val=\"") == 0) style = s.substr(8, s.find('"', 8) - 8);
+        else if (const int i = rg.find(sc, label); i >= 0) style = sc.props[std::size_t(i)].style;
+        const float top = bottom - font_line(rg, campaign_style(rg, style), kLine) * sc.scale();
+        const Rect r{body.x0, int(top), body.x1, int(bottom)};
+        if (!plain_text(s).empty()) retail_text(ui, rg, r, s, style, false, nullptr, &centre);
+        ui.publish_region(std::string("layout/") + label, r, plain_text(s));
+        bottom = top - kTitleGap * sc.scale();
+    };
+    line("CampaignSubtitleLabel", m.subtitle);
+    line("CampaignTitleLabel", m.title);
+}
+
 bool mission_loading_layout(Ui& ui, ShellCtx& ctx, const ShellCtx::LoadView& v, RetailGlue& rg, const RetailGlue::Scene& sc) {
     const campaign::MissionInfo& m = *v.mission;
     chrome(ui, ctx, "", kChromeBare, "");
     const Rect full = ui.view();
     mission_loading_picture(ui, full, ctx.data_image(m.loading_image), m.loading_scale);
     ui.publish_region("loading/mission_image", full, m.loading_image);
-    const float frac = v.total ? float(v.done) / float(v.total) : 0.0f;
+    const float frac = v.bar;
     const bool placed = m.loading_text.placed();
-    const std::map<std::string, std::string> text = {{"CampaignTitleLabel", placed ? std::string() : m.title},
-                                                     {"CampaignSubtitleLabel", plain_text(m.subtitle)},
+    const bool headed = !placed && m.loading_text.w > 0 && m.loading_text.h > 0;
+    std::map<std::string, std::string> text = {{"CampaignTitleLabel", placed || headed ? std::string() : m.title},
+                                                     {"CampaignSubtitleLabel", headed ? std::string() : plain_text(m.subtitle)},
                                                      {"CampaignTextLabel", placed ? std::string() : m.summary},
-                                                     {"LoadingBarLabel", placed ? std::string() : v.total ? v.stage : std::string("Preparing")}};
+                                                     {"LoadingBarLabel", placed || headed ? std::string() : v.total ? v.stage : std::string("Preparing")}};
     std::vector<std::string> skip = {"LoadingImage", "BackgroundImage", "MeleePanel", "CustomLoadingPanel", "LoadingHelpLabel",
                                      "LoadingHelpBackgroundImage", "LoadingLegalLabelKRNGL", "LoadingLegalBackgroundImageKRNGL",
                                      "LoadingStartupLabel", "LoadingBarCancelButton", "LoadingBarDownloadingFrame", "LoadingBarImage"};
     for (const auto& t : text) skip.push_back(t.first);
     paint_campaign_scene(ui, rg, sc, skip);
+    if (headed)
+        for (const char* own : {"CampaignTitleLabel", "CampaignSubtitleLabel"}) text.erase(own);
     campaign_labels(ui, rg, sc, text);
+    if (headed) loading_heading(ui, rg, sc, m, frame_rect(loading_text_rect(m.loading_text, float(ui.view_w()), float(ui.view_h()), sc.scale())));
     if (placed) {
         const campaign::LoadingText& t = m.loading_text;
         const float k = sc.scale();
@@ -40,7 +63,7 @@ bool mission_loading_layout(Ui& ui, ShellCtx& ctx, const ShellCtx::LoadView& v, 
         placed_text(ui, rg, at, t.text);
         ui.publish_region("loading/placed_text", at, plain_text(t.text));
     }
-    if (const int ti = rg.find(sc, "CampaignTitleLabel"); ti >= 0) ui.publish_region("loading/mission_title", frame_rect(rg.px_rect(sc, ti)), m.title);
+    if (const int ti = rg.find(sc, "CampaignTitleLabel"); ti >= 0) ui.publish_region("loading/mission_title", frame_rect(rg.px_rect(sc, ti)), plain_text(m.title));
     if (const int si = rg.find(sc, "CampaignTextLabel"); si >= 0)
         ui.publish_region("loading/mission_summary", frame_rect(rg.px_rect(sc, si)), plain_text(m.summary));
     if (const int hi = v.help.empty() ? -1 : rg.find(sc, "LoadingHelpLabel"); hi >= 0) {
@@ -98,7 +121,7 @@ bool mission_loading(Ui& ui, ShellCtx& ctx, const ShellCtx::LoadView& v) {
     text_block(ui, sum, m.summary, v2::kBody, v2::kTextBody, ui.px(30.0f));
     ui.publish_region("loading/mission_summary", sum, plain_text(m.summary));
     const Rect bar = ui.at(120.0f, 1068.0f, 1893.0f, 16.0f);
-    ui.progress(bar, v.total ? float(v.done) / float(v.total) : -1.0f);
+    ui.progress(bar, v.total ? v.bar : -1.0f);
     ui.publish_region("loading/bar", bar);
     ui.text(ui.at(120.0f, 1096.0f, 1200.0f, 28.0f), v.total ? v.stage : std::string("Preparing"), v2::kSmall, v2::kTextBody);
     char buf[64];
@@ -201,7 +224,7 @@ bool screen_loading(Ui& ui, ShellCtx& ctx) {
     ui.text(ui.at(L::kTipLine), "Hold Alt to show the life bars of every unit.", v2::kSmall, v2::kTextMuted, Align::Centre);
 
     const Rect bar = ui.at(L::kProgressBarDoneTotal);
-    ui.progress(bar, v.total ? float(v.done) / float(v.total) : -1.0f);
+    ui.progress(bar, v.total ? v.bar : -1.0f);
     ui.publish_region("loading/bar", bar);
     ui.text(ui.at(L::kStageLabel), v.total ? v.stage : std::string("Preparing"), v2::kSmall, v2::kTextBody);
     char buf[64];

@@ -6,6 +6,7 @@ layout(push_constant) uniform PC {
     vec4 misc;
     vec4 detail;
 } pc;
+layout(location = 0) flat in vec3 vNoise[16];
 layout(location = 0) out vec4 outColor;
 
 float view_z(float d) { return pc.cam.z * pc.cam.w / (pc.cam.w - d * (pc.cam.w - pc.cam.z)); }
@@ -20,9 +21,14 @@ float blocked(vec3 p, vec3 n, vec3 rnd, vec2 size, int first, int last, float ra
     float acc = 0.0;
     int used = 0;
     for (int i = first; i < last; ++i) {
-        const float fi = float(i);
-        vec3 s = vec3(hash(vec2(fi, 1.0)), hash(vec2(fi, 2.0)), hash(vec2(fi, 3.0))) * 2.0 - 1.0;
-        s = normalize(s) * mix(0.25, 1.0, hash(vec2(fi, 4.0)));
+        vec3 s;
+        if (pc.misc.y > 0.0) {
+            s = vNoise[i];
+        } else {
+            const float fi = float(i);
+            s = vec3(hash(vec2(fi, 1.0)), hash(vec2(fi, 2.0)), hash(vec2(fi, 3.0))) * 2.0 - 1.0;
+            s = normalize(s) * mix(0.25, 1.0, hash(vec2(fi, 4.0)));
+        }
         s = s - 2.0 * dot(s, rnd) * rnd;
         if (dot(s, n) < 0.0) s = -s;
         const vec3 sp = p + radius * s;
@@ -53,7 +59,7 @@ void main() {
     vec3 n = normalize(cross(dx, dy));
     if (dot(n, p) > 0.0) n = -n;
     const vec3 rnd = normalize(vec3(hash(gl_FragCoord.xy), hash(gl_FragCoord.yx + 17.0), hash(gl_FragCoord.xy + 41.0)) * 2.0 - 1.0);
-    const int count = int(pc.misc.y + 0.5);
+    const int count = int(abs(pc.misc.y) + 0.5);
     const bool separate = pc.detail.x > 0.0;
     const int main_count = separate ? count * 3 / 4 : count;
     float radius = pc.ao.x;

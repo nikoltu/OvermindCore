@@ -8,6 +8,8 @@
 
 #include "omc/data/economy.hpp"
 #include "omc/data/requirements.hpp"
+#include "omc/rules/command_gate.hpp"
+#include "omc/sim/set_down.hpp"
 
 namespace omc::app {
 
@@ -84,7 +86,13 @@ bool MeleeGame::script_order_ruled_out(std::uint32_t id, const std::string& abil
         if (!info || info->unit.empty()) return false;
         return !world_.unit_allowed(u.player, info->unit) || !script_command_open(id, abil, index);
     }
-    return tag == "CAbilBehavior" && cmd == 0 && !script_command_open(id, abil, "On");
+    static const bool kMorphOld = std::getenv("OMC_SCRIPT_MORPH_GATE_OLD") != nullptr;
+    if ((tag == "CAbilMorph" || tag == "CAbilMorphPlacement") && cmd == 0)
+        return !kMorphOld && !rules::command_allowed(world_, u.player, abil, "Execute");
+    if (tag != "CAbilBehavior" || cmd != 0) return false;
+    static const bool kCommandOld = std::getenv("OMC_CAST_COMMAND_GATE_OLD") != nullptr;
+    static const bool kForbiddenOld = std::getenv("OMC_SCRIPT_FORBIDDEN_OLD") != nullptr;
+    return !script_command_open(id, abil, "On") || (!kCommandOld && kForbiddenOld && !rules::command_allowed(world_, u.player, abil, "On"));
 }
 
 std::optional<bool> MeleeGame::script_class_order(std::uint32_t id, const std::string& abil, const std::string& tag, int cmd,
@@ -137,10 +145,11 @@ std::optional<bool> MeleeGame::script_class_order(std::uint32_t id, const std::s
             if (drops_site) return dispatch_action(ClientAction{ActionKind::CancelConstruction, {id}});
             if (halts) return human_halt_build(abil);
             if (!aimed && !has_point) return false;
-            world_.set_rally(id, aimed ? world_.units()[target].x : px, aimed ? world_.units()[target].y : py);
+            sim::SetDown::rally(world_, id, target, aimed ? world_.units()[target].x : px, aimed ? world_.units()[target].y : py, queued);
             return true;
         }
     }
+    if (tag == "CAbilSpecialize") return cmd == 0 && world_.restock(id, abil);
     if (tag == "CAbilMerge") return script_merge_order(id, abil, target);
     if (tag == "CAbilBuild" && cmd >= 0 && u.player >= 0) return script_place_order(id, abil, cmd, target, has_point, px, py, queued);
     if (tag == "CAbilBehavior" && (cmd == 0 || cmd == 1) && u.player >= 0 && script_carries(u, abil)) {

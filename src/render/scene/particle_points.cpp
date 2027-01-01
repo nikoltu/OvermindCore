@@ -1,11 +1,19 @@
+#include "clip_blend.hpp"
 #include "particle_build.hpp"
+#include "particle_curve.hpp"
 
 #include <functional>
+#include <shared_mutex>
 #include <unordered_map>
 
 namespace omc::render {
 
 namespace {
+
+bool birth_shelf_old() {
+    static const bool old = std::getenv("OMC_BIRTH_SHELF_OLD") != nullptr;
+    return old;
+}
 
 struct BirthPoseKey {
     std::uint64_t model;
@@ -26,14 +34,63 @@ struct BirthPoseKeyHash {
         return h;
     }
 };
-const std::vector<Mat4>& birth_pose_cached(const formats::Model& m, std::uint32_t seq, int q, float tq, double& misses) {
-    static std::unordered_map<BirthPoseKey, std::vector<Mat4>, BirthPoseKeyHash> cache;
+using BirthPose = std::shared_ptr<const std::vector<Mat4>>;
+
+struct BirthShelf {
+    using Poses = std::unordered_map<BirthPoseKey, BirthPose, BirthPoseKeyHash>;
+    std::shared_mutex lock;
+    Poses fresh, aged;
+};
+
+BirthPose birth_pose_shelved(const formats::Model& m, const BirthPoseKey& key, float tq, double& misses) {
+    constexpr std::size_t kShelves = 16, kFresh = 256;
+    static std::array<BirthShelf, kShelves> shelves;
+    BirthShelf& s = shelves[(BirthPoseKeyHash()(key) * 0x9E3779B97F4A7C15ull) >> 60];
+    BirthPose pose;
+    {
+        const std::shared_lock<std::shared_mutex> hold(s.lock);
+        if (const auto it = s.fresh.find(key); it != s.fresh.end()) return it->second;
+        if (const auto it = s.aged.find(key); it != s.aged.end()) pose = it->second;
+    }
+    if (!pose) {
+        misses += 1;
+        pose = std::make_shared<const std::vector<Mat4>>(pose_world(m, key.seq, tq));
+    }
+    BirthShelf::Poses gone;
+    const std::unique_lock<std::shared_mutex> hold(s.lock);
+    if (s.fresh.size() >= kFresh) {
+        gone.swap(s.aged);
+        s.aged.swap(s.fresh);
+    }
+    return s.fresh.emplace(key, std::move(pose)).first->second;
+}
+
+BirthPose birth_pose_cached(const formats::Model& m, std::uint32_t seq, int q, float tq, double& misses) {
+    static std::shared_mutex lock;
+    static std::unordered_map<BirthPoseKey, BirthPose, BirthPoseKeyHash> cache;
     const BirthPoseKey key{SceneRenderer::model_key(m), m.bones.data(), m.bones.size(), seq, q};
-    auto it = cache.find(key);
-    if (it != cache.end()) return it->second;
-    if (cache.size() >= 8192) cache.clear();
+    if (!birth_shelf_old()) return birth_pose_shelved(m, key, tq, misses);
+    {
+        const std::shared_lock<std::shared_mutex> hold(lock);
+        if (const auto it = cache.find(key); it != cache.end()) return it->second;
+    }
     misses += 1;
-    return cache.emplace(key, pose_world(m, seq, tq)).first->second;
+    auto made = std::make_shared<const std::vector<Mat4>>(pose_world(m, seq, tq));
+    const std::unique_lock<std::shared_mutex> hold(lock);
+    if (cache.size() >= 8192) cache.clear();
+    return cache.emplace(key, std::move(made)).first->second;
+}
+
+const std::vector<Mat4>& birth_pose_near(const formats::Model& m, std::uint32_t seq, int q, float tq, double& misses) {
+    struct Near {
+        BirthPoseKey key{};
+        BirthPose pose;
+    };
+    static thread_local std::array<Near, 256> near;
+    const BirthPoseKey key{SceneRenderer::model_key(m), m.bones.data(), m.bones.size(), seq, q};
+    Near& n = near[(BirthPoseKeyHash()(key) * 0x9E3779B97F4A7C15ull) >> 56];
+    if (!n.pose || !(n.key == key)) n = {key, birth_pose_cached(m, seq, q, tq, misses)};
+    return *n.pose;
 }
 
 struct PointState {
@@ -42,7 +99,7 @@ struct PointState {
     int i;
     float u1, u2, u3;
     bool is_burst;
-    float birth_at = -1.0f, life, speed, age, life01;
+    float birth_at = -1.0f, burst_ms = -1.0f, life, speed, age, life01;
     EmitterBasis at;
     Vec3 dir, c, spawn;
     float size, ur, ur2;
@@ -58,11 +115,6 @@ constexpr float corner[4][2] = {{-1, -1}, {1, -1}, {1, 1}, {-1, 1}};
 
 }
 
-static float key3(float life01, float a, float b, float c, float mid_at) {
-    return life01 < mid_at ? a + (b - a) * (life01 / std::max(mid_at, 1e-4f))
-                           : b + (c - b) * ((life01 - mid_at) / std::max(1.0f - mid_at, 1e-4f));
-}
-
 static bool point_birth(const ParticleSource& src, const Emitter& em, PointState& p) {
     const SceneInstance& inst = src.inst;
     const formats::Model& m = src.m;
@@ -73,7 +125,7 @@ static bool point_birth(const ParticleSource& src, const Emitter& em, PointState
         particle_rng(em.uid ^ 0x9e3779b9u, p.i, ua, ub, uc);
         lb += (pe.lifetime2 - pe.lifetime) * ua;
     }
-    const float age_b = std::fmod(em.tsec + p.u1 * lb, lb);
+    const float age_b = em.age_at(p.u1 * lb, lb);
     float birth_ms = inst.time_ms - age_b * 1000.0f * em.pace;
     float birth_h = em.rate.htime - age_b * 1000.0f * em.pace;
     if (em.rate.hlayer && birth_h < 0.0f) {
@@ -96,7 +148,7 @@ static bool point_birth(const ParticleSource& src, const Emitter& em, PointState
     return true;
 }
 
-static std::map<int, std::vector<Mat4>>::iterator pose_at_birth(ParticleFrame& pf, ParticleSource& src, const Emitter& em, int q) {
+static std::map<int, std::vector<Mat4>>::iterator pose_at_birth(ParticleSource& src, const Emitter& em, int q) {
     const SceneInstance& inst = src.inst;
     const formats::Model& m = src.m;
     static const bool kBirthUncached = std::getenv("OMC_PAR_BIRTH_POSE_UNCACHED") != nullptr;
@@ -119,23 +171,96 @@ static std::map<int, std::vector<Mat4>>::iterator pose_at_birth(ParticleFrame& p
             }
             L.time_ms = t;
         }
-        pf.count.poses_birth += 1;
+        src.out.poses_birth += 1;
         return src.birth_pose.emplace(q, instance_bones_world(inst, pose_world(m, src.seq, tq, -1, 0.0f, &then))).first;
     } else if (kBirthUncached) {
-        pf.count.poses_birth += 1;
+        src.out.poses_birth += 1;
         return src.birth_pose.emplace(q, instance_bones_world(inst, pose_world(m, src.seq, tq))).first;
     } else {
-        const std::vector<Mat4>& local = birth_pose_cached(m, src.seq, q, tq, pf.count.poses_birth);
-        return src.birth_pose.emplace(q, instance_bones_world(inst, local)).first;
+        const std::shared_ptr<const std::vector<Mat4>> local = birth_pose_cached(m, src.seq, q, tq, src.out.poses_birth);
+        return src.birth_pose.emplace(q, instance_bones_world(inst, *local)).first;
     }
 }
 
-static void point_basis(ParticleFrame& pf, ParticleSource& src, const Emitter& em, PointState& p) {
+static bool one_bone_at_birth(const SceneInstance& inst) {
+    static const bool kOld = std::getenv("OMC_PARTICLE_BIRTH_BONE_OLD") != nullptr || std::getenv("OMC_PAR_BIRTH_POSE_UNCACHED") != nullptr;
+    static const bool kBirthGlobalOld = std::getenv("OMC_PAR_BIRTH_GLOBAL_OLD") != nullptr;
+    return !kOld && (kBirthGlobalOld || !glayers(inst)) && inst.beam_bone < 0 && inst.reach_tip_bone < 0;
+}
+
+static bool undo(const Mat4& a, Mat4& out) {
+    const Vec3 x{a.m[0], a.m[1], a.m[2]}, y{a.m[4], a.m[5], a.m[6]}, z{a.m[8], a.m[9], a.m[10]}, at{a.m[12], a.m[13], a.m[14]};
+    const Vec3 rows[3] = {cross(y, z), cross(z, x), cross(x, y)};
+    const float size = dot(x, rows[0]);
+    if (!(std::fabs(size) > 1e-12f)) return false;
+    out = Mat4::identity();
+    for (int r = 0; r < 3; ++r) {
+        out.m[std::size_t(r)] = rows[r].x / size;
+        out.m[std::size_t(4 + r)] = rows[r].y / size;
+        out.m[std::size_t(8 + r)] = rows[r].z / size;
+        out.m[std::size_t(12 + r)] = -dot(rows[r], at) / size;
+    }
+    return true;
+}
+
+static bool hangs_on(const formats::Model& m, std::size_t bone, int part) {
+    int b = int(bone);
+    for (std::size_t hops = 0; b >= 0 && std::size_t(b) < m.bones.size() && hops <= m.bones.size(); ++hops) {
+        if (b == part) return true;
+        b = m.bones[std::size_t(b)].parent;
+    }
+    return false;
+}
+
+static const Mat4* turret_turn(ParticleSource& src, std::size_t bone) {
+    const SceneInstance& inst = src.inst;
+    if (std::size_t(inst.turret_bone) >= src.bw.size() || !hangs_on(src.m, bone, inst.turret_bone)) return nullptr;
+    if (src.turns.empty()) {
+        const Mat4& at = src.bw[std::size_t(inst.turret_bone)];
+        Mat4 back;
+        src.turns.push_back(undo(at, back) ? at * rotation_z(inst.turret_yaw) * back : Mat4::identity());
+    }
+    return &src.turns[0];
+}
+
+static const Mat4* turn_of(ParticleSource& src, std::size_t bone) {
+    const SceneInstance& inst = src.inst;
+    const bool turns = inst.turret_bone >= 0 && inst.turret_yaw != 0.0f;
+    if ((!turns && inst.look.empty()) || turret_lamp_old()) return nullptr;
+    if (inst.look.empty()) return turret_turn(src, bone);
+    if (src.turns.empty()) {
+        const std::vector<Mat4> still = instance_bones_world(inst, pose_world(src.m, src.seq, src.time, -1, 0.0f, glayers(inst)));
+        src.turns = instance_bones_world(inst, pose_world(src.m, src.seq, src.time, inst.turret_bone, inst.turret_yaw, glayers(inst), &inst.look));
+        for (std::size_t b = 0; b < src.turns.size() && b < still.size(); ++b) {
+            Mat4 back;
+            src.turns[b] = undo(still[b], back) ? src.turns[b] * back : Mat4::identity();
+        }
+    }
+    return bone < src.turns.size() ? &src.turns[bone] : nullptr;
+}
+
+static void set_basis(const ParticleFrame& pf, ParticleSource& src, std::size_t bone, const Mat4& born, PointState& p) {
+    const Mat4* const turn = turn_of(src, bone);
+    p.at.set(pf, turn ? *turn * born : born);
+}
+
+static void point_basis(const ParticleFrame& pf, ParticleSource& src, const Emitter& em, PointState& p) {
     const formats::M3Particle& pe = em.pe;
     const int q = int(p.birth_at / 33.333f);
+    if (one_bone_at_birth(src.inst) && !birth_shelf_old()) {
+        const std::vector<Mat4>& bones = birth_pose_near(src.m, src.seq, q, (float(q) + 0.5f) * 33.333f, src.out.poses_birth);
+        if (pe.bone < bones.size()) set_basis(pf, src, pe.bone, src.inst.world * bones[pe.bone], p);
+        return;
+    }
+    if (one_bone_at_birth(src.inst)) {
+        auto kept = src.birth_local.find(q);
+        if (kept == src.birth_local.end()) kept = src.birth_local.emplace(q, birth_pose_cached(src.m, src.seq, q, (float(q) + 0.5f) * 33.333f, src.out.poses_birth)).first;
+        if (pe.bone < kept->second->size()) set_basis(pf, src, pe.bone, src.inst.world * (*kept->second)[pe.bone], p);
+        return;
+    }
     auto bp = src.birth_pose.find(q);
-    if (bp == src.birth_pose.end()) bp = pose_at_birth(pf, src, em, q);
-    if (pe.bone < bp->second.size()) p.at.set(pf, bp->second[pe.bone]);
+    if (bp == src.birth_pose.end()) bp = pose_at_birth(src, em, q);
+    if (pe.bone < bp->second.size()) set_basis(pf, src, pe.bone, bp->second[pe.bone], p);
 }
 
 static bool point_age(const ParticleSource& src, const Emitter& em, PointState& p) {
@@ -151,19 +276,25 @@ static bool point_age(const ParticleSource& src, const Emitter& em, PointState& 
         if (pe.rand_speed2) p.speed += (pe.emission_speed2 - pe.emission_speed) * ub;
     }
     float phase = p.u1 * p.life;
-    p.age = std::fmod(em.tsec + phase, p.life);
+    p.age = em.age_at(phase, p.life);
     if (p.age < 0.0f) p.age += p.life;
     if (p.is_burst) {
-        p.age = (inst.time_ms - em.rate.burst_t) * 0.001f / em.pace;
+        float since = p.burst_ms >= 0.0f ? p.burst_ms : inst.time_ms - em.rate.burst_t;
+        if (since < 0.0f && em.run_s >= 0.0 && inst.looped > 0 && em.rate.clip_len_ms > 0.0f) since += em.rate.clip_len_ms;
+        p.age = since * 0.001f / em.pace;
         if (p.age < 0.0f || p.age >= p.life) return false;
         if ((pe.flags & formats::kParSimulateOnInit) != 0 && inst.alive_ms >= 0.0f) {
-            const float born_alive_ms = inst.alive_ms - (inst.time_ms - em.rate.burst_t) / std::max(inst.clip_rate, 1e-3f);
+            const float born_alive_ms = inst.alive_ms - since / std::max(inst.clip_rate, 1e-3f);
             const float prewarm_ms = std::max(pe.lifetime, pe.lifetime2) * 1000.0f;
             if (born_alive_ms < prewarm_ms) return false;
         }
     }
-    if (inst.emit_end_ms >= 0.0f) {
-        const float born = em.rate.burst_mode ? em.rate.burst_t : p.birth_at >= 0.0f ? p.birth_at : inst.time_ms - p.age * 1000.0f;
+    const float born_ago_ms = p.burst_ms >= 0.0f ? p.burst_ms : p.age * 1000.0f * em.pace;
+    if (em.since_ms >= 0.0f && born_ago_ms > em.since_ms) return false;
+    if (inst.clip_tail) {
+        if (inst.time_ms - born_ago_ms > inst.emit_end_ms) return false;
+    } else if (inst.emit_end_ms >= 0.0f) {
+        const float born = p.burst_ms >= 0.0f ? inst.time_ms - p.burst_ms : em.rate.burst_mode ? em.rate.burst_t : p.birth_at >= 0.0f ? p.birth_at : inst.time_ms - p.age * 1000.0f;
         if (born > inst.emit_end_ms) return false;
     }
     static const bool kBornAfterOld = std::getenv("OMC_PAR_BORN_AFTER_OLD") != nullptr;
@@ -317,12 +448,13 @@ static void place_plain(const Emitter& em, PointState& p) {
 
 static bool point_size(const ParticleFrame& pf, const Emitter& em, PointState& p) {
     const formats::M3Particle& pe = em.pe;
-    p.size = pe.has_color ? key3(p.life01, pe.size_start, pe.size_mid, pe.size_end, pe.size_mid_at)
+    const ParticleCurve size = size_curve(pe);
+    p.size = pe.has_color ? particle_value(size, p.life01, pe.size_start, pe.size_mid, pe.size_end)
                               : pe.size_start + (pe.size_end - pe.size_start) * p.life01;
     float ur3;
     particle_rng(em.uid ^ 0x2545F491u, p.i, p.ur, p.ur2, ur3);
     if (pe.has_tail2 && pe.rand_size2)
-        p.size += (key3(p.life01, pe.size2[0], pe.size2[1], pe.size2[2], pe.size_mid_at) - p.size) * p.ur;
+        p.size += (particle_value(size, p.life01, pe.size2[0], pe.size2[1], pe.size2[2]) - p.size) * p.ur;
     p.size *= em.iscale;
     if (p.size <= 0.0f) return false;
     static const bool kBeyondField = std::getenv("OMC_PARTICLE_BEYOND_FIELD") != nullptr;
@@ -340,19 +472,21 @@ static bool point_colour(const ParticleFrame& pf, const SceneInstance& inst, con
     for (float& ch : p.rgb) ch = 1.0f;
     p.fade = std::sin(3.14159265f * p.life01);
     if (pe.has_color) {
+        const ParticleCurve colour = colour_curve(pe), fading = alpha_curve(pe);
         for (int ch = 0; ch < 3; ++ch)
-            p.rgb[ch] = key3(p.life01, pe.color[0][ch], pe.color[1][ch], pe.color[2][ch], pe.color_mid_at);
-        p.fade = key3(p.life01, pe.color[0][3], pe.color[1][3], pe.color[2][3], pe.alpha_mid_at);
+            p.rgb[ch] = particle_value(colour, p.life01, pe.color[0][ch], pe.color[1][ch], pe.color[2][ch]);
+        p.fade = particle_value(fading, p.life01, pe.color[0][3], pe.color[1][3], pe.color[2][3]);
         if (pe.has_tail2 && pe.rand_color2) {
             for (int ch = 0; ch < 3; ++ch)
-                p.rgb[ch] += (key3(p.life01, pe.color2[0][ch], pe.color2[1][ch], pe.color2[2][ch], pe.color_mid_at) - p.rgb[ch]) * p.ur;
-            p.fade += (key3(p.life01, pe.color2[0][3], pe.color2[1][3], pe.color2[2][3], pe.alpha_mid_at) - p.fade) * p.ur;
+                p.rgb[ch] += (particle_value(colour, p.life01, pe.color2[0][ch], pe.color2[1][ch], pe.color2[2][ch]) - p.rgb[ch]) * p.ur;
+            p.fade += (particle_value(fading, p.life01, pe.color2[0][3], pe.color2[1][3], pe.color2[2][3]) - p.fade) * p.ur;
         }
     }
     float spin = 0.0f;
     if (pe.has_tail2) {
-        spin = key3(p.life01, pe.rot[0], pe.rot[1], pe.rot[2], pe.rot_mid_at);
-        if (pe.rand_rot2) spin += (key3(p.life01, pe.rot2[0], pe.rot2[1], pe.rot2[2], pe.rot_mid_at) - spin) * p.ur2;
+        const ParticleCurve turning = rotation_curve(pe);
+        spin = particle_value(turning, p.life01, pe.rot[0], pe.rot[1], pe.rot[2]);
+        if (pe.rand_rot2) spin += (particle_value(turning, p.life01, pe.rot2[0], pe.rot2[1], pe.rot2[2]) - spin) * p.ur2;
     }
     const float cs = std::cos(spin), sn = std::sin(spin);
     p.spin_c = cs;
@@ -557,11 +691,11 @@ static void ground_quad(const PointState& p, SceneRenderer::ParticleVertex (&q)[
     }
 }
 
-static bool make_point(ParticleFrame& pf, ParticleSource& src, const Emitter& em, PointState& p) {
+static bool make_point(const ParticleFrame& pf, ParticleSource& src, const Emitter& em, PointState& p) {
     const SceneInstance& inst = src.inst;
     const formats::M3Particle& pe = em.pe;
     particle_rng(em.uid, p.i, p.u1, p.u2, p.u3);
-    p.is_burst = em.rate.burst_mode || p.i >= em.rate.n_main;
+    p.is_burst = p.burst_ms >= 0.0f || em.rate.burst_mode || p.i >= em.rate.n_main;
     if (em.rate.history && !p.is_burst && !point_birth(src, em, p)) return false;
     static const bool kBirthPose = std::getenv("OMC_PAR_POSE_NOW") == nullptr;
     if (kBirthPose && p.birth_at >= 0.0f && pe.bone < src.bw.size()) point_basis(pf, src, em, p);
@@ -574,7 +708,7 @@ static bool make_point(ParticleFrame& pf, ParticleSource& src, const Emitter& em
     return true;
 }
 
-static void add_quad(ParticleFrame& pf, const ParticleSource& src, const Emitter& em, const PointState& p) {
+static void add_quad(const ParticleFrame& pf, const ParticleSource& src, const Emitter& em, const PointState& p) {
     const formats::M3Particle& pe = em.pe;
     SceneRenderer::ParticleVertex q[4];
     billboard_quad(pf, em, p, q);
@@ -587,21 +721,38 @@ static void add_quad(ParticleFrame& pf, const ParticleSource& src, const Emitter
     PQuad pq;
     pq.depth = dot(sub(p.c, pf.cam.eye), pf.fwd);
     for (int k = 0; k < 4; ++k) pq.v[k] = q[k];
-    pf.put(em.look.key(), pq);
+    src.out.put(pf, em.key, pq);
 }
 
-void emit_points(ParticleFrame& pf, ParticleSource& src, const Emitter& em) {
+void emit_points(const ParticleFrame& pf, ParticleSource& src, const Emitter& em) {
     const formats::M3Particle& pe = em.pe;
     static const bool kTrailQuads = std::getenv("OMC_PAR_TRAIL_AS_QUADS") != nullptr;
     std::vector<TrailPt> trail_pts;
     const bool as_trail = !kTrailQuads && pe.ptype == 6;
-    for (int k = 0; k < em.rate.n; ++k) {
+    const int quarters = as_trail ? 4 : pf.effect_quarters;
+    const auto add_point = [&](int k, float burst_ms) {
         PointState p(k, em.now);
-        if (!make_point(pf, src, em, p)) continue;
+        p.burst_ms = burst_ms;
+        if (!make_point(pf, src, em, p)) return;
         if (as_trail) trail_pts.push_back({p.age, p.c, p.size, {p.rgb[0], p.rgb[1], p.rgb[2]}, p.fade});
         else add_quad(pf, src, em, p);
+    };
+    for (int k = 0; k < em.rate.n; ++k)
+        if (kept_of_quarters(std::uint64_t(k), quarters)) add_point(k, -1.0f);
+    const int turns = em.rate.bursts_once || em.run_s < 0.0 ? 0 : std::max(0, int(src.inst.looped));
+    const int after = em.rate.n_steady >= 0 ? em.rate.n_steady : em.rate.n_main;
+    int budget = 4096;
+    for (int back = 0; back <= turns && budget > 0; ++back) {
+        const float shift = float(back) * em.rate.clip_len_ms;
+        if (shift - em.rate.clip_len_ms > em.rate.life_max * 1000.0f * em.pace) break;
+        for (const ClipBurst& b : em.rate.bursts) {
+            const float since = src.inst.time_ms - b.at_ms + shift;
+            if (since < 0.0f || since > em.rate.life_max * 1000.0f * em.pace) continue;
+            for (int k = 0; k < b.count && budget > 0; ++k, --budget)
+                if (kept_of_quarters(std::uint64_t(k), quarters)) add_point(after + b.first + k, since);
+        }
     }
-    if (as_trail && trail_pts.size() >= 2) add_trail(pf, em.look, trail_pts);
+    if (as_trail && trail_pts.size() >= 2) add_trail(pf, em.key, trail_pts, src.out);
 }
 
 }

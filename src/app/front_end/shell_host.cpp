@@ -2,6 +2,7 @@
 #include <algorithm>
 
 #include "omc/render/menu_layers.hpp"
+#include "omc/app/player_options.hpp"
 
 #include "page_kit.hpp"
 
@@ -151,25 +152,25 @@ bool ShellHost::wants_cursor(std::uint32_t view_w, std::uint32_t view_h) const {
     return software_cursor && view_w && view_h && cursor_x >= 0.0f && cursor_y >= 0.0f && !omc::platform::touch_hides_cursor();
 }
 
-void ShellHost::paint_cursor(casc::Storage& store, const data::Catalog& cat, const std::string& id, render::MenuLayers& layers, std::uint32_t view_w, std::uint32_t view_h,
+void ShellHost::paint_cursor(casc::Storage& store, const std::optional<data::CursorLook>& look, render::MenuLayers& layers, std::uint32_t view_w, std::uint32_t view_h,
                              std::vector<std::uint8_t>& out) {
-    const auto look = cat.cursor_look(id);
     if (!look) return;
     const IconAtlas::Icon& ic = cursor_icons.get(store, look->texture);
     if (!ic.ok()) return;
+    const float size = cursor_scale(player_options().cursor);
+    const float left = std::floor(cursor_x) - float(look->hotspot_x) * size, top = std::floor(cursor_y) - float(look->hotspot_y) * size;
     if (layers.supported && !render::menu_gpu_layers_old()) {
-        layers.cursor = render::MenuCursor{true, ic.rgba.data(), std::uint32_t(ic.w), std::uint32_t(ic.h), float(int(cursor_x) - look->hotspot_x),
-                                           float(int(cursor_y) - look->hotspot_y)};
+        layers.cursor = render::MenuCursor{true, ic.rgba.data(), std::uint32_t(ic.w), std::uint32_t(ic.h), left, top, size};
         cursor_drawn = true;
         return;
     }
     if (out.size() != std::size_t(view_w) * view_h * 4) out.assign(std::size_t(view_w) * view_h * 4, 0);
-    const int ox = int(cursor_x) - look->hotspot_x, oy = int(cursor_y) - look->hotspot_y;
-    for (int y = 0; y < int(ic.h); ++y)
-        for (int x = 0; x < int(ic.w); ++x) {
+    const int ox = int(std::lround(left)), oy = int(std::lround(top)), wide = int(std::lround(float(ic.w) * size)), high = int(std::lround(float(ic.h) * size));
+    for (int y = 0; y < high; ++y)
+        for (int x = 0; x < wide; ++x) {
             const int px = ox + x, py = oy + y;
             if (px < 0 || py < 0 || px >= int(view_w) || py >= int(view_h)) continue;
-            const std::size_t si = (std::size_t(y) * ic.w + std::size_t(x)) * 4;
+            const std::size_t si = (std::size_t(y) * ic.h / std::size_t(high) * ic.w + std::size_t(x) * ic.w / std::size_t(wide)) * 4;
             const float sa = float(ic.rgba[si + 3]) / 255.0f;
             if (sa <= 0.0f) continue;
             const std::size_t di = (std::size_t(py) * view_w + std::size_t(px)) * 4;

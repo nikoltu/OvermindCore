@@ -10,10 +10,19 @@
 #include "omc/app/shell_ui.hpp"
 #include "omc/app/ui_icons.hpp"
 #include "omc/app/ui_theme.hpp"
+#include "omc/core/install_ids.hpp"
 #include "omc/render/font_ttf.hpp"
 #include "omc/render/input.hpp"
 
 namespace omc::app::shell {
+
+using install_ids::kSoundHover;
+using install_ids::kSoundButton;
+using install_ids::kSoundCheck;
+using install_ids::kSoundRow;
+using install_ids::kSoundMenuOpen;
+using install_ids::kSoundMenuClose;
+using install_ids::kSoundMenuPick;
 
 struct Rect {
     int x0 = 0, y0 = 0, x1 = 0, y1 = 0;
@@ -57,6 +66,7 @@ struct Opts {
     int force = 0;
     bool bare = false;
     bool warn = false;
+    std::uint32_t locked = 0;
     const std::vector<theme::Rgb>* swatches = nullptr;
 };
 
@@ -95,12 +105,14 @@ struct UiState {
     int text_dropped = 0;
     std::vector<Control> order;
     std::map<std::string, std::pair<int, int>> list_metrics;
+    std::map<std::string, int> list_pitch;
     struct DropScroll {
         Rect area;
         int pitch = 0, shown = 0, last_first = 0;
     } drop;
     std::map<std::string, int> num;
     std::map<std::string, std::string> str;
+    std::vector<std::string> sounds;
     void reset_screen();
 };
 
@@ -221,10 +233,12 @@ public:
     void set_pulldown_template(std::string t) { pulldown_tpl_ = std::move(t); }
     const std::string& pulldown_template() const { return pulldown_tpl_; }
     bool pulldown_warn() const { return pulldown_warn_; }
+    std::uint32_t pulldown_locked() const { return pulldown_locked_; }
     UiSkin* skin() const { return skin_; }
     void scrollbar(const std::string& list_id, Rect r);
     void publish_region(const std::string& id, Rect r, const std::string& label = {});
     bool show_badges = true;
+    bool chat_bar_drawn = false;
     std::function<std::string()> paste;
 
     void open_modal(const std::string& id) { st_.modal = id; st_.focus.clear(); }
@@ -252,6 +266,7 @@ private:
     bool live() const;
     Hit interact(const std::string& id, Rect r, const Opts& o, const std::string& label, bool focusable, bool own_layer = false);
     void add_focus(const std::string& id, Rect r, const Opts& o, bool takes_lr, bool takes_ud);
+    bool say(bool acted, const char* sound);
     int text_em(Rect r, const std::string& s, theme::Type role) const;
     void label_in(Rect r, const std::string& s, theme::Type role, theme::Rgb c, Align a, int dy = 0);
     Look look(const std::string& id, Rect r, const Opts& o) const;
@@ -270,6 +285,7 @@ private:
     UiSkin* skin_ = nullptr;
     std::string pulldown_tpl_;
     bool pulldown_warn_ = false;
+    std::uint32_t pulldown_locked_ = 0;
     ShellKeys keys_;
     float map_x(float x) const;
     float scale_ = 1.0f;
@@ -289,6 +305,7 @@ private:
     bool double_clicked_ = false;
     bool swallow_ = false;
     bool commit_edit_ = false;
+    bool hot_enabled_ = false, pointer_moved_ = false;
     std::string focus_hint_;
     bool in_modal_ = false;
     bool finished_ = false;

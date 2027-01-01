@@ -1,5 +1,7 @@
 #include "omc/formats/placed_objects.hpp"
 
+#include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <string>
@@ -30,10 +32,26 @@ PlacedObjects parse_placed_objects(const std::vector<std::uint8_t>& objects_xml)
         pu.player = std::atoi(u->attr_or("Player", "0").c_str());
         if (const std::string* v = u->attr("Variation")) pu.variation = std::atoi(v->c_str());
         pu.id = std::atoi(u->attr_or("Id", "0").c_str());
+        if (const std::string* v = u->attr("Resources")) pu.resources = std::atoi(v->c_str());
+        pu.resources_at[0] = pu.resources;
+        const auto level_of = [](const core::XmlNode& at) { return std::size_t(std::clamp(std::atoi(at.attr_or("Index", "0").c_str()), 0, 4)); };
+        for (const core::XmlNode* at : u->elements("Resources"))
+            if (const std::size_t level = level_of(*at)) pu.resources_at[level] = std::atoi(at->attr_or("Value", "-1").c_str());
+        for (const core::XmlNode* at : u->elements("AIActive"))
+            if (const std::size_t level = level_of(*at)) pu.absent_at[level] = at->attr_or("Value", "1") == "0";
+        for (const core::XmlNode* at : u->elements("AIRebuild"))
+            if (const std::string* v = at->attr("Value")) pu.rebuild_at[level_of(*at)] = std::atoi(v->c_str());
+        pu.rebuild = pu.rebuild_at[0];
+        for (const core::XmlNode* f : u->elements("AIFlag"))
+            if (f->attr_or("Index", "") == "IsUseable") pu.static_guard = f->attr_or("Value", "1") == "0";
         for (const core::XmlNode* f : u->elements("Flag")) {
             const bool on = f->attr_or("Value", "") != "0";
             if (f->attr_or("Index", "") == "UnitNoCreate") pu.no_create = on;
             if (f->attr_or("Index", "") == "UnitHidden") pu.hidden = on;
+        }
+        for (const core::XmlNode* t : u->elements("Texture")) {
+            if (t->attr_or("TexSlot", "") == "main") pu.look = t->attr_or("TexProps", "");
+            if (const std::string link = t->attr_or("TexLink", ""); !link.empty()) pu.decal = link;
         }
         out.units.push_back(std::move(pu));
     }
@@ -71,6 +89,7 @@ PlacedObjects parse_placed_objects(const std::vector<std::uint8_t>& objects_xml)
         detail::parse_vec3(pt->attr_or("Position", ""), pp.x, pp.y, pp.z);
         pp.rotation = std::strtof(pt->attr_or("Rotation", "0").c_str(), nullptr);
         pp.id = std::atoi(pt->attr_or("Id", "0").c_str());
+        if (pp.type == "NoFlyZone") pp.no_fly = std::strtof(pt->attr_or("PathingRadiusHard", "0").c_str(), nullptr);
         if (pp.type == "StartLoc") out.start_locations.emplace_back(pp.x, pp.y);
         out.points.push_back(std::move(pp));
     }
@@ -88,9 +107,22 @@ PlacedObjects parse_placed_objects(const std::vector<std::uint8_t>& objects_xml)
         pc.rotation = std::strtof(c->attr_or("Rotation", "0").c_str(), nullptr);
         for (const core::XmlNode* v : c->elements("CameraValue"))
             pc.values.emplace_back(v->attr_or("Index", ""), std::strtof(v->attr_or("Value", "0").c_str(), nullptr));
+        if (!pc.values.empty() && pc.z != 0.0f) pc.values.emplace_back(kCameraPlacedZ, pc.z);
+        if (!pc.values.empty() && tz != 0.0f) pc.values.emplace_back(kCameraTargetZ, tz);
+        for (const core::XmlNode* f : c->elements("Flag"))
+            if (f->attr_or("Index", "") == kCameraHeightAbsolute && f->attr_or("Value", "") != "0") pc.values.emplace_back(kCameraHeightAbsolute, 1.0f);
         out.cameras.push_back(std::move(pc));
     }
     return out;
+}
+
+void settle_level(PlacedObjects& objects, int level) {
+    const std::size_t at = std::size_t(std::clamp(level, 1, 4));
+    for (PlacedUnit& pu : objects.units) {
+        pu.absent = pu.absent_at[at];
+        pu.resources = pu.resources_at[at] >= 0 ? pu.resources_at[at] : pu.resources_at[0];
+        pu.rebuild = pu.rebuild_at[at] >= 0 ? pu.rebuild_at[at] : pu.rebuild_at[0];
+    }
 }
 
 }

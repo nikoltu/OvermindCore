@@ -128,6 +128,19 @@ struct PaintedPathing {
                 if (cells[size_t(row0 + dy) * kStride + col0 + dx] == 0) return true;
         return false;
     }
+    bool cell_pathable(uint32_t x, uint32_t y) const {
+        if (empty()) return false;
+        const uint32_t row0 = 2u * y, col0 = 4u * x;
+        if (row0 + 1 >= kRows || col0 + 3 >= kStride) return false;
+        uint32_t open = 0;
+        for (uint32_t dy = 0; dy < 2; ++dy)
+            for (uint32_t dx = 0; dx < 4; ++dx) {
+                const uint8_t mark = cells[size_t(row0 + dy) * kStride + col0 + dx];
+                if (mark == 0) return false;
+                if (mark == 0x81) ++open;
+            }
+        return open >= 4;
+    }
     static PaintedPathing parse(const std::vector<uint8_t>& data);
 };
 

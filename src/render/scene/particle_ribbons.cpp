@@ -1,4 +1,5 @@
 #include "particle_build.hpp"
+#include "clip_blend.hpp"
 
 
 namespace omc::render {
@@ -38,7 +39,7 @@ static float three_point(float a, float b, float c, float t) {
     return t < 0.5f ? a + (b - a) * (t * 2.0f) : b + (c - b) * ((t - 0.5f) * 2.0f);
 }
 
-void add_trail(ParticleFrame& pf, const EmitterLook& look, std::vector<TrailPt>& trail_pts) {
+void add_trail(const ParticleFrame& pf, const PKey& key, std::vector<TrailPt>& trail_pts, QuadRuns& out) {
     std::sort(trail_pts.begin(), trail_pts.end(), [](const TrailPt& a, const TrailPt& b) { return a.age < b.age; });
     const float span = std::max(trail_pts.back().age - trail_pts.front().age, 1e-4f);
     for (std::size_t k = 0; k + 1 < trail_pts.size(); ++k) {
@@ -73,7 +74,7 @@ void add_trail(ParticleFrame& pf, const EmitterLook& look, std::vector<TrailPt>&
         PQuad pq;
         pq.depth = dot(sub(p0.c, pf.cam.eye), pf.fwd);
         for (int kk = 0; kk < 4; ++kk) pq.v[kk] = q[kk];
-        pf.put(look.key(), pq);
+        out.put(pf, key, pq);
     }
 }
 
@@ -123,8 +124,8 @@ static void ribbon_look(const ParticleFrame& pf, const ParticleSource& src, int 
     static const bool kRibUnlitOld = std::getenv("OMC_RIBBON_UNLIT_OLD") != nullptr;
     r.lit = !kRibUnlitOld && std::string(used) == "Diffuse" && (m.materials[size_t(rm)].flags & 0x10u) == 0 &&
            r.blend != formats::kBlendAdd && r.blend != formats::kBlendAlphaAdd && pf.sr.tunables().rig.present;
-    material_anim(m, rm, inst.seq, inst.time_ms, r.anim, &inst.global_layers);
-    material_uv_xform(m, rm, inst.seq, inst.time_ms, r.uvx, &inst.global_layers);
+    material_anim_now(inst, rm, r.anim);
+    material_uv_now(inst, rm, r.uvx);
 }
 
 static void ribbon_team(ParticleFrame& pf, const ParticleSource& src, Ribbon& r) {
@@ -143,14 +144,13 @@ static void ribbon_team(ParticleFrame& pf, const ParticleSource& src, Ribbon& r)
 
 static void ribbon_width(const ParticleSource& src, Ribbon& r) {
     const SceneInstance& inst = src.inst;
-    const formats::Model& m = src.m;
     const formats::M3Ribbon& rb = r.rb;
     const float cs = std::cos(r.uvx[2]), sn = std::sin(r.uvx[2]);
     r.uv_c = cs;
     r.uv_s = sn;
     for (int k = 0; k < 3; ++k) r.w3[k] = rb.width[k];
     if (rb.width_flags && inst.seq >= 0)
-        animated_layer_field(m, src.seq, rb.width_interp, rb.width_flags, rb.width_id, inst.time_ms, 3, rb.width, r.w3, glayers(inst));
+        layer_field_now(inst, rb.width_interp, rb.width_flags, rb.width_id, 3, rb.width, r.w3);
     static const bool kTubeHalf = std::getenv("OMC_RIBBON_TUBE_HALF_WIDTH") != nullptr;
     static const bool kV6WidthOld = std::getenv("OMC_RIBBON_V6_WIDTH_OLD") != nullptr;
     static const bool kV9WidthOld = std::getenv("OMC_ACTOR_VISUALS_OLD") != nullptr;
@@ -230,12 +230,12 @@ static void ribbon_point(const ParticleFrame& pf, const Ribbon& r, RibbonPoint& 
     }
 }
 
-static void add_ring(ParticleFrame& pf, const Ribbon& r, const RibbonPoint& at, int n, const RibbonRing& tube_prev, const RibbonRing& ring) {
+static void add_ring(ParticleFrame& pf, QuadRuns& out, const Ribbon& r, const RibbonPoint& at, int n, const RibbonRing& tube_prev, const RibbonRing& ring) {
     for (int j = 0; j < n; ++j) {
         PQuad pq;
         pq.depth = dot(sub(at.P, pf.cam.eye), pf.fwd);
         pq.v[0] = tube_prev[size_t(j)]; pq.v[1] = tube_prev[size_t(j) + 1]; pq.v[2] = ring[size_t(j) + 1]; pq.v[3] = ring[size_t(j)];
-        pf.put(r.key(), pq);
+        out.put(pf, r.key(), pq);
     }
 }
 
@@ -356,7 +356,7 @@ static void add_strip(ParticleFrame& pf, const ParticleSource& src, const Ribbon
                        (prev[0].pos[2] + v[1].pos[2]) * 0.5f};
         pq.depth = dot(sub(mid, pf.cam.eye), pf.fwd);
         pq.v[0] = prev[0]; pq.v[1] = prev[1]; pq.v[2] = v[1]; pq.v[3] = v[0];
-        pf.put(r.key(), pq);
+        src.out.put(pf, r.key(), pq);
     }
     prev[0] = v[0];
     prev[1] = v[1];
@@ -370,7 +370,8 @@ void add_ribbon(ParticleFrame& pf, const ParticleSource& src, const formats::M3R
     if (const int rm = formats::ribbon_material(m, rb); rm >= 0) ribbon_look(pf, src, rm, r);
     ribbon_team(pf, src, r);
     ribbon_width(src, r);
-    if (!ribbon_ends(src, r)) return;
+    if (!ribbon_ends(src, r) || (src.inst.scenery && pf.ribbons >= pf.most_ribbons)) return;
+    const std::size_t before = src.out.quads.size();
     ribbon_tangents(pf, src, r);
     SceneRenderer::ParticleVertex prev[2];
     thread_local RibbonRing tube_prev, ring;
@@ -386,9 +387,10 @@ void add_ribbon(ParticleFrame& pf, const ParticleSource& src, const formats::M3R
             continue;
         }
         const int n = half ? half_tube(pf, r, at, ring) : full_tube(pf, src, r, at, ring);
-        if (at.k > 0) add_ring(pf, r, at, n, tube_prev, ring);
+        if (at.k > 0) add_ring(pf, src.out, r, at, n, tube_prev, ring);
         std::swap(tube_prev, ring);
     }
+    if (src.out.quads.size() > before) ++pf.ribbons;
 }
 
 }

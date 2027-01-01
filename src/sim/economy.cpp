@@ -2,13 +2,34 @@
 
 #include <cstdlib>
 
+#include "omc/sim/custom_resource.hpp"
+#include "omc/sim/script_access.hpp"
 #include "omc/sim/weapon.hpp"
 
 namespace omc::sim {
 
+namespace {
+
+bool out_of_sight(const Unit& node) {
+    static const bool kOld = std::getenv("OMC_HIDDEN_NODE_OLD") != nullptr;
+    return node.hidden && !kOld;
+}
+
+bool used_up(const Unit& node) {
+    static const bool kOld = std::getenv("OMC_GATHER_REMOVED_OLD") != nullptr;
+    return node.resource_left <= 0 || (!kOld && !node.alive && !node.is_gas);
+}
+
+}
+
 void World::return_dead_carry() {
     for (Unit& u : units_) {
         if (u.alive || u.carrying <= 0) continue;
+        if (u.carry_kind != 0) {
+            u.carrying = 0;
+            u.carry_kind = 0;
+            continue;
+        }
         if (u.carry_source < units_.size()) {
             Unit& node = units_[u.carry_source];
             if (node.alive) node.resource_left += u.carrying;
@@ -26,6 +47,33 @@ struct World::Harvest {
         if (!u.orders.empty() && u.orders.front().type == OrderType::Gather) u.orders.erase(u.orders.begin());
     }
 
+    void stage(std::int32_t command, std::int32_t at, std::uint32_t target) const {
+        ScriptAccess::tap_stage(world, {u.id, kNoAbility, target, command, at});
+    }
+
+    void follow_kind() {
+        const Unit* m = u.gather_target < world.units_.size() ? &world.units_[u.gather_target] : nullptr;
+        if (m && m->alive && m->resource_left > 0) u.gathers_kind = m->resource_kind;
+        if (u.mine_cd.raw() > 0 && u.extract_from != (m && m->resource_kind != 0 ? u.gather_target : kNoTarget)) {
+            u.mine_cd = Fixed();
+            if (u.extract_from != kNoTarget && !harvest_cancel_old()) stage(kGatherCommand, kStageCancel, u.extract_from);
+            u.extract_from = kNoTarget;
+        }
+    }
+
+    void extract(Unit& m) {
+        u.extract_from = kNoTarget;
+        const int32_t amt = m.resource_left < m.yield_amount ? m.resource_left : m.yield_amount;
+        if (!m.alive || amt <= 0) return;
+        m.resource_left -= amt;
+        if (m.resource_left <= 0) m.alive = false;
+        u.carrying = amt;
+        u.carry_source = m.id;
+        u.return_delay = m.return_delay;
+        ScriptAccess::take_custom_load(world, u, m);
+        stage(kReturnCommand, kStageWaitToReturn, kNoTarget);
+    }
+
     void mine() {
         u.mine_cd = u.mine_cd - dt;
         if (u.mine_cd.raw() <= 0) {
@@ -33,10 +81,13 @@ struct World::Harvest {
             u.in_gas_structure = false;
             if (u.gather_target < world.units_.size()) {
                 Unit& m = world.units_[u.gather_target];
+                if (m.resource_kind != 0) return extract(m);
                 int32_t amt = (u.carry_override && u.carry_amount > 0)
                                   ? u.carry_amount
                                   : (m.yield_amount > 0 ? m.yield_amount
                                                         : (u.carry_amount > 0 ? u.carry_amount : 5));
+                if (m.is_gas && !u.carry_override) amt += world.worker_research(u).gas_bonus;
+                if (used_up(m)) return;
                 if (m.resource_left < amt) amt = m.resource_left;
                 u.carrying = amt;
                 u.carry_source = u.gather_target;
@@ -46,6 +97,7 @@ struct World::Harvest {
                     world.events_.resource_empty_log.push_back(
                         ResourceEmptyEvent{u.player, m.id, m.x, m.y, m.is_gas});
                 if (m.resource_left <= 0 && !m.is_gas) m.alive = false;
+                if (amt > 0) stage(kReturnCommand, kStageWaitToReturn, kNoTarget);
             }
         }
     }
@@ -57,8 +109,8 @@ struct World::Harvest {
         uint32_t best = kNoTarget;
         Fixed bd;
         for (const Unit& o : world.units_) {
-            if (o.resource_left <= 0) continue;
-            if (o.is_gas != u.gathers_gas) continue;
+            if (used_up(o) || out_of_sight(o)) continue;
+            if (o.is_gas != u.gathers_gas || o.resource_kind != u.gathers_kind) continue;
             if (ordered_gas && !world.gas_node_harvestable(o, u.player)) continue;
             if (near_old) {
                 const Fixed rx = o.x - ref_x, ry = o.y - ref_y;
@@ -84,14 +136,15 @@ struct World::Harvest {
         }
         if ((!ordered_gas || u.gather_target == kNoTarget) &&
             (u.gather_target == kNoTarget || u.gather_target >= world.units_.size() ||
-             world.units_[u.gather_target].resource_left <= 0)) {
+             used_up(world.units_[u.gather_target]))) {
             static const bool kGatherIdleOld = std::getenv("OMC_GATHER_IDLE_OLD") != nullptr;
             const bool near_old = !kGatherIdleOld && u.acquire_radius.raw() > 0 && u.gather_target < world.units_.size();
-            const uint32_t best = nearest_node(ordered_gas, near_old);
+            const uint32_t best = u.gathers_kind != 0 && !near_old ? kNoTarget : nearest_node(ordered_gas, near_old);
             if (best != kNoTarget || !near_old) u.gather_target = best;
             if (best == kNoTarget && u.carrying <= 0 && !kGatherIdleOld) {
                 u.in_gas_structure = false;
                 u.gather_target = kNoTarget;
+                u.gathers_kind = 0;
                 drop_order();
                 return false;
             }
@@ -123,30 +176,20 @@ struct World::Harvest {
         return best;
     }
 
-    bool touches_footprint(const Unit& d) const {
-        int ocx, ocy;
-        world.nav_.to_cell(d.x, d.y, ocx, ocy);
-        const Fixed half = Fixed::from_raw(world.nav_.cell_size().raw() / 2);
-        const Fixed touch = u.radius + Fixed::from_ratio(1, 8);
-        for (const auto& [ox, oy] : d.footprint_offsets) {
-            Fixed cx, cy;
-            world.nav_.cell_center(ocx + int(ox), ocy + int(oy), cx, cy);
-            Fixed ex = u.x > cx ? u.x - cx : cx - u.x;
-            Fixed ey = u.y > cy ? u.y - cy : cy - u.y;
-            ex = ex > half ? ex - half : Fixed();
-            ey = ey > half ? ey - half : Fixed();
-            if (ex * ex + ey * ey <= touch * touch) return true;
-        }
-        return false;
-    }
-
     void deliver() {
-        if (u.gathers_gas) world.player(u.player).gas += u.carrying;
-        else world.player(u.player).minerals += u.carrying;
-        if (world.stat_sink_) world.stat_sink_->on_income(u.player, u.gathers_gas ? 0 : u.carrying, u.gathers_gas ? u.carrying : 0);
+        if (u.carry_kind != 0) ScriptAccess::drop_custom_load(world, u);
+        else earn();
         u.carrying = 0;
         world.last_progress_tick_ = world.tick_;
         u.return_cd = u.return_delay;
+        stage(kReturnCommand, kStageDropOff, u.home_depot);
+    }
+
+    void earn() {
+        Player& p = world.player(u.player);
+        (u.gathers_gas ? p.gas : p.minerals) += u.carrying;
+        (u.gathers_gas ? p.gas_collected : p.minerals_collected) += u.carrying;
+        if (world.stat_sink_) world.stat_sink_->on_income(u.player, u.gathers_gas ? 0 : u.carrying, u.gathers_gas ? u.carrying : 0);
     }
 
     void bring_home() {
@@ -164,8 +207,8 @@ struct World::Harvest {
         Unit& d = world.units_[u.home_depot];
         if (!(d.flying ? d.drop_off_air : d.drop_off_ground) || d.land_early) return;
         Fixed reach = u.radius + d.radius + Fixed::from_ratio(1, 4);
-        bool at_dropoff = dist2(u, d) <= reach * reach;
-        if (!at_dropoff && world.rules_.return_dock_footprint && !d.footprint_offsets.empty() && world.nav_.configured()) at_dropoff = touches_footprint(d);
+        const bool at_dropoff = d.footprint_offsets.empty() ? within_reach(world.nav_, u, d, reach)
+                                                            : dist2(u, d) <= reach * reach || (world.rules_.return_dock_footprint && touches_body(world.nav_, u, d));
         if (at_dropoff) {
             deliver();
         } else {
@@ -204,10 +247,10 @@ struct World::Harvest {
 
     Dock dock_at(const Unit& m, Fixed reach) const {
         Dock at;
-        at.docked = dist2(u, m) <= reach * reach;
+        at.docked = m.footprint_offsets.empty() ? within_reach(world.nav_, u, m, reach) : dist2(u, m) <= reach * reach;
         if (world.rules_.gas_worker_inside && m.is_gas && !m.footprint_offsets.empty()) dock_at_gas(m, at);
         if (!at.gas_fp && world.rules_.gather_dock_footprint && !m.footprint_offsets.empty() && world.nav_.configured()) {
-            at.docked = touches_footprint(m);
+            at.docked = touches_body(world.nav_, u, m);
         }
         return at;
     }
@@ -254,7 +297,7 @@ struct World::Harvest {
         std::uint32_t best = kNoTarget;
         Fixed best_d2;
         for (const Unit& o : world.units_) {
-            if (!o.alive || o.resource_left <= 0 || o.id == m.id || o.is_gas != m.is_gas) continue;
+            if (!o.alive || o.resource_left <= 0 || out_of_sight(o) || o.id == m.id || !same_resource(o, m)) continue;
             const Fixed dx = o.x - m.x, dy = o.y - m.y;
             if (dx * dx + dy * dy > rr * rr) continue;
             int assigned = 0;
@@ -284,7 +327,7 @@ struct World::Harvest {
         Fixed best_d2;
         const Fixed rr = u.acquire_radius;
         for (const Unit& o : world.units_) {
-            if (!o.alive || o.resource_left <= 0 || o.id == u.gather_target || o.is_gas) continue;
+            if (!o.alive || o.resource_left <= 0 || out_of_sight(o) || o.id == u.gather_target || !same_resource(o, m)) continue;
             const Fixed dx = o.x - m.x, dy = o.y - m.y;
             const Fixed d2 = dx * dx + dy * dy;
             if (d2 > rr * rr) continue;
@@ -306,8 +349,8 @@ struct World::Harvest {
         for (int pass = 0; pass < 2 && best == kNoTarget; ++pass) {
             if (pass == 1 && under_max_here) break;
             for (const Unit& o : world.units_) {
-                if (!o.alive || o.resource_left <= 0 || o.id == u.gather_target) continue;
-                if (o.is_gas != m.is_gas) continue;
+                if (!o.alive || o.resource_left <= 0 || out_of_sight(o) || o.id == u.gather_target) continue;
+                if (!same_resource(o, m)) continue;
                 if (world.rules_.gas_harvest_ordered && o.is_gas) continue;
                 const Fixed dx = o.x - m.x, dy = o.y - m.y;
                 const Fixed d2 = dx * dx + dy * dy;
@@ -343,6 +386,8 @@ struct World::Harvest {
                                                  : Fixed::parse(m.is_gas ? "1.981" : "2.786"));
         if (u.mine_time_mult.raw() > 0) u.mine_cd = u.mine_cd * u.mine_time_mult;
         if (world.rules_.gas_worker_inside && m.is_gas && u.mine_cd.raw() > 0) u.in_gas_structure = true;
+        if (m.resource_kind != 0) u.extract_from = m.id;
+        stage(kGatherCommand, kStageHarvest, m.id);
     }
 
     void leave_stalled(const Unit& m) {
@@ -351,7 +396,7 @@ struct World::Harvest {
         Fixed best_d2;
         const Fixed rr = u.acquire_radius;
         for (const Unit& o : world.units_) {
-            if (!o.alive || o.resource_left <= 0 || o.id == u.gather_target || o.is_gas != m.is_gas) continue;
+            if (!o.alive || o.resource_left <= 0 || out_of_sight(o) || o.id == u.gather_target || !same_resource(o, m)) continue;
             if (world.rules_.gas_harvest_ordered && o.is_gas) continue;
             const Fixed dx = o.x - u.x, dy = o.y - u.y, d2 = dx * dx + dy * dy;
             if (d2 > rr * rr) continue;
@@ -397,6 +442,7 @@ struct World::Harvest {
 
 void World::step_gather(Unit& u, Fixed dt) {
     Harvest h{*this, u, dt};
+    h.follow_kind();
     if (u.mine_cd.raw() > 0) return h.mine();
     if (u.return_cd.raw() > 0) {
         u.return_cd = u.return_cd - dt;
@@ -412,7 +458,7 @@ uint32_t World::nearest_mineral_node(Fixed x, Fixed y) const {
     Fixed best;
     for (uint32_t i = 0; i < units_.size(); ++i) {
         const Unit& n = units_[i];
-        if (!n.alive || n.resource_left <= 0 || n.is_gas) continue;
+        if (!n.alive || n.resource_left <= 0 || n.is_gas || n.resource_kind != 0 || out_of_sight(n)) continue;
         const Fixed dx = n.x - x, dy = n.y - y;
         const Fixed d2 = dx * dx + dy * dy;
         if (node == kNoTarget || d2 < best) { best = d2; node = i; }

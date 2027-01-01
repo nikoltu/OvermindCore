@@ -3,12 +3,21 @@
 #include <cstdlib>
 #include <functional>
 
+#include "omc/core/env_once.hpp"
 #include "omc/core/xml.hpp"
 #include "omc/data/behavior_layers.hpp"
 #include "omc/data/economy.hpp"
 #include "omc/sim/weapon.hpp"
 
 namespace omc::app {
+
+std::uint32_t rare_attr_bit(const std::string& name) {
+    if (OMC_ENV_ONCE("OMC_RARE_ATTRIBUTE_OLD")) return 0;
+    if (name == "Heroic") return sim::kAttrHeroic;
+    if (name == "Robotic") return sim::kAttrRobotic;
+    if (name == "Hover") return sim::kAttrHover;
+    return 0;
+}
 
 std::uint32_t filter_attr_bit(const std::string& tok) {
     if (tok == "Light") return sim::kAttrLight;
@@ -18,7 +27,7 @@ std::uint32_t filter_attr_bit(const std::string& tok) {
     if (tok == "Massive") return sim::kAttrMassive;
     if (tok == "Psionic") return sim::kAttrPsionic;
     if (tok == "Structure") return sim::kAttrStructure;
-    return 0;
+    return rare_attr_bit(tok);
 }
 
 void buff_attr_bonus(const data::Catalog::BehaviorBuff& bb, std::uint32_t& attr, Fixed& amount) {
@@ -89,6 +98,8 @@ Fixed cabil_life(const data::Catalog& cat, const std::string& id) {
     return result;
 }
 
+Fixed ability_life_cost(const data::Catalog& cat, const std::string& abil_id) { return cabil_life(cat, abil_id); }
+
 Fixed cabil_cooldown(const data::Catalog& cat, const std::string& id) {
     Fixed result;
     for (const core::XmlNode& c : cat.resolved("CAbil", id)) {
@@ -105,8 +116,27 @@ Fixed cabil_cooldown(const data::Catalog& cat, const std::string& id) {
     return result;
 }
 
+static std::string cabil_cooldown_link(const data::Catalog& cat, const std::string& id) {
+    std::string link;
+    for (const core::XmlNode& c : cat.resolved("CAbil", id)) {
+        if (c.name != "Cost") continue;
+        for (const core::XmlNode& cd : c.children) {
+            if (cd.name != "Cooldown") continue;
+            link = cd.attr_or("Link", link);
+            for (const core::XmlNode& f : cd.children)
+                if (f.name == "Link") link = f.attr_or("value", link);
+        }
+    }
+    if (link.empty()) return id;
+    return link.rfind("Abil/", 0) == 0 ? link.substr(5) : link;
+}
+
 Fixed ability_energy_cost(const data::Catalog& cat, const std::string& abil_id) {
     return cabil_energy(cat, abil_id);
+}
+std::uint32_t ability_clock(const data::Catalog& cat, const std::string& abil_id) {
+    static const bool kOld = std::getenv("OMC_CLOCK_BY_NAME_OLD") != nullptr;
+    return kOld ? 0 : behavior_id_hash(cabil_cooldown_link(cat, abil_id));
 }
 Fixed ability_cooldown_sec(const data::Catalog& cat, const std::string& abil_id) {
     return cabil_cooldown(cat, abil_id);
@@ -116,8 +146,19 @@ std::uint8_t ability_target_excluded_rel(const data::Catalog& cat, const std::st
     return target_filter_excluded_rel(cat, abil_id, authored);
 }
 
+static std::string first_effect_aim(const data::Catalog& cat, const std::string& root) {
+    const std::string kind = cat.effect_subclass(root);
+    if (kind == "Teleport" && effect_cap_value(cat, root, "TargetLocation") == "TargetUnit" && !OMC_ENV_ONCE("OMC_TELEPORT_UNIT_AIM_OLD")) return "Unit";
+    if (kind != "EnumArea" && kind != "CreatePersistent") return {};
+    const std::string at = effect_cap_value(cat, root, kind == "EnumArea" ? "ImpactLocation" : "WhichLocation");
+    if (at == "TargetPoint") return "Point";
+    if (at == "TargetUnit") return "Unit";
+    if (at == "TargetUnitOrPoint") return "UnitOrPoint";
+    return !at.empty() ? std::string() : kind == "EnumArea" ? "UnitOrPoint" : "Point";
+}
+
 AbilTargetMode ability_target_mode(const data::Catalog& cat, const std::string& abil_id) {
-    if (const auto* e = cat.find("CAbil", abil_id); e && e->tag == "CAbilEffectInstant")
+    if (const auto* e = cat.find("CAbil", abil_id); e && (e->tag == "CAbilEffectInstant" || (e->tag == "CAbilSpecialize" && !std::getenv("OMC_MINE_RESTOCK_OLD"))))
         return AbilTargetMode::Instant;
     static const bool kTargetModeOld = std::getenv("OMC_ABIL_TARGET_MODE_OLD") != nullptr;
     if (!kTargetModeOld) {
@@ -128,13 +169,17 @@ AbilTargetMode ability_target_mode(const data::Catalog& cat, const std::string& 
             const std::string root = cat.cabil_effect_link(abil_id);
             if (!kBlindModeOld && cat.effect_subclass(root).empty()) return AbilTargetMode::Instant;
             std::string loc = cat.scalar("CEffect", root, "TargetLocationType").value_or("");
-            if (!kBlindModeOld && loc.empty() && cat.effect_subclass(root) == "CreatePersistent")
+            static const bool kEitherOld = std::getenv("OMC_UNIT_OR_POINT_OLD") != nullptr;
+            const std::string aim = kEitherOld || !loc.empty() ? std::string() : first_effect_aim(cat, root);
+            if (!kBlindModeOld && loc.empty() && aim.empty() && cat.effect_subclass(root) == "CreatePersistent")
                 loc = cat.scalar("CEffect", cat.scalar("CEffect", root, "PeriodicEffectArray").value_or(""), "TargetLocationType").value_or("");
             if (!kBlindModeOld && loc.empty() && !cat.scalar("CAbil", abil_id, "CursorEffect").value_or("").empty())
                 for (const core::XmlNode& f : cat.resolved("CEffect", root))
                     if (f.name == "ValidatorArray")
                         if (const auto* ve = cat.find("CValidator", f.attr_or("value", "")); ve && ve->tag == "CValidatorUnitType")
                             return AbilTargetMode::Unit;
+            if (loc.empty()) loc = aim;
+            if (loc == "UnitOrPoint" && !kEitherOld) return AbilTargetMode::UnitOrPoint;
             if (loc == "Point" || loc == "UnitOrPoint") return AbilTargetMode::Point;
             if (loc == "Unit") return AbilTargetMode::Unit;
             if (!cat.scalar("CAbil", abil_id, "CursorEffect").value_or("").empty()) return AbilTargetMode::Point;
@@ -250,6 +295,7 @@ void bind_cast_times(const data::Catalog& cat, const std::string& abil_id, Abili
     b.def.cast_finish = b.cast_finish_time;
     b.def.cooldown = b.cooldown;
     b.def.abil_tag = behavior_id_hash(abil_id);
+    if (!OMC_ENV_ONCE("OMC_COOLDOWN_LINK_OLD")) b.def.cooldown_tag = behavior_id_hash(cabil_cooldown_link(cat, abil_id));
     if (auto rs = cat.scalar("CAbil", abil_id, "RangeSlop"); rs && !rs->empty()) b.def.range_slop = Fixed::parse(*rs);
     else b.def.range_slop = Fixed::from_int(1);
     static const bool kCastArcOld = std::getenv("OMC_CAST_ARC_OLD") != nullptr;
@@ -295,9 +341,8 @@ std::uint8_t target_filter_excluded_rel(const data::Catalog& cat, const std::str
     return m;
 }
 
-AutoCastFilter parse_autocast_filter(const data::Catalog& cat, const std::string& abil_id) {
+static AutoCastFilter read_unit_filter(const std::string& s) {
     AutoCastFilter f;
-    const std::string s = cat.scalar("CAbil", abil_id, "AutoCastFilters").value_or("");
     const std::size_t semi = s.find(';');
     const std::string req = s.substr(0, semi), exc = semi == std::string::npos ? "" : s.substr(semi + 1);
     auto each = [](const std::string& list, auto&& fn) {
@@ -313,6 +358,7 @@ AutoCastFilter parse_autocast_filter(const data::Catalog& cat, const std::string
         if (t == "Visible") f.visible = true;
         else if (t == "Ground") f.req_plane |= 1;
         else if (t == "Air") f.req_plane |= 2;
+        else if (t == "Destructible") f.req_destructible = !OMC_ENV_ONCE("OMC_DESTRUCTIBLE_TARGET_OLD");
         else f.req_attr |= filter_attr_bit(t);
     });
     each(exc, [&](const std::string& t) {
@@ -323,6 +369,37 @@ AutoCastFilter parse_autocast_filter(const data::Catalog& cat, const std::string
         else f.exc_attr |= filter_attr_bit(t);
     });
     return f;
+}
+
+bool weapon_reaches_shielded(const data::Catalog& cat, const std::string& weapon) {
+    static const bool kOld = std::getenv("OMC_TYPE_SHIELD_WEAPON_OLD") != nullptr;
+    const std::string filters = cat.scalar("CWeapon", weapon, "TargetFilters").value_or("");
+    return !kOld && !filters.empty() && !read_unit_filter(filters).exc_invulnerable;
+}
+
+AutoCastFilter parse_autocast_filter(const data::Catalog& cat, const std::string& abil_id) {
+    return read_unit_filter(cat.scalar("CAbil", abil_id, "AutoCastFilters").value_or(""));
+}
+
+AutoCastFilter parse_target_filter(const data::Catalog& cat, const std::string& abil_id) {
+    if (OMC_ENV_ONCE("OMC_TARGET_FILTER_OLD")) return {};
+    AutoCastFilter f = read_unit_filter(cat.scalar("CAbil", abil_id, "TargetFilters").value_or(""));
+    f.visible = false;
+    f.req_attr = f.exc_attr = 0;
+    return f;
+}
+
+bool autocast_reaches_allies(const data::Catalog& cat, const std::string& abil_id) {
+    const auto lets_in = [](const std::string& filters) {
+        const std::size_t semi = filters.find(';');
+        const std::string need = "," + filters.substr(0, semi) + ",";
+        const std::string bar = semi == std::string::npos ? std::string() : "," + filters.substr(semi + 1) + ",";
+        const auto needs = [&](const char* word) { return need.find(word) != std::string::npos; };
+        if (bar.find(",Ally,") != std::string::npos) return false;
+        return needs(",Ally,") || !(needs(",Self,") || needs(",Player,") || needs(",Enemy,") || needs(",Neutral,"));
+    };
+    const std::string by_itself = cat.scalar("CAbil", abil_id, "AutoCastFilters").value_or("");
+    return !by_itself.empty() && lets_in(by_itself) && lets_in(cat.scalar("CAbil", abil_id, "TargetFilters").value_or(""));
 }
 
 }

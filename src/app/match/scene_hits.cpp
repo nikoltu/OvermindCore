@@ -9,7 +9,9 @@ static int start_clip(const formats::Model& m, std::uint32_t seed) {
 }
 
 void MatchScene::add_impact(const ImpactFx& f) {
-    if (impacts.size() < 512) impacts.push_back(f);
+    if (impacts.size() >= 512) return;
+    impacts.push_back(f);
+    impacts.back().serial = ++fx_serial;
 }
 
 void MatchScene::add_shield_ripple(const MatchContext& ctx, const ImpactFx& sf, std::uint32_t target, float ax,

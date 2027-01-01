@@ -141,6 +141,66 @@ void ActorInstance::report_missing_clip(const std::string& name) {
         }
 }
 
+int ActorInstance::clip_of(const std::vector<std::string>& props, bool full_match, std::uint32_t take) const {
+    if (!model) return -1;
+    int seq = -1;
+    if (!anim_groups.empty()) {
+        std::vector<std::string> grouped = props;
+        grouped.insert(grouped.end(), anim_groups.begin(), anim_groups.end());
+        seq = select_sequence(*model, grouped, seed);
+        if (full_match && !same_clip_set(*model, seq, grouped)) seq = -1;
+    }
+    if (seq < 0) seq = select_sequence(*model, props, seed);
+    if (full_match && !same_clip_set(*model, seq, props) && !same_clip_set(*model, seq, with_groups(props, anim_groups))) seq = -1;
+    if (seq < 0 && !full_match) {
+        std::vector<std::string> plain;
+        for (const std::string& p : props)
+            if (!(p.size() == 1 && p[0] >= 'A' && p[0] <= 'Z')) plain.push_back(p);
+        if (!plain.empty() && plain.size() < props.size()) seq = select_sequence(*model, plain, seed);
+    }
+    static const bool kPropDropOld = std::getenv("OMC_ANIM_PROP_DROP_OLD") != nullptr;
+    if (seq < 0 && !kPropDropOld && !full_match)
+        for (std::size_t keep = props.size(); keep > 1 && seq < 0;) {
+            --keep;
+            seq = select_sequence(*model, std::vector<std::string>(props.begin(), props.begin() + long(keep)), seed);
+        }
+    if (std::any_of(props.begin(), props.end(), names_clip_number)) return seq;
+    static const bool kSlotTakes = std::getenv("OMC_NO_SLOT_TAKES") == nullptr;
+    if (kSlotTakes && seq >= 0) seq = select_take(*model, seq, seed, take);
+    return seq;
+}
+
+static bool late_clip_old() {
+    static const bool old = std::getenv("OMC_LATE_CLIP_OLD") != nullptr;
+    return old;
+}
+
+void ActorInstance::late_clips() {
+    if (!model || late_clip_old()) return;
+    for (AnimSlot& s : slots) {
+        if (s.sequence < 0 && !s.props.empty()) s.sequence = clip_of(s.props, s.full_match, s.take);
+        if (s.sequence < 0) continue;
+        const float len = clip_len(*model, s.sequence);
+        if (s.time_ms >= len) s.time_ms = s.looping ? std::fmod(s.time_ms, len) : std::nextafter(len, 0.0f);
+    }
+}
+
+void ActorInstance::regroup_loops(const std::vector<std::string>& before) {
+    static const bool kOld = std::getenv("OMC_ANIM_REGROUP_OLD") != nullptr;
+    if (kOld || !model) return;
+    for (AnimSlot& s : slots) {
+        if (!s.looping || s.global || s.timed || s.closing_phase || s.content_playing || !s.group.empty() || s.sequence < 0 || s.props.empty()) continue;
+        const int now = clip_of(s.props, s.full_match, s.take);
+        std::vector<std::string> after = before;
+        anim_groups.swap(after);
+        const int was = clip_of(s.props, s.full_match, s.take);
+        anim_groups.swap(after);
+        if (now < 0 || now == was) continue;
+        s.sequence = now;
+        s.time_ms = 0.0f;
+    }
+}
+
 void ActorInstance::anim_play(const std::string& name, const std::vector<std::string>& props,
                               bool looping, int priority, bool full_match) {
     if (dead) return;
@@ -157,29 +217,10 @@ void ActorInstance::anim_play(const std::string& name, const std::vector<std::st
     s.priority = priority;
     s.time_ms = 0;
     s.play = ++play_count;
-    s.sequence = -1;
-    if (model && !anim_groups.empty()) {
-        std::vector<std::string> grouped = props;
-        grouped.insert(grouped.end(), anim_groups.begin(), anim_groups.end());
-        s.sequence = select_sequence(*model, grouped, seed);
-        if (full_match && !same_clip_set(*model, s.sequence, grouped)) s.sequence = -1;
-    }
-    if (model && s.sequence < 0) s.sequence = select_sequence(*model, props, seed);
-    if (model && full_match && !same_clip_set(*model, s.sequence, props) && !same_clip_set(*model, s.sequence, with_groups(props, anim_groups))) s.sequence = -1;
-    if (model && s.sequence < 0 && !full_match) {
-        std::vector<std::string> plain;
-        for (const std::string& p : props)
-            if (!(p.size() == 1 && p[0] >= 'A' && p[0] <= 'Z')) plain.push_back(p);
-        if (!plain.empty() && plain.size() < props.size()) s.sequence = select_sequence(*model, plain, seed);
-    }
-    static const bool kPropDropOld = std::getenv("OMC_ANIM_PROP_DROP_OLD") != nullptr;
-    if (model && s.sequence < 0 && !kPropDropOld && !full_match)
-        for (std::size_t keep = props.size(); keep > 1 && s.sequence < 0;) {
-            --keep;
-            s.sequence = select_sequence(*model, std::vector<std::string>(props.begin(), props.begin() + long(keep)), seed);
-        }
-    static const bool kSlotTakes = std::getenv("OMC_NO_SLOT_TAKES") == nullptr;
-    if (kSlotTakes && model && s.sequence >= 0) s.sequence = select_take(*model, s.sequence, seed, ++slot_plays);
+    s.full_match = full_match;
+    s.take = slot_plays + 1;
+    s.sequence = clip_of(props, full_match, s.take);
+    if (s.sequence >= 0) ++slot_plays;
     s.global = is_global_set(props) || (model && drives_lamps_over_body(*model, s.sequence));
     if (fit_next_ms > 0.0f && model && s.sequence >= 0) {
         const float len = clip_len(*model, s.sequence);
@@ -200,6 +241,17 @@ void ActorInstance::time_slot(const std::string& name, const AnimArgs& how) {
         else if (how.time_scale > 0.0f) s.rate = how.time_scale;
         s.timed = how.duration_ms > 0.0f || how.time_scale > 0.0f;
         if (how.random_start) s.time_ms = len * presentation_random(std::uint32_t(seed), s.play, 0x4444ull);
+    }
+}
+
+void ActorInstance::complete_slot(const std::string& name, float share) {
+    if (!model) return;
+    for (AnimSlot& s : slots) {
+        if (s.name != name || s.sequence < 0) continue;
+        const float len = clip_len(*model, s.sequence);
+        const bool goes_on = s.closing_phase || !s.content.empty() || (s.content_once && s.content_playing);
+        s.time_ms = len * std::clamp(share, 0.0f, 1.0f);
+        if (goes_on && s.time_ms >= len) s.time_ms = std::nextafter(len, 0.0f);
     }
 }
 
@@ -271,9 +323,22 @@ ClipLayers ActorInstance::global_layers() const {
     return out;
 }
 
+bool ActorInstance::looped() const {
+    const AnimSlot* s = top_slot();
+    return s && s->looped;
+}
+
 float ActorInstance::current_time() const {
     if (const AnimSlot* s = top_slot()) return s->time_ms;
     return clock;
+}
+
+float ActorInstance::current_rate() const {
+    const AnimSlot* s = top_slot();
+    if (!s) return current() == AnimState::Walk && walk_scale > 0.0f ? walk_scale : 1.0f;
+    const auto told = anim_time_scales.find(s->name);
+    const float rate = s->rate * (told == anim_time_scales.end() ? 1.0f : told->second);
+    return rate > 0.0f ? rate : 1.0f;
 }
 
 static bool same_layer_clips(const ClipLayers& a, const ClipLayers& b) {
@@ -424,6 +489,9 @@ void ActorInstance::advance(float dt_ms) {
         if (ch.rig) ch.rig->advance(dt_ms);
     }
     last_events.clear();
+    if (!late_clip_old())
+        for (AnimSlot& s : slots)
+            if (s.sequence < 0) s.time_ms += dt_ms;
     if (!lookats.empty()) advance_lookats(dt_ms);
     if (host_owned) settle_brackets();
     if (turret_bone >= 0 && turret_rate_rad > 0.0f) {
@@ -543,18 +611,22 @@ void ActorInstance::advance(float dt_ms) {
         if (!anim_time_scales.empty())
             if (auto ts = anim_time_scales.find(sl->name); ts != anim_time_scales.end()) scale = ts->second;
         float to = from + dt_ms * sl->rate * scale;
+        static const bool kFirstEventOld = std::getenv("OMC_CLIP_FIRST_EVENT_OLD") != nullptr;
+        const float ahead = kFirstEventOld ? 0.0f : -1.0f;
+        const float since = from <= 0.0f && to > 0.0f ? ahead : from;
         if (to <= len) {
-            collect_events(*model, uint32_t(sl->sequence), from, to, last_events);
+            collect_events(*model, uint32_t(sl->sequence), since, to, last_events);
         } else {
-            collect_events(*model, uint32_t(sl->sequence), from, len, last_events);
+            collect_events(*model, uint32_t(sl->sequence), since, len, last_events);
             if (sl->looping) {
                 float rem = to - len;
                 if (rem > len) rem = len;
-                collect_events(*model, uint32_t(sl->sequence), 0.0f, rem, last_events);
+                collect_events(*model, uint32_t(sl->sequence), ahead, rem, last_events);
             }
         }
         const bool just_finished = !sl->looping && from < len && to >= len;
         const std::string finished_slot = just_finished ? sl->name : std::string();
+        if (to >= len && len > 0.0f && sl->looping) sl->looped = true;
         if (to >= len) to = sl->looping ? to - len * float(int(to / len)) : len;
         sl->time_ms = to;
         const bool closing_done = just_finished && host_owned && sl->closing_phase;
@@ -607,6 +679,24 @@ void ActorInstance::advance(float dt_ms) {
         return;
     }
     advance_base(dt_ms, true);
+}
+
+void ActorInstance::told(const std::string& verb) {
+    static const bool kOld = std::getenv("OMC_PROP_CLIP_START_OLD") != nullptr;
+    clip_told = clip_told || (!kOld && (verb == "AnimPlay" || verb == "AnimBracketStart"));
+}
+
+float ActorInstance::first_step(float dt_ms) {
+    const bool fresh = clip_told;
+    clip_told = false;
+    return fresh ? 0.0f : dt_ms;
+}
+
+void ActorInstance::raise_model_events() {
+    static const bool kOld = std::getenv("OMC_UNIT_MODEL_EVENT_OLD") != nullptr;
+    if (kOld || last_events.empty()) return;
+    if (std::none_of(event_rules.begin(), event_rules.end(), [](const ActorEventRule& r) { return r.head == "ModelEvent"; })) return;
+    for (const formats::M3Event& e : last_events) raise("ModelEvent", std::string(), std::string(), {{"ModelEventName", e.name}});
 }
 
 void ActorInstance::advance_base(float dt_ms, bool collect) {

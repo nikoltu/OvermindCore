@@ -1,7 +1,9 @@
 #include <algorithm>
 #include <cmath>
+#include <set>
 #include <cstring>
 
+#include "omc/campaign/mission_natives_state.hpp"
 #include "omc/campaign/mission_script.hpp"
 #include "omc/data/catalog.hpp"
 #include "omc/data/environment.hpp"
@@ -27,6 +29,66 @@ double camera_value(const formats::PlacedCamera& cam, int type) {
     return 0.0;
 }
 
+}
+
+double glide_part(double part, double slow) {
+    const double t = std::max(0.0, part);
+    slow = std::clamp(slow, 0.0, 1.0);
+    const double speed = 1.0 / (1.0 - slow * 0.5);
+    double way = speed * t;
+    if (slow > 0 && t > 1.0 - slow) {
+        const double late = t - (1.0 - slow);
+        way -= speed * late * late / (2.0 * slow);
+    }
+    return std::clamp(way, 0.0, 1.0);
+}
+
+std::size_t first_outdone(const std::vector<CameraStep>& steps) {
+    std::set<std::string> covered;
+    bool all = false, wanted = true;
+    std::size_t first = 0;
+    for (std::size_t k = steps.size(); k-- > 0;) {
+        const CameraStep& s = steps[k];
+        bool needed = false;
+        if (s.kind == CameraStepKind::Save) {
+            needed = wanted;
+            if (needed) {
+                covered.clear();
+                all = false;
+            }
+            wanted = false;
+        } else if (!all) {
+            const bool restore = s.kind == CameraStepKind::Restore;
+            needed = restore || s.whole || s.kind == CameraStepKind::LookAt || (s.aimed && !covered.count(std::string()));
+            for (const auto& value : s.values) needed = needed || !covered.count(value.first);
+            wanted = wanted || restore;
+            if (s.seconds <= 0.0 && s.kind != CameraStepKind::LookAt) {
+                all = restore || (s.whole && s.aimed);
+                if (s.aimed) covered.insert(std::string());
+                for (const auto& value : s.values) covered.insert(value.first);
+            }
+        }
+        if (!needed) first = k;
+    }
+    return first;
+}
+
+void CameraSteps::add(CameraStep step) {
+    constexpr std::size_t kKept = 64;
+    step.seq = ++seq_;
+    steps_.push_back(std::move(step));
+    if (steps_.size() <= kKept) return;
+    const std::size_t gone = native_switch("OMC_CAMERA_STEPS_KEPT_OLD") ? 0 : first_outdone(steps_);
+    steps_.erase(steps_.begin() + std::ptrdiff_t(gone));
+}
+
+void MissionScript::step_camera(CameraStep step) {
+    step.tick = rt_.vm().now();
+    double home_x = 0.0, home_y = 0.0;
+    start_location(1, home_x, home_y);
+    marks_.scene.target.take(step, home_x, home_y);
+    if (step.kind == CameraStepKind::Restore || (step.kind == CameraStepKind::Apply && step.aimed)) hub_.looks.erase(1);
+    camera_steps_.add(std::move(step));
 }
 
 void MissionScript::bind_view_natives() {
@@ -93,6 +155,8 @@ void MissionScript::bind_view_natives() {
     });
     vm.bind_since(script::kRunVersion, "CameraGetTarget", [this](NativeCall& c) {
         const std::int64_t p = c.i(0);
+        const TargetGlide& glide = marks_.scene.target;
+        if (p == 1 && glide.set && !native_switch("OMC_CAMERA_TARGET_GLIDE_OLD")) return Value::of_handle(rt_.make_point(glide.x(rt_.vm().now()), glide.y(rt_.vm().now())));
         if (p == 1 && camera_.seq > 0) return Value::of_handle(rt_.make_point(camera_.x, camera_.y));
         double x = 0, y = 0;
         start_location(int(p), x, y);
@@ -107,14 +171,14 @@ void MissionScript::bind_view_natives() {
             s.values.emplace_back(kCameraValues[type], float(type == kYaw ? c.f(2) + 90.0 : c.f(2)));
             s.seconds = c.argc > 3 ? c.f(3) : 0.0;
             s.slow_part = c.argc > 5 ? c.f(5) / 100.0 : 0.0;
-            camera_steps_.add(std::move(s));
+            step_camera(std::move(s));
         }
         return Value{};
     });
     vm.bind_since(script::kRunVersion, "CameraSave", [this](NativeCall& c) {
         CameraStep s;
         s.kind = CameraStepKind::Save;
-        if (c.i(0) == 1) camera_steps_.add(std::move(s));
+        if (c.i(0) == 1) step_camera(std::move(s));
         return Value{};
     });
     vm.bind_since(script::kRunVersion, "CameraRestore", [this](NativeCall& c) {
@@ -124,7 +188,7 @@ void MissionScript::bind_view_natives() {
             s.kind = CameraStepKind::Restore;
             s.seconds = c.argc > 1 ? c.f(1) : 0.0;
             s.slow_part = c.argc > 3 ? c.f(3) / 100.0 : 0.0;
-            camera_steps_.add(std::move(s));
+            step_camera(std::move(s));
         }
         for (auto it = natives_.camera_values.begin(); it != natives_.camera_values.end();)
             it = it->first.first == p ? natives_.camera_values.erase(it) : std::next(it);
@@ -144,6 +208,7 @@ void MissionScript::bind_view_natives() {
             v.to = to;
             v.start = now;
             v.end = now + n;
+            level_heard(p, channel, c.f(2), c.f(3));
         }
         return Value{};
     });

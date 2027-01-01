@@ -1,9 +1,12 @@
 #include "omc/campaign/sound_lengths.hpp"
 
+#include <algorithm>
 #include <cstdlib>
 #include <exception>
 
+#include "omc/audio/mixer.hpp"
 #include "omc/audio/vorbis.hpp"
+#include "omc/campaign/mission_natives_state.hpp"
 #include "omc/casc/storage.hpp"
 #include "omc/core/xml.hpp"
 
@@ -28,8 +31,28 @@ double ogg_seconds(const std::vector<std::uint8_t>& ogg) {
     return 0.0;
 }
 
+static double wav_seconds(const std::vector<std::uint8_t>& bytes) {
+    audio::WavData wav;
+    try {
+        if (audio::decode_wav(bytes, wav) && wav.rate) return double(wav.frames()) / double(wav.rate);
+    } catch (const std::exception&) {
+    }
+    return 0.0;
+}
+
 SoundLengths::SoundLengths(const casc::Storage& store, std::vector<std::string> asset_roots)
-    : store_(store), roots_(std::move(asset_roots)) {}
+    : SoundLengths([from = &store](const std::string& path) { return from->read_by_name(path); }, std::move(asset_roots)) {}
+
+SoundLengths::SoundLengths(Read read, std::vector<std::string> asset_roots) : read_(std::move(read)), roots_(std::move(asset_roots)) {}
+
+SoundLengths::~SoundLengths() {
+    {
+        std::lock_guard<std::mutex> lock(mtx_);
+        over_ = true;
+    }
+    changed_.notify_all();
+    if (worker_.joinable()) worker_.join();
+}
 
 void SoundLengths::add_catalog_xml(const std::vector<std::uint8_t>& xml) {
     const core::XmlNode root = core::xml_parse(xml);
@@ -89,7 +112,8 @@ void SoundLengths::add_catalog_xml(const std::vector<std::uint8_t>& xml) {
             d.has_files = true;
         }
     }
-    cache_.clear();
+    std::lock_guard<std::mutex> lock(mtx_);
+    lengths_.clear();
 }
 
 const std::string* SoundLengths::token(const std::string& id, const std::string& name, int depth) const {
@@ -137,48 +161,153 @@ std::vector<std::string> SoundLengths::files(const std::string& sound) const {
     return out;
 }
 
-std::vector<std::uint8_t> SoundLengths::bytes(const std::string& sound, int index) const {
-    const std::vector<std::string> fs = files(sound);
-    if (fs.empty()) return {};
-    const std::string& f = fs[index >= 0 && std::size_t(index) < fs.size() ? std::size_t(index) : 0];
-    for (const std::string& r : roots_)
+std::string SoundLengths::file_of(const std::string& sound, int index) const {
+    const std::vector<std::string> all = files(sound);
+    if (all.empty()) return {};
+    return all[index >= 0 && std::size_t(index) < all.size() ? std::size_t(index) : 0];
+}
+
+std::shared_ptr<const SoundLengths::Bytes> SoundLengths::read(const std::string& file, bool keep) const {
+    std::unique_lock<std::mutex> lock(mtx_);
+    for (;;) {
+        const auto have = held_.find(file);
+        if (have != held_.end()) {
+            have->second.used = ++clock_;
+            return have->second.bytes;
+        }
+        const auto other = reading_.find(file);
+        if (other == reading_.end()) break;
+        ++other->second;
+        changed_.wait(lock, [&] { return !reading_.count(file); });
+    }
+    reading_[file] = 0;
+    lock.unlock();
+    auto out = std::make_shared<Bytes>();
+    Length known;
+    for (const std::string& r : roots_) {
         for (const char* sub : {"/enus.sc2assets/", "/base.sc2assets/"}) {
+            Bytes bytes;
             try {
-                std::vector<std::uint8_t> out = store_.read_by_name(r + sub + f);
-                if (!out.empty()) return out;
+                bytes = read_(r + sub + file);
             } catch (const std::exception&) {
             }
+            const double seconds = ogg_seconds(bytes);
+            if (bytes.empty() || (seconds <= 0.0 && !out->empty())) continue;
+            *out = std::move(bytes);
+            known.ogg = known.any = seconds;
+            if (seconds > 0.0) break;
         }
+        if (known.ogg > 0.0) break;
+    }
+    if (known.any <= 0.0 && !out->empty()) known.any = wav_seconds(*out);
+    lock.lock();
+    lengths_[file] = known;
+    const auto mine = reading_.find(file);
+    keep = ahead_ && (keep || mine->second > 0 || held_bytes_ + out->size() <= kHeldBytes / 2);
+    reading_.erase(mine);
+    if (keep) {
+        held_[file] = {out, ++clock_};
+        held_bytes_ += out->size();
+        while (held_bytes_ > kHeldBytes && held_.size() > 1) {
+            const auto oldest = std::min_element(held_.begin(), held_.end(), [](const auto& a, const auto& b) { return a.second.used < b.second.used; });
+            held_bytes_ -= oldest->second.bytes->size();
+            held_.erase(oldest);
+        }
+    }
+    lock.unlock();
+    changed_.notify_all();
+    return out;
+}
+
+SoundLengths::Bytes SoundLengths::bytes(const std::string& sound, int index) const {
+    const std::string file = file_of(sound, index);
+    return file.empty() ? Bytes{} : *read(file, true);
+}
+
+SoundLengths::Length SoundLengths::file_length(const std::string& file) const {
+    {
+        std::lock_guard<std::mutex> lock(mtx_);
+        const auto it = lengths_.find(file);
+        if (it != lengths_.end()) return it->second;
+    }
+    read(file, true);
+    std::lock_guard<std::mutex> lock(mtx_);
+    return lengths_[file];
+}
+
+SoundLengths::Length SoundLengths::length(const std::string& sound, int index) {
+    static const bool one = native_switch("OMC_SOUND_VARIANT_OLD");
+    const std::vector<std::string> all = files(sound);
+    if (all.empty()) return {};
+    const std::size_t first = index >= 0 && std::size_t(index) < all.size() ? std::size_t(index) : 0;
+    for (std::size_t k = 0; k < (one ? 1 : all.size()); ++k) {
+        const std::string& file = all[(first + k) % all.size()];
+        {
+            std::lock_guard<std::mutex> lock(mtx_);
+            if (ahead_ && !lengths_.count(file)) ++late_;
+        }
+        const Length l = file_length(file);
+        if (l.any > 0.0) return l;
+    }
     return {};
 }
 
 double SoundLengths::seconds(const std::string& sound, int index) {
     ++lookups_;
-    const std::string key = sound + "#" + std::to_string(index);
-    auto c = cache_.find(key);
-    if (c != cache_.end()) {
-        if (c->second > 0) ++found_;
-        return c->second;
+    const double s = length(sound, index).ogg;
+    if (s > 0) ++found_;
+    return s;
+}
+
+double SoundLengths::any_seconds(const std::string& sound, int index) { return length(sound, index).any; }
+
+void SoundLengths::read_ahead(const std::vector<std::string>& names) {
+    if (native_switch("OMC_SCRIPT_SOUND_AHEAD_OLD")) return;
+    std::vector<std::string> all;
+    for (const std::string& name : names)
+        if (defs_.count(name))
+            for (std::string& file : files(name)) all.push_back(std::move(file));
+    std::lock_guard<std::mutex> lock(mtx_);
+    ahead_ = true;
+    for (std::string& file : all) jobs_.push_back({std::move(file), false});
+    if (!worker_.joinable()) worker_ = std::thread([this] { work(); });
+    changed_.notify_all();
+}
+
+void SoundLengths::prepare(const std::string& sound, int index) {
+    {
+        std::lock_guard<std::mutex> lock(mtx_);
+        if (!ahead_) return;
     }
-    const std::vector<std::string> fs = files(sound);
-    double len = 0.0;
-    if (!fs.empty()) {
-        const std::string& f = fs[index >= 0 && std::size_t(index) < fs.size() ? std::size_t(index) : 0];
-        for (const std::string& r : roots_) {
-            for (const char* sub : {"/enus.sc2assets/", "/base.sc2assets/"}) {
-                try {
-                    len = ogg_seconds(store_.read_by_name(r + sub + f));
-                } catch (const std::exception&) {
-                    len = 0.0;
-                }
-                if (len > 0) break;
-            }
-            if (len > 0) break;
-        }
+    std::vector<std::string> all = files(sound);
+    if (index >= 0 && !all.empty()) all = {all[std::size_t(index) < all.size() ? std::size_t(index) : 0]};
+    std::lock_guard<std::mutex> lock(mtx_);
+    const auto far = std::find_if(jobs_.begin(), jobs_.end(), [](const Job& j) { return !j.keep; });
+    std::vector<Job> add;
+    for (std::string& file : all) add.push_back({std::move(file), true});
+    jobs_.insert(far, add.begin(), add.end());
+    changed_.notify_all();
+}
+
+bool SoundLengths::settled() const {
+    std::lock_guard<std::mutex> lock(mtx_);
+    return jobs_.empty() && !busy_;
+}
+
+void SoundLengths::work() {
+    std::unique_lock<std::mutex> lock(mtx_);
+    for (;;) {
+        changed_.wait(lock, [this] { return over_ || !jobs_.empty(); });
+        if (over_) return;
+        const Job job = std::move(jobs_.front());
+        jobs_.pop_front();
+        if (job.keep ? held_.count(job.file) : lengths_.count(job.file)) continue;
+        busy_ = true;
+        lock.unlock();
+        read(job.file, job.keep);
+        lock.lock();
+        busy_ = false;
     }
-    cache_[key] = len;
-    if (len > 0) ++found_;
-    return len;
 }
 
 }

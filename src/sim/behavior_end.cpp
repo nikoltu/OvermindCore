@@ -1,3 +1,4 @@
+#include "omc/sim/script_access.hpp"
 #include "omc/sim/world.hpp"
 
 #include <cstdlib>
@@ -84,7 +85,7 @@ void World::end_behavior(Unit& u, BehaviorInstance& b, bool moved) {
         still_controlled = still_controlled || o.ctrl_orig_owner != -2;
     }
     if (lifted && !still_lifted) set_down(u);
-    if (controlled && !still_controlled) u.player = owner;
+    if (controlled && !still_controlled) ScriptAccess::change_owner(*this, u, owner, true);
 }
 
 void World::start_moved_behavior(const Unit& from, Unit& to, BehaviorInstance& b) {
@@ -100,7 +101,8 @@ void World::start_moved_behavior(const Unit& from, Unit& to, BehaviorInstance& b
                 b.ctrl_orig_owner = o.ctrl_orig_owner;
                 break;
             }
-        if (b.ctrl_caster < units_.size() && units_[b.ctrl_caster].alive) to.player = units_[b.ctrl_caster].player;
+        if (b.ctrl_caster < units_.size() && units_[b.ctrl_caster].alive)
+            ScriptAccess::change_owner(*this, to, units_[b.ctrl_caster].player, false);
     }
     if (b.lift) {
         if (!to.flying && !to.land_early) {

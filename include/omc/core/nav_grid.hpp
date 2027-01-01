@@ -33,12 +33,17 @@ public:
         oy_ = origin_y;
         blocked_.assign(size_t(w) * size_t(h), 0);
         blocked_count_ = 0;
+        changed_.clear();
         levels_.clear();
         ramps_.clear();
         level_count_ = 0;
         cuts_.clear();
         cuts4_.clear();
+        insets_.clear();
         cut_count_ = 0;
+        ++edits_;
+        whole_ = true;
+        lost_ = true;
     }
 
     int width() const { return w_; }
@@ -75,6 +80,69 @@ public:
         return radius.raw() <= 0 || clearance(cx, cy) + gap_slack_ >= radius;
     }
     void set_gap_slack(Fixed s) { gap_slack_ = s; }
+    Fixed gap_slack() const { return gap_slack_; }
+    Fixed room_at(Fixed px, Fixed py, int reach) const {
+        int cx, cy;
+        to_cell(px, py, cx, cy);
+        Fixed near = Fixed::from_int(4096);
+        for (int y = cy - reach; y <= cy + reach; ++y)
+            for (int x = cx - reach; x <= cx + reach; ++x) {
+                if (!is_blocked_cell(x, y)) continue;
+                Fixed nx, ny;
+                nearest_solid(x, y, px, py, nx, ny);
+                const Fixed d2 = (nx - px) * (nx - px) + (ny - py) * (ny - py);
+                if (d2 < near) near = d2;
+            }
+        return near;
+    }
+    bool fits_off_centre(int cx, int cy, Fixed radius, Fixed& px, Fixed& py) const {
+        static const bool kGapEdgeOld = std::getenv("OMC_GAP_EDGE_OLD") != nullptr;
+        const Fixed need = radius - std::min(gap_slack_, kNavContactSlack);
+        if (kGapEdgeOld || need.raw() <= 0 || is_blocked_cell(cx, cy) || clearance(cx, cy) + cell_ < need) return false;
+        const int reach = (need / cell_).floor() + 2;
+        if (!in_bounds(cx - reach, cy - reach) || !in_bounds(cx + reach, cy + reach)) return false;
+        const Fixed half = cell_ / Fixed::from_int(2), want = need * need;
+        Fixed mx, my;
+        cell_center(cx, cy, mx, my);
+        Fixed bx = mx, by = my, best = room_at(mx, my, reach);
+        Fixed step = half;
+        for (int round = 0; round < 4 && best < want; ++round, step = step / Fixed::from_int(2)) {
+            const Fixed ox = bx, oy = by;
+            for (int dy = -1; dy <= 1; ++dy)
+                for (int dx = -1; dx <= 1; ++dx) {
+                    const Fixed qx = ox + step * Fixed::from_int(dx), qy = oy + step * Fixed::from_int(dy);
+                    if ((!dx && !dy) || qx < mx - half || qx > mx + half || qy < my - half || qy > my + half) continue;
+                    const Fixed near = room_at(qx, qy, reach);
+                    if (near <= best) continue;
+                    best = near;
+                    bx = qx;
+                    by = qy;
+                }
+        }
+        if (best < want) return false;
+        px = bx;
+        py = by;
+        return true;
+    }
+    bool body_spot(int cx, int cy, Fixed radius, Fixed& px, Fixed& py, bool& aside) const {
+        cell_center(cx, cy, px, py);
+        aside = !admits(cx, cy, radius) && !corner_flank(cx, cy, radius);
+        return !aside || fits_off_centre(cx, cy, radius, px, py);
+    }
+    bool body_slides(int ax, int ay, int bx, int by, Fixed radius) const {
+        Fixed x0, y0, x1, y1;
+        bool from_aside = false, to_aside = false;
+        const bool from = body_spot(ax, ay, radius, x0, y0, from_aside);
+        if (!body_spot(bx, by, radius, x1, y1, to_aside)) return false;
+        if (!from || (!from_aside && !to_aside)) return true;
+        const Fixed need = radius - std::min(gap_slack_, kNavContactSlack);
+        const int reach = (need / cell_).floor() + 2;
+        for (int k = 1; k < 4; ++k) {
+            const Fixed part = Fixed::from_ratio(k, 4);
+            if (room_at(x0 + (x1 - x0) * part, y0 + (y1 - y0) * part, reach) < need * need) return false;
+        }
+        return true;
+    }
     bool is_blocked(Fixed wx, Fixed wy) const {
         int cx, cy;
         to_cell(wx, wy, cx, cy);
@@ -88,13 +156,25 @@ public:
             c = 1;
             ++blocked_count_;
             ++revision_;
+            note(cx, cy);
+            if (!whole_) changed_.push_back({cx, cy});
         } else if (!b && c) {
             c = 0;
             --blocked_count_;
             ++revision_;
+            note(cx, cy);
+            if (!whole_) changed_.push_back({cx, cy});
         }
     }
     uint32_t revision() const { return revision_; }
+    uint64_t shape() const { return (uint64_t(edits_) << 32) | revision_; }
+    void watch(bool on) {
+        watched_ = on;
+        lost_ = false;
+        noted_.clear();
+    }
+    const std::vector<NavCell>& noted() const { return noted_; }
+    bool lost_count() const { return lost_ || !watched_; }
     void block_cell(int cx, int cy) { set_blocked(cx, cy, true); }
 
     bool has_levels() const { return level_count_ > 0; }
@@ -107,6 +187,8 @@ public:
         if (c == 0 && level != 0) ++level_count_;
         else if (c != 0 && level == 0) --level_count_;
         c = level;
+        ++edits_;
+        note(cx, cy);
     }
     uint8_t level_cell(int cx, int cy) const {
         return (!levels_.empty() && in_bounds(cx, cy)) ? levels_[idx(cx, cy)] : uint8_t(0);
@@ -149,8 +231,8 @@ public:
             cliff_.assign(size_t(w_) * size_t(h_), 0);
         }
         uint8_t& v = cliff_[idx(cx, cy)];
-        if (c && !v) { v = 1; ++cliff_count_; }
-        else if (!c && v) { v = 0; --cliff_count_; }
+        if (c && !v) { v = 1; ++cliff_count_; ++edits_; note(cx, cy); }
+        else if (!c && v) { v = 0; --cliff_count_; ++edits_; note(cx, cy); }
     }
     bool is_cliff_cell(int cx, int cy) const {
         return (!cliff_.empty() && in_bounds(cx, cy)) ? cliff_[idx(cx, cy)] != 0 : false;
@@ -164,8 +246,8 @@ public:
             ff_.assign(size_t(w_) * size_t(h_), 0);
         }
         uint8_t& v = ff_[idx(cx, cy)];
-        if (f && !v) { v = 1; ++ff_count_; }
-        else if (!f && v) { v = 0; --ff_count_; }
+        if (f && !v) { v = 1; ++ff_count_; ++edits_; note(cx, cy); }
+        else if (!f && v) { v = 0; --ff_count_; ++edits_; note(cx, cy); }
     }
     bool is_ff_cell(int cx, int cy) const {
         return (!ff_.empty() && in_bounds(cx, cy)) ? ff_[idx(cx, cy)] != 0 : false;
@@ -186,6 +268,20 @@ public:
         else if (!v) --cut_count_;
         c = v;
         ++revision_;
+        note(cx, cy);
+    }
+    void set_inset(int cx, int cy, uint8_t sides, Fixed amount) {
+        if (!in_bounds(cx, cy) || (insets_.empty() && !sides)) return;
+        if (insets_.empty()) insets_.assign(size_t(w_) * size_t(h_), 0);
+        const uint8_t v = sides ? uint8_t((sides & 15) | ((amount.raw() >> 8) << 4)) : uint8_t(0);
+        if (insets_[idx(cx, cy)] == v) return;
+        insets_[idx(cx, cy)] = v;
+        ++revision_;
+        note(cx, cy);
+    }
+    Fixed inset(int cx, int cy, int side) const {
+        if (insets_.empty() || !in_bounds(cx, cy) || !(insets_[idx(cx, cy)] & (1u << side))) return Fixed();
+        return Fixed::from_raw(int32_t(insets_[idx(cx, cy)] >> 4) << 8);
     }
     void set_corner_cuts4(int cx, int cy, const Fixed cut[4]) {
         if (!in_bounds(cx, cy)) return;
@@ -206,6 +302,7 @@ public:
         if (cuts4_[idx(cx, cy)] != packed) {
             cuts4_[idx(cx, cy)] = packed;
             ++revision_;
+            note(cx, cy);
         }
     }
     Fixed corner_cut(int cx, int cy, bool right, bool top) const {
@@ -257,8 +354,9 @@ public:
     bool nearest_solid(int cx, int cy, Fixed px, Fixed py, Fixed& nx, Fixed& ny) const {
         const Fixed x0 = ox_ + Fixed::from_int(cx) * cell_, y0 = oy_ + Fixed::from_int(cy) * cell_;
         const Fixed x1 = x0 + cell_, y1 = y0 + cell_;
-        nx = px < x0 ? x0 : (px > x1 ? x1 : px);
-        ny = py < y0 ? y0 : (py > y1 ? y1 : py);
+        const Fixed bx0 = x0 + inset(cx, cy, 0), bx1 = x1 - inset(cx, cy, 1), by0 = y0 + inset(cx, cy, 2), by1 = y1 - inset(cx, cy, 3);
+        nx = px < bx0 ? bx0 : (px > bx1 ? bx1 : px);
+        ny = py < by0 ? by0 : (py > by1 ? by1 : py);
         if (cuts_.empty() || !in_bounds(cx, cy)) return false;
         const uint16_t v = cuts_[idx(cx, cy)];
         if (!(v & 15)) return false;
@@ -272,7 +370,10 @@ public:
             const Fixed qa = right ? kx - px : px - kx, qb = top ? ky - py : py - ky;
             Fixed t = Fixed::from_raw((qa - qb + c).raw() / 2);
             const Fixed one = cell_;
-            const Fixed t_lo = c > one ? c - one : Fixed(), t_hi = c > one ? one : c;
+            Fixed t_lo = c > one ? c - one : Fixed(), t_hi = c > one ? one : c;
+            const Fixed in_x = right ? bx1 : bx0, in_y = top ? by1 : by0;
+            t_lo = std::max(t_lo, right ? kx - in_x : in_x - kx);
+            t_hi = std::min(t_hi, c - (top ? ky - in_y : in_y - ky));
             if (t < t_lo) t = t_lo;
             if (t > t_hi) t = t_hi;
             nx = right ? kx - t : kx + t;
@@ -289,6 +390,8 @@ public:
             ramps_.assign(size_t(w_) * size_t(h_), 0);
         }
         ramps_[idx(cx, cy)] = r ? 1 : 0;
+        ++edits_;
+        note(cx, cy);
     }
     bool is_ramp_cell(int cx, int cy) const {
         return (!ramps_.empty() && in_bounds(cx, cy)) ? ramps_[idx(cx, cy)] != 0 : false;
@@ -379,6 +482,10 @@ public:
             h ^= c;
             h *= 1099511628211ull;
         }
+        for (uint8_t c : insets_) {
+            h ^= c;
+            h *= 1099511628211ull;
+        }
         for (uint32_t c : cuts4_) {
             h ^= c;
             h *= 1099511628211ull;
@@ -387,6 +494,7 @@ public:
     }
 
 private:
+    friend struct StateBytes;
     size_t idx(int cx, int cy) const {
         return size_t(cy) * size_t(w_) + size_t(cx);
     }
@@ -397,43 +505,61 @@ private:
     std::vector<uint8_t> blocked_;
     mutable std::vector<uint8_t> clearance_;
     mutable uint32_t clearance_rev_ = 0xFFFFFFFFu;
+    mutable std::vector<NavCell> changed_;
+    mutable bool whole_ = true;
+    inline static const bool kClearanceWholeOld = std::getenv("OMC_CLEARANCE_WHOLE_OLD") != nullptr;
+    static constexpr int kClearWin = 4;
     void ensure_clearance() const {
         if (clearance_rev_ == revision_ && clearance_.size() == blocked_.size()) return;
-        clearance_.assign(blocked_.size(), 0);
-        constexpr int kWin = 4;
-        for (int y = 0; y < h_; ++y)
-            for (int x = 0; x < w_; ++x) {
-                if (blocked_[idx(x, y)]) continue;
-                int best = (kWin + 1) * (kWin + 1) * 2;
-                for (int dy = -kWin; dy <= kWin; ++dy)
-                    for (int dx = -kWin; dx <= kWin; ++dx) {
-                        const int nx = x + dx, ny = y + dy;
-                        const bool wall = !in_bounds(nx, ny) || blocked_[idx(nx, ny)];
-                        if (!wall) continue;
-                        const int d2 = dx * dx + dy * dy;
-                        if (d2 < best) best = d2;
-                    }
-                int32_t r = 0;
-                {
-                    const int64_t v = int64_t(best) * 256;
-                    int64_t lo = 0, hi = 4096;
-                    while (lo < hi) { const int64_t mid = (lo + hi + 1) / 2; if (mid * mid <= v) lo = mid; else hi = mid - 1; }
-                    r = int32_t(lo);
-                }
-                int32_t c = r - 8;
-                if (c < 0) c = 0;
-                if (c > 63) c = 63;
-                clearance_[idx(x, y)] = uint8_t(c);
-            }
+        constexpr std::size_t kSide = 2 * kClearWin + 1;
+        if (whole_ || kClearanceWholeOld || clearance_.size() != blocked_.size() || changed_.size() * kSide * kSide > blocked_.size()) {
+            clearance_.assign(blocked_.size(), 0);
+            clear_cells(0, 0, w_ - 1, h_ - 1);
+        } else {
+            for (const NavCell& c : changed_)
+                clear_cells(std::max(0, c.x - kClearWin), std::max(0, c.y - kClearWin), std::min(w_ - 1, c.x + kClearWin), std::min(h_ - 1, c.y + kClearWin));
+        }
+        whole_ = false;
+        changed_.clear();
         clearance_rev_ = revision_;
     }
+    void clear_cells(int x0, int y0, int x1, int y1) const {
+        for (int y = y0; y <= y1; ++y)
+            for (int x = x0; x <= x1; ++x) clearance_[idx(x, y)] = blocked_[idx(x, y)] ? uint8_t(0) : clearance_at(x, y);
+    }
+    uint8_t clearance_at(int x, int y) const {
+        int best = (kClearWin + 1) * (kClearWin + 1) * 2;
+        for (int dy = -kClearWin; dy <= kClearWin; ++dy)
+            for (int dx = -kClearWin; dx <= kClearWin; ++dx) {
+                const int nx = x + dx, ny = y + dy;
+                const bool wall = !in_bounds(nx, ny) || blocked_[idx(nx, ny)];
+                if (!wall) continue;
+                const int d2 = dx * dx + dy * dy;
+                if (d2 < best) best = d2;
+            }
+        const int64_t v = int64_t(best) * 256;
+        int64_t lo = 0, hi = 4096;
+        while (lo < hi) { const int64_t mid = (lo + hi + 1) / 2; if (mid * mid <= v) lo = mid; else hi = mid - 1; }
+        const int32_t c = int32_t(lo) - 8;
+        return uint8_t(c < 0 ? 0 : c > 63 ? 63 : c);
+    }
+    static constexpr std::size_t kMostNoted = 4096;
+    void note(int cx, int cy) {
+        if (!watched_ || lost_) return;
+        if (noted_.size() == kMostNoted) lost_ = true;
+        else noted_.push_back({cx, cy});
+    }
+    bool watched_ = false, lost_ = false;
+    std::vector<NavCell> noted_;
     int blocked_count_ = 0;
     uint32_t revision_ = 0;
+    uint32_t edits_ = 0;
     std::vector<uint8_t> levels_;
     std::vector<uint8_t> ramps_;
     std::vector<uint8_t> cliff_;
     std::vector<uint8_t> ff_;
     std::vector<uint16_t> cuts_;
+    std::vector<uint8_t> insets_;
     std::vector<uint32_t> cuts4_;
     int cut_count_ = 0;
     Fixed gap_slack_;

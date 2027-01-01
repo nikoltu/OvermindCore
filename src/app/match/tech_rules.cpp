@@ -1,14 +1,16 @@
 #include "match_internal.hpp"
+#include "omc/rules/addon_kind.hpp"
 
 namespace omc::app {
 
 std::int32_t OrderRules::addon_kind_of(const data::Catalog& cat, const std::string& unit_id) {
-    if (unit_id.empty()) return sim::World::kAddonNone;
-    for (const std::string& a : cat.array_links("CUnit", unit_id, "TechAliasArray")) {
-        if (a == "Alias_TechLab") return sim::World::kAddonTechLab;
-        if (a == "Alias_Reactor") return sim::World::kAddonReactor;
-    }
-    return sim::World::kAddonNone;
+    return addon_kind(cat, unit_id);
+}
+
+static std::string addon_form_of(const data::Catalog& cat, const std::string& addon, std::int32_t kind) {
+    for (const std::string& abil : cat.array_links("CUnit", addon, "AbilArray"))
+        if (const auto spec = cat.morph_spec(abil); spec && OrderRules::addon_kind_of(cat, spec->target) == kind) return spec->target;
+    return std::string();
 }
 
 sim::World::AddonBodyFactory addon_body_factory(const data::Catalog& cat) {
@@ -19,6 +21,13 @@ sim::World::AddonBodyFactory addon_body_factory(const data::Catalog& cat) {
                 body = make_unit(cat, bp.unit, host.player);
                 return true;
             }
+        if (kind != sim::World::kAddonBoth) return false;
+        for (const data::Catalog::BuildProduct& bp : cat.unit_build_products(host.catalog_id)) {
+            if (OrderRules::addon_kind_of(cat, bp.unit) == sim::World::kAddonNone) continue;
+            body = make_unit(cat, bp.unit, host.player);
+            body.catalog_id = addon_form_of(cat, bp.unit, kind);
+            return true;
+        }
         return false;
     };
 }
@@ -100,7 +109,8 @@ void OrderRules::add_producer_tech(const MatchContext& ctx, data::TechState& st,
     if (ctx.cat && producer < ctx.world.units().size()) {
         const sim::Unit& p = ctx.world.units()[producer];
         const std::int32_t kind = ctx.world.addon_of(producer);
-        if (kind != sim::World::kAddonNone && !p.catalog_id.empty())
+        if (kind == sim::World::kAddonBoth && p.addon_body < ctx.world.units().size()) ++st.at_unit[ctx.world.units()[p.addon_body].catalog_id];
+        else if (kind != sim::World::kAddonNone && !p.catalog_id.empty())
             for (const data::Catalog::BuildProduct& bp : ctx.cat->unit_build_products(p.catalog_id))
                 if (addon_kind_of(*ctx.cat, bp.unit) == kind) { ++st.at_unit[bp.unit]; break; }
         if (p.addon_building != 0 && !p.catalog_id.empty())
@@ -228,7 +238,7 @@ sim::Unit OrderRules::research_body(const MatchContext& ctx, const std::string& 
     if (!ctx.upgrade_fold_new || !up || player < 0) return make_unit(*ctx.cat, unit_id, player);
     const std::vector<std::string>& done = ctx.world.researched(player);
     sim::Unit u = make_unit_upgraded(*ctx.cat, *up, unit_id, player, done);
-    u.upgrades_folded = std::uint32_t(done.size());
+    u.upgrades_folded = sim::RuleAccess::upgrade_level(ctx.world, player);
     return u;
 }
 

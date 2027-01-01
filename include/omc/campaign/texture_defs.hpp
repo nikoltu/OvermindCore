@@ -5,6 +5,7 @@
 #include <string>
 #include <vector>
 
+#include "omc/campaign/texture_words.hpp"
 #include "omc/formats/m3.hpp"
 
 namespace omc::campaign {
@@ -24,6 +25,7 @@ private:
     std::map<std::string, TextureDef> raw_;
 };
 
-bool put_texture(const formats::Model& body, formats::Model& to, const TextureDef& def, const std::string& file);
+bool put_texture(const formats::Model& body, formats::Model& to, const TextureDef& def, const std::string& file,
+                 const std::vector<TextureDeclare>& declares = {});
 
 }

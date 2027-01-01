@@ -83,6 +83,14 @@ LRESULT CALLBACK game_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_RBUTTONUP:   press(in, lp, &WindowInput::right, false); return 0;
         case WM_MBUTTONDOWN: press(in, lp, &WindowInput::middle, true); return 0;
         case WM_MBUTTONUP:   press(in, lp, &WindowInput::middle, false); return 0;
+        case WM_XBUTTONDOWN:
+        case WM_XBUTTONUP:
+            if (in) {
+                in->mouse_x = float(GET_X_LPARAM(lp));
+                in->mouse_y = float(GET_Y_LPARAM(lp));
+                in->side[GET_XBUTTON_WPARAM(wp) == XBUTTON2 ? 1 : 0] = msg == WM_XBUTTONDOWN;
+            }
+            return TRUE;
         case WM_MOUSEWHEEL:
             if (in) in->wheel += float(GET_WHEEL_DELTA_WPARAM(wp)) / 120.0f;
             return 0;
@@ -115,7 +123,8 @@ LRESULT CALLBACK game_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_SYSKEYDOWN:
         case WM_SYSKEYUP: {
             const bool down = (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN);
-            if (in && down && (lp & (LPARAM(1) << 30)) == 0) {
+            const bool fresh = down && (lp & (LPARAM(1) << 30)) == 0;
+            if (in) {
                 const char* tok = nullptr;
                 char fbuf[4] = {};
                 if (wp >= VK_F1 && wp <= VK_F12) {
@@ -145,10 +154,23 @@ LRESULT CALLBACK game_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                     case VK_OEM_7: tok = "Apostrophe"; break;
                     default: break;
                 }
-                if (tok) in->key_tokens.emplace_back(tok);
+                std::string name = tok ? std::string(tok) : std::string();
+                if ((wp >= 'A' && wp <= 'Z') || (wp >= '0' && wp <= '9')) name = std::string(1, char(wp));
+                else if (wp >= VK_NUMPAD0 && wp <= VK_NUMPAD9) name = "NumPad" + std::to_string(int(wp - VK_NUMPAD0));
+                else switch (wp) {
+                    case VK_UP: name = "Up"; break;
+                    case VK_DOWN: name = "Down"; break;
+                    case VK_LEFT: name = "Left"; break;
+                    case VK_RIGHT: name = "Right"; break;
+                    case VK_CONTROL: name = "Control"; break;
+                    case VK_SHIFT: name = "Shift"; break;
+                    case VK_MENU: name = "Alt"; break;
+                    default: break;
+                }
+                const char letter = wp >= 'A' && wp <= 'Z' ? char(wp) : char(0);
+                take_key(*in, {tok ? tok : "", std::move(name), letter, wp == VK_ESCAPE && fresh, down, down && !fresh});
             }
             if (in && wp == VK_MENU) in->alt = down;
-            if (in && down && wp >= 'A' && wp <= 'Z') in->key_char = char(wp);
             if (in) switch (wp) {
                 case VK_UP: in->pan_up = down; break;
                 case VK_DOWN: in->pan_down = down; break;
@@ -164,7 +186,6 @@ LRESULT CALLBACK game_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                 case VK_F4: in->debug = down; break;
                 case VK_CONTROL: in->ctrl = down; break;
                 case VK_SHIFT: in->shift = down; break;
-                case VK_ESCAPE: if (down && (lp & (LPARAM(1) << 30)) == 0) in->esc = true; break;
                 default:
                     if (wp >= '0' && wp <= '9') in->num[wp - '0'] = down;
                     break;
@@ -239,17 +260,18 @@ public:
     void pump() override {
         static const bool quick_click_old = std::getenv("OMC_QUICK_CLICK_OLD") != nullptr;
         MSG m;
-        bool turned[3] = {};
+        bool turned[5] = {};
         while (PeekMessageW(&m, nullptr, 0, 0, PM_NOREMOVE)) {
             const int button = m.message == WM_LBUTTONDOWN || m.message == WM_LBUTTONUP   ? 0
                                : m.message == WM_RBUTTONDOWN || m.message == WM_RBUTTONUP ? 1
                                : m.message == WM_MBUTTONDOWN || m.message == WM_MBUTTONUP ? 2
+                               : m.message == WM_XBUTTONDOWN || m.message == WM_XBUTTONUP ? (GET_XBUTTON_WPARAM(m.wParam) == XBUTTON2 ? 4 : 3)
                                                                                           : -1;
             if (button >= 0 && !quick_click_old) {
                 if (turned[button]) break;
                 turned[button] = true;
             }
-            if (m.message == WM_MOUSEMOVE && !quick_click_old && (turned[0] || turned[1] || turned[2])) break;
+            if (m.message == WM_MOUSEMOVE && !quick_click_old && (turned[0] || turned[1] || turned[2] || turned[3] || turned[4])) break;
             if (!PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) break;
             TranslateMessage(&m);
             DispatchMessageW(&m);

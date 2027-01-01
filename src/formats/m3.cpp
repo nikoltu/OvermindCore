@@ -404,59 +404,6 @@ Model M3::decode_model() const {
     return m;
 }
 
-void M3::split_terrain_regions(Model& m) const {
-    const uint32_t matm = first_section_with_tag("MATM"), bat = first_section_with_tag("BAT_");
-    if (matm == UINT32_MAX || bat == UINT32_MAX || m.regions.empty()) return;
-    const M3Section* ms = section_by_index(matm);
-    const M3Section* bs = section_by_index(bat);
-    if (!ms || !bs) return;
-    std::vector<char> terrain(m.regions.size(), 0), other(m.regions.size(), 0);
-    for (uint32_t i = 0; i < bs->count; ++i) {
-        const size_t r = bs->offset + size_t(i) * 14;
-        if (r + 14 > data.size()) break;
-        const uint32_t region = rd16(&data[r + 4]), mref = rd16(&data[r + 10]);
-        if (region >= m.regions.size()) continue;
-        const size_t mo = ms->offset + size_t(mref) * 8;
-        if (mref < ms->count && mo + 8 <= data.size() && rd32(&data[mo]) == 4) terrain[region] = 1;
-        else other[region] = 1;
-    }
-    bool any = false;
-    for (size_t i = 0; i < terrain.size(); ++i)
-        if (terrain[i] && !other[i]) any = true;
-    if (!any) return;
-    const bool sized = m.region_material.size() == m.regions.size();
-    std::vector<M3Region> keep;
-    std::vector<int> keep_mat;
-    const bool ext = m.region_composite.size() == m.regions.size() && m.region_matref.size() == m.regions.size() &&
-                     m.region_batches.size() == m.regions.size();
-    std::vector<int> keep_cmp, keep_ref;
-    std::vector<uint16_t> keep_bat;
-    const bool has_bone = m.region_bone.size() == m.regions.size();
-    std::vector<int> keep_bone;
-    for (size_t i = 0; i < m.regions.size(); ++i) {
-        if (terrain[i] && !other[i]) {
-            m.terrain_regions.push_back(m.regions[i]);
-        } else {
-            keep.push_back(m.regions[i]);
-            if (has_bone) keep_bone.push_back(m.region_bone[i]);
-            if (sized) keep_mat.push_back(m.region_material[i]);
-            if (ext) {
-                keep_cmp.push_back(m.region_composite[i]);
-                keep_ref.push_back(m.region_matref[i]);
-                keep_bat.push_back(m.region_batches[i]);
-            }
-        }
-    }
-    m.regions = std::move(keep);
-    if (has_bone) m.region_bone = std::move(keep_bone);
-    if (sized) m.region_material = std::move(keep_mat);
-    if (ext) {
-        m.region_composite = std::move(keep_cmp);
-        m.region_matref = std::move(keep_ref);
-        m.region_batches = std::move(keep_bat);
-    }
-}
-
 namespace {
 struct LayerSlot {
     const char* usage;
@@ -722,6 +669,7 @@ struct MaterialReader : RecordReader {
         if (block + L * 12 + 12 <= rec + mat_rec && block + L * 12 + 12 <= data.size()) {
             const uint32_t op = rd32(&data[block + L * 12 + 8]);
             if (op <= 8) mat.emis_op = op;
+            if (const uint32_t decal = rd32(&data[block + L * 12 + 4]); decal <= 6) mat.decal_op = decal;
             if (block + L * 12 + 16 <= rec + mat_rec && block + L * 12 + 16 <= data.size()) {
                 const uint32_t op2 = rd32(&data[block + L * 12 + 12]);
                 if (op2 <= 8) mat.emis2_op = op2;
@@ -771,6 +719,31 @@ struct MaterialReader : RecordReader {
                 }
         }
         m.displacement_materials = dis_material;
+    }
+
+    void read_volume_materials() {
+        static const bool kOld = std::getenv("OMC_VOLUME_LIGHT_OLD") != nullptr || std::getenv("OMC_VOLUME_MATERIAL_OLD") != nullptr;
+        const uint32_t vi = kOld ? UINT32_MAX : find_tag("VOL_");
+        const M3Section* vs = vi == UINT32_MAX ? nullptr : section_by_index(vi);
+        constexpr size_t kVolBytes = 84;
+        if (!vs || vs->version != 0 || section_size(file, vi) < size_t(vs->count) * kVolBytes) return;
+        for (uint32_t k = 0; k < vs->count; ++k) {
+            const size_t b = vs->offset + size_t(k) * kVolBytes;
+            if (b + kVolBytes > data.size()) break;
+            M3Material vm;
+            vm.name = read_char(read_ref(b));
+            vm.blend_mode = kBlendAlphaBlend;
+            vm.volume = true;
+            vm.density_interp = rd16(&data[b + 20]);
+            vm.density_flags = rd16(&data[b + 22]);
+            vm.density_id = rd32(&data[b + 24]);
+            vm.density = rd_f32(&data[b + 28]);
+            vm.density_null = rd_f32(&data[b + 32]);
+            M3Layer colour;
+            if (layer_from(read_ref(b + 40), "Diffuse", colour)) vm.layers.push_back(std::move(colour));
+            m.volume_materials.push_back(int(m.materials.size()));
+            m.materials.push_back(std::move(vm));
+        }
     }
 
     int composite_first_standard(uint32_t cmp_index) {
@@ -867,6 +840,7 @@ struct MaterialReader : RecordReader {
             if (mr.type == 1 && mr.index < m.materials.size())
                 m.region_material[region] = int(mr.index);
             if (mr.type == 2 && mr.index < dis_material.size()) m.region_material[region] = dis_material[mr.index];
+            if (mr.type == 5 && mr.index < m.volume_materials.size()) m.region_material[region] = m.volume_materials[mr.index];
             if (mr.type == 3) {
                 const int child = composite_first_standard(mr.index);
                 if (child >= 0) m.region_material[region] = child;
@@ -886,11 +860,24 @@ void M3::decode_materials(Model& m) const {
     if (!modl) return;
     MaterialReader reader(*this, m, modl->offset);
     reader.read_creep_materials();
-    if (reader.mat_idx == UINT32_MAX) return;
+    if (reader.mat_idx == UINT32_MAX) {
+        reader.read_volume_materials();
+        if (!m.volume_materials.empty()) {
+            reader.read_material_refs();
+            reader.read_composites();
+            reader.assign_regions();
+            return;
+        }
+        if (std::getenv("OMC_TERRAIN_COMPOSITE_OLD") || first_section_with_tag("TER_") == UINT32_MAX) return;
+        reader.read_material_refs();
+        reader.read_composites();
+        return;
+    }
     reader.read_material_refs();
     if (!reader.measure_records()) return;
     reader.read_materials();
     reader.read_displacement_materials();
+    reader.read_volume_materials();
     reader.read_composites();
     reader.assign_regions();
 }
@@ -1049,6 +1036,25 @@ struct AnimationReader : RecordReader {
         }
     }
 
+    static constexpr size_t kEventTail = 84;
+
+    std::string event_data(size_t base, size_t span, const std::string& name) {
+        static const bool trace = std::getenv("OMC_MODEL_EVENT_TRACE") != nullptr;
+        std::string text;
+        for (size_t at = kEventTail; text.empty() && at + 12 <= span; at += 4) {
+            const M3Ref ref = read_ref(base + at);
+            const M3Section* s = ref.count > 1 ? section_by_index(ref.index) : nullptr;
+            if (s && m3_tag(s->tag) == "CHAR" && ref.count <= s->count) text = read_char(ref);
+            if (!is_printable(text)) text.clear();
+        }
+        if (trace) {
+            std::fprintf(stderr, "[model event] '%s' data '%s' tail", name.c_str(), text.c_str());
+            for (size_t at = kEventTail; at + 4 <= span; at += 4) std::fprintf(stderr, " %08x", unsigned(rd32(&data[base + at])));
+            std::fputc('\n', stderr);
+        }
+        return text;
+    }
+
     void read_events(M3Track& tr, const M3Section* vs, const M3Ref& vref) {
         const uint32_t erec =
             vs->version >= 2 ? 108 : (vs->version == 1 ? 104 : 100);
@@ -1069,6 +1075,7 @@ struct AnimationReader : RecordReader {
             for (int k = 0; k < 16; ++k)
                 ev.matrix[k] = rd_f32(&data[base + 20 + size_t(k) * 4]);
             ev.time_ms = e < tr.keys.size() ? tr.keys[e] : 0;
+            ev.data = event_data(base, erec, nm);
             tr.events.push_back(std::move(ev));
         }
     }
@@ -1221,6 +1228,47 @@ struct AnimationReader : RecordReader {
         }
     }
 
+    void read_floors() {
+        constexpr uint32_t kBodyVersion = 2, kShapeVersion = 1, kCanStandOn = 2, kMeshShape = 5;
+        constexpr size_t kBodySize = 104, kShapeSize = 132;
+        const uint32_t at = find_tag("PHRB");
+        const M3Section* bodies = at == UINT32_MAX ? nullptr : section_by_index(at);
+        if (!bodies || bodies->version != kBodyVersion) return;
+        for (uint32_t i = 0; i < bodies->count; ++i) {
+            const size_t b = bodies->offset + size_t(i) * kBodySize;
+            if (b + kBodySize > data.size()) return;
+            const size_t bone = rd16(&data[b + 60]);
+            const M3Ref shapes = read_ref(b + 80);
+            const M3Section* list = section_by_index(shapes.index);
+            if (!(rd32(&data[b + 92]) & kCanStandOn) || bone >= m.bones.size() || !shapes.count || !list || list->version != kShapeVersion) continue;
+            for (uint32_t k = 0; k < shapes.count && k < list->count; ++k) {
+                const size_t s = list->offset + size_t(k) * kShapeSize;
+                if (s + kShapeSize > data.size()) break;
+                if (data[s + 68] != kMeshShape) continue;
+                const M3Ref points = read_ref(s + 72), faces = read_ref(s + 96);
+                const M3Section *ps = section_by_index(points.index), *fs = section_by_index(faces.index);
+                if (!ps || !fs || points.count > ps->count || faces.count > fs->count || size_t(ps->offset) + size_t(points.count) * 12 > data.size() ||
+                    size_t(fs->offset) + size_t(faces.count) * 2 > data.size())
+                    continue;
+                M3Floor floor;
+                floor.bone = int(bone);
+                float to_bone[16];
+                for (size_t c = 0; c < 16; ++c) to_bone[c] = rd_f32(&data[s + c * 4]);
+                for (uint32_t p = 0; p < points.count; ++p) {
+                    float v[3];
+                    for (size_t c = 0; c < 3; ++c) v[c] = rd_f32(&data[ps->offset + size_t(p) * 12 + c * 4]);
+                    for (size_t c = 0; c < 3; ++c) floor.points.push_back(v[0] * to_bone[c] + v[1] * to_bone[4 + c] + v[2] * to_bone[8 + c] + to_bone[12 + c]);
+                }
+                for (uint32_t f = 0; f + 2 < faces.count; f += 3) {
+                    uint16_t corner[3];
+                    for (size_t c = 0; c < 3; ++c) corner[c] = rd16(&data[fs->offset + (size_t(f) + c) * 2]);
+                    if (std::max({corner[0], corner[1], corner[2]}) < points.count) floor.faces.insert(floor.faces.end(), corner, corner + 3);
+                }
+                if (!floor.faces.empty()) m.floors.push_back(std::move(floor));
+            }
+        }
+    }
+
     bool read_shape(size_t b, M3HitShape& s) const {
         if (b + 108 > data.size()) return false;
         s.shape = rd32(&data[b]);
@@ -1286,6 +1334,7 @@ void M3::decode_animation(Model& m) const {
     if (reader.mo + 648 <= data.size()) reader.read_turrets();
     reader.read_attachments();
     reader.read_attach_volumes();
+    reader.read_floors();
     reader.read_hit_shapes(modl->version);
 }
 

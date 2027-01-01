@@ -45,6 +45,7 @@ public:
     const std::vector<Reveal>& all() const { return reveals_; }
 
 private:
+    friend struct StateBytes;
     std::vector<Reveal> reveals_;
 };
 

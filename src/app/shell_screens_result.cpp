@@ -2,10 +2,14 @@
 #include "omc/platform/file.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 
 #include "omc/app/front_end.hpp"
+#include "omc/app/match_leave.hpp"
+#include "omc/app/panel_label.hpp"
 #include "omc/ui/layout_paint.hpp"
 
 namespace omc::app::shell {
@@ -43,6 +47,37 @@ void summary_picture(Ui& ui, ShellCtx& ctx, RetailGlue& rg, const RetailGlue::Sc
     }
 }
 
+bool victory_caption_old() {
+    static const bool old = std::getenv("OMC_VICTORY_CAPTION_OLD") != nullptr;
+    return old;
+}
+
+bool victory_heading_old() {
+    static const bool old = std::getenv("OMC_VICTORY_HEADING_OLD") != nullptr;
+    return old;
+}
+
+Rect in_band(Ui& ui, RetailGlue& rg, Rect r, const std::string& style) { return caption_in_band(r, campaign_style(rg, style), std::uint32_t(RetailGlue::tall(ui.view_w(), ui.view_h())), &rg); }
+
+int statistic_bar(const RetailGlue::Scene& sc) {
+    static const bool old = std::getenv("OMC_RESULT_SCROLL_OLD") != nullptr;
+    for (std::size_t i = 0; !old && i < sc.frames.size(); ++i)
+        if (sc.frames[i].type == "ScrollBar" && sc.frames[i].parent == "StatisticListBox") return int(i);
+    return -1;
+}
+
+int first_statistic(Ui& ui, Rect box, int rows, int pitch, int row, Rect bar) {
+    const std::string id = "result/statistics";
+    int& at = ui.state().scroll_px[id];
+    const int was = (at + pitch - 1) / pitch;
+    int chosen = was;
+    ui.list(id, box, rows, pitch, row, 1, chosen);
+    ui.list_end();
+    if (chosen != was) at = std::max(0, std::min(chosen * pitch, (rows - 1) * pitch + row - box.h()));
+    ui.scrollbar(id, bar);
+    return (at + pitch - 1) / pitch;
+}
+
 void statistic_rows(Ui& ui, RetailGlue& rg, const RetailGlue::Scene& sc, const MissionPanelRows* sp, const std::string& clock) {
     const float k = sc.scale();
     if (const int si = rg.find(sc, "StatisticListBox"); si >= 0) {
@@ -50,8 +85,12 @@ void statistic_rows(Ui& ui, RetailGlue& rg, const RetailGlue::Scene& sc, const M
         const int row = int((sp ? 27.0f : 40.0f) * k), gap = int(7.0f * k);
         if (sp) {
             const int label_w = int(400.0f * k), value_x = lr.x0 + label_w + int(20.0f * k);
+            const int count = int(sp->stats.size());
+            const int bar = count > 0 && (count - 1) * (row + gap) + row > lr.h() ? statistic_bar(sc) : -1;
+            const int first = bar >= 0 ? first_statistic(ui, lr, count, row + gap, row, frame_rect(rg.px_rect(sc, bar))) : 0;
             int y = lr.y0, idx = 0;
-            for (const auto& st : sp->stats) {
+            for (int n = first; n < count; ++n) {
+                const auto& st = sp->stats[std::size_t(n)];
                 if (y + row > lr.y1) break;
                 if (!st.first.empty() || !st.second.empty()) {
                     const std::string name = st.first.rfind("@", 0) == 0 ? rg.text(st.first) : st.first;
@@ -64,8 +103,8 @@ void statistic_rows(Ui& ui, RetailGlue& rg, const RetailGlue::Scene& sc, const M
                             t.h = ui.view_h();
                             ui::blit_frame(t, lr.x1 - gw, gy, lr.x1, gy + gh, glow, ui::SliceKind::Stretch, false, k, 255, 255, 255, 1.0f, false, 0, 1);
                         }
-                    retail_text(ui, rg, Rect{lr.x0, y, lr.x0 + label_w, y + row}, name, "VictoryPanelStatisticText", false);
-                    retail_text(ui, rg, Rect{value_x, y, lr.x1 - int(50.0f * k), y + row}, st.second, "VictoryPanelStatisticValue", false);
+                    retail_text(ui, rg, in_band(ui, rg, Rect{lr.x0, y, lr.x0 + label_w, y + row}, "VictoryPanelStatisticText"), name, "VictoryPanelStatisticText", false);
+                    retail_text(ui, rg, in_band(ui, rg, Rect{value_x, y, lr.x1 - int(50.0f * k), y + row}, "VictoryPanelStatisticValue"), st.second, "VictoryPanelStatisticValue", false);
                     ui.publish_region("result/statistic" + std::to_string(idx++), Rect{lr.x0, y, lr.x1, y + row}, name + "=" + st.second);
                 }
                 y += row + gap;
@@ -74,6 +113,24 @@ void statistic_rows(Ui& ui, RetailGlue& rg, const RetailGlue::Scene& sc, const M
             retail_text(ui, rg, Rect{lr.x0, lr.y0, lr.x0 + lr.w() * 2 / 3, lr.y0 + row}, "Mission time", "VictoryPanelStatisticText", false);
             retail_text(ui, rg, Rect{lr.x0 + lr.w() * 2 / 3, lr.y0, lr.x1, lr.y0 + row}, clock, "VictoryPanelStatisticValue", false);
         }
+    }
+}
+
+void paint_with_picture(Ui& ui, ShellCtx& ctx, RetailGlue& rg, const RetailGlue::Scene& sc, const RetailGlue::Scene& placed, const std::string& pic,
+                        const std::vector<std::string>& skip, const std::map<std::string, ui::FrameLook>& looks) {
+    const int bi = rg.find(sc, "MissionImageBorderImage", "MainPanel");
+    const Rect ir = bi >= 0 ? frame_rect(rg.px_rect(sc, bi)).inset(int(20.0f * sc.scale())) : Rect{};
+    const PictureCover over = over_picture(rg, placed, bi, {float(ir.x0), float(ir.y0), float(ir.w()), float(ir.h())}, skip);
+    RetailGlue::Scene under = placed;
+    for (const std::vector<int>* part : {&over.before, &over.after})
+        for (const int i : *part) under.props[std::size_t(i)].hidden = true;
+    paint_campaign_scene(ui, rg, under, skip, looks);
+    if (bi >= 0) {
+        ui.picture(ir, ctx.data_image(pic), draw::Fit::Cover);
+        ui.publish_region("result/mission_image", ir, pic);
+        for (const int i : over.before) paint_campaign_scene(ui, rg, placed, skip, looks, i);
+        paint_campaign_scene(ui, rg, sc, {}, {}, bi);
+        for (const int i : over.after) paint_campaign_scene(ui, rg, placed, skip, looks, i);
     }
 }
 
@@ -164,28 +221,29 @@ bool mission_result_layout(Ui& ui, ShellCtx& ctx, const ShellCtx::ResultView& v,
         lk.disabled = !bl.enabled;
         looks["CloseButton"] = lk;
     }
-    paint_campaign_scene(ui, rg, sc, skip, looks);
+    const RetailGlue::Scene placed = victory_scene(rg, sc);
+    paint_with_picture(ui, ctx, rg, sc, placed, pic, skip, looks);
     ui.focus_outline(close, bl.focused);
-    if (const int bi = rg.find(sc, "MissionImageBorderImage", "MainPanel"); bi >= 0) {
-        const Rect ir = frame_rect(rg.px_rect(sc, bi)).inset(pad);
-        ui.picture(ir, ctx.data_image(pic), draw::Fit::Cover);
-        ui.publish_region("result/mission_image", ir, pic);
-        paint_campaign_scene(ui, rg, sc, {}, {}, bi);
+    if (const std::string* behind = said("SummaryBackground")) {
+        summary_picture(ui, ctx, rg, sc, *behind);
+        for (const char* front : {"SummaryHeadingLabel", "CloseButton"})
+            if (const int i = rg.find(sc, front, "MainPanel"); i >= 0) paint_campaign_scene(ui, rg, placed, {}, looks, i);
     }
-    if (const std::string* behind = said("SummaryBackground")) summary_picture(ui, ctx, rg, sc, *behind);
     const std::string won_word = text["VictoryTextLabel"];
-    if (const int i = v.victory ? rg.find(sc, "VictoryTextLabel") : -1; i >= 0) {
+    if (v.victory && rg.find(sc, "VictoryTextLabel") >= 0) {
         const Align left = Align::Left;
-        retail_text(ui, rg, frame_rect(rg.px_rect(sc, i)), won_word, sc.props[std::size_t(i)].style, false, nullptr, &left);
+        victory_captions(ui, rg, sc, {{"VictoryTextLabel", won_word}}, &left);
         text.erase("VictoryTextLabel");
     }
-    campaign_labels(ui, rg, sc, text);
+    victory_captions(ui, rg, sc, text);
     if (earned) achievement_frames(ui, ctx, rg, sc, sp->achievements);
     if (const int i = rg.find(sc, "VictoryTextLabel"); i >= 0) ui.publish_region("result/mission_outcome", frame_rect(rg.px_rect(sc, i)), outcome);
     if (const int i = rg.find(sc, "AchievementBackgroundImage", "MainPanel"); i >= 0)
         ui.publish_region("result/objective_box", frame_rect(rg.px_rect(sc, i)));
     if (const int i = rg.find(sc, "MissionTextLabel"); i >= 0) ui.publish_region("result/mission_title", frame_rect(rg.px_rect(sc, i)), m.title);
     statistic_rows(ui, rg, sc, sp, clock);
+    if (sp)
+        for (const std::string& id : sp->uncounted) ui.publish_region("result/uncounted/" + id, Rect{}, id);
     if (const int hi = rg.find(sc, "AchievementHeadingLabel", "MainPanel"); hi >= 0) {
         const int ii = rg.find(sc, "AchievementInnerBackgroundImage", "MainPanel");
         const Rect hr = frame_rect(rg.px_rect(sc, hi));
@@ -277,10 +335,80 @@ bool mission_result(Ui& ui, ShellCtx& ctx, const ShellCtx::ResultView& v) {
 }
 }
 
+Rect caption_in_band(Rect r, const ui::FontStyle& st, std::uint32_t view_h, RetailGlue* glue) {
+    if (victory_caption_old() || !st.vjustify.empty()) return r;
+    const float k = float(view_h) / RetailGlue::kRefH;
+    ui::FontStyle sized = st;
+    sized.height = std::max(8, int(std::lround(float(st.height > 0 ? st.height : 18) * k)));
+    const int line = int(std::lround(glue ? font_line(*glue, sized, 1.25f) : float(sized.height) * 1.25f));
+    if (r.h() > line) r.y0 += (r.h() - line) / 2;
+    return r;
+}
+
+PictureCover over_picture(const RetailGlue& rg, const RetailGlue::Scene& sc, int border, const ui::Rect& picture, const std::vector<std::string>& skip) {
+    PictureCover out;
+    static const bool old = std::getenv("OMC_VICTORY_PICTURE_OVER_OLD") != nullptr;
+    if (old || border < 0 || picture.w <= 0.0f || picture.h <= 0.0f) return out;
+    const ui::Rect frame = rg.px_rect(sc, border);
+    const int depth = sc.frames[std::size_t(border)].depth;
+    int to = border + 1;
+    while (to < int(sc.frames.size()) && sc.frames[std::size_t(to)].depth > depth) ++to;
+    const auto within = [](const ui::Rect& a, const ui::Rect& b) { return a.x >= b.x - 1.0f && a.y >= b.y - 1.0f && a.x + a.w <= b.x + b.w + 1.0f && a.y + a.h <= b.y + b.h + 1.0f; };
+    for (int i = 0; i < int(sc.frames.size());) {
+        const ui::SolvedFrame& f = sc.frames[std::size_t(i)];
+        const ui::Rect r = rg.px_rect(sc, i);
+        const bool meets = r.w > 0.0f && r.h > 0.0f && r.x < picture.x + picture.w && picture.x < r.x + r.w && r.y < picture.y + picture.h && picture.y < r.y + r.h;
+        const bool own = i >= border && i < to, gone = sc.props[std::size_t(i)].hidden || std::find(skip.begin(), skip.end(), f.name) != skip.end();
+        if (!gone && (own || !meets || within(picture, r) || (i < border && !within(r, frame)))) {
+            ++i;
+            continue;
+        }
+        if (!gone) (i < border ? out.before : out.after).push_back(i);
+        for (++i; i < int(sc.frames.size()) && sc.frames[std::size_t(i)].depth > f.depth;) ++i;
+    }
+    return out;
+}
+
+RetailGlue::Scene victory_scene(RetailGlue& rg, const RetailGlue::Scene& sc) {
+    RetailGlue::Scene out = sc;
+    if (victory_caption_old() || victory_heading_old()) return out;
+    std::vector<int> buttons;
+    for (std::size_t i = 0; i < out.frames.size() && i < out.props.size(); ++i) {
+        ui::SolvedFrame& f = out.frames[i];
+        while (!buttons.empty() && buttons.back() >= f.depth) buttons.pop_back();
+        if (f.type == "Button") buttons.push_back(f.depth);
+        if (f.type != "Label" || !buttons.empty() || !out.props[i].has_text) continue;
+        const Rect r = frame_rect(rg.px_rect(sc, int(i))), in = caption_in_band(r, campaign_style(rg, out.props[i].style), std::uint32_t(RetailGlue::tall(sc.view_w, sc.view_h)), &rg);
+        f.rect.y += float(in.y0 - r.y0) / sc.scale();
+    }
+    return out;
+}
+
+void victory_captions(Ui& ui, RetailGlue& rg, const RetailGlue::Scene& sc, const std::map<std::string, std::string>& text, const Align* align) {
+    for (const auto& [name, s] : text) {
+        const int i = rg.find(sc, name);
+        const Rect r = i < 0 ? Rect{} : frame_rect(rg.px_rect(sc, i));
+        if (r.empty()) continue;
+        const int depth = sc.frames[std::size_t(i)].depth;
+        for (std::size_t j = std::size_t(i) + 1; !s.empty() && !victory_caption_old() && j < sc.frames.size() && sc.frames[j].depth > depth; ++j)
+            if (sc.frames[j].depth == depth + 1) paint_campaign_scene(ui, rg, sc, {}, {}, int(j));
+        const std::string& style = sc.props[std::size_t(i)].style;
+        const bool tall = !align && r.h() > int(float(ui.view_h()) * 0.06f), one = s.find("<n/>") == std::string::npos && s.find('\n') == std::string::npos &&
+                                                                                  rg.text_width(plain_text(s), style, sc.scale()) * sc.scale() <= float(r.w());
+        const bool wrap = tall && (!one || victory_heading_old());
+        if (!s.empty()) retail_text(ui, rg, wrap ? r : in_band(ui, rg, r, style), s, style, wrap, nullptr, align);
+        ui.publish_region("layout/" + name, r, s);
+    }
+}
+
 bool screen_result(Ui& ui, ShellCtx& ctx) {
     const ShellCtx::ResultView v = ctx.result();
     if (!v.decided) return false;
-    if (v.mission) return mission_result(ui, ctx, v);
+    if (v.mission) {
+        const bool lost = !lost_mission_rows(ctx.outcome(), true).empty();
+        if (lost && !result_dialog_old() && ctx.result_over_match() && screen_result_windows(ui, ctx)) return true;
+        return mission_result(ui, ctx, v);
+    }
     if (!result_dialog_old() && ctx.result_over_match() && screen_result_dialog(ui, ctx)) return true;
     if (!score_glue_old() && screen_score_glue(ui, ctx)) return true;
     chrome(ui, ctx, "", kChromeBare, "ENTER Play again   ESC Main menu");

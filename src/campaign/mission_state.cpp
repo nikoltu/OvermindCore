@@ -1,7 +1,11 @@
+#include <algorithm>
 #include <tuple>
 #include <type_traits>
 
 #include "omc/campaign/mission_script.hpp"
+#include "omc/campaign/script_sounds.hpp"
+#include "omc/campaign/state_io.hpp"
+#include "omc/core/field_count.hpp"
 #include "omc/sim/world.hpp"
 
 namespace omc::campaign {
@@ -45,8 +49,16 @@ void put_part(StateWriter& w, script::StateKind kind, const script::ProgramHash&
     for (const std::uint8_t b : bytes) w.u8(b);
 }
 
+std::string damaged_part(script::StateKind kind) {
+    static const char* const kNames[] = {"", "machine", "runtime", "values of the mission", "dialogs", "talks", "text tags", "portraits", "scene animation", "natives", "conversation nodes", "star map",
+                                         "next difficulty", "saved banks", "sounds", "room camera", "animations of types", "windows of the ship", "hub", "mission data", "rooms", "waves", "ground",
+                                         "rebuilding", "towns", "ending", "screen", "settings of the computer player", "award counts", "rest"};
+    return kNames[std::size_t(kind)];
+}
+
 bool open_part(StateReader& r, script::StateKind kind, const script::ProgramHash& program, std::vector<std::uint8_t>& bytes, StateReader& part) {
     bytes.clear();
+    r.enter(kind);
     const std::size_t n = r.count(1);
     for (std::size_t k = 0; k < n && r.ok(); ++k) bytes.push_back(r.u8());
     std::string why;
@@ -86,7 +98,7 @@ struct MissionScript::StateAccess {
                         o.fade_start, o.fade_end, o.fade_r, o.fade_g, o.fade_b, o.world_visible, o.cursor_visible);
     }
     static auto fields(Music& o) {
-        return std::tie(o.soundtrack, o.fallback, o.paused, o.continuous, o.seq, o.plays, o.stops);
+        return std::tie(o.soundtrack, o.fallback, o.paused, o.continuous, o.seq, o.plays, o.stops, o.cue, o.fallback_cue);
     }
     static auto fields(WorldStats& o) {
         return std::tie(o.units_from_data, o.orders_issued, o.orders_unmapped, o.ability_orders, o.ability_orders_refused,
@@ -99,7 +111,8 @@ struct MissionScript::StateAccess {
     }
     static auto fields(Planet& o) { return std::tie(o.id, o.state, o.text); }
     static auto fields(PlanetPanel& o) {
-        return std::tie(o.created, o.planets, o.selected, o.back_enabled, o.dismiss_enabled, o.contact_state, o.background);
+        return std::tie(o.created, o.planets, o.selected, o.back_enabled, o.dismiss_enabled, o.contact_state, o.background,
+                        o.contact_model, o.contact_tint);
     }
     static auto fields(OrderedUnit& o) { return std::tie(o.handle, o.x, o.y, o.tick, o.ability); }
     static auto fields(Wave& o) { return std::tie(o.player, o.units, o.has_target, o.tx, o.ty, o.tick); }
@@ -108,6 +121,178 @@ struct MissionScript::StateAccess {
         return std::tie(o.waypoints, o.target_kind, o.tx, o.ty, o.target_unit, o.target_players, o.use_units);
     }
     static auto fields(PendingWave& o) { return std::tie(o.w, o.legs, o.need, o.deadline); }
+    static auto fields(WaveEscort& o) { return std::tie(o.unit, o.type, o.followed, o.offset, o.angle); }
+    static auto fields(WavePlan& o) { return std::tie(o.gather_early, o.keep_alive, o.patrol, o.group, o.escorts); }
+    static auto fields(LiveWave& o) {
+        return std::tie(o.id, o.player, o.sent, o.units, o.need, o.picked, o.gathers, o.gather_early, o.keep_alive, o.gather, o.deadline, o.legs,
+                        o.goal, o.goal_unit, o.tx, o.ty, o.target_players, o.group, o.escorts, o.sent_to);
+    }
+    static auto fields(RebuildMark& o) {
+        return std::tie(o.type, o.player, o.structure, o.left, o.x, o.y, o.unit, o.state, o.agent, o.retry);
+    }
+    static auto fields(PostMore& o) { return std::tie(o.useable, o.enabled, o.added, o.given, o.count, o.used); }
+    static auto fields(AiSettings& o) { return std::tie(o.known, o.on, o.combat, o.towns, o.harvests, o.guard_percent, o.near_town_only, o.left_posts, o.main_town, o.near_town_refill, o.actions_per_minute, o.movers); }
+    static auto fields(TownRadii& o) { return std::tie(o.threat, o.building_call, o.threat_call); }
+    static auto fields(TownCall& o) { return std::tie(o.home_x, o.home_y, o.x, o.y, o.returns); }
+    static auto fields(Item& o) { return std::tie(o.unit, o.ready); }
+    static auto fields(CameraStep& o) {
+        return std::tie(o.kind, o.seq, o.aimed, o.x, o.y, o.whole, o.values, o.seconds, o.slow_part, o.tick);
+    }
+    static auto fields(ScriptScene& o) { return std::tie(o.path, o.camera, o.sound, o.start_tick, o.length, o.seq); }
+    struct Screen {
+        std::vector<Item> items;
+        std::size_t items_seen = 0;
+        std::vector<CameraStep> steps;
+        std::uint64_t last_step = 0;
+        ScriptScene scene;
+        std::vector<std::uint8_t> heard;
+        std::map<std::int64_t, std::int32_t> heard_ids;
+        std::set<std::int64_t> unlit, untouched;
+        std::map<std::string, std::int32_t> hookups;
+        std::int32_t hookup_dialog = 0;
+        std::set<std::int64_t> frames;
+        std::vector<Skippable> around;
+        std::int64_t lighting_since = 0, lighting_ticks = 0, closed_at = -1;
+        std::vector<std::uint8_t> placed;
+    };
+    static auto fields(Screen& o) {
+        return std::tie(o.items, o.items_seen, o.steps, o.last_step, o.scene, o.heard, o.heard_ids, o.unlit, o.untouched, o.hookups,
+                        o.hookup_dialog, o.frames, o.around, o.lighting_since, o.lighting_ticks, o.closed_at, o.placed);
+    }
+    static Screen screen_of(const MissionScript& m) {
+        Screen o;
+        o.items = m.items_;
+        if (!o.items.empty()) o.items_seen = m.pickups_seen_;
+        o.steps = m.camera_steps_.steps();
+        o.last_step = m.camera_steps_.last();
+        o.scene = m.scene_;
+        if (m.heard_ && (m.heard_->last() || !m.heard_->sounds().empty())) o.heard = m.heard_->save();
+        o.heard_ids = m.heard_ids_;
+        o.unlit = m.unhighlightable_;
+        o.untouched = m.uncursorable_;
+        o.hookups = m.hookups_;
+        o.hookup_dialog = m.hookup_dialog_;
+        o.frames = m.ui_frames_named_;
+        o.around = m.skippable_around_;
+        o.lighting_since = m.lighting_since_;
+        o.lighting_ticks = m.lighting_ticks_;
+        o.closed_at = m.story_closed_at_;
+        for (std::size_t k = 0; k < m.transmissions_.size(); ++k)
+            if (m.transmissions_[k].portrait.placed) {
+                o.placed.resize(m.transmissions_.size(), 0);
+                o.placed[k] = 1;
+            }
+        return o;
+    }
+    static bool nothing_in(const Screen& o) {
+        return o.items.empty() && !o.last_step && !o.scene.seq && o.heard.empty() && o.heard_ids.empty() && o.unlit.empty() &&
+               o.untouched.empty() && o.hookups.empty() && !o.hookup_dialog && o.frames.empty() && o.around.empty() &&
+               !o.lighting_since && !o.lighting_ticks && o.closed_at == -1 && o.placed.empty();
+    }
+    static void take_screen(MissionScript& m, Screen& o, std::shared_ptr<ScriptSounds> heard) {
+        m.items_ = std::move(o.items);
+        m.pickups_seen_ = o.items_seen;
+        m.camera_steps_.take(std::move(o.steps), o.last_step);
+        m.scene_ = std::move(o.scene);
+        if (m.heard_ && heard) {
+            m.heard_ = std::move(heard);
+            if (o.heard.empty()) m.mute_heard_again(true);
+            m.start_room_noises(true);
+        }
+        m.heard_ids_ = std::move(o.heard_ids);
+        m.unhighlightable_ = std::move(o.unlit);
+        m.uncursorable_ = std::move(o.untouched);
+        m.hookups_ = std::move(o.hookups);
+        m.hookup_dialog_ = o.hookup_dialog;
+        m.ui_frames_named_ = std::move(o.frames);
+        m.skippable_around_ = std::move(o.around);
+        m.lighting_since_ = o.lighting_since;
+        m.lighting_ticks_ = o.lighting_ticks;
+        m.story_closed_at_ = o.closed_at;
+        for (std::size_t k = 0; k < o.placed.size() && k < m.transmissions_.size(); ++k) m.transmissions_[k].portrait.placed = o.placed[k] != 0;
+    }
+    struct Waves {
+        std::set<int> ai;
+        std::map<int, std::pair<sim::Fixed, sim::Fixed>> gather;
+        std::map<int, WavePlan> plans;
+        std::vector<LiveWave> live;
+        bool has_rebuild = false;
+        std::vector<RebuildMark> marks;
+        std::set<std::int64_t> rebuilt;
+        std::map<int, TownRadii> radii;
+        std::map<std::int64_t, std::int64_t> hits;
+        std::map<std::int64_t, TownCall> calls;
+        Ending ending;
+        Screen screen;
+        std::shared_ptr<ScriptSounds> heard;
+        std::map<int, AiSettings> settings;
+        std::map<std::string, std::int64_t> counts;
+        std::vector<PostMore> posts;
+        GuardCounts guards;
+    };
+    static void take_waves(MissionScript& m, Waves& o) {
+        std::tie(m.campaign_ai_, m.wave_gather_, m.wave_plans_, m.live_waves_) = std::tie(o.ai, o.gather, o.plans, o.live);
+        for (std::size_t k = 0; k < o.marks.size(); ++k) {
+            PostMore& more = o.marks[k].more;
+            more.given = true;
+            more.count = o.marks[k].left;
+            if (k < o.posts.size()) more = o.posts[k];
+        }
+        if (o.has_rebuild) std::tie(m.rebuild_, m.rebuilt_units_) = std::tie(o.marks, o.rebuilt);
+        m.guard_counts_ = o.guards;
+        std::tie(m.town_radii_, m.town_hits_, m.town_calls_) = std::tie(o.radii, o.hits, o.calls);
+        m.ending_ = o.ending;
+        take_screen(m, o.screen, std::move(o.heard));
+        m.ai_settings_ = o.settings;
+        m.natives_.award_counts = o.counts;
+        m.apply_ai_targets();
+    }
+    static void get_waves(StateReader& r, const script::ProgramHash& program, std::int64_t units, Waves& o) {
+        const auto part = [&](script::StateKind kind, auto&... values) {
+            std::vector<std::uint8_t> bytes;
+            StateReader own;
+            if (!open_part(r, kind, program, bytes, own)) return;
+            (get(own, values), ...);
+            if (!own.at_end()) r.reject();
+        };
+        if (r.ok() && !r.at_end()) part(script::StateKind::Waves, o.ai, o.gather, o.plans, o.live);
+        if (!r.ok() || r.at_end()) return;
+        part(script::StateKind::Rebuild, o.marks, o.rebuilt);
+        o.has_rebuild = true;
+        const auto known_unit = [units](std::int64_t h) { return h >= 0 && h <= units; };
+        if (!std::all_of(o.marks.begin(), o.marks.end(), [&](const RebuildMark& m) {
+                return m.state <= std::uint8_t(RebuildState::Over) && known_unit(m.unit) && known_unit(m.agent) &&
+                       (m.state != std::uint8_t(RebuildState::Ordered) || m.agent > 0) &&
+                       (m.state != std::uint8_t(RebuildState::Called) || m.unit > 0);
+            }))
+            r.reject();
+        if (!r.ok() || r.at_end()) return;
+        part(script::StateKind::Town, o.radii, o.hits, o.calls);
+        const auto real_unit = [units](std::int64_t h) { return h >= 1 && h <= units; };
+        if (!std::all_of(o.hits.begin(), o.hits.end(), [&](const auto& e) { return real_unit(e.first) && real_unit(e.second); }) ||
+            !std::all_of(o.calls.begin(), o.calls.end(), [&](const auto& e) { return real_unit(e.first); }))
+            r.reject();
+        if (r.ok() && !r.at_end()) part(script::StateKind::Ending, o.ending);
+        if (!r.ok() || r.at_end()) return;
+        part(script::StateKind::Screen, o.screen);
+        std::string why;
+        if (!std::all_of(o.screen.items.begin(), o.screen.items.end(), [units](const Item& i) { return std::int64_t(i.unit) < units; }) ||
+            std::int64_t(o.screen.items_seen) > units || (o.heard && !o.screen.heard.empty() && !o.heard->restore(o.screen.heard, why)))
+            r.reject();
+        if (r.ok() && !r.at_end()) part(script::StateKind::AiSettings, o.settings);
+        if (r.ok() && !r.at_end()) part(script::StateKind::AwardCounts, o.counts);
+        if (!r.ok() || r.at_end()) return;
+        part(script::StateKind::Posts, o.posts, o.guards.general, o.guards.specific);
+        if (o.posts.size() != o.marks.size()) r.reject();
+    }
+    static bool known(const std::vector<PendingWave>& pending, const std::vector<LiveWave>& live, std::int64_t units) {
+        const auto all = [units](const std::vector<std::int64_t>& hs) {
+            return std::all_of(hs.begin(), hs.end(), [units](std::int64_t h) { return h >= 1 && h <= units; });
+        };
+        return std::all_of(pending.begin(), pending.end(), [&](const PendingWave& p) { return all(p.w.units); }) &&
+               std::all_of(live.begin(), live.end(), [&](const LiveWave& w) { return w.goal <= std::uint8_t(WaveGoal::Hunt) && all(w.units); });
+    }
+    static auto fields(Ending& o) { return std::tie(o.called, o.left, o.film, o.film_start, o.film_end, o.quiet_from); }
     static auto fields(Revealer& o) { return std::tie(o.player, o.region, o.enabled, o.destroyed, o.world_id); }
     static auto fields(Skippable& o) { return std::tie(o.thread, o.depth, o.fn, o.on_skip, o.test_conds); }
 
@@ -176,6 +361,60 @@ struct MissionScript::StateAccess {
                         m.unsupported_);
     }
 
+    template <class T>
+    static constexpr std::size_t kWrittenApart = std::is_same_v<T, HandicapSeen> ? 4 : std::is_same_v<T, SpeakerRef> || std::is_same_v<T, PlanetPanel> || std::is_same_v<T, RebuildMark> || std::is_same_v<T, Music> ? 1 : 0;
+    template <class... T>
+    static void saved(const T&...) {}
+    template <class... T>
+    static void left(const T&...) {}
+    static void every_member(const MissionScript& m) {
+        const auto& [
+            unsupported_, unbound_reported_, effect_names_, weapon_effect_names_, pickups_, items_, pickups_seen_, handicap_,
+            supply_limits_, in_step_, handicap_seen_, autocast_, cargo_holder_, unit_event_fires_, region_state_, region_fires_, rt_,
+            world_, placed_to_world_, placed_absent_, points_, regions_, types_, alive_, no_fly_, last_created_, last_created_group_,
+            last_cargo_, player_offset_, camera_, camera_steps_, const_cache_, last_cargo_group_, deaths_seen_, created_, game_over_player_,
+            game_over_type_, ending_, film_length_, loops_, player_loops_, idle_waits_, played_sounds_, sound_source_, heard_, heard_ids_,
+            scene_, dialogs_, subtitle_dialog_, hub_, room_, dev_calls_, dev_calls_read_, room_rules_, room_natives_, attach_point_, data_,
+            playable_, map_color_, cameras_, doodads_, doodad_pos_, point_create_, point_send_, doodad_message_, hidden_, unhighlightable_,
+            uncursorable_, placed_not_created_, difficulty_, sound_length_, bank_dir_, bank_files_, bank_writes_, bank_write_failures_,
+            purchases_, bank_rerun_, rerun_banks_, unwritten_banks_, banks_compared_, live_banks_, written_banks_, map_from_install_,
+            banks_, last_bank_, transmissions_, pings_, sounds_, objectives_, marks_, tags_, portrait_lengths_, portraits_, hookups_,
+            unit_cursors_, hookup_dialog_, story_, store_categories_, store_group_category_, story_closed_at_, store_category_states_,
+            planet_panel_, panel_difficulty_, story_lighting_, lighting_since_, lighting_ticks_, talk_, talk_defs_, textures_, type_anims_,
+            type_anim_seq_, planet_ids_, conv_nodes_, next_difficulty_, saved_banks_, cat_, height_, ability_order_,
+            order_refusals_, card_autocast_, ability_orders_held_, ability_namer_, order_released_, ability_booker_, actor_message_,
+            last_actor_, last_site_, wstats_, ordered_, waves_, actor_msgs_, default_behaviors_, behaviors_, beh_refs_, type_protos_,
+            wave_adds_, wave_setup_, in_wave_, pending_waves_, campaign_ai_, wave_gather_, wave_plans_, live_waves_, ai_settings_, rebuild_,
+            rebuilt_units_, guard_counts_, guard_makers_, town_radii_, town_hits_, town_calls_, conv_, conv_values_, tech_disallowed_, suppressed_, upgrade_levels_,
+            revealers_, vis_mask_on_, vis_fog_on_, timed_reveals_, waves_sent_, run_report_, player_control_, ui_frames_, ui_frames_named_,
+            victory_panel_, transition_, presentation_, music_, natives_, step_casts_, ground_, ground_seq_, player_start_, player_race_, player_name_,
+            selections_, selection_seq_, prop_seen_, skippable_, skippable_around_, skips_, alliances_, player_states_, custom_values_,
+            table_instance_] = m;
+        saved(
+            unsupported_, items_, pickups_seen_, handicap_, supply_limits_, handicap_seen_, autocast_, cargo_holder_, unit_event_fires_,
+            region_state_, region_fires_, rt_, placed_to_world_, types_, alive_, last_created_, last_created_group_, last_cargo_,
+            player_offset_, camera_, camera_steps_, const_cache_, last_cargo_group_, deaths_seen_, created_, game_over_player_,
+            game_over_type_, ending_, loops_, player_loops_, idle_waits_, played_sounds_, heard_, heard_ids_, scene_, dialogs_,
+            subtitle_dialog_, hub_, room_, room_rules_, data_, hidden_, unhighlightable_, uncursorable_, difficulty_, purchases_,
+            rerun_banks_, banks_, last_bank_, transmissions_, pings_, objectives_, marks_, tags_, talk_, portraits_, hookups_,
+            unit_cursors_, hookup_dialog_, story_, store_categories_, store_group_category_, story_closed_at_, store_category_states_,
+            planet_panel_, panel_difficulty_, story_lighting_, lighting_since_, lighting_ticks_, type_anims_, type_anim_seq_, planet_ids_,
+            conv_nodes_, next_difficulty_, saved_banks_, last_actor_, last_site_, wstats_, ordered_, waves_, actor_msgs_, behaviors_,
+            beh_refs_, wave_adds_, wave_setup_, in_wave_, pending_waves_, campaign_ai_, wave_gather_, wave_plans_, live_waves_,
+            ai_settings_, rebuild_, rebuilt_units_, guard_counts_, town_radii_, town_hits_, town_calls_, conv_values_, tech_disallowed_, upgrade_levels_,
+            revealers_, vis_mask_on_, vis_fog_on_, timed_reveals_, waves_sent_, ui_frames_, ui_frames_named_, victory_panel_, transition_,
+            presentation_, music_, natives_, ground_, ground_seq_, selections_, selection_seq_, prop_seen_, skippable_, skippable_around_,
+            skips_, alliances_, player_states_, custom_values_, table_instance_);
+        left(
+            unbound_reported_, effect_names_, weapon_effect_names_, pickups_, placed_absent_, points_, regions_, no_fly_, film_length_,
+            dev_calls_, dev_calls_read_, room_natives_, attach_point_, playable_, map_color_, cameras_, doodads_, doodad_pos_,
+            point_create_, point_send_, doodad_message_, placed_not_created_, sound_length_, bank_dir_, bank_files_, bank_writes_,
+            bank_write_failures_, bank_rerun_, unwritten_banks_, banks_compared_, live_banks_, written_banks_, map_from_install_, sounds_,
+            portrait_lengths_, talk_defs_, textures_, cat_, height_, ability_order_, order_refusals_, card_autocast_,
+            ability_orders_held_, ability_namer_, order_released_, ability_booker_, actor_message_, default_behaviors_, type_protos_, conv_,
+            suppressed_, run_report_, player_control_, player_start_, player_race_, player_name_, in_step_, world_, sound_source_, guard_makers_, step_casts_);
+    }
+
     template <typename T>
     static void put(StateWriter& w, const T& v) {
         if constexpr (std::is_same_v<T, bool>) {
@@ -189,6 +428,8 @@ struct MissionScript::StateAccess {
         } else if constexpr (std::is_same_v<T, float>) {
             w.bits(double(v));
         } else if constexpr (std::is_same_v<T, BankStoreValue::Type>) {
+            w.u8(std::uint8_t(v));
+        } else if constexpr (std::is_same_v<T, CameraStepKind>) {
             w.u8(std::uint8_t(v));
         } else if constexpr (std::is_integral_v<T> && sizeof(T) == 1) {
             w.u8(std::uint8_t(v));
@@ -221,7 +462,31 @@ struct MissionScript::StateAccess {
             put(w, portrait);
             if (w.version() != script::kFirstRunVersion) put(w, sound);
         } else {
+            static_assert(core::ListsAll<T, decltype(fields(const_cast<T&>(v))), kWrittenApart<T>>::value, "a member is not in the list of its struct");
             std::apply([&w](const auto&... f) { (put(w, f), ...); }, fields(const_cast<T&>(v)));
+        }
+    }
+
+    template <typename T>
+    static void put_kept(StateWriter& w, const T& v, std::int64_t now) {
+        if (script::state_keeps_diaries()) return put(w, v);
+        if constexpr (std::is_same_v<T, std::vector<OrderedUnit>>) {
+            put(w, T{});
+        } else if constexpr (std::is_same_v<T, std::vector<Transmission>>) {
+            w.count(v.size());
+            for (const Transmission& t : v) {
+                if (t.end_tick > now) {
+                    put(w, t);
+                    continue;
+                }
+                Transmission over;
+                over.end_tick = t.end_tick;
+                over.start_tick = t.start_tick;
+                over.sound = t.sound;
+                put(w, over);
+            }
+        } else {
+            put(w, v);
         }
     }
 
@@ -241,6 +506,10 @@ struct MissionScript::StateAccess {
             const std::uint8_t k = r.u8();
             if (k > std::uint8_t(BankStoreValue::Type::Point)) r.reject();
             v = BankStoreValue::Type(k);
+        } else if constexpr (std::is_same_v<T, CameraStepKind>) {
+            const std::uint8_t k = r.u8();
+            if (k > std::uint8_t(CameraStepKind::LookAt)) r.reject();
+            v = CameraStepKind(k);
         } else if constexpr (std::is_integral_v<T> && sizeof(T) == 1) {
             v = T(r.u8());
         } else if constexpr (std::is_integral_v<T>) {
@@ -292,6 +561,10 @@ struct MissionScript::StateAccess {
 };
 
 bool MissionScript::save_state(std::vector<std::uint8_t>& out, std::string& error) const {
+    return write_state(out, error, true);
+}
+
+bool MissionScript::write_state(std::vector<std::uint8_t>& out, std::string& error, bool with_screen) const {
     if (in_step_) {
         error = "mission state cannot be saved during a step";
         return false;
@@ -302,7 +575,8 @@ bool MissionScript::save_state(std::vector<std::uint8_t>& out, std::string& erro
     w.u64(world_.state_hash());
     put_int(w, player_offset_);
     if (!rt_.write_state(w, error)) return false;
-    std::apply([&w](const auto&... m) { (StateAccess::put(w, m), ...); },
+    const std::int64_t now = rt_.vm().now();
+    std::apply([&w, now](const auto&... m) { (StateAccess::put_kept(w, m, now), ...); },
                StateAccess::members(const_cast<MissionScript&>(*this)));
     auto put_loops = [&](const std::unordered_map<std::uint32_t, std::vector<GroupLoop>>& all) {
         std::map<std::uint32_t, std::vector<GroupLoop>> loops;
@@ -336,6 +610,7 @@ bool MissionScript::save_state(std::vector<std::uint8_t>& out, std::string& erro
         StateWriter dialogs;
         dialogs_.write(dialogs);
         put_int(dialogs, subtitle_dialog_);
+        if (!marks_.empty()) marks_.save(dialogs);
         put_part(w, script::StateKind::Dialogs, program, dialogs);
         StateWriter talk;
         write_talk(talk);
@@ -356,17 +631,40 @@ bool MissionScript::save_state(std::vector<std::uint8_t>& out, std::string& erro
         StateWriter portraits;
         portraits_->write(portraits);
         put_part(w, script::StateKind::Portraits, program, portraits);
-        if (!hub_.empty() || !data_.empty() || !room_.empty()) {
+        const StateAccess::Screen screen = with_screen ? StateAccess::screen_of(*this) : StateAccess::Screen{};
+        Ending ending = ending_;
+        if (!with_screen && !ending.left) ending.called = false;
+        const bool posted = !GuardPosts::old() && (!placed_to_world_.empty() || !rebuild_.empty() || !guard_counts_.general.empty() || !guard_counts_.specific.empty());
+        const bool counted = !natives_.award_counts.empty() || posted;
+        const bool shown = !StateAccess::nothing_in(screen) || !ai_settings_.empty() || counted, ended = !ending.empty() || shown, late = !last_parts_empty() || ended, town = !town_empty() || ended;
+        if (!hub_.empty() || !data_.empty() || !room_.empty() || !ground_.empty() || late) {
             StateWriter view;
             hub_.save(view);
             put_part(w, script::StateKind::HubView, program, view);
             StateWriter data;
             data_.save(data);
             put_part(w, script::StateKind::MissionData, program, data);
-            if (!room_.empty()) {
+            if (!room_.empty() || !ground_.empty() || late) {
                 StateWriter room;
                 room_.save(room);
                 put_part(w, script::StateKind::Rooms, program, room);
+            }
+            if (!ground_.empty() || late) {
+                StateWriter ground;
+                StateIo::put(ground, ground_);
+                put_part(w, script::StateKind::Ground, program, ground);
+            }
+            if (late) part(script::StateKind::Waves, campaign_ai_, wave_gather_, wave_plans_, live_waves_);
+            if (!rebuild_.empty() || town) part(script::StateKind::Rebuild, rebuild_, rebuilt_units_);
+            if (town) part(script::StateKind::Town, town_radii_, town_hits_, town_calls_);
+            if (ended) part(script::StateKind::Ending, ending);
+            if (shown) part(script::StateKind::Screen, screen);
+            if (!ai_settings_.empty() || counted) part(script::StateKind::AiSettings, ai_settings_);
+            if (counted) part(script::StateKind::AwardCounts, natives_.award_counts);
+            if (posted) {
+                std::vector<PostMore> posts;
+                for (const RebuildMark& m : rebuild_) posts.push_back(m.more);
+                part(script::StateKind::Posts, posts, guard_counts_.general, guard_counts_.specific);
             }
         }
     }
@@ -381,12 +679,73 @@ static void read_whole_part(StateReader& r, script::StateKind kind, const script
     if (open_part(r, kind, program, bytes, part) && (!value.read(part) || !part.at_end())) r.reject();
 }
 
-static bool read_late_parts(StateReader& r, const script::ProgramHash& program, HubViewState& view, MissionDataState& data, RoomState& room) {
-    std::vector<std::uint8_t> bytes, more, last;
-    StateReader part, next, rooms;
+template <class Room> static void take_room(Room& live, Room& read) {
+    read.placed_looks = std::move(live.placed_looks);
+    read.whole_map = live.whole_map;
+    live = std::move(read);
+}
+
+static bool read_late_parts(StateReader& r, const script::ProgramHash& program, HubViewState& view, MissionDataState& data, RoomState& room,
+                            GroundState& ground) {
+    std::vector<std::uint8_t> bytes, more, last, cut;
+    StateReader part, next, rooms, grounds;
     if (!open_part(r, script::StateKind::HubView, program, bytes, part) || !view.restore(part) || !part.at_end()) return false;
     if (!open_part(r, script::StateKind::MissionData, program, more, next) || !data.restore(next) || !next.at_end()) return false;
-    return r.at_end() || (open_part(r, script::StateKind::Rooms, program, last, rooms) && room.restore(rooms) && rooms.at_end());
+    if (r.at_end()) return true;
+    if (!open_part(r, script::StateKind::Rooms, program, last, rooms) || !room.restore(rooms) || !rooms.at_end()) return false;
+    if (r.at_end()) return true;
+    if (!open_part(r, script::StateKind::Ground, program, cut, grounds)) return false;
+    StateIo::get(grounds, ground);
+    return grounds.at_end() && std::is_sorted(ground.hidden_cells.begin(), ground.hidden_cells.end());
+}
+
+static void read_windows(StateReader& r, const script::ProgramHash& program, DialogSystem& dialogs, std::int32_t& subtitle_dialog, ScreenMarks& marks) {
+    std::vector<std::uint8_t> bytes;
+    StateReader part;
+    if (!open_part(r, script::StateKind::Dialogs, program, bytes, part)) return;
+    if (!dialogs.read(part)) r.reject();
+    subtitle_dialog = std::int32_t(get_int(part));
+    if (r.ok() && part.ok() && !part.at_end()) marks.restore(part);
+    if (!part.ok() || !part.at_end()) r.reject();
+}
+
+std::vector<std::uint8_t> MissionScript::save_rest() const {
+    StateWriter w;
+    const ScreenState& s = hub_.screens;
+    for (const std::int64_t v : {std::int64_t(purchases_), natives_.effects_cleared, s.help_asked_at, std::int64_t(s.help_asked), std::int64_t(s.help_page),
+                                 planet_panel_.left_view})
+        w.i64(v);
+    w.count(handicap_seen_.size());
+    for (const HandicapSeen& h : handicap_seen_) {
+        w.i32(h.player);
+        for (const std::uint64_t v : {h.write_hp, h.write_sh, h.levels}) w.u64(v);
+    }
+    return w.finish(script::StateKind::Rest, script::program_hash(rt_.vm().program()));
+}
+
+bool MissionScript::restore_rest(const std::vector<std::uint8_t>& in) {
+    StateReader r;
+    std::string why;
+    if (!r.open(in, script::StateKind::Rest, script::program_hash(rt_.vm().program()), why)) return false;
+    std::array<std::int64_t, 6> v{};
+    for (std::int64_t& one : v) one = r.i64();
+    std::vector<HandicapSeen> seen = handicap_seen_;
+    if (r.count(1) != seen.size()) return false;
+    for (HandicapSeen& h : seen) {
+        h.player = r.i32();
+        for (std::uint64_t* one : {&h.write_hp, &h.write_sh, &h.levels}) *one = r.u64();
+    }
+    if (!r.ok() || !r.at_end()) return false;
+    handicap_seen_ = std::move(seen);
+    purchases_ = std::size_t(v[0]);
+    natives_.effects_cleared = v[1];
+    ScreenState& s = hub_.screens;
+    s.help_asked_at = v[2];
+    s.help_asked = PlayerMask(v[3]);
+    s.help_page = std::int32_t(v[4]);
+    planet_panel_.left_view = v[5];
+    if (!bank_writes_ && !bank_dir_.empty() && !bank_files_old()) rerun_banks_ = saved_banks_;
+    return true;
 }
 
 bool MissionScript::restore_state(const std::vector<std::uint8_t>& in, std::string& error) {
@@ -440,11 +799,11 @@ bool MissionScript::restore_parts(const std::vector<std::uint8_t>& in, std::stri
     std::map<std::string, std::string> saved_banks;
     std::vector<std::pair<std::string, float>> camera_values;
     std::int64_t camera_unit = 0;
-    std::string camera_name;
-    std::string lighting;
+    std::string camera_name, lighting;
     TypeAnims type_anims;
     DialogSystem dialogs;
     std::int32_t subtitle_dialog = 0;
+    ScreenMarks marks;
     StoryPanels story;
     std::vector<std::pair<int, std::string>> store_categories;
     std::map<std::int32_t, int> store_group_category;
@@ -455,6 +814,9 @@ bool MissionScript::restore_parts(const std::vector<std::uint8_t>& in, std::stri
     HubViewState view;
     MissionDataState mission_data;
     RoomState room;
+    StateAccess::Waves waves;
+    if (sound_source_) waves.heard = std::make_shared<ScriptSounds>(*sound_source_);
+    GroundState ground;
     std::vector<std::uint8_t> talk_bytes;
     StateReader talk;
     bool has_talk = false;
@@ -478,13 +840,7 @@ bool MissionScript::restore_parts(const std::vector<std::uint8_t>& in, std::stri
         own_part(script::StateKind::SavedBanks, saved_banks);
         own_part(script::StateKind::StoryView, camera_values, camera_unit, lighting, camera_name);
         own_part(script::StateKind::TypeAnims, type_anims);
-        std::vector<std::uint8_t> dialog_bytes;
-        StateReader dialog_part;
-        if (open_part(r, script::StateKind::Dialogs, program, dialog_bytes, dialog_part)) {
-            if (!dialogs.read(dialog_part)) r.reject();
-            subtitle_dialog = std::int32_t(get_int(dialog_part));
-            if (!dialog_part.at_end()) r.reject();
-        }
+        read_windows(r, program, dialogs, subtitle_dialog, marks);
         has_talk = open_part(r, script::StateKind::Conversations, program, talk_bytes, talk);
         std::vector<std::uint8_t> story_bytes;
         StateReader story_part;
@@ -501,15 +857,14 @@ bool MissionScript::restore_parts(const std::vector<std::uint8_t>& in, std::stri
         }
         read_whole_part(r, script::StateKind::TextTags, program, tags);
         read_whole_part(r, script::StateKind::Portraits, program, *portraits);
-        if (r.ok() && !r.at_end() && !read_late_parts(r, program, view, mission_data, room)) r.reject();
+        if (r.ok() && !r.at_end() && !read_late_parts(r, program, view, mission_data, room, ground)) r.reject();
+        StateAccess::get_waves(r, program, units, waves);
     }
-    for (const PendingWave& p : std::get<std::vector<PendingWave>>(values))
-        for (std::int64_t h : p.w.units)
-            if (h < 1 || h > units) r.reject();
+    if (!StateAccess::known(std::get<std::vector<PendingWave>>(values), waves.live, units)) r.reject();
     for (const auto& [name, ref] : behaviors)
         if (ref != sim::kNoEffect && (ref < 0 || std::size_t(ref) >= world_.effect_count())) r.reject();
     if (!r.at_end() || (has_talk && (!read_talk(talk) || !talk.at_end()))) {
-        error = "mission state is damaged";
+        error = "mission state is damaged: " + damaged_part(r.at_end() ? script::StateKind::Conversations : r.part());
         return false;
     }
     rt_.adopt(std::move(runtime));
@@ -535,14 +890,19 @@ bool MissionScript::restore_parts(const std::vector<std::uint8_t>& in, std::stri
     type_anims_ = std::move(type_anims);
     dialogs_ = std::move(dialogs);
     subtitle_dialog_ = subtitle_dialog;
+    marks_ = std::move(marks);
     story_ = std::move(story);
     unit_cursors_ = std::move(unit_cursors);
     tags_ = std::move(tags);
     hub_ = std::move(view);
     data_ = std::move(mission_data);
-    room_ = std::move(room);
+    StateAccess::take_waves(*this, waves);
+    take_room(room_, room);
+    ground_ = std::move(ground);
+    ++ground_seq_;
     portraits_ = std::move(portraits);
     portraits_->set_instant_load(true);
+    seat_lines();
     store_categories_ = std::move(store_categories);
     store_group_category_ = std::move(store_group_category);
     store_category_states_ = std::move(store_category_states);

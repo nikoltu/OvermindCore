@@ -104,6 +104,7 @@ public:
     void set_config(const TouchConfig& cfg, double now_ms);
     void cancel_all(double now_ms);
     std::vector<Gesture> take_gestures();
+    std::vector<PointerEvent> take_raw();
     bool pen_last() const { return contact_pen_; }
     bool idle() const { return mode_ == Mode::Idle && fingers_.empty(); }
 
@@ -113,6 +114,7 @@ private:
 
     void push();
     void rest(float x, float y);
+    void drop_press();
     void finger_event(const PointerEvent& ev);
     void pen_event(const PointerEvent& ev);
     void enter_multi();
@@ -136,6 +138,7 @@ private:
     void end_pair();
 
     TouchConfig cfg_;
+    std::vector<PointerEvent> raw_;
     float view_w_ = 0, view_h_ = 0;
     Mode mode_ = Mode::Idle;
     std::map<int, Finger> fingers_;

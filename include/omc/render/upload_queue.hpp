@@ -4,6 +4,7 @@
 
 #include <cstdlib>
 #include <deque>
+#include <memory>
 #include <utility>
 #include <vector>
 
@@ -29,13 +30,14 @@ public:
         return v;
     }
 
-    void submit(VkDevice dev, VkQueue queue, VkCommandPool pool, VkCommandBuffer cb, std::vector<Buffer> keep, std::size_t bytes) {
+    void submit(VkDevice dev, VkQueue queue, VkCommandPool pool, VkCommandBuffer cb, std::vector<Buffer> keep, std::size_t bytes, std::shared_ptr<const void> hold = nullptr) {
         Flight f;
         f.dev = dev;
         f.pool = pool;
         f.cb = cb;
         f.keep = std::move(keep);
         f.bytes = bytes;
+        f.hold = std::move(hold);
         const auto fi = vk_init<VkFenceCreateInfo>(VK_STRUCTURE_TYPE_FENCE_CREATE_INFO);
         VkFence raw = VK_NULL_HANDLE;
         check(vkCreateFence(dev, &fi, nullptr, &raw), "vkCreateFence(upload)");
@@ -69,6 +71,7 @@ private:
         VkCommandBuffer cb = VK_NULL_HANDLE;
         Unique<VkFence> fence;
         std::vector<Buffer> keep;
+        std::shared_ptr<const void> hold;
         std::size_t bytes = 0;
     };
     std::deque<Flight> flights_;

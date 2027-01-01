@@ -157,6 +157,20 @@ bool Catalog::effect_search_offset_by_radius(const std::string& effect_id) const
     return on;
 }
 
+std::uint8_t Catalog::effect_search_rocks(const std::string& effect_id) const {
+    static const bool old = std::getenv("OMC_DESTRUCTIBLE_TARGET_OLD") != nullptr || std::getenv("OMC_FIELD_ROCKS_OLD") != nullptr;
+    const std::string words = old ? std::string() : scalar("CEffect", effect_id, "SearchFilters").value_or("");
+    std::uint8_t out = 0;
+    bool left_out = false;
+    for (std::size_t i = 0; i < words.size();) {
+        const std::size_t j = std::min(words.find_first_of(",;", i), words.size());
+        if (words.compare(i, j - i, "Destructible") == 0) out |= left_out ? 8 : 4;
+        left_out = left_out || (j < words.size() && words[j] == ';');
+        i = j + 1;
+    }
+    return out;
+}
+
 bool Catalog::effect_search_excludes_structure(const std::string& effect_id) const {
     auto sf = scalar("CEffect", effect_id, "SearchFilters");
     if (!sf || sf->empty()) return false;
@@ -173,6 +187,12 @@ bool Catalog::effect_search_excludes_structure(const std::string& effect_id) con
     return false;
 }
 
+static const std::string* vital_attribute(const core::XmlNode& row, const char* field) {
+    static const bool kOld = std::getenv("OMC_VITAL_ATTRIBUTE_OLD") != nullptr;
+    const std::string* v = kOld ? nullptr : row.attr(field);
+    return v && !v->empty() ? v : nullptr;
+}
+
 std::optional<double> Catalog::effect_life_change(const std::string& effect_id, int depth) const {
     return walk_effect_first<double>(
         effect_id, depth,
@@ -182,6 +202,7 @@ std::optional<double> Catalog::effect_life_change(const std::string& effect_id, 
             std::optional<double> change;
             for (const core::XmlNode& n : resolved("CEffect", id)) {
                 if (n.name != "VitalArray" || n.attr_or("index", "") != "Life") continue;
+                if (const std::string* v = vital_attribute(n, "Change")) change = std::strtod(v->c_str(), nullptr);
                 for (const core::XmlNode& c : n.children)
                     if (c.name == "Change")
                         if (const std::string* v = c.attr("value"); v && !v->empty())
@@ -317,8 +338,9 @@ std::optional<std::string> Catalog::effect_apply_behavior(const std::string& eff
                bool& terminal) -> std::optional<std::string> {
             if (tag != "CEffectApplyBehavior") return std::nullopt;
             terminal = true;
+            static const bool kFirstOld = std::getenv("OMC_FIRST_BEHAVIOR_OLD") != nullptr;
             for (const core::XmlNode& n : resolved("CEffect", id))
-                if (n.name == "Behavior")
+                if (kFirstOld && n.name == "Behavior")
                     if (const std::string* v = n.attr("value"); v && !v->empty()) return *v;
             if (auto b = scalar("CEffect", id, "Behavior"); b && !b->empty()) return *b;
             if (find("CBehavior", id)) return id;
@@ -419,6 +441,7 @@ std::optional<Catalog::PersistentSpec> Catalog::effect_persistent(const std::str
                     s.radius = ar->second;
                     s.affiliation = effect_search_affiliation(pe);
                     s.excludes_structure = effect_search_excludes_structure(pe);
+                    s.rocks = effect_search_rocks(pe);
                     break;
                 }
         if (s.amount == 0 && s.radius == 0)
@@ -471,6 +494,7 @@ std::optional<double> Catalog::effect_vital_fraction(const std::string& effect_i
     if (!e || e->tag != "CEffectModifyUnit") return std::nullopt;
     for (const XmlNode& va : resolved("CEffect", effect_id)) {
         if (va.name != "VitalArray" || va.attr_or("index", "") != vital) continue;
+        if (const std::string* v = vital_attribute(va, "ChangeFraction")) return std::atof(v->c_str());
         for (const XmlNode& c : va.children)
             if (c.name == "ChangeFraction")
                 if (const std::string* v = c.attr("value"); v && !v->empty())

@@ -1,3 +1,4 @@
+#include "omc/app/setting_trouble.hpp"
 #include "omc/app/shell_screens.hpp"
 #include "omc/app/shell_scene_lease.hpp"
 
@@ -23,6 +24,11 @@ bool profile_old() {
 }
 
 namespace {
+
+std::string with_progress(const ShellCtx& ctx, const AchievementDef& d) {
+    const std::string progress = award_progress(ctx.settings, d);
+    return progress.empty() ? d.description : d.description + " (" + progress + ")";
+}
 
 layout::R rp(float x, float y, float w, float h) {
     constexpr float k = 2136.0f / 1538.0f;
@@ -100,9 +106,7 @@ const IconAtlas::Icon* turned_glue(ShellCtx& ctx, const char* ref, int quarter_t
 }
 
 const IconAtlas::Icon* achievement_icon(ShellCtx& ctx, const AchievementDef& d) {
-    if (d.icon.empty()) return nullptr;
-    const IconAtlas::Icon* ic = ctx.glue_image("@UI/" + d.icon);
-    if (!ic || !ic->ok()) ic = ctx.data_image("Assets/Textures/" + d.icon + ".dds");
+    const IconAtlas::Icon* ic = ctx.achievement_image(d.icon);
     return ic && ic->ok() ? ic : nullptr;
 }
 
@@ -126,6 +130,7 @@ void template_at(Ui& ui, ShellCtx& ctx, const char* tpl, const Rect& r, const st
 }
 
 bool tab_button(Ui& ui, ShellCtx& ctx, const std::string& id, const char* tpl, const Rect& r, const std::string& label, bool selected, const std::string& hint) {
+    if (!undrawn_answers_old() && !(ctx.retail() && ctx.retail()->has_template(tpl))) return false;
     Opts o;
     o.hint = hint;
     Ui::BareLook bl;
@@ -254,7 +259,7 @@ void header(Ui& ui, ShellCtx& ctx, bool& portrait_click) {
             const bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == ' ' || c == '-' || c == '_' || c == '.';
             if (ok && !(clean.empty() && c == ' ') && clean.size() < 24) clean.push_back(c);
         }
-        if (!ctx.settings.set_profile_name(clean)) ctx.fx.toast("Setting could not be saved", true);
+        if (!ctx.settings.set_profile_name(clean)) ctx.fx.toast(setting_trouble(), true);
         name = clean;
     }
     const bool banner = !banner_old();
@@ -390,7 +395,7 @@ void page_summary(Ui& ui, ShellCtx& ctx) {
         std::string up = kRaceName[i];
         for (char& c : up) c = char(std::toupper(static_cast<unsigned char>(c)));
         if (tab_button(ui, ctx, std::string("profile/race/") + kRaceName[i], kTabTpl[i], r, up, i == cell, "Show this race and prefer it in the setup.") && i != cell)
-            if (!ctx.settings.set_profile_race(kRaceCell[i])) ctx.fx.toast("Setting could not be saved", true);
+            if (!ctx.settings.set_profile_race(kRaceCell[i])) ctx.fx.toast(setting_trouble(), true);
     }
     template_at(ui, ctx, "LadderTemplates/LeagueIcon_Placement", ui.at(rp(528, 300, 120, 130)), "", ui::FrameLook{});
     int& mode = st.num["profile/mode"];
@@ -684,7 +689,7 @@ void page_ach_category(Ui& ui, ShellCtx& ctx, const std::string& key) {
         }
         const int tx = r.x0 + ui.px(rp(0, 0, 90, 0).w), tr = r.x1 - ui.px(rp(0, 0, 100, 0).w);
         ui.text(Rect{tx, r.y0 + ui.px(rp(0, 0, 0, 12).h), tr, r.y0 + ui.px(rp(0, 0, 0, 34).h)}, hidden ? std::string("Hidden achievement") : d.name, v2::kBody, v2::kTextHi);
-        text_lines(ui, wrap(ui, hidden ? std::string("Keep playing to find out.") : d.description, tr - tx, v2::kSmall, 3),
+        text_lines(ui, wrap(ui, hidden ? std::string("Keep playing to find out.") : with_progress(ctx, d), tr - tx, v2::kSmall, 3),
                    Rect{tx, r.y0 + ui.px(rp(0, 0, 0, 36).h), tr, r.y1}, ui.px(rp(0, 0, 0, 16).h), v2::kSmall, e ? kPale : theme::Rgb{90, 130, 180});
         const Rect pts{r.x1 - ui.px(rp(0, 0, 90, 0).w), r.y0 + ui.px(rp(0, 0, 0, 12).h), r.x1 - ui.px(rp(0, 0, 14, 0).w), r.y0 + ui.px(rp(0, 0, 0, 84).h)};
         if (ach_art_old()) ui.edge(pts, e ? kBlue : kLine, 1.0f);

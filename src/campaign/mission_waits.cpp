@@ -111,6 +111,7 @@ void MissionScript::bind_waits() {
         bind("SoundWait", [this, ticks](NativeCall& c) {
             const std::int64_t id = c.i(0);
             if (id < 1 || id > std::int64_t(played_sounds_.size())) return Value{};
+            note_sound_wait(id);
             const PlayedSound& s = played_sounds_[std::size_t(id - 1)];
             const bool from_end = c.argc > 2 && c.i(2) == script_const("c_soundOffsetEnd", -1);
             const std::int64_t until = s.start_tick + (from_end ? s.length : 0) + ticks(c.f(1));

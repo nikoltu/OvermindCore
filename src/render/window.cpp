@@ -19,6 +19,7 @@
 #include "omc/render/anim.hpp"
 #include "omc/render/depth_format.hpp"
 #include "omc/render/image_limit.hpp"
+#include "omc/render/shared_pipelines.hpp"
 #include "omc/render/vk_helpers.hpp"
 #include "omc/render/vk_raii.hpp"
 #include "omc/render/wsi_device.hpp"
@@ -295,8 +296,8 @@ struct ModelWindow {
         for (uint32_t i = 0; i < m.vertex_count; ++i)
             for (int a = 0; a < 3; ++a) {
                 float c = m.positions[i * 3 + a];
-                (&lmn.x)[a] = std::min((&lmn.x)[a], c);
-                (&lmx.x)[a] = std::max((&lmx.x)[a], c);
+                axis(lmn, a) = std::min(axis(lmn, a), c);
+                axis(lmx, a) = std::max(axis(lmx, a), c);
             }
         for (int cx = 0; cx < 2; ++cx)
             for (int cy = 0; cy < 2; ++cy)
@@ -304,8 +305,8 @@ struct ModelWindow {
                     Vec3 corner{cx ? lmx.x : lmn.x, cy ? lmx.y : lmn.y, cz ? lmx.z : lmn.z};
                     Vec3 w = mul_point(inst->world, corner);
                     for (int a = 0; a < 3; ++a) {
-                        (&wmn.x)[a] = std::min((&wmn.x)[a], (&w.x)[a]);
-                        (&wmx.x)[a] = std::max((&wmx.x)[a], (&w.x)[a]);
+                        axis(wmn, a) = std::min(axis(wmn, a), axis(w, a));
+                        axis(wmx, a) = std::max(axis(wmx, a), axis(w, a));
                     }
                 }
     }
@@ -600,9 +601,8 @@ struct ModelWindow {
         gpi.pViewportState = &vps; gpi.pRasterizationState = &rs;
         gpi.pMultisampleState = &ms; gpi.pDepthStencilState = &ds; gpi.pColorBlendState = &cb;
         gpi.layout = rawLayout; gpi.renderPass = rawPass;
-        check(vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &gpi, nullptr, &rawPipeline),
-              "vkCreateGraphicsPipelines");
-        pipeline = Unique<VkPipeline>(rawPipeline, [dev = dev](VkPipeline p) { vkDestroyPipeline(dev, p, nullptr); });
+        pipeline = SharedPipelines::of(dev, pd)->create(gpi, "vkCreateGraphicsPipelines");
+        rawPipeline = pipeline.get();
     }
 
     void make_command_pool() {

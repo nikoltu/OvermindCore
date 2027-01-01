@@ -1,5 +1,7 @@
 #pragma once
 
+#include "omc/rules/repair_ability.hpp"
+#include "omc/app/player_options.hpp"
 #include "omc/core/env_once.hpp"
 #include "omc/core/ruleset.hpp"
 #include "omc/core/frame_prof.hpp"
@@ -48,6 +50,9 @@
 #include "omc/rules/ability.hpp"
 #include "omc/app/morph_plan.hpp"
 #include "omc/rules/spawn.hpp"
+#include "omc/rules/death_unload.hpp"
+#include "omc/rules/restock.hpp"
+#include "omc/rules/train_row.hpp"
 #include "omc/app/tooltip.hpp"
 #include "omc/app/kill_rank.hpp"
 #include "omc/app/label_look.hpp"
@@ -65,6 +70,7 @@
 #include "omc/data/catalog.hpp"
 #include "omc/formats/m3.hpp"
 #include "omc/render/mat4.hpp"
+#include "omc/sim/rule_access.hpp"
 #include "omc/sim/weapon.hpp"
 #include "omc/sim/build.hpp"
 #include "omc/render/creep_layer.hpp"
@@ -88,6 +94,8 @@ using sim::Unit;
 
 std::uint64_t doodad_seed(const formats::PlacedDoodad& d);
 
+float model_blend_ms(const data::Catalog& cat, const std::string& model_id);
+
 static const float kCombatCueTrim = 0.85f;
 
 static const float kUiCueTrim = 0.90f;
@@ -98,12 +106,17 @@ const std::array<IconAtlas::Icon, 9>& border_pieces(const std::string& key, cons
 
 struct AllianceTint {
     bool on = false;
+    bool blind = false;
     const data::Catalog* cat = nullptr;
     std::vector<std::uint8_t> rel;
     data::Catalog::OverrideColor colour[4];
 };
 
 extern AllianceTint g_alliance_tint;
+
+enum class SideColour { Self, Ally, Hostile, Neutral };
+data::Catalog::OverrideColor blind_colour(SideColour side);
+std::array<int, 3> grid_colour(bool ok);
 
 std::array<float, 4> team_colour_for(const data::Catalog* cat, int player, bool selected);
 
@@ -112,6 +125,8 @@ std::array<float, 4> team_emissive_for(const data::Catalog* cat, int player);
 std::array<std::uint8_t, 3> minimap_attacked_rgb(const data::Catalog* cat, int player);
 
 void keep_pointer_only(const render::InputState& in, render::InputState& locked);
+void keep_menu_key(const data::Catalog* cat, const render::InputState& in, render::InputState& locked);
+void keep_bar_clicks(const HudMenuUi& windows, const HudButtons& buttons, const render::InputState& in, render::InputState& locked);
 bool geyser_covered(const sim::World& world, const sim::Unit& u);
 
 bool card_route_old();
@@ -124,8 +139,9 @@ int card_slot_for_key(const CommandCard& card, char key);
 
 static constexpr std::int32_t kNeutralMorphCaster = -2;
 
-bool is_repair_ability(const data::Catalog& cat, const std::string& abil);
 
 bool keep_layer_anims(formats::Model& mesh, const formats::Model& model, int seq);
+
+bool runs_by_itself(const data::Catalog& cat, const sim::Unit& u, const std::string& unit_type, const std::string& ability);
 
 }

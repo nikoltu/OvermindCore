@@ -42,19 +42,22 @@ std::vector<std::uint8_t> HudView::portrait_image(const MatchContext& ctx, HudPa
         portrait_start_ms_ = double(ctx.clock_ms);
     }
     static const bool match_clock = std::getenv("OMC_PORTRAIT_FROM_SELECTION") == nullptr;
-    portrait_time_ms() = OMC_ENV_ONCE("OMC_PORTRAIT_STILL") ? 0.0f
+    const bool still = render::portrait_still();
+    const float hz = still ? 1.0f : portrait_hz;
+    portrait_time_ms() = still ? 0.0f
                          : match_clock ? float(ctx.clock_ms) : float(std::max(1.0, double(ctx.clock_ms) - portrait_start_ms_));
     {
+        const MeleeModels::Focus focus = MeleeModels::portrait_focus(*p, portrait_sequence(), portrait_time_ms());
         PortraitDof& pd = portrait_dof();
-        pd.focus = p->dof_focus;
-        pd.start = p->dof_start;
-        pd.end = p->dof_end;
-        pd.amount = p->dof_amount;
+        pd.focus = focus.focus;
+        pd.start = focus.start;
+        pd.end = focus.end;
+        pd.amount = focus.amount;
     }
     const double pnow = double(ctx.clock_ms);
-    const bool preuse = portrait_hz > 0.0f && !pass.warming && portrait_cache_.path == p->path && portrait_cache_.w == pw &&
+    const bool preuse = hz > 0.0f && !pass.warming && portrait_cache_.path == p->path && portrait_cache_.w == pw &&
                         portrait_cache_.h == ph && !portrait_cache_.img.empty() && pnow >= portrait_cache_.at_ms &&
-                        pnow - portrait_cache_.at_ms < 1000.0 / double(portrait_hz) - 0.5;
+                        pnow - portrait_cache_.at_ms < 1000.0 / double(hz) - 0.5;
     last_portrait_w = pw;
     last_portrait_h = ph;
     if (OMC_ENV_ONCE("OMC_MEM_TRACE") && (pw != told_w_ || ph != told_h_)) {
@@ -70,7 +73,7 @@ std::vector<std::uint8_t> HudView::portrait_image(const MatchContext& ctx, HudPa
             if (OMC_ENV_ONCE("OMC_PORTRAIT_TRACE")) std::fprintf(stderr, "portrait: render threw %s\n", e.what());
         }
         portrait_load_mode() = 0;
-        if (portrait_hz > 0.0f && !pass.warming) {
+        if (hz > 0.0f && !pass.warming) {
             portrait_cache_.path = p->path;
             portrait_cache_.w = pw;
             portrait_cache_.h = ph;
@@ -112,6 +115,7 @@ void HudView::console_over_portrait(HudPass& pass, const HudGroupButton::Rect& a
 }
 
 void HudView::draw_portrait(const MatchContext& ctx, HudPass& pass, const std::string& type) {
+    if (render::render_quality().portraits == render::PortraitView::Off) return;
     if (!ctx.models || !ctx.store || !pass.console.authored || !pass.console.authored->portrait.ok()) return;
     const std::uint32_t view_w = pass.pen.view_w, view_h = pass.pen.view_h;
     std::vector<std::uint8_t>& out = pass.pen.out;

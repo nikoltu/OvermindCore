@@ -5,6 +5,7 @@
 #include <utility>
 #include <vector>
 
+#include "omc/sim/addon_forms.hpp"
 #include "omc/sim/world.hpp"
 
 namespace omc::ai {
@@ -172,7 +173,7 @@ void MeleeAI::run_production(sim::World& w) {
             if (tb.addon_self) {
                 const uint32_t prod = base_.producer;
                 if (prod >= w.units().size() || !w.unit(prod).alive) break;
-                if (w.addon_of(prod) == sim::World::kAddonTechLab) continue;
+                if (sim::addon_has(w.addon_of(prod), sim::World::kAddonTechLab)) continue;
                 if (w.unit(prod).addon_building != 0) return;
                 if (!afford(w, tb)) break;
                 w.player(player_).minerals -= tb.minerals;

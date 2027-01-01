@@ -58,6 +58,36 @@ void World::sep_grid_near(const Unit& m, Fixed half, Fixed& qx, Fixed& qy, bool 
     if (after) scratch_.sep_cands.erase(scratch_.sep_cands.begin(), std::upper_bound(scratch_.sep_cands.begin(), scratch_.sep_cands.end(), last));
 }
 
+static bool led_by_script(const Unit& m) {
+    return m.turn_before_move && m.alive && !m.flying && !m.burrowed && !m.script_paused && !m.orders.empty() && m.orders.front().insists;
+}
+
+static bool goal_crowd_old() {
+    static const bool old = std::getenv("OMC_GOAL_CROWD_OLD") != nullptr;
+    return old;
+}
+
+static bool walks_home(const Unit& u) {
+    return u.has_anchor && u.orders.size() == 1 && u.orders.front().type == OrderType::Move && u.orders.front().tx == u.anchor_x &&
+           u.orders.front().ty == u.anchor_y;
+}
+
+static bool lets_pass(const Unit& u, const Unit& m) {
+    return u.radius < m.radius && (u.orders.empty() || walks_home(u)) && u.target == kNoTarget && u.windup_timer.raw() <= 0 &&
+           !u.script_paused && !u.constructing && !u.script_state(kScriptMoveSuppressed);
+}
+
+static bool waits_for_leader(const World& world, const std::vector<uint32_t>& ids, const Unit& u) {
+    for (const uint32_t id : ids) {
+        const Unit& m = world.units()[id];
+        if (id == u.id || !led_by_script(m) || u.radius >= m.radius || !world.are_allied(m.player, u.player)) continue;
+        const Fixed reach = m.radius + u.radius + Fixed::from_int(1);
+        const Fixed ax = m.x - u.anchor_x, ay = m.y - u.anchor_y, bx = m.x - u.x, by = m.y - u.y;
+        if (ax * ax + ay * ay < reach * reach || bx * bx + by * by < reach * reach) return true;
+    }
+    return false;
+}
+
 void World::separate_anchors(bool by_grid) {
     const size_t n = units_.size();
     bool anchor_grid = false;
@@ -71,6 +101,11 @@ void World::separate_anchors(bool by_grid) {
             u.orders.front().tx.raw() == u.anchor_x.raw() &&
             u.orders.front().ty.raw() == u.anchor_y.raw();
         if (!u.orders.empty() && !own_walk_home) { u.has_anchor = false; continue; }
+        if (own_walk_home && waits_for_leader(*this, scratch_.sep_all, u)) {
+            u.orders.clear();
+            u.moved_this_tick = false;
+            continue;
+        }
         if (u.push_release != 0) continue;
         bool occupied = false;
         if (by_grid) {
@@ -114,6 +149,31 @@ void World::separate_anchors(bool by_grid) {
     }
 }
 
+static bool in_passage(const NavGrid& nav, const Unit& u) {
+    constexpr Fixed kPassageWidth = Fixed::from_int(6);
+    if (!nav.configured() || !nav.has_blocked()) return false;
+    static const int kAcross[4][2] = {{1, 0}, {0, 1}, {1, 1}, {1, -1}};
+    int cx = 0, cy = 0;
+    nav.to_cell(u.x, u.y, cx, cy);
+    for (const auto& a : kAcross) {
+        const Fixed step = a[0] != 0 && a[1] != 0 ? nav.cell_size() * Fixed::from_ratio(181, 128) : nav.cell_size();
+        Fixed width = step;
+        for (int side = -1; side <= 1; side += 2)
+            for (int k = side; width <= kPassageWidth && !nav.is_blocked_cell(cx + a[0] * k, cy + a[1] * k); k += side) width = width + step;
+        if (width <= kPassageWidth) return true;
+    }
+    return false;
+}
+
+static bool closes_in(const Unit& u) {
+    return u.target != kNoTarget && u.wpn_melee && !u.orders.empty() && u.orders.front().type == OrderType::AttackMove;
+}
+
+static bool rests_free(const Unit& u) {
+    return u.orders.empty() && !u.moved_this_tick && u.target == kNoTarget && u.windup_timer.raw() <= 0 &&
+           !u.script_paused && !u.constructing && !u.script_state(kScriptMoveSuppressed);
+}
+
 void World::separate_walkers(std::vector<uint32_t>& sep_list, std::vector<Fixed>& sep_px, std::vector<Fixed>& sep_py, std::vector<Fixed>& sep_pr, bool by_grid) {
     constexpr Fixed kSlack = kContactSlack;
     std::vector<Fixed>& budget = scratch_.sep_budget;
@@ -135,6 +195,9 @@ void World::separate_walkers(std::vector<uint32_t>& sep_list, std::vector<Fixed>
         if (tlen.raw() <= 0) continue;
         const Fixed ux = tdx / tlen, uy = tdy / tlen;
         const Fixed lx = Fixed() - uy, ly = ux;
+        static const bool kCrowdPressOld = std::getenv("OMC_CROWD_PRESS_OLD") != nullptr;
+        const bool closing = !kCrowdPressOld && closes_in(m);
+        int passage = -1;
         auto press = [&](const size_t j) {
             if (j == i) return;
             {
@@ -204,6 +267,13 @@ void World::separate_walkers(std::vector<uint32_t>& sep_list, std::vector<Fixed>
             const Fixed sign = lat.raw() >= 0 ? Fixed::from_int(1) : Fixed::from_int(-1);
             if (lat.raw() < 0) lat = Fixed() - lat;
             if (lat >= sum) return;
+            bool swinging = false;
+            if (closing && closes_in(b) && are_allied(m.player, b.player)) {
+                static const bool kPressOpen = std::getenv("OMC_CROWD_PRESS_OPEN") != nullptr;
+                if (passage < 0) passage = kPressOpen || in_passage(nav_, m) ? 1 : 0;
+                if (passage == 1 && b.moved_this_tick) return;
+                swinging = passage == 1 && (b.windup_timer.raw() > 0 || b.backswing_timer.raw() > 0);
+            }
             const Fixed need = sum - lat;
             bool m_stiff = m.allied_push_priority >= 1;
             bool b_stiff = b.allied_push_priority >= 1;
@@ -221,6 +291,17 @@ void World::separate_walkers(std::vector<uint32_t>& sep_list, std::vector<Fixed>
                     m_stiff = true;
                     b_stiff = false;
                 }
+            }
+            if (swinging) {
+                m_stiff = false;
+                b_stiff = true;
+            }
+            static const bool kStepAsideOld = std::getenv("OMC_STEP_ASIDE_OLD") != nullptr;
+            if (!kStepAsideOld && b_stiff && !m_stiff && b.allied_push_priority < 1 && rests_free(b) && are_allied(m.player, b.player) && !behavior_rooted(b))
+                b_stiff = false;
+            if (led_by_script(m) && lets_pass(b, m) && are_allied(m.player, b.player) && !behavior_rooted(b)) {
+                m_stiff = true;
+                b_stiff = false;
             }
             Fixed share_m, share_b;
             if (m_stiff == b_stiff) {
@@ -303,7 +384,7 @@ void World::separate_arrivals(std::vector<uint32_t>& sep_list, bool by_grid) {
             if (j == i) return;
             const Unit& b = units_[j];
             if (!(b.arrive_x == mo.tx) || !(b.arrive_y == mo.ty)) return;
-            if (!are_allied(b.player, m.player)) return;
+            if (!are_allied(b.player, m.player) || (mo.insists && b.radius < m.radius && !goal_crowd_old())) return;
             {
                 const Fixed gx = mo.tx - b.x, gy = mo.ty - b.y, blob = (m.radius + b.radius) * Fixed::from_int(4);
                 if (gx * gx + gy * gy > blob * blob) return;
@@ -375,14 +456,14 @@ void World::release_pushed() {
             if (u.has_anchor) {
                 if (anchor_zone_occupied(units_, scratch_.sep_all, u)) {
                     u.has_anchor = false;
-                } else {
+                } else if (!waits_for_leader(*this, scratch_.sep_all, u)) {
                     issue(u.id, Order{OrderType::Move, u.anchor_x, u.anchor_y, kNoTarget}, false,
                           false);
                 }
             }
             continue;
         }
-        if (u.has_anchor && u.orders.empty()) {
+        if (u.has_anchor && u.orders.empty() && !waits_for_leader(*this, scratch_.sep_all, u)) {
             if (move_toward(u, u.anchor_x, u.anchor_y, u.speed * dt()))
                 u.has_anchor = false;
         }
@@ -463,6 +544,7 @@ void World::separate_flyers(std::vector<uint32_t>& sep_list) {
     static constexpr std::int32_t kAirPeakMax = 7;
     auto air_quantum = [](const Unit& u) { return u.speed.raw() / 256; };
     static constexpr std::int32_t kAirOnsetPeriod = 8;
+    static const bool kPairsOld = std::getenv("OMC_FLYER_PAIRS_OLD") != nullptr;
     if ((tick_ + 1) % kAirOnsetPeriod == 0) {
         sep_list.clear();
         for (const uint32_t j : scratch_.sep_all) {
@@ -484,6 +566,7 @@ void World::separate_flyers(std::vector<uint32_t>& sep_list) {
                 const Fixed sum = as + bs;
                 if (sum.raw() <= 0) continue;
                 Fixed dx = b.x - a.x, dy = b.y - a.y;
+                if (!kPairsOld && (std::abs(std::int64_t(dx.raw())) >= sum.raw() || std::abs(std::int64_t(dy.raw())) >= sum.raw())) continue;
                 Fixed d = raw_length(dx, dy);
                 if (d >= sum) continue;
                 if (d.raw() <= 0) {
@@ -623,7 +706,7 @@ void World::limit_separation() {
         static const bool kSepLevelOld = std::getenv("OMC_SEP_LEVEL_OLD") != nullptr;
         for (const uint32_t i : scratch_.sep_all) {
             Unit& u = units_[i];
-            if (!u.alive || u.speed.raw() == 0 || u.flying || u.loaded || u.walks_cliffs || collision_suppressed(u)) continue;
+            if (!u.alive || u.speed.raw() == 0 || u.flying || u.loaded || u.walks_cliffs || u.glides || collision_suppressed(u)) continue;
             const Fixed ix = scratch_.sep_in_x[i], iy = scratch_.sep_in_y[i];
             if (u.x == ix && u.y == iy) continue;
             if (blocked(ix, iy)) continue;
@@ -672,6 +755,10 @@ void World::apply_separation() {
         const Unit& u = units_[i];
         if (u.alive || u.air_expand != 0 || u.moved_this_tick || u.pushed_this_tick) scratch_.sep_all.push_back(uint32_t(i));
     }
+    struct Pin { uint32_t id; Fixed x, y; };
+    std::vector<Pin> pinned;
+    for (const uint32_t i : scratch_.sep_all)
+        if (units_[i].script_state(kScriptMoveSuppressed)) pinned.push_back({i, units_[i].x, units_[i].y});
     const bool by_grid = grid_on_;
     separate_anchors(by_grid);
     scratch_.sep_budget.resize(n);
@@ -691,12 +778,14 @@ void World::apply_separation() {
     std::vector<Fixed>& allowance = scratch_.sep_allowance;
     std::vector<Fixed>& pass_x0 = scratch_.sep_x0;
     std::vector<Fixed>& pass_y0 = scratch_.sep_y0;
+    static const bool kCrawlOld = std::getenv("OMC_CRAWL_SPACING_OLD") != nullptr;
     for (const uint32_t i : scratch_.sep_all) {
         const Unit& u = units_[i];
         const Fixed step = u.speed * dt();
         allowance[i] = u.speed.raw() == 0 ? step : top_speed(u) * dt();
         budget[i] = step;
         const bool walked = u.loco_moved.raw() > 0;
+        if (!kCrawlOld && walked && u.loco_moved > allowance[i] && u.speed <= Fixed::from_ratio(2, 5)) allowance[i] = u.loco_moved;
         pass_x0[i] = walked ? u.loco_x0 : u.x;
         pass_y0[i] = walked ? u.loco_y0 : u.y;
     }
@@ -724,6 +813,10 @@ void World::apply_separation() {
     separate_flyers(sep_list);
     separate_from_idle(sep_list, sep_px, sep_py, sep_pr);
     limit_separation();
+    for (const Pin& p : pinned) {
+        units_[p.id].x = p.x;
+        units_[p.id].y = p.y;
+    }
     for (const uint32_t i : scratch_.sep_all) {
         Unit& u = units_[i];
         u.moved_this_tick = false;

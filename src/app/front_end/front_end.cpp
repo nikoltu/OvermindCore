@@ -1,11 +1,22 @@
+#include "omc/app/setting_trouble.hpp"
 #include "omc/app/front_end.hpp"
 
 #include <chrono>
 #include <cstdlib>
 #include <map>
 
+#include "omc/app/campaign_shelf.hpp"
+#include "omc/app/film_caption.hpp"
+#include "omc/app/player_options.hpp"
+#include "omc/app/shell_settings_touch.hpp"
 #include "omc/app/ui_settings.hpp"
+#include "omc/core/frame_prof.hpp"
+#include "omc/platform/app_host.hpp"
+#include "omc/render/first_level.hpp"
+#include "omc/render/frame_limit.hpp"
 #include "omc/render/window_control.hpp"
+#include "omc/video/film_feed.hpp"
+#include "omc/ui/blur_sheet.hpp"
 
 #include "front_end_internal.hpp"
 #include "page_kit.hpp"
@@ -23,6 +34,7 @@ std::uint64_t FrontEnd::new_match_seed() {
 
 FrontEnd::FrontEnd(data::Catalog& cat, MeleeModels& models, casc::Storage& store)
     : cat_(cat), models_(models), store_(store) {
+    mend_campaign_change();
     menu_ctl_.focus = {36.0f, 36.0f, 0.0f};
     menu_ctl_.distance = 48.0f;
     menu_ctl_.yaw = 1.5707963f;
@@ -70,7 +82,7 @@ void FrontEnd::activate(const Button& b, float mx, std::uint32_t view_w, std::ui
         else if (b.action == kActSpeed) settings_.cycle_game_speed(1);
         else if (b.action == kActMapsFolder) {
             if (maps_folder_cb_) maps_folder_cb_();
-            if (setup_.maps.size() <= 1) fx_.toast("No .SC2Map found in that folder - the built-in arena only", true);
+            if (setup_.maps.size() <= 1) fx_.hint("No .SC2Map found in that folder - the built-in arena only");
         }
         else if (b.action == kActScrollUp) { setup_.map_scroll -= lobby_rows_per_page(view_h); clamp_map_scroll(view_h); }
         else if (b.action == kActScrollDown) { setup_.map_scroll += lobby_rows_per_page(view_h); clamp_map_scroll(view_h); }
@@ -90,6 +102,7 @@ void FrontEnd::activate(const Button& b, float mx, std::uint32_t view_w, std::ui
         else if (b.action == kActBack) router_.follow("BackButton");
         else if (b.action == kActWatch && recordings_.sel_replay >= 0 && recordings_.sel_replay < int(recordings_.replays.size())) {
             OrderLog log;
+            recordings_.writer.wait();
             if (read_order_log_file(recordings_.replays[std::size_t(recordings_.sel_replay)].path, log)) {
                 if (prepare_watch(std::move(log), recordings_.replays[std::size_t(recordings_.sel_replay)].name, load_.match_error)) {
                     recordings_.replay_path = recordings_.replays[std::size_t(recordings_.sel_replay)].path;
@@ -108,7 +121,7 @@ void FrontEnd::activate(const Button& b, float mx, std::uint32_t view_w, std::ui
         else if (b.action == kActScrollDown) { setup_.custom_scroll += custom_rows_per_page(view_h); clamp_custom_scroll(view_h); }
         else if (b.action == kActMapsFolder) {
             if (maps_folder_cb_) maps_folder_cb_();
-            if (setup_.maps.size() <= 1) fx_.toast("No .SC2Map found in that folder - the built-in arena only", true);
+            if (setup_.maps.size() <= 1) fx_.hint("No .SC2Map found in that folder - the built-in arena only");
         } else follow(b.trigger);
         return;
     }
@@ -160,7 +173,7 @@ void FrontEnd::activate(const Button& b, float mx, std::uint32_t view_w, std::ui
                 else if (k == "opt/display.mode") settings_.cycle_display_mode(1);
                 else if (k == "opt/display.vsync") settings_.toggle_vsync();
             }
-            if (!ok) fx_.toast("The setting could not be written to the config file", true);
+            if (!ok) fx_.toast(setting_trouble("The setting could not be written to the config file"), true);
             if (skirmish_) apply_settings_to_match();
             apply_performance_settings();
             return;
@@ -193,7 +206,7 @@ void FrontEnd::shell_keyboard(const render::InputState& in, std::uint32_t view_w
     if (id == ScreenId::Profile && profile_editing_) {
         std::string n = settings_.profile_name();
         bool changed = false;
-        if (k.letter && n.size() < 16) { n.push_back(k.letter); changed = true; }
+        if (k.typed && n.size() < 16) { n.push_back(k.typed); changed = true; }
         if (k.backspace && !n.empty()) { n.pop_back(); changed = true; }
         if (changed) settings_.set_profile_name(n);
         if (k.space || k.enter) profile_editing_ = false;
@@ -256,10 +269,12 @@ void FrontEnd::shell_keyboard(const render::InputState& in, std::uint32_t view_w
 void FrontEnd::apply_settings_to_match() {
     if (!skirmish_) return;
     skirmish_->settings_speed(settings_.game_speed());
-    if (MeleeAudio* a = skirmish_->audio())
-        for (const ShellSettings::Bus& b : ShellSettings::buses())
-            for (const char* cat : b.categories) a->set_category_gain(cat, settings_.bus_gain(b));
+    for (const ShellSettings::Bus& b : ShellSettings::buses())
+        for (const char* cat : b.categories) skirmish_->set_sound_level(cat, settings_.heard_gain(b, cat));
+    if (!campaign::native_switch("OMC_FILM_VOLUME_OLD"))
+        for (const char* cat : {"ME", "Mission", "Movie", "TV"}) skirmish_->set_sound_level(cat, settings_.heard_gain(ShellSettings::buses().front()));
     skirmish_->set_status_bar_mode(settings_.unit_status_mode());
+    skirmish_->set_flyer_helper(settings_.flyer_helper());
 }
 
 float FrontEnd::default_portrait_hz() const {
@@ -269,6 +284,10 @@ float FrontEnd::default_portrait_hz() const {
 }
 
 void FrontEnd::apply_performance_settings() {
+    read_player_options(settings_);
+    if (skirmish_ && campaign_.mission_match && !campaign::native_switch("OMC_SUBTITLE_LATE_OLD"))
+        skirmish_->mission_hooks().subtitle_hidden = subtitle_seat(campaign_.mission_match->script(), false) == SubtitleSeat::Hidden;
+    render::window_control().gamma.store(gamma_exponent(player_options().gamma));
     omc::platform::set_control_mode(settings_.control_mode());
     omc::platform::set_touch_layout(settings_.touch_layout());
     omc::platform::set_touch_pick_dp(settings_.touch_pick_dp());
@@ -283,6 +302,10 @@ void FrontEnd::apply_performance_settings() {
         if (skirmish_) skirmish_->refresh_console_texture();
     }
     render::render_quality() = settings_.scene_quality();
+    const render::RenderQuality& quality = render::render_quality();
+    ui::layout_blur_low() = quality.post_level < 2;
+    video::film_level() = {quality.film_side_divisor(), quality.film_rate(), quality.films_still()};
+    render::frame_limit().fps.store(ShellSettings::frame_limit_levels()[std::size_t(settings_.frame_limit_level())].value);
     if (skirmish_)
         skirmish_->set_portrait_hz(settings_.has(ShellSettings::kPortraitRateKey)
                                        ? float(ShellSettings::portrait_rate_levels()[std::size_t(settings_.portrait_rate_level())].value)
@@ -408,12 +431,21 @@ bool FrontEnd::step(const render::InputState& in_host, float dt_ms,
         released = in_host;
         released.quit = false;
     }
+    if (!load_.worker.busy() && render::device_facts().fresh.exchange(false)) {
+        const render::DeviceFacts& device = render::device_facts();
+        const int level = shell::first_start_graphics(settings_, render::first_level(render::DeviceKind(device.kind.load()), device.heap_mb.load(), omc::platform::host_mobile()));
+        if (level >= 0) {
+            apply_performance_settings();
+            fx_.toast(std::string("Graphics quality for this device: ") + shell::graphics_names("")[std::size_t(level)], false);
+        }
+    }
+    recordings_.writer.step();
     render::InputState quiet_input;
     const bool asking = display_frame(in_host, quiet_input);
     const render::InputState& in = asking ? quiet_input : in_host.quit && quit_held_ ? released : in_host;
     const auto in_match = [this] {
         const ScreenId top = router_.top();
-        return skirmish_ && (top == ScreenId::InGame || top == ScreenId::PauseMenu || top == ScreenId::ReplayControls);
+        return (top == ScreenId::InGame || top == ScreenId::PauseMenu || top == ScreenId::ReplayControls) && skirmish_;
     };
     const bool from_match = in_match() && omc::platform::touch_mode_on() && omc::platform::touch_source_present();
     bool more = false;
@@ -426,18 +458,29 @@ bool FrontEnd::step(const render::InputState& in_host, float dt_ms,
         more = step_screen(in, dt_ms, scene, cam);
     }
     if (from_match && !in_match()) touch_drain_ = kTouchTapFrames;
+    if (!load_.worker.busy()) host_.menu_sound.open(cat_, store_);
+    host_.menu_sound.frame(host_.ui.sounds, host_.ui.modal, router_, router_.top() != ScreenId::Loading && skirmish_ != nullptr, settings_);
+    if (render::frame_prof().sink.part) {
+        const ScreenId top = router_.top();
+        const auto tab = host_.ui.num.find("settings/tab");
+        render::frame_prof_part(!host_.ui.modal.empty()                                      ? host_.ui.modal
+                                : top == ScreenId::Options && tab != host_.ui.num.end()      ? "tab " + std::to_string(tab->second)
+                                : top == ScreenId::Campaign && campaign_.camp_view           ? "page " + std::to_string(campaign_.camp_view)
+                                                                                             : std::string());
+    }
     return more;
 }
 
 void FrontEnd::request_boot_screen(const std::string& name) { boot_screen_request() = name; }
 
 bool FrontEnd::result_over_match() const {
-    return host_.result_kept && skirmish_ != nullptr && router_.top() == ScreenId::GameResult;
+    return host_.result_kept && router_.top() == ScreenId::GameResult && skirmish_ != nullptr;
 }
 
 bool FrontEnd::settings_over_match() const {
-    if (!skirmish_) return false;
     const ScreenId top = router_.top();
+    if (top == ScreenId::Loading || !skirmish_) return false;
+    if (top == ScreenId::LoadGame && host_.result_kept && router_.contains(ScreenId::GameResult)) return true;
     if (top == ScreenId::LoadGame || top == ScreenId::Achievements) return router_.contains(ScreenId::PauseMenu);
     return top == ScreenId::Options && (router_.contains(ScreenId::PauseMenu) || (host_.result_kept && router_.contains(ScreenId::GameResult)));
 }

@@ -1,6 +1,7 @@
 #include "match_internal.hpp"
 
 #include "omc/render/attach_pose.hpp"
+#include "omc/render/clip_clock.hpp"
 
 namespace omc::app {
 
@@ -312,7 +313,7 @@ bool MatchScene::advance_corpse(Corpse& c, float dt_ms, bool dead_phase) {
     if (c.time_ms < c.length_ms) return true;
     if (c.dead) {
         if (c.hold || c.length_ms <= 0.0f) c.time_ms = c.length_ms > 0.0f ? c.length_ms : 0.0f;
-        else c.time_ms = std::fmod(c.time_ms, c.length_ms);
+        else render::turn_clip(c.time_ms, c.length_ms, c.turns);
         return true;
     }
     if (!dead_phase || !c.model) return false;
@@ -321,10 +322,32 @@ bool MatchScene::advance_corpse(Corpse& c, float dt_ms, bool dead_phase) {
     const formats::M3Sequence& s = c.model->sequences[std::size_t(dead)];
     c.dead = true;
     c.seq = dead;
-    c.time_ms = 0.0f;
+    c.time_ms = render::into_next_clip(c.time_ms, c.length_ms);
     c.length_ms = float(s.length_ms());
     c.hold = (s.flags & 0x1u) != 0;
+    c.time_ms = std::min(c.time_ms, c.length_ms);
     return true;
+}
+
+static bool teen_safe(const data::Catalog& cat, const std::string& actor_model) {
+    const std::string id = cat.scalar("CActorModel", actor_model, "Model").value_or(actor_model);
+    bool on = false;
+    const auto take = [&on](const auto& nodes) {
+        for (const core::XmlNode& n : nodes)
+            if (n.attr_or("index", "") == "TeenSafe") on = n.attr_or("value", "") == "1";
+    };
+    if (const data::Catalog::Entry* e = cat.find("CModel", id))
+        if (const std::vector<core::XmlNode>* base = cat.tag_default_nodes(e->tag)) take(*base);
+    take(cat.resolved("CModel", id));
+    return on;
+}
+
+static const data::ActorDeath* teen_death(const MatchContext& ctx, const data::CActorUnit& actor, const data::ActorDeath* row) {
+    static const bool on = std::getenv("OMC_TEEN_SAFE") != nullptr;
+    if (!on || !player_options().teen || !ctx.cat || !row || row->model_link.empty() || teen_safe(*ctx.cat, row->model_link)) return row;
+    for (const data::ActorDeath& d : actor.death_array)
+        if (d.index == "Normal" || d.index.empty()) return !d.model_link.empty() && teen_safe(*ctx.cat, d.model_link) ? &d : nullptr;
+    return nullptr;
 }
 
 void MatchScene::spawn_corpse(const MatchContext& ctx, const CameraRig& camera, const MeleeLayout& layout,
@@ -340,7 +363,8 @@ void MatchScene::spawn_corpse(const MatchContext& ctx, const CameraRig& camera, 
             if (!kUnderConstructionOld && building)
                 for (const data::ActorDeath& d : actor->death_array)
                     if (d.index == "UnderConstruction") { row = &d; break; }
-            if (!row && u.death_code != 0)
+            const bool plain_death = player_options().teen && ctx.cat && ctx.cat->unit_race_index(u.catalog_id) == 0;
+            if (!row && u.death_code != 0 && !plain_death)
                 for (const data::ActorDeath& d : actor->death_array)
                     if (d.index == want) { row = &d; break; }
             if (!row)
@@ -388,6 +412,8 @@ void MatchScene::spawn_corpse(const MatchContext& ctx, const CameraRig& camera, 
                         row = &empty_row;
                         break;
                     }
+            if (const data::ActorDeath* asked = std::exchange(row, teen_death(ctx, *actor, row)); asked && !row)
+                return asked->sound_link.empty() ? void() : void(sound.play(asked->sound_link));
             if (row) {
                 if (!row->anim_props.empty()) {
                     props.clear();
@@ -440,7 +466,7 @@ void MatchScene::spawn_corpse(const MatchContext& ctx, const CameraRig& camera, 
     if (!kUnturned && u.id < driver.actors.size()) c.orient = driver.actors[u.id].orient();
     corpses.push_back(c);
     static const bool kDeathSplatOld = std::getenv("OMC_DEATH_SPLAT_OLD") != nullptr;
-    if (kDeathSplatOld || model->projectors.empty()) return;
+    if (kDeathSplatOld || model->projectors.empty() || !render::kept_of_quarters(splats_asked++, render::render_quality().effect_quarters())) return;
     DeathSplat ds;
     bool any = false;
     for (const formats::M3Projector& pj : model->projectors)
@@ -473,6 +499,8 @@ void MatchScene::spawn_corpse(const MatchContext& ctx, const CameraRig& camera, 
     static std::uint64_t next_splat_key = std::uint64_t(1) << 48;
     if (!kSplatKeyOld) ds.mesh_key = ++next_splat_key;
     death_splats.push_back(std::move(ds));
+    const std::size_t most = render::render_quality().decal_limit();
+    if (death_splats.size() > most) death_splats.erase(death_splats.begin(), death_splats.end() - std::ptrdiff_t(most));
 }
 
 float MatchScene::DeathSplat::opacity() const {
@@ -531,6 +559,7 @@ bool MatchScene::unit_attach_world(const MatchContext& ctx, const CameraRig& cam
         const float lh = lift_air_height(u);
         if (lh >= 0.0f) out[2] = camera.ground_z_at(ctx, out[0], out[1]) + lh;
     }
+    if (floor_height) out[2] += floor_height(u, out[0], out[1]);
     if (u.id >= driver.actors.size()) return false;
     render::ActorInstance& a = driver.actors[u.id];
     const int seq = a.model ? a.current_sequence() : -1;

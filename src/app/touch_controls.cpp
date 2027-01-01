@@ -21,15 +21,19 @@ Rules with_common(Rules rules) {
         {T::DoubleTap, kTouchOwnUnit, kTouchNoAim, false, A::SelectType},
 
         {T::Tap, kTouchMinimap, kTouchPlacing, false, A::RightClick},
-        {T::Tap, kTouchMenu | kTouchMinimap | kTouchConsole, kTouchAnyAim, false, A::LeftClick},
+        {T::Tap, kTouchPanel, kTouchAnyAim, false, A::LeftClick},
         {T::Tap, kTouchWorld, kTouchFiring, false, A::LeftClick},
         {T::Tap, kTouchWorld, kTouchPlacing, false, A::PlaceGhost},
         {T::Tap, kTouchWorld, kTouchNoAim, false, A::LeftClick},
         {T::HoldEnd, kTouchMinimap, kTouchPlacing, false, A::RightClick},
-        {T::HoldEnd, kTouchMenu | kTouchMinimap | kTouchConsole, kTouchAnyAim, false, A::LeftClick},
+        {T::HoldEnd, kTouchTip | kTouchAuto, kTouchAnyAim, false, A::Nothing},
+        {T::HoldEnd, kTouchTab, kTouchAnyAim, false, A::RightClick},
+        {T::HoldEnd, kTouchPane, kTouchAnyAim, false, A::SelectType},
+        {T::HoldEnd, kTouchPanel, kTouchAnyAim, false, A::LeftClick},
         {T::HoldEnd, kTouchWorld, kTouchFiring, false, A::LeftClick},
         {T::HoldEnd, kTouchWorld, kTouchPlacing, false, A::PlaceGhost},
         {T::TwoFingerTap, kTouchAnywhere, kTouchArmed, false, A::CancelCommand},
+        {T::TwoFingerTap, kTouchAuto, kTouchAnyAim, false, A::RightClick},
 
         {T::Hold, kTouchWorld, kTouchPlacing, false, A::Nothing},
         {T::Hold, kTouchAnywhere, kTouchAnyAim, false, A::Point},
@@ -86,9 +90,9 @@ const std::vector<TouchRule>& touch_rules(TouchLayout layout) {
 
 const char* touch_layout_help(TouchLayout layout) {
     switch (layout) {
-        case TouchLayout::Classic: return "Tap selects. Double tap takes all units of that kind. Hold gives the order. Drag draws a box.";
-        case TouchLayout::Smart: return "Tap gives the order or selects. Double tap takes all units of that kind. Hold clears the selection, hold and drag draws a box.";
-        default: return "Tap selects. Double tap gives the order, or takes all units of that kind. Hold clears the selection, hold and drag draws a box.";
+        case TouchLayout::Classic: return "Tap selects. Double tap takes all units of that kind. Hold gives the order. Drag draws a box. The plus button queues orders and adds to the selection. Two fingers on a command button let its ability work by itself or stop it.";
+        case TouchLayout::Smart: return "Tap gives the order or selects. Double tap takes all units of that kind. Hold clears the selection, hold and drag draws a box. The plus button queues orders and adds to the selection. Two fingers on a command button let its ability work by itself or stop it.";
+        default: return "Tap selects. Double tap gives the order, or takes all units of that kind. Hold clears the selection, hold and drag draws a box. The plus button queues orders and adds to the selection. Two fingers on a command button let its ability work by itself or stop it.";
     }
 }
 

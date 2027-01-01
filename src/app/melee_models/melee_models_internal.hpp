@@ -11,6 +11,12 @@ const char* const kAssetRoots[] = {
     "mods/core.sc2mod/base.sc2assets/",
 };
 
+const char* const kStoryDataRoots[] = {
+    "campaigns/liberty.sc2campaign/base.sc2data",
+    "campaigns/swarm.sc2campaign/base.sc2data",
+    "campaigns/void.sc2campaign/base.sc2data",
+};
+
 const char* const kStoryAssetRoots[] = {
     "campaigns/liberty.sc2campaign/base.sc2assets/",
     "campaigns/swarm.sc2campaign/base.sc2assets/",

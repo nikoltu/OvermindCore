@@ -106,6 +106,11 @@ const formats::Model* MeleeModels::death_model(casc::Storage& store, const std::
     return usable(slot) ? &slot : nullptr;
 }
 
+static bool dark_models() {
+    static const bool old = std::getenv("OMC_LIGHT_ONLY_MODEL_OLD") != nullptr;
+    return old;
+}
+
 const formats::Model* MeleeModels::scaffold_model(casc::Storage& store, const std::string& actor_model_id, float scale[3]) {
     if (actor_model_id.empty()) return nullptr;
     auto it = scaffolds_.find(actor_model_id);
@@ -146,7 +151,7 @@ const formats::Model* MeleeModels::scaffold_model(casc::Storage& store, const st
     }
     static const bool kMeshOnly = std::getenv("OMC_SCAFFOLD_MESH_ONLY") != nullptr;
     const formats::Model& sm = it->second.model;
-    if (sm.vertex_count == 0 && (kMeshOnly || (sm.particles.empty() && sm.ribbons.empty()))) return nullptr;
+    if (sm.vertex_count == 0 && (kMeshOnly || (sm.particles.empty() && sm.ribbons.empty() && (dark_models() || sm.lights.empty())))) return nullptr;
     for (int k = 0; k < 3; ++k) scale[k] = it->second.scale[k];
     return &it->second.model;
 }
@@ -245,7 +250,7 @@ const formats::Model* MeleeModels::cmodel(casc::Storage& store, const std::strin
         mit = burn_models_.emplace(cmodel_id, std::move(model)).first;
     }
     const formats::Model& fm = mit->second;
-    return (fm.vertex_count > 0 || !fm.particles.empty() || !fm.ribbons.empty()) ? &fm : nullptr;
+    return (fm.vertex_count > 0 || !fm.particles.empty() || !fm.ribbons.empty() || (!dark_models() && !fm.lights.empty())) ? &fm : nullptr;
 }
 
 const formats::Model* MeleeModels::effect_cmodel(casc::Storage& store, const std::string& cmodel_id) {

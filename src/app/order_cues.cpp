@@ -6,17 +6,20 @@
 #include <string>
 #include <vector>
 
+#include <cctype>
 #include <cmath>
 #include <memory>
 
 #include "omc/app/hud_render.hpp"
 #include "omc/app/melee_game.hpp"
 #include "omc/app/melee_models.hpp"
+#include "omc/app/player_options.hpp"
 #include "omc/data/actor_model.hpp"
 #include "omc/data/catalog.hpp"
 #include "omc/render/anim.hpp"
 #include "omc/render/mat4.hpp"
 #include "omc/render/prim.hpp"
+#include "omc/sim/set_down.hpp"
 
 namespace omc::app {
 
@@ -202,6 +205,15 @@ std::unordered_map<std::string, std::string> cursor_splat_actors(const data::Cat
     return out;
 }
 
+static std::string effect_of_any_case(const data::Catalog& cat, const std::string& name) {
+    static const bool old = std::getenv("OMC_CURSOR_NAME_CASE_OLD") != nullptr;
+    if (old || cat.find("CEffect", name)) return name;
+    const auto same = [](char a, char b) { return std::tolower(static_cast<unsigned char>(a)) == std::tolower(static_cast<unsigned char>(b)); };
+    for (const std::string& id : cat.ids("CEffect"))
+        if (id.size() == name.size() && std::equal(id.begin(), id.end(), name.begin(), same)) return id;
+    return name;
+}
+
 CursorSplatSpec ability_cursor_splat(const data::Catalog& cat, const std::string& abil) {
     return ability_cursor_splat(cat, cursor_splat_actors(cat), abil);
 }
@@ -211,7 +223,7 @@ CursorSplatSpec ability_cursor_splat(const data::Catalog& cat, const std::unorde
     CursorSplatSpec s;
     std::string eff = cat.scalar("CAbil", abil, "CursorEffect").value_or(std::string());
     if (eff.empty()) return s;
-    eff = cat.expand_entry_tokens("CAbil", abil, eff);
+    eff = effect_of_any_case(cat, cat.expand_entry_tokens("CAbil", abil, eff));
     s.effect = eff;
     s.radius = effect_area_radius(cat, eff);
     const auto it = actors.find(abil);
@@ -396,6 +408,8 @@ int order_kind(sim::OrderType t) {
     }
 }
 
+}
+
 formats::Model cursor_quad(const formats::Model& splat, float extent) {
     const float h = extent * 0.5f;
     formats::Model m;
@@ -414,8 +428,6 @@ formats::Model cursor_quad(const formats::Model& splat, float extent) {
     m.material_refs.assign(1, formats::M3MaterialRef{1, 0});
     m.region_material.assign(m.regions.size(), 0);
     return m;
-}
-
 }
 
 OrderCueState& MeleeGame::cues() {
@@ -444,7 +456,7 @@ const formats::Model* MeleeGame::unit_ghost_model(const std::string& unit_id) co
 
 void MeleeGame::cue_confirm_point(float x, float y, bool attack) {
     static const bool kOld = std::getenv("OMC_ORDER_CONFIRM_OLD") != nullptr;
-    if (kOld || !cat_ || !models_ || !ui_store_ || remote_cue_blocked()) return;
+    if (kOld || !player_options().order_model || !cat_ || !models_ || !ui_store_ || remote_cue_blocked()) return;
     OrderCueState& st = cues();
     const std::uint32_t lead = human_lead_caster();
     const bool air = lead < world_.units().size() && world_.units()[lead].flying;
@@ -770,6 +782,7 @@ void MeleeGame::emit_order_cues(std::vector<render::SceneInstance>& scene) {
                 si.world = render::translation(tx, ty, ground_z_at(tx, ty));
                 si.seq = lk.seq;
                 si.time_ms = lk.len_ms > 0.0f ? float(std::fmod(clock_ms_, double(lk.len_ms))) : 0.0f;
+                si.fx_clock_ms = clock_ms_;
                 si.team = team;
                 si.team_emissive = emis;
                 scene.push_back(si);
@@ -905,7 +918,9 @@ void MeleeGame::draw_order_paths(std::uint32_t view_w, std::uint32_t view_h, std
     for (std::uint32_t id : selection_) {
         if (id >= world_.units().size()) continue;
         const sim::Unit& u = world_.units()[id];
-        if (!u.alive || u.player != cfg_.human_player || !u.has_rally || u.catalog_id.empty()) continue;
+        if (!u.alive || u.player != cfg_.human_player || u.catalog_id.empty()) continue;
+        const std::vector<sim::SetDown::Leg> rally = sim::SetDown::rally_legs(u);
+        if (rally.empty()) continue;
         auto rit = st.rally_rgb.find(u.catalog_id);
         if (rit == st.rally_rgb.end()) {
             std::array<float, 3> c = {200.0f / 255.0f, 200.0f / 255.0f, 200.0f / 255.0f};
@@ -915,8 +930,9 @@ void MeleeGame::draw_order_paths(std::uint32_t view_w, std::uint32_t view_h, std
                     c = {float((*col)[0]) / 255.0f, float((*col)[1]) / 255.0f, float((*col)[2]) / 255.0f};
             rit = st.rally_rgb.emplace(u.catalog_id, c).first;
         }
-        leg(float(u.x.to_double()), float(u.y.to_double()), float(u.rally_x.to_double()), float(u.rally_y.to_double()),
-            rit->second, 1.0f, 0.0f, &st.last_rally_half_px);
+        for (const sim::SetDown::Leg& l : rally)
+            leg(float(l.x0.to_double()), float(l.y0.to_double()), float(l.x1.to_double()), float(l.y1.to_double()),
+                rit->second, 1.0f, 0.0f, &st.last_rally_half_px);
     }
 }
 

@@ -28,10 +28,10 @@ struct FogTextures {
     std::vector<std::uint8_t> creep_last;
 
     void flush(const GpuContext& gpu, FrameRing& frames, FrameSlots& slots, VkDescriptorSet tm_set, VkCommandBuffer cmd);
-    void upload(const GpuContext& gpu, UploadQueue& uploads, FrameRing& frames, const FrameSlots& slots, VkDescriptorSet tm_set, std::uint32_t iw, std::uint32_t ih,
+    void upload(const GpuContext& gpu, UploadQueue& uploads, FrameRing& frames, FrameSlots& slots, VkDescriptorSet tm_set, std::uint32_t iw, std::uint32_t ih,
                 const std::vector<std::uint8_t>& rgba);
-    void upload_creep(const GpuContext& gpu, UploadQueue& uploads, FrameRing& frames, const FrameSlots& slots, std::uint32_t iw, std::uint32_t ih, const std::vector<std::uint8_t>& r8);
-    void set(const GpuContext& gpu, UploadQueue& uploads, FrameRing& frames, const FrameSlots& slots, VkDescriptorSet tm_set, const FogField& fog);
+    void upload_creep(const GpuContext& gpu, UploadQueue& uploads, FrameRing& frames, FrameSlots& slots, std::uint32_t iw, std::uint32_t ih, const std::vector<std::uint8_t>& r8);
+    void set(const GpuContext& gpu, UploadQueue& uploads, FrameRing& frames, FrameSlots& slots, VkDescriptorSet tm_set, const FogField& fog);
     float alpha_at(float x, float y) const;
 };
 

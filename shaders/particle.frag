@@ -1,4 +1,7 @@
 #version 450
+#ifdef PIXEL_IDS
+#extension GL_GOOGLE_include_directive : require
+#endif
 layout(push_constant) uniform PC { mat4 mvp; vec4 flags; vec4 mask2; vec4 soft; vec4 emis; } pc;
 layout(set = 0, binding = 0) uniform sampler2D diffuse;
 layout(set = 0, binding = 1) uniform sampler2D alphaMask;
@@ -20,7 +23,8 @@ void main() {
     if (pc.mask2.w > 3.5 && pc.mask2.w < 4.5) {
         const vec2 suv = gl_FragCoord.xy / max(vec2(pc.flags.w, pc.mask2.y), vec2(1.0));
         const vec3 nt = texture(alphaMask, vUV).xyz * 2.0 - 1.0;
-        const float a = (pc.mask2.x > 0.5 ? texture(alphaMask2, vUV).a : 1.0) * clamp(vColor.a, 0.0, 1.0);
+        const vec4 sm = texture(alphaMask2, vUV);
+        const float a = (pc.mask2.x < 0.5 ? 1.0 : pc.mask2.x < 1.5 ? sm.a : pc.mask2.x < 2.5 ? sm.r : pc.mask2.x < 3.5 ? sm.g : sm.b) * clamp(vColor.a, 0.0, 1.0);
         const vec2 ps = vec2(length(vec3(pc.mvp[0][0], pc.mvp[1][0], pc.mvp[2][0])), length(vec3(pc.mvp[0][1], pc.mvp[1][1], pc.mvp[2][1])));
         const vec2 off = 0.5 * nt.xy * (pc.flags.z * a) * ps * gl_FragCoord.w;
         outColor = vec4(texture(diffuse, clamp(suv + off, vec2(0.0), vec2(1.0))).rgb, a);
@@ -72,3 +76,6 @@ void main() {
     if (pc.mask2.w > 2.2 && pc.mask2.w < 2.3) outColor.rgb *= t.a;
     if (pc.mask2.w > 1.5 && pc.mask2.w < 2.5) outColor.a = clamp(max(outColor.r, max(outColor.g, outColor.b)), 0.0, 1.0);
 }
+#ifdef PIXEL_IDS
+#include "pixel_ids.glsl"
+#endif

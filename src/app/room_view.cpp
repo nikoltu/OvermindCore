@@ -4,7 +4,9 @@
 #include <cctype>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 
+#include "omc/campaign/camera_steps.hpp"
 #include "omc/campaign/mission_natives_state.hpp"
 #include "omc/data/catalog.hpp"
 
@@ -14,6 +16,7 @@ namespace {
 
 constexpr double kDaySeconds = 86400.0;
 constexpr double kFitDayStepSeconds = 30.0;
+constexpr double kLightSteps = 64.0;
 constexpr double kTicksPerSecond = 16.0;
 constexpr double kFitEchoWet = 0.25, kFitEchoDecaySeconds = 1.2;
 constexpr double kTurn = 6.283185307179586;
@@ -128,6 +131,45 @@ render::Camera mix_camera(const render::Camera& from, const render::Camera& to, 
     return c;
 }
 
+void look_in_room(const campaign::CameraLook& look, double tick, float ground, render::Camera& cam) {
+    if (!look.set || campaign::native_switch("OMC_ROOM_LOOK_AT_OLD")) return;
+    render::Camera aimed = cam;
+    aimed.center = {float(look.x), float(look.y), ground};
+    const double ticks = look.duration * kTicksPerSecond;
+    cam = mix_camera(cam, aimed, ticks > 0.0 ? float(campaign::glide_part((tick - double(look.start_tick)) / ticks, look.decelerate / 100.0)) : 1.0f);
+}
+
+render::Mat4 sky_place(std::size_t kind, const formats::Model& model, const render::Camera& cam) {
+    constexpr float kInsideFar = 0.9f;
+    const render::Vec3 at = kind == campaign::kFixedBackground ? cam.eye : render::Vec3{0.0f, 0.0f, 0.0f};
+    float corner = 0.0f;
+    for (int k = 0; k < 8; ++k) {
+        const render::Vec3 p{at.x + (k & 1 ? model.bounds_max : model.bounds_min)[0] - cam.eye.x, at.y + (k & 2 ? model.bounds_max : model.bounds_min)[1] - cam.eye.y,
+                             at.z + (k & 4 ? model.bounds_max : model.bounds_min)[2] - cam.eye.z};
+        corner = std::max(corner, std::sqrt(p.x * p.x + p.y * p.y + p.z * p.z));
+    }
+    const float reach = cam.zfar * kInsideFar;
+    const float size = corner > reach && reach > 0.0f ? reach / corner : 1.0f;
+    render::Mat4 m = render::Mat4::identity();
+    m.m[0] = m.m[5] = m.m[10] = size;
+    m.m[12] = cam.eye.x + (at.x - cam.eye.x) * size;
+    m.m[13] = cam.eye.y + (at.y - cam.eye.y) * size;
+    m.m[14] = cam.eye.z + (at.z - cam.eye.z) * size;
+    return m;
+}
+
+float fov_down(float across, float aspect) {
+    const bool old = campaign::native_switch("OMC_FILM_WIDE_OLD");
+    return 2.0f * std::atan(std::tan(across * 0.5f) / (old ? aspect : std::min(aspect, 16.0f / 9.0f)));
+}
+
+float room_fovy(float fovy, float aspect) {
+    static const bool old = std::getenv("OMC_ROOM_NARROW_OLD") != nullptr;
+    constexpr float kMadeFor = 16.0f / 9.0f;
+    if (old || aspect <= 0.0f || aspect >= kMadeFor) return fovy;
+    return 2.0f * std::atan(std::tan(fovy * 0.5f) * kMadeFor / aspect);
+}
+
 void RoomCameraBlend::show(const campaign::RoomCamera* request, double tick, const std::optional<render::Camera>& before, render::Camera& cam) {
     if (!request) {
         from_.reset();
@@ -162,7 +204,16 @@ void RoomLight::begin(const std::shared_ptr<const void>& match, const data::EnvL
     base_ = env;
 }
 
-void RoomLight::set_light(data::EnvLight env) {
+void RoomLight::set_light(data::EnvLight env, double since, double ticks) {
+    const double done = ticks_ > 0.0 ? std::clamp((since - since_) / ticks_, 0.0, 1.0) : 1.0;
+    data::EnvLight seen = base_;
+    if (done < 1.0 && !campaign::native_switch("OMC_LIGHT_TURN_OLD")) {
+        seen = before_;
+        apply_day_light({before_, base_}, done * kDaySeconds / 2.0, seen);
+    }
+    before_ = std::move(seen);
+    since_ = since;
+    ticks_ = ticks;
     if (!campaign::native_switch("OMC_ROOM_FOG_OLD"))
         for (const char* name : kFogParams)
             if (const auto had = base_.params.find(name); had != base_.params.end()) env.params[name] = had->second;
@@ -180,9 +231,16 @@ bool RoomLight::show(const data::Catalog& cat, const campaign::FogLook& fog, con
                                double(fog.has_density), fog.density, double(fog.has_falloff), fog.falloff, double(fog.has_start_height), fog.start_height})
             now += std::to_string(v) + " ";
     if (day_drawn) now += "day " + std::to_string(day);
+    const double part = ticks_ > 0.0 ? std::floor(std::clamp((tick - since_) / ticks_, 0.0, 1.0) * kLightSteps) / kLightSteps : 1.0;
+    if (part < 1.0) now += "from " + before_.light_id + std::to_string(part);
     if (now == shown_) return false;
     shown_ = now;
-    env = base_;
+    if (part < 1.0) {
+        env = before_;
+        apply_day_light({before_, base_}, part * kDaySeconds / 2.0, env);
+    } else {
+        env = base_;
+    }
     if (fog_drawn) apply_room_fog(fog, room.fog_enabled, env);
     if (!day_drawn) return true;
     if (frames_of_ != base_.light_id) {

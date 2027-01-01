@@ -21,7 +21,13 @@ void apply_room_fog(const campaign::FogLook& fog, int enabled, data::EnvLight& e
 void apply_day_light(const std::vector<data::EnvLight>& frames, double seconds, data::EnvLight& env);
 void shake_camera(const campaign::CameraShake& shake, double tick, render::Camera& cam);
 
+void look_in_room(const campaign::CameraLook& look, double tick, float ground, render::Camera& cam);
 render::Camera mix_camera(const render::Camera& from, const render::Camera& to, float part);
+
+render::Mat4 sky_place(std::size_t kind, const formats::Model& model, const render::Camera& cam);
+
+float fov_down(float across, float aspect);
+float room_fovy(float fovy, float aspect);
 
 class RoomCameraBlend {
   public:
@@ -38,13 +44,14 @@ class RoomLight {
   public:
     bool follows(const std::shared_ptr<const void>& match) const { return match && owner_.lock() == match; }
     void begin(const std::shared_ptr<const void>& match, const data::EnvLight& env);
-    void set_light(data::EnvLight env);
+    void set_light(data::EnvLight env, double since = 0.0, double ticks = 0.0);
     const data::EnvLight& base() const { return base_; }
     bool show(const data::Catalog& cat, const campaign::FogLook& fog, const campaign::RoomState& room, double tick, data::EnvLight& env);
 
   private:
     std::weak_ptr<const void> owner_;
-    data::EnvLight base_;
+    data::EnvLight base_, before_;
+    double since_ = 0.0, ticks_ = 0.0;
     std::string shown_;
     std::string frames_of_;
     std::vector<data::EnvLight> frames_;

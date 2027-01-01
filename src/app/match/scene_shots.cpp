@@ -1,5 +1,7 @@
 #include "scene_emitter.hpp"
 
+#include "omc/render/clip_clock.hpp"
+
 namespace omc::app {
 
 void SceneEmitter::emit_beams() {
@@ -18,15 +20,24 @@ void SceneEmitter::emit_beams() {
         const float yaw = (dx != 0.0f || dy != 0.0f) ? std::atan2(dy, dx) : 0.0f;
         render::SceneInstance inst;
         inst.model = b.model;
+        inst.source_id = render::source_id(render::SourceKind::Beam, b.attacker, b.slot, b.heal, b.continuous ? 0u : b.target);
         inst.world = render::translation(a[0], a[1], a[2]) * render::rotation_z(yaw + 1.5707963f) *
                      render::scaling(b.scale, b.scale, b.scale);
         inst.seq = b.seq[b.phase];
         inst.time_ms = b.time_ms;
+        if (b.phase == 1) render::show_opened(inst, b.seq[0], b.time_ms, b.turns);
+        else render::show_turns(inst, 0);
         inst.team = {0, 0, 0, -1.0f};
         inst.beam_bone = b.beam_bone;
         inst.beam_target = {b.to[0], b.to[1], b.to[2]};
         scene.push_back(inst);
     }
+}
+
+float model_blend_ms(const data::Catalog& cat, const std::string& model_id) {
+    const auto v = cat.scalar("CModel", model_id, "AnimBlendTime");
+    const double s = v && !v->empty() ? std::strtod(v->c_str(), nullptr) : 0.0;
+    return s > 0.0 ? float(s * 1000.0) : 0.0f;
 }
 
 static MatchScene::MissileLook read_missile_look(const data::Catalog& cat, const formats::Model* mm,
@@ -49,7 +60,10 @@ static MatchScene::MissileLook read_missile_look(const data::Catalog& cat, const
             }
         }
     }
-    if (const auto mid = cat.weapon_missile_model_id(id)) l.scale = data::resolve_model_scale(cat, *mid);
+    if (const auto mid = cat.weapon_missile_model_id(id)) {
+        l.scale = data::resolve_model_scale(cat, *mid);
+        l.blend_ms = model_blend_ms(cat, *mid);
+    }
     return l;
 }
 
@@ -71,11 +85,12 @@ void SceneEmitter::missile_look(render::SceneInstance& shot, const formats::Mode
         shot.seq = l.then_seq;
         const float tl = float(mm->sequences[std::size_t(l.then_seq)].length_ms());
         t -= len;
-        shot.time_ms = tl > 0.0f ? std::fmod(t, tl) : 0.0f;
+        render::show_clip(shot, render::clip_clock(double(t), double(tl)), double(len));
+        render::blend_from(shot, l.seq, len, t, l.blend_ms);
         return;
     }
-    if (len > 0.0f) t = l.forever ? std::fmod(t, len) : std::min(t, len);
-    shot.time_ms = t;
+    if (len > 0.0f && l.forever) render::show_clip(shot, render::clip_clock(double(t), double(len)));
+    else render::show_clip(shot, render::ClipClock{double(t), double(len > 0.0f ? std::min(t, len) : t), 0});
 }
 
 void SceneEmitter::aim_shot(const sim::World::ShotView& sv, float sx, float sy, float& sz, float& yaw) {
@@ -135,6 +150,7 @@ void SceneEmitter::emit_shot(const sim::World::ShotView& sv) {
     const float shot_launch_z = lift_shot(sv, shooter, sz);
     render::SceneInstance shot;
     shot.model = mm;
+    shot.source_id = render::source_id(render::SourceKind::Shot, sv.attacker, sv.slot, sv.launch_x.raw(), sv.launch_y.raw());
     shot.world = render::translation(sx, sy, sz) * render::rotation_z(yaw + 1.5707963f);
     shot.team = {0, 0, 0, -1.0f};
     shot.seq = -1;
@@ -173,6 +189,7 @@ void SceneEmitter::emit_spent_effects() {
         if (gone > it->second.trail_s || gone < 0.0f) { it = scene_.shots_seen.erase(it); continue; }
         render::SceneInstance spent = it->second.inst;
         spent.path_ended_s = gone;
+        if (!render::clip_clock_old() && spent.fx_clock_ms >= 0.0) spent.fx_clock_ms += double(gone) * 1000.0;
         scene.push_back(spent);
         ++it;
     }
@@ -213,6 +230,7 @@ void SceneEmitter::emit_pending_shot(const sim::PendingEffect& pe) {
     }
     render::SceneInstance shot;
     shot.model = mm;
+    shot.source_id = render::source_id(render::SourceKind::Pending, pe.id, pe.born, pe.missile_tag, pe.lx.raw(), pe.ly.raw());
     const float yaw = (tx != lx || ty != ly) ? std::atan2(ty - ly, tx - lx) : 0.0f;
     shot.world = render::translation(mx, my,
         launch_z + (impact_z - launch_z) * prog) * render::rotation_z(yaw + 1.5707963f);

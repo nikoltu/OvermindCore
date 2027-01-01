@@ -1,5 +1,7 @@
 #include "omc/app/screen_router.hpp"
 
+#include "omc/app/match_leave.hpp"
+
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
@@ -323,6 +325,10 @@ const NavTarget kVersusSubTargets[] = {{"sub/Training", S::VersusTraining}, {"su
 const NavTarget kCustomSubTargets[] = {{"sub/Lobbies", S::CustomLobbies}, {"sub/Melee", S::Custom},
                                        {"sub/Arcade", S::CustomArcade}, {"sub/Campaigns", S::CustomCampaigns}};
 
+bool load_cancel_old() {
+    static const bool old = std::getenv("OMC_LOAD_CANCEL_OLD") != nullptr;
+    return old;
+}
 bool versus_nav_old() {
     static const bool old = std::getenv("OMC_VERSUS_OLD") != nullptr;
     return old;
@@ -343,6 +349,8 @@ const NavTarget kNavTargets[] = {
 const std::vector<FlowEdge>& edges() {
     static const std::vector<FlowEdge> v = [] {
         std::vector<FlowEdge> out(std::begin(kEdges), std::end(kEdges));
+        for (FlowEdge& e : out)
+            if (e.from == S::Campaign && e.to == S::LoadGame && !load_cancel_old()) e.kind = K::Push;
         for (ScreenId from : kNavScreens) {
             for (const NavTarget& t : kNavTargets) {
                 if (std::string(t.trigger) == "nav/CooperativeButton" && std::getenv("OMC_COOP_UI_OLD")) continue;
@@ -372,6 +380,7 @@ const std::vector<FlowEdge>& edges() {
             out.push_back({S::Score, "ChangeCustomButton", S::Custom, K::Replace, true, false});
             out.push_back({S::Score, "WatchReplayButton", S::Loading, K::Replace, true, false});
         }
+        if (!defeat_retry_old()) out.push_back({S::GameResult, "SavesButton", S::LoadGame, K::Push, true, false});
         for (ScreenId from : {S::Help, S::MapInfo}) out.push_back({from, "CloseButton", S::GlueRoot, K::Close, true, true});
         for (ScreenId from : {S::Custom, S::CustomLobbies, S::CustomArcade, S::Lobby, S::VersusAI, S::GameResult, S::Score})
             out.push_back({from, "MapInfoButton", S::MapInfo, K::Push, true, false});
@@ -481,7 +490,8 @@ bool ScreenRouter::follow(const std::string& trigger) {
 bool ScreenRouter::cancel() {
     const FlowEdge* e = cancel_edge();
     if (!e) return false;
-    apply(*e);
+    if (top() == ScreenId::LoadGame && beneath() == ScreenId::Campaign) close_top(e->to);
+    else apply(*e);
     return true;
 }
 

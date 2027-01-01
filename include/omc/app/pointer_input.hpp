@@ -2,6 +2,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include "omc/app/touch_keys.hpp"
 
 namespace omc::app {
 
@@ -31,10 +32,12 @@ struct PointerInput {
     bool select_rules_672 = true;
 
     EdgeKeys prev_keys;
+    bool repeats_old = false;
 
     bool touch_on = false, touch_box = false;
     float touch_box_x = 0.0f, touch_box_y = 0.0f;
-    bool touch_held = false;
+    bool touch_held = false, touch_covered = false, touch_plus = false;
+    TouchKeys touch_keys;
 
     void begin_drag(float x, float y) {
         dragging = true;

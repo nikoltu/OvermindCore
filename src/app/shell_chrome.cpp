@@ -226,7 +226,7 @@ bool retail_top(Ui& ui, ShellCtx& ctx, RetailGlue& rg, unsigned flags, bool& bac
             float reach = 0.0f;
             for (const ui::LoopTrack& tr : nav->props[i].loops)
                 if (tr.kind == ui::LoopKind::X || tr.kind == ui::LoopKind::Y)
-                    for (const ui::LoopKey& key : tr.keys) reach = std::max(reach, std::fabs(key.v));
+                    for (const ui::LoopKey& key : tr.keys) reach = std::max(reach, std::fabs(key.v) * 1.3f);
             const ui::Rect r = rg.px_rect(*nav, int(i));
             const int m = int(std::ceil(reach * k)) + 4;
             ui_repaint().note_anim(int(std::floor(r.x)) - m, int(std::floor(r.y)) - m, int(std::ceil(r.x + r.w)) + m, int(std::ceil(r.y + r.h)) + m);
@@ -363,8 +363,8 @@ void menu_subnav(Ui& ui, ShellCtx& ctx, RetailGlue& rg) {
     }
     if (!items) return;
     const bool old_arm = items == kVersusSub ? old_versus : (items == kCustomSub ? old_custom : false);
-    const float k = float(ui.view_h()) / RetailGlue::kRefH;
-    const float px = float(ui.view_h()) / 864.0f;
+    const float k = RetailGlue::tall(ui.view_w(), ui.view_h()) / RetailGlue::kRefH;
+    const float px = RetailGlue::tall(ui.view_w(), ui.view_h()) / 864.0f;
     const int y0 = int(std::lround(72.0f * k)), y1 = int(std::lround(124.0f * k));
     ui.publish_region("chrome/subnav", Rect{0, y0, int(ui.view_w()), y1});
     std::vector<std::uint8_t>* out = ui.canvas();
@@ -579,6 +579,7 @@ int retail_bottom(Ui& ui, ShellCtx& ctx, RetailGlue& rg, int right_edge, bool ch
     if (chat) {
         OMC_PROF_SCOPE("ui.chat_bar");
         chat_bar(ui, rg, *fg);
+        ui.chat_bar_drawn = true;
     }
     if (out) {
         OMC_PROF_SCOPE("ui.bottom_frames");
@@ -614,6 +615,16 @@ void chrome_clock_on_top(Ui& ui, ShellCtx& ctx) {
     if (fg) clock_label(ui, ctx, *rg, *fg);
 }
 
+static bool page_bar_over_match_old() {
+    static const bool old = std::getenv("OMC_PAGE_BAR_OVER_MATCH_OLD") != nullptr;
+    return old;
+}
+
+static bool bars_over_match_old() {
+    static const bool old = std::getenv("OMC_MENU_BAR_OVER_MATCH_OLD") != nullptr;
+    return old;
+}
+
 bool chrome(Ui& ui, ShellCtx& ctx, const std::string& title, unsigned flags, const std::string& legend) {
     OMC_PROF_SCOPE("ui.chrome_top");
     namespace L = layout::s10_home;
@@ -634,7 +645,10 @@ bool chrome(Ui& ui, ShellCtx& ctx, const std::string& title, unsigned flags, con
             if (v >= 0) rg->paint(*own, *ui.canvas(), ui.view_w(), ui.view_h(), nullptr, nullptr, v);
         }
     }
-    if (rg && retail_top(ui, ctx, *rg, flags, back)) {
+    if (ctx.in_match() && !(flags & (kChromeFrame | kChromeHome | kChromeBare)) && !page_bar_over_match_old()) rg = nullptr;
+    const bool bars = !rg || !(flags & kChromeFrame) || !ctx.in_match() || bars_over_match_old();
+    if (!bars) flags = (flags & ~unsigned(kChromePlate)) | kChromeNoHint;
+    if (rg && (!bars || retail_top(ui, ctx, *rg, flags, back))) {
         if (!(flags & (kChromeHome | kChromeFrame)) && !title.empty()) ui.text(ui.at(64.0f, 80.0f, 1200.0f, 40.0f), title, v2::kH3, v2::kTextHi);
         if ((flags & kChromePlate) && (flags & (kChromeHome | kChromeFrame)) && !home_party_old() && party_portrait(ui, ctx, *rg, portrait_front_old() || !ui.state().modal.empty())) {
         } else if (flags & kChromePlate) {
@@ -659,7 +673,7 @@ bool chrome(Ui& ui, ShellCtx& ctx, const std::string& title, unsigned flags, con
                     v2::kSmall, v2::kTextMuted);
         }
         flags |= kChromeBare;
-        if ((flags & kChromeFrame) && !menu_chrome_old()) menu_subnav(ui, ctx, *rg);
+        if (bars && (flags & kChromeFrame) && !menu_chrome_old()) menu_subnav(ui, ctx, *rg);
         if ((flags & kChromeEsc) && ui.escape_pending() && ui.state().modal.empty()) {
             ui.use_escape();
             ctx.router.cancel();
@@ -715,7 +729,7 @@ bool chrome(Ui& ui, ShellCtx& ctx, const std::string& title, unsigned flags, con
                     v2::kTextMuted);
         }
     }
-    if (rg && (flags & (kChromeHome | kChromeFrame)) && !home_chat_old()) {
+    if (bars && rg && (flags & (kChromeHome | kChromeFrame)) && !home_chat_old()) {
         OMC_PROF_SCOPE("ui.retail_bottom");
         retail_bottom(ui, ctx, *rg, ui.at(L::kHintBar).x1, true);
         ui.fluid(body_spans);
@@ -830,6 +844,11 @@ void menu_panel(Ui& ui, ShellCtx& ctx) {
     }
 }
 
+bool undrawn_answers_old() {
+    static const bool old = std::getenv("OMC_UNDRAWN_ANSWERS_OLD") != nullptr;
+    return old;
+}
+
 void toasts(Ui& ui, ShellCtx& ctx) {
     social_overlay(ui, ctx);
     if (!ui.painting()) return;
@@ -845,8 +864,8 @@ void toasts(Ui& ui, ShellCtx& ctx) {
         const Rect r{x0, y, x0 + tw, y + h};
         const float fade = t.ttl_ms < 400.0f ? t.ttl_ms / 400.0f : 1.0f;
         ui.fill(r, v2::kSurface2, std::uint8_t(255.0f * fade));
-        ui.edge(r, t.error ? v2::kErr : v2::kLine3, v2::kLineW, std::uint8_t(255.0f * fade));
-        if (fade > 0.5f) ui.text(r.inset(ui.px(12.0f)), t.text, v2::kBody, t.error ? v2::kErr : v2::kTextBody, Align::Centre);
+        ui.edge(r, t.error ? v2::kErr : t.warning ? v2::kWarn : v2::kLine3, v2::kLineW, std::uint8_t(255.0f * fade));
+        if (fade > 0.5f) ui.text(r.inset(ui.px(12.0f)), t.text, v2::kBody, t.error ? v2::kErr : t.warning ? v2::kWarn : v2::kTextBody, Align::Centre);
         y += h + gap;
     }
     ui::paint_span() = span;

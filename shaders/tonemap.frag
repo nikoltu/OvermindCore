@@ -38,6 +38,7 @@ float retail_tonemap(float L) {
     if (pc.hdrOperator == 1) return 1.0 - exp(-pc.exposure * L);
     if (pc.hdrOperator == 2) return log(L + 1.0) / log(pc.exposure + 1.0);
     if (pc.hdrOperator == 3) return L;
+    if (pc.hdrOperator == 5) return L * pc.exposure;
     if (pc.hdrOperator == 4) {
         const float x = pow(L, 2.2) * pc.exposure;
         return (x * (12.3 * x + 0.5)) / (x * (12.3 * x + 4.0) + 0.02);
@@ -155,7 +156,9 @@ float dof_view_z(vec2 uv) {
 }
 float dof_coc(float z) {
     const vec4 f = pc.fogFromNdc[0];
-    return clamp((abs(z - f.x) - f.y) / max(f.z - f.y, 1e-4), 0.0, 1.0) * f.w;
+    const vec2 ramp = z >= f.x ? f.yz : pc.fogFromNdc[2].xy;
+    if (ramp.y <= ramp.x) return 0.0;
+    return clamp((abs(z - f.x) - ramp.x) / (ramp.y - ramp.x), 0.0, 1.0) * f.w;
 }
 vec3 lit_color() {
     const vec3 c0 = hdr_at( vUV).rgb;

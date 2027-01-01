@@ -27,7 +27,7 @@
     <string name="guide_title">Copy the game from a computer</string>
     <string name="guide_1">1.  Connect this device to the computer with a cable and choose file transfer.</string>
     <string name="guide_2">2.  On the computer open the folder where the game is installed. It holds a folder named SC2Data and a file named .build.info.</string>
-    <string name="guide_3">3.  Copy the whole game folder into Download on this device. About 25 GB must be free.</string>
+    <string name="guide_3">3.  Copy the whole game folder into Download on this device or onto its memory card. About 27 GB must be free.</string>
     <string name="guide_4">4.  When copying has ended, come back here and choose the folder.</string>
     <string name="check_title">Checking the game files</string>
     <string name="check_busy">This takes a few seconds</string>

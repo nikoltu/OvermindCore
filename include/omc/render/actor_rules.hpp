@@ -11,6 +11,7 @@ struct CActorUnit;
 
 namespace omc::render {
 
+bool names_clip_number(const std::string& word);
 bool anim_arg_is_flags(const std::string& arg);
 
 struct AnimArgs {

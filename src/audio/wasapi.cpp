@@ -101,6 +101,8 @@ struct OutputDevice {
     IMMDevice* device = nullptr;
     IAudioClient* client = nullptr;
     IAudioRenderClient* render = nullptr;
+    IAudioClock* clock = nullptr;
+    UINT64 clock_rate = 0;
     WAVEFORMATEX* mix = nullptr;
     bool fmt_float = false;
     int channels = 0;
@@ -152,7 +154,22 @@ struct OutputDevice {
         hr = client->GetService(__uuidof(IAudioRenderClient), reinterpret_cast<void**>(&render));
         if (FAILED(hr) || !render) return false;
 
+        if (FAILED(client->GetService(__uuidof(IAudioClock), reinterpret_cast<void**>(&clock))) || !clock || FAILED(clock->GetFrequency(&clock_rate)))
+            clock_rate = 0;
+
         return SUCCEEDED(client->Start());
+    }
+
+    double played() const {
+        UINT64 at = 0, seen = 0;
+        LARGE_INTEGER now, unit;
+        if (!clock || !clock_rate || clock->GetPosition(&at, &seen) != S_OK) return -1.0;
+        double seconds = double(at) / double(clock_rate);
+        if (at > 0 && QueryPerformanceCounter(&now) && QueryPerformanceFrequency(&unit)) {
+            const double late = double(now.QuadPart) / double(unit.QuadPart) - double(seen) * 1.0e-7;
+            if (late > 0.0 && late < 0.1) seconds += late;
+        }
+        return seconds * double(rate);
     }
 
     bool default_moved() {
@@ -169,6 +186,8 @@ struct OutputDevice {
         if (watching) enumerator->UnregisterEndpointNotificationCallback(&watch);
         watching = false;
         if (mix) { CoTaskMemFree(mix); mix = nullptr; }
+        if (clock) { clock->Release(); clock = nullptr; }
+        clock_rate = 0;
         if (render) { render->Release(); render = nullptr; }
         if (client) { client->Release(); client = nullptr; }
         if (device) { device->Release(); device = nullptr; }
@@ -191,6 +210,7 @@ public:
     std::uint32_t rate() const override { return dev_.rate; }
     void close() override { dev_.close(); }
     std::uint32_t pump_interval_ms() const override { return 10; }
+    double played_frames() override { return dev_.played(); }
 
     PumpResult pump() override {
         if (dev_.default_moved()) return PumpResult::Moved;
@@ -251,7 +271,9 @@ bool output_paused() { return false; }
 #elif defined(__ANDROID__)
 
 #include <aaudio/AAudio.h>
+#include <time.h>
 
+#include <algorithm>
 #include <chrono>
 #include <thread>
 
@@ -303,6 +325,15 @@ public:
         stream_ = nullptr;
     }
     std::uint32_t pump_interval_ms() const override { return 100; }
+    double played_frames() override {
+        int64_t frame = 0, at = 0;
+        if (!stream_) return -1.0;
+        if (AAudioStream_getTimestamp(stream_, CLOCK_MONOTONIC, &frame, &at) != AAUDIO_OK) return double(AAudioStream_getFramesRead(stream_));
+        timespec now{};
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        const double late = double(now.tv_sec) + double(now.tv_nsec) * 1.0e-9 - double(at) * 1.0e-9;
+        return double(frame) + std::max(0.0, late) * double(rate_);
+    }
 
 private:
     static aaudio_data_callback_result_t on_data(AAudioStream*, void* user, void* audio, int32_t frames) {
@@ -330,48 +361,46 @@ bool output_paused() { return platform::host_paused(); }
 
 #endif
 
-#if defined(_WIN32) || defined(__ANDROID__)
-
 namespace omc::audio {
 
 namespace {
 
 DeviceLoop::Options output_options() {
     DeviceLoop::Options o;
+#if defined(_WIN32) || defined(__ANDROID__)
     o.wait_for_first_device = !device_old();
     if (device_old()) o.edge_ms = 0;
     o.paused = &output_paused;
+#endif
     return o;
+}
+
+DeviceLoop::MakeFn output_backend() {
+#if defined(_WIN32) || defined(__ANDROID__)
+    return &make_backend;
+#else
+    return {};
+#endif
 }
 
 }
 
 struct WasapiSink::Impl {
-    DeviceLoop loop{&make_backend, output_options()};
+    explicit Impl(DeviceLoop::MakeFn make) : loop(std::move(make), output_options()) {}
+    DeviceLoop loop;
 };
 
-WasapiSink::WasapiSink() : impl_(new Impl()) {}
+WasapiSink::WasapiSink(DeviceLoop::MakeFn make) {
+    if (!make) make = output_backend();
+    if (make) impl_.reset(new Impl(std::move(make)));
+}
 WasapiSink::~WasapiSink() { stop(); }
-bool WasapiSink::start(FillFn fill) { return impl_->loop.start(std::move(fill)); }
-void WasapiSink::stop() { impl_->loop.stop(); }
-bool WasapiSink::active() const { return impl_->loop.active(); }
-std::uint32_t WasapiSink::rate() const { return impl_->loop.rate(); }
+bool WasapiSink::start(FillFn fill) { return impl_ && impl_->loop.start(std::move(fill)); }
+void WasapiSink::stop() {
+    if (impl_) impl_->loop.stop();
+}
+bool WasapiSink::active() const { return impl_ && impl_->loop.active(); }
+std::uint32_t WasapiSink::rate() const { return impl_ ? impl_->loop.rate() : 0; }
+std::uint64_t WasapiSink::heard_frames() const { return impl_ ? impl_->loop.heard_frames() : 0; }
 
 }
-
-#else
-
-namespace omc::audio {
-
-struct WasapiSink::Impl {};
-
-WasapiSink::WasapiSink() : impl_(nullptr) {}
-WasapiSink::~WasapiSink() {}
-bool WasapiSink::start(FillFn) { return false; }
-void WasapiSink::stop() {}
-bool WasapiSink::active() const { return false; }
-std::uint32_t WasapiSink::rate() const { return 0; }
-
-}
-
-#endif

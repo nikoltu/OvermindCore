@@ -28,6 +28,10 @@ struct TrainProduct {
     double time = 0;
     std::string requirement;
     double warp_charge = 0;
+    int row_minerals = 0, row_gas = 0;
+    int count = 1;
+    std::string effect;
+    std::string location;
 };
 
 struct BuildProduct {

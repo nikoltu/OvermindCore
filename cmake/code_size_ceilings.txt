@@ -9,12 +9,10 @@ file world.cpp 2000
 file world.hpp 2000
 file melee_game.hpp 1923
 file effect_actor_host.cpp 2000
-file game_window.cpp 2000
 file hud_render.cpp 2000
 file layout.cpp 2000
 file m3.cpp 2000
 file map_archive.hpp 2000
-file melee_ai.cpp 2000
 file mission_script.cpp 2000
 file mission_world.cpp 2000
 file net_session.cpp 2000
@@ -48,10 +46,8 @@ function build_map_mesh_vertex 300
 function build_map_roads 300
 function build_projector_items 300
 function composite_overlay 300
-function decode_ogg_vorbis 300
 function decode_setup 300
 function hud_frame_key 300
-function innate_behavior_node 300
 function melee_setup_for_map 300
 function render_console_models 300
 function render_scene_kept 300
@@ -63,9 +59,8 @@ function screen_hotkeys 300
 function screen_load_game 300
 function screen_loading_glue 300
 function versus_page 300
-class World 1354
-class MeleeGame 1387
-short MeleeGame::bind_catalog 23
+class World 1342
+class MeleeGame 1382
 short MeleeGame::cast_pending_at_point 8
 short MeleeGame::cast_pending_at_target 8
 short MeleeGame::current_replay_log 8
@@ -77,7 +72,6 @@ short MeleeGame::set_replay_meta 6
 short MeleeGame::take_double_tap 7
 short World::detected_by 17
 short World::scan_reveals 7
-short World::script_revealed 8
 static kEnv 1
 static on 1
 file types.hpp 1527

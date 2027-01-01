@@ -1,5 +1,7 @@
 #pragma once
 
+#include <map>
+#include <set>
 #include <cstdint>
 #include <cstring>
 #include <vector>
@@ -90,6 +92,8 @@ public:
         const std::vector<float>* bar_offset = nullptr;
         const std::vector<std::uint8_t>* cargo_ok = nullptr;
         const std::vector<std::uint8_t>* rows_off = nullptr;
+        const std::set<uint32_t>* forced = nullptr;
+        const std::map<uint32_t, float>* durations = nullptr;
         float px_scale = 1.0f;
     };
     static constexpr std::uint8_t kRowShields = 1, kRowLife = 2, kRowEnergy = 4, kRowProgress = 8, kRowCargo = 16;

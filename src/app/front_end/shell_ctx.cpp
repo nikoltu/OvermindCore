@@ -1,9 +1,11 @@
+#include "omc/campaign/hub_flow.hpp"
 #include "omc/app/front_end.hpp"
 
 #include <algorithm>
 #include <cstdlib>
 #include <filesystem>
 
+#include "omc/app/campaign_shelf.hpp"
 #include "omc/app/match_leave.hpp"
 #include "omc/app/menu_ahead.hpp"
 #include "omc/app/player_files.hpp"
@@ -158,6 +160,7 @@ const std::string& ShellCtx::match_error() const { return fe.load_.match_error; 
 bool ShellCtx::watch_replay(const std::string& path, const char* via) {
     if (!router.edge_for(via)) return false;
     OrderLog log;
+    fe.recordings_.writer.wait();
     if (!read_order_log_file(path, log)) return false;
     std::string why;
     if (!fe.prepare_watch(std::move(log), omc::platform::u8string(omc::platform::u8path(path).stem()), why)) {
@@ -175,14 +178,16 @@ ShellCtx::LoadView ShellCtx::loading() const {
     v.map_index = fe.setup_.sel_map;
     if (fe.setup_.sel_map >= 0 && fe.setup_.sel_map < int(fe.setup_.maps.size()))
         v.map = fe.setup_.maps[std::size_t(fe.setup_.sel_map)].path.empty() ? std::string("TEST ARENA") : fe.setup_.maps[std::size_t(fe.setup_.sel_map)].name;
-    v.race[0] = fe.race_of(std::size_t(fe.own_seat()));
-    v.race[1] = fe.race_of(std::size_t(fe.rival_seat()));
-    v.players = fe.lobby_.slots;
+    v.players = fe.seen_lobby().slots;
+    const auto race_at = [&v](int seat) { return seat >= 0 && std::size_t(seat) < v.players.size() ? v.players[std::size_t(seat)].race : Race::Terran; };
+    v.race[0] = race_at(own_seat());
+    v.race[1] = race_at(rival_seat());
     v.replay = fe.recordings_.replay_pending;
     v.done = fe.load_.load_plan.done;
     v.total = fe.load_.load_plan.steps.size();
     v.stage = fe.load_.load_plan.label;
     v.elapsed_ms = fe.load_.loading_ms;
+    v.bar = LoadWorker::old() ? fe.load_.load_plan.frac() : fe.load_.bar;
     if (fe.campaign_.camp_active) v.mission = picked_mission();
     if (const auto& page = fe.campaign_.room_page; fe.campaign_.camp_active && page && page->map_path == fe.campaign_.mission_map_path) v.mission = &*page;
     if (v.mission && fe.campaign_.restarting && !campaign::native_switch("OMC_LOADING_LAYOUT_OLD")) v.help = fe.campaign_.last_loading.restart_help;
@@ -190,6 +195,7 @@ ShellCtx::LoadView ShellCtx::loading() const {
         v.done = std::size_t(std::max(0, fe.campaign_.rerun.tick()));
         v.total = std::size_t(std::max(1, fe.campaign_.rerun.total()));
         v.stage = "Restoring the mission";
+        v.bar = float(v.done) / float(v.total);
     }
     return v;
 }
@@ -299,6 +305,7 @@ void ShellCtx::set_custom_lobby_open(bool open) { fe.lobby_.custom_lobby_open = 
 std::vector<ShellCtx::RecordingRow> ShellCtx::recordings(bool saves) {
     static const char* const kMissionLevels[] = {"Casual", "Normal", "Hard", "Brutal"};
     std::vector<RecordingRow> out;
+    const std::string campaign_now = campaign_shelf_old() ? std::string() : campaign_id_now();
     const std::vector<FrontEnd::ReplayEntry>& files = saves ? fe.recordings_.saves : fe.recordings_.replays;
     for (const FrontEnd::ReplayEntry& e : files) {
         RecordingRow r;
@@ -313,6 +320,10 @@ std::vector<ShellCtx::RecordingRow> ShellCtx::recordings(bool saves) {
             r.ticks = m.ticks;
             r.version = m.version;
             if (m.mission) r.kind = "Campaign";
+            if (m.mission && !campaign_shelf_old()) {
+                r.campaign = campaign_words(m.campaign);
+                r.other_campaign = m.campaign != campaign_now;
+            }
             if (m.difficulty > 0) r.difficulty = m.mission ? kMissionLevels[std::min(4, m.difficulty) - 1] : ShellSettings::difficulty_name(m.difficulty);
             if (m.map_id.empty()) {
                 r.map = "TEST ARENA";
@@ -334,6 +345,17 @@ std::vector<ShellCtx::RecordingRow> ShellCtx::recordings(bool saves) {
                     if (dot != std::string::npos && dot > 0) stem = stem.substr(0, dot);
                     r.map = stem;
                 }
+                if (m.mission)
+                    for (const campaign::CampaignFlow& flow : campaign_flows())
+                        if (const campaign::MissionInfo* mission = campaign::mission_of_map(flow, m.map_id); mission) {
+                            if (!mission->title.empty()) r.map = mission->title;
+                            if (!campaign::native_switch("OMC_SAVE_PICTURE_OLD")) r.image = mission->loading_image;
+                        }
+            }
+            if (r.autosave) {
+                const std::size_t mark = r.name.rfind('-');
+                const std::string moment = mark == std::string::npos ? std::string() : r.name.substr(mark + 1);
+                r.name = r.map + (moment == "start" ? " - start" : moment == "victory" ? " - victory" : "");
             }
             for (std::size_t p = 0; p < m.races.size(); ++p) {
                 const int race = m.races[p];
@@ -387,6 +409,7 @@ const std::string& ShellCtx::replays_dir() const { return fe.recordings_.replays
 const std::string& ShellCtx::saves_dir() const { return fe.recordings_.saves_dir; }
 
 bool ShellCtx::delete_recording(const std::string& path) {
+    fe.recordings_.writer.wait();
     std::error_code ec;
     const bool gone = std::filesystem::remove(omc::platform::u8path(path), ec) && !ec;
     if (gone) fe.drop_recording(path);
@@ -407,7 +430,9 @@ bool ShellCtx::resume_save(const std::string& path, const char* via, std::string
     return fe.load_save(path, why);
 }
 
-std::string ShellCtx::save_as(const std::string& name, std::string* why) { return fe.save_game_as(name, why); }
+std::string ShellCtx::save_as(const std::string& name, std::string* why) {
+    return fe.save_game_as(name, why, [f = &fe](bool good) { f->fx_.toast(good ? "Game saved." : f->save_trouble(FrontEnd::kFileNotWritten), !good); });
+}
 
 bool ShellCtx::saves_over_match() const { return fe.settings_over_match(); }
 
@@ -538,6 +563,7 @@ void ShellCtx::set_campaign_difficulty(int d) { fe.campaign_.camp_difficulty = s
 bool ShellCtx::start_mission(const char* via) {
     const campaign::MissionInfo* m = picked_mission();
     if (!m || !mission_open(m->id) || !router.edge_for(via)) return false;
+    mark_mission_replay(mission_done(m->id));
     fe.campaign_.enter(m->map_path);
     fe.load_.api_map_bytes.clear();
     fe.recordings_.replay_pending = false;
@@ -563,11 +589,38 @@ bool ShellCtx::play_mission_again() {
 
 bool ShellCtx::leave_mission(const char* via) {
     fe.leave_victory(false);
+    if (fe.ending_begin()) return true;
     if (fe.story_continue()) return true;
+    if (!lost_mission_rows(fe.host_.last_outcome, picked_mission() != nullptr).empty() && !campaign::native_switch("OMC_ABORT_SHIP_OLD") && continue_to_room())
+        return true;
     if (!router.edge_for(via)) return false;
     fe.campaign_.leave();
     if (fe.campaign_.camp_done.count(fe.campaign_.camp_pick)) fe.campaign_.camp_pick.clear();
     return router.follow(via);
+}
+
+bool ShellCtx::restart_mission() {
+    if (!router.edge_for("PlayAgainButton") || fe.campaign_.last_mission.map.empty()) return false;
+    fe.forget_lost_try();
+    if (fe.skirmish_) fe.release_match();
+    return fe.restart_last_mission("PlayAgainButton");
+}
+
+bool ShellCtx::quit_campaign() {
+    if (!router.edge_for("Return to campaign")) return false;
+    if (fe.host_.last_outcome == MatchResult::Outcome::Defeat && !campaign::native_switch("OMC_QUIT_DEFEAT_ROOM_OLD")) {
+        fe.leave_victory(false);
+        if (const std::string next = fe.story_next_path(); !next.empty() && is_story_map(fe.store_, next)) save_campaign_room(next);
+    }
+    fe.campaign_.leave();
+    return router.follow("Return to campaign");
+}
+
+bool ShellCtx::open_saves_after_defeat() {
+    if (!router.follow("SavesButton")) return false;
+    fe.recordings_.saves_opened_to_save = false;
+    fe.scan_saves();
+    return true;
 }
 
 const IconAtlas::Icon* ShellCtx::glue_image(const std::string& ref) {
@@ -575,9 +628,27 @@ const IconAtlas::Icon* ShellCtx::glue_image(const std::string& ref) {
     return rg ? data_image(rg->asset_path(ref)) : nullptr;
 }
 
+const IconAtlas::Icon* ShellCtx::achievement_image(const std::string& icon) {
+    static const bool old = std::getenv("OMC_ACHIEVEMENT_ICON_OLD") != nullptr;
+    if (icon.empty()) return nullptr;
+    std::string ref = icon;
+    std::replace(ref.begin(), ref.end(), '\\', '/');
+    const bool whole = !old && (ref[0] == '@' || ref.find('/') != std::string::npos);
+    if (!whole) {
+        const IconAtlas::Icon* named = glue_image("@UI/" + icon);
+        return named && named->ok() ? named : data_image("Assets/Textures/" + icon + ".dds");
+    }
+    const IconAtlas::Icon* named = glue_image(ref[0] == '@' ? ref : "@" + ref);
+    if (ref[0] == '@' || (named && named->ok())) return named;
+    return data_image(ref.find('.', ref.rfind('/')) == std::string::npos ? ref + ".dds" : ref);
+}
+
 const IconAtlas::Icon* ShellCtx::data_image(const std::string& path) { return path.empty() ? nullptr : fe.portraits_.texture(fe.store_, path); }
 
-const std::vector<ShellCtx::ChallengeEntry>& ShellCtx::challenges() { return fe.campaign_.read_challenges(fe.store_); }
+const std::vector<ShellCtx::ChallengeEntry>& ShellCtx::challenges() {
+    if (ask_challenges(fe.backdrop_.ahead.get(), fe.campaign_, fe.store_, true)) throw MenuPending{};
+    return fe.campaign_.read_challenges(fe.store_);
+}
 
 const std::vector<std::string>& ShellCtx::campaign_titles() {
     if (!fe.campaign_.campaigns_read) {
@@ -623,6 +694,8 @@ void ShellCtx::apply_settings() {
     fe.apply_performance_settings();
 }
 
+MatchResult::Outcome ShellCtx::outcome() const { return fe.host_.last_outcome; }
+
 bool ShellCtx::result_over_match() const { return fe.result_over_match(); }
 
 void ShellCtx::close_result_dialog() {
@@ -645,7 +718,7 @@ void ShellCtx::return_to_game() {
     router.follow("Return to Game");
 }
 
-bool ShellCtx::in_match() const { return fe.skirmish_ != nullptr && (router.contains(ScreenId::InGame) || router.contains(ScreenId::PauseMenu) || (fe.host_.result_kept && router.top() == ScreenId::Options)); }
+bool ShellCtx::in_match() const { return !fe.load_.worker.busy() && fe.skirmish_ != nullptr && (router.contains(ScreenId::InGame) || router.contains(ScreenId::PauseMenu) || (fe.host_.result_kept && (router.top() == ScreenId::Options || router.top() == ScreenId::LoadGame))); }
 
 const char* ShellCtx::version() const { return omc::kVersion; }
 

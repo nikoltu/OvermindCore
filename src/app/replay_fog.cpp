@@ -6,6 +6,7 @@
 
 #include "omc/app/hud_render.hpp"
 #include "omc/app/melee_game.hpp"
+#include "omc/render/source_id.hpp"
 #include "omc/rules/spawn.hpp"
 
 namespace omc::app {
@@ -146,6 +147,7 @@ void MeleeGame::pose_replay_snapshot(std::uint32_t id, const RememberedBuilding&
     s.inst.world = render::translation(s.x, s.y, z) * render::rotation_z(yaw + 1.5707963f) *
                    render::scaling(scale[0], scale[1], scale[2]);
     s.inst.team = team_colour_for(cat_, u.player, false);
+    s.inst.source_id = render::source_id(render::SourceKind::Unit, id);
     s.inst.trail_id = 0;
     if (m) {
         const std::vector<std::string> birth{"Birth"}, stand{"Stand"};

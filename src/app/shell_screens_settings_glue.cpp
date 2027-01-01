@@ -6,6 +6,7 @@
 #include <set>
 
 #include "omc/app/perf_overlay.hpp"
+#include "omc/app/player_options.hpp"
 #include "omc/app/player_variables.hpp"
 #include "omc/app/shell_settings_touch.hpp"
 #include "omc/platform/display_control.hpp"
@@ -612,9 +613,10 @@ struct GlueOptions {
                 is_bound = true;
                 speed_slider = int(j);
             }
-            if (gameplay_panel && f.name == "UnitStatusPulldown") {
+            const bool bars = f.name == "UnitStatusPulldown";
+            if (gameplay_panel && (bars || (f.name == "FlyerHelperPulldown" && !FlyerHelper::old()))) {
                 is_bound = true;
-                bound["life_bars"] = glue_rect(rg->px_rect(s, int(j)));
+                bound[bars ? "life_bars" : "flyer_helper"] = glue_rect(rg->px_rect(s, int(j)));
                 s.props[j].hidden = true;
                 for (std::size_t c = j + 1; c < s.frames.size() && glue_under(s, c, int(j)); ++c) s.props[c].hidden = true;
             }
@@ -644,7 +646,7 @@ struct GlueOptions {
                 for (std::size_t c = j + 1; c < s.frames.size() && glue_under(s, c, int(j)); ++c) s.props[c].hidden = true;
                 continue;
             }
-            if (!is_bound && (f.type == "Pulldown" || f.type == "CheckBox" || f.type == "Slider")) {
+            if (!is_bound && !player_slider_works(f.name) && (f.type == "Pulldown" || f.type == "CheckBox" || f.type == "Slider")) {
                 ui::FrameLook off;
                 off.disabled = true;
                 looks[f.name] = off;
@@ -756,6 +758,19 @@ struct GlueOptions {
         if (sound_changed) ctx.apply_settings();
     }
 
+    std::string player_row(int j) {
+        const std::string name = s.frames[std::size_t(j)].name, key = player_slider_key(name);
+        float at = player_slider_at(ctx.settings, name);
+        Opts o;
+        o.bare = true;
+        if (ui.slider("set/" + key, slider_rect(j), at, "", o) && ctx.settings.get(key) != player_slider_value(name, at)) {
+            saved(ctx, ctx.settings.set(key, player_slider_value(name, at)));
+            ctx.apply_settings();
+        }
+        gameplay_keys.push_back(key);
+        return player_slider_text(name, player_slider_at(ctx.settings, name));
+    }
+
     void idle_rows() {
         for (const int j : idle_sliders) {
             float v = 0.5f;
@@ -772,6 +787,11 @@ struct GlueOptions {
                 v = float(n - 8) / 120.0f;
                 channels = std::to_string(n);
                 text = channels.c_str();
+            }
+            if (player_slider_works(s.frames[std::size_t(j)].name) && glue_visible(s, std::size_t(j))) {
+                channels = player_row(j);
+                text = channels.c_str();
+                v = player_slider_at(ctx.settings, s.frames[std::size_t(j)].name);
             }
             glue_slider_place(*rg, s, j, v);
             if (text[0]) {
@@ -795,21 +815,24 @@ struct GlueOptions {
             bool live = false;
             if (!options_controls_old()) {
                 on = false;
-                if (gameplay_panel && glue_option_wired(cn) && glue_visible(s, std::size_t(j))) {
+                const bool works = player_option_works(cn);
+                if (((gameplay_panel && !player_option_impossible(cn)) || works) && glue_option_wired(cn) && glue_visible(s, std::size_t(j))) {
                     live = true;
                     const std::string key = glue_option_key(cn);
-                    const auto is_on = [this, &key, &cn] {
+                    const auto is_on = [this, &key, &cn, works] {
+                        if (works) return player_option_on(ctx.settings, cn);
                         const std::string v = ctx.settings.get(key);
                         if (v.empty()) return glue_check_default(cn);
                         return v == "1" || v == "true" || v == "on";
                     };
                     Opts o;
-                    o.hint = "Takes effect in a later version.";
+                    o.hint = works ? "" : "Takes effect in a later version.";
                     Ui::BareLook bl;
                     const Rect r = glue_rect(rg->hit_rect(s, j));
                     if (ui.bare_button(cn, r, "", o, &bl)) {
                         ctx.settings.snapshot().note(ctx.settings, key);
                         saved(ctx, ctx.settings.set(key, is_on() ? "0" : "1"));
+                        if (works) ctx.apply_settings();
                     }
                     ui.focus_outline(r, bl.focused);
                     on = is_on();
@@ -923,6 +946,11 @@ struct GlueOptions {
         const std::string prev_tpl = ui.pulldown_template();
         ui.set_pulldown_template("StandardTemplates/StandardPulldownTemplate");
         for (const DormantPulldown& d : dormant_pulldowns) {
+            if (const std::string box = player_pulldown_box(d.frame); !box.empty()) {
+                int off = player_option_on(ctx.settings, box) ? 0 : 1;
+                if (ui.dropdown("set/" + d.frame, d.rect, {"On", "Off"}, off, Opts{})) saved(ctx, ctx.settings.set("options.SoundMovement", off ? "0" : "1")), ctx.apply_settings();
+                continue;
+            }
             const bool grey = d.text.empty() || d.frame == "SoundSpeakerModePulldown";
             Opts o;
             o.enabled = !grey;
@@ -944,23 +972,25 @@ struct GlueOptions {
         ui.set_pulldown_template(prev_tpl);
     }
 
+    void gameplay_choice(const char* id, const char* key, int v, const std::vector<std::string>& items, const char* hint) {
+        if (!bound.count(id)) return;
+        const std::string prev_tpl = ui.pulldown_template();
+        ui.set_pulldown_template("StandardTemplates/StandardPulldownTemplate");
+        Opts o;
+        o.hint = hint;
+        if (ui.dropdown(std::string("set/") + id, bound[id], items, v, o)) saved(ctx, ctx.settings.set(key, std::to_string(v))), ctx.apply_settings();
+        ui.set_pulldown_template(prev_tpl);
+    }
+
     void gameplay_rows() {
-        auto it = bound.find("life_bars");
-        if (it != bound.end()) {
-            const std::string prev_tpl = ui.pulldown_template();
-            ui.set_pulldown_template("StandardTemplates/StandardPulldownTemplate");
-            int v = int(ctx.settings.unit_status_mode());
-            std::vector<std::string> items;
-            for (const char* n : ShellSettings::unit_status_names()) items.push_back(n);
-            Opts o;
-            o.hint = "When the bars over units show.";
-            if (ui.dropdown("set/life_bars", it->second, items, v, o)) {
-                saved(ctx, ctx.settings.set(ShellSettings::kUnitStatusKey, std::to_string(v)));
-                ctx.apply_settings();
-            }
-            ui.set_pulldown_template(prev_tpl);
-        }
+        const std::vector<const char*>& bars = ShellSettings::unit_status_names();
+        gameplay_choice("life_bars", ShellSettings::kUnitStatusKey, int(ctx.settings.unit_status_mode()), {bars.begin(), bars.end()}, "When the bars over units show.");
+        std::vector<std::string> flyer = {rg->text("@UI/FlyerHelperNone"), rg->text("@UI/FlyerHelperSelected"), rg->text("@UI/FlyerHelperAll")};
+        for (std::size_t k = 0; k < flyer.size(); ++k)
+            if (flyer[k].empty()) flyer[k] = FlyerHelper::names()[k];
+        gameplay_choice("flyer_helper", ShellSettings::kFlyerHelperKey, int(ctx.settings.flyer_helper()), flyer, "When a flying unit shows its place on the ground.");
         keys = {ShellSettings::kUnitStatusKey};
+        if (!FlyerHelper::old()) keys.push_back(ShellSettings::kFlyerHelperKey);
         if (speed_gp < 0) keys.push_back(ShellSettings::kGameSpeedKey);
         for (const std::string& k : gameplay_keys) keys.push_back(k);
     }
@@ -994,7 +1024,7 @@ struct GlueOptions {
                 video(page);
                 performance(page, true);
                 keys = {ShellSettings::kPortraitTextureKey, ShellSettings::kConsoleTextureKey, ShellSettings::kPortraitRateKey, ShellSettings::kRenderScaleKey,
-                        ShellSettings::kShadowMapKey, ShellSettings::kDoodadDensityKey};
+                        ShellSettings::kShadowMapKey, ShellSettings::kDoodadDensityKey, ShellSettings::kFrameLimitKey};
                 for (const std::string& v : tab_keys(kVideo)) keys.push_back(v);
                 break;
         }
@@ -1144,6 +1174,7 @@ bool settings_glue(Ui& ui, ShellCtx& ctx) {
         o.keys = touch_keys();
     }
     o.plain_page();
+    if (!o.gameplay_panel) o.keys.insert(o.keys.end(), o.gameplay_keys.begin(), o.gameplay_keys.end());
     if (o.generic_panel && o.keys.empty()) o.dead_restore_button();
     if (!o.keys.empty()) o.restore_button();
     o.footer();
@@ -1161,6 +1192,7 @@ std::vector<std::string> settings_keys() {
     out.push_back(kMenuSizeKey);
     for (const DormantCheck& d : kDormantChecks)
         if (glue_option_wired(d.frame)) out.push_back(glue_option_key(d.frame));
+    for (const std::string& k : player_slider_keys()) out.push_back(k);
     out.push_back(ShellSettings::kHotkeyProfileKey);
     return out;
 }

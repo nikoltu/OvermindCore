@@ -46,6 +46,10 @@ bool MatchScene::bind_upgraded_model(const MatchContext& ctx, std::size_t id, co
 }
 
 bool MatchScene::bind_catalog_model(const MatchContext& ctx, std::size_t id, const sim::Unit& u) {
+    if (ctx.models->unit_late(*ctx.store, u.catalog_id) || (u.constructing && !ctx.models->build_ready(*ctx.store, u.catalog_id))) {
+        driver.set_model(std::uint32_t(id), driver.late_model());
+        return true;
+    }
     if (u.constructing) {
         if (const formats::Model* bm = ctx.models->ensure_build(*ctx.store, u.catalog_id)) {
             driver.set_model(std::uint32_t(id), bm);
@@ -111,6 +115,11 @@ void MatchScene::bind_shown_models(const MatchContext& ctx, const CameraRig& cam
         if (bound_cat[id] == cid && bound_building[id] == building) continue;
         if (model_can_wait(ctx, camera, story_view, cid, float(bu.x.to_double()),
             float(bu.y.to_double()))) continue;
+        static const bool kVarById = std::getenv("OMC_UNIT_VARIATION_BY_ID") != nullptr;
+        const int authored_var = (!kVarById && id < unit_variation.size()) ? unit_variation[id] : -1;
+        const unsigned pick = authored_var >= 0 ? unsigned(authored_var) : unsigned(id);
+        if (!cid.empty() && (ctx.models->unit_late(*ctx.store, cid) || (building && !ctx.models->build_ready(*ctx.store, cid)))) continue;
+        if (!cid.empty() && !building && !ctx.models->variation_ready(*ctx.store, cid, pick)) continue;
         bound_cat[id] = cid;
         bound_building[id] = building;
         if (cid.empty()) continue;
@@ -123,11 +132,8 @@ void MatchScene::bind_shown_models(const MatchContext& ctx, const CameraRig& cam
                     std::fprintf(stderr, "[optswap] unit %zu %s -> %s: %s\n", id, cid.c_str(), osw.c_str(), m
                         ? "bound" : "DID NOT RESOLVE");
             }
-        static const bool kVarById = std::getenv("OMC_UNIT_VARIATION_BY_ID") != nullptr;
-        const int authored_var = (!kVarById && id < unit_variation.size()) ? unit_variation[id] : -1;
         if (!m && !OMC_ENV_ONCE("OMC_NO_UNIT_VARIATIONS"))
-            m = ctx.models->ensure_variation(*ctx.store, cid, authored_var >= 0
-                ? unsigned(authored_var) : unsigned(id));
+            m = ctx.models->ensure_variation(*ctx.store, cid, pick);
         if (!m) m = ctx.models->ensure(*ctx.store, cid);
         if (m) driver.set_model(std::uint32_t(id), m);
     }

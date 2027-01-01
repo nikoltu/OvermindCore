@@ -3,6 +3,7 @@
 #include <vulkan/vulkan.h>
 
 #include <cstdint>
+#include <mutex>
 #include <stdexcept>
 #include <vector>
 
@@ -75,6 +76,8 @@ public:
     }
 
     static Device& shared_headless(const char* app_name) {
+        static std::mutex one;
+        const std::lock_guard<std::mutex> hold(one);
         Device*& g = shared_slot();
         if (!g) {
             const Offer& o = offer_slot();

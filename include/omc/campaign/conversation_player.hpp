@@ -118,6 +118,7 @@ bool decode_conversation_input(bool choose, std::int32_t run, std::int32_t value
 struct ConversationRun {
     bool blocking = false;
     bool can_skip = true;
+    bool by_line = false;
     PlayerMask viewers = kAllPlayers;
     PlayerMask deciders = kAllPlayers;
 };
@@ -130,6 +131,7 @@ public:
     bool defined(const std::string& id) const { return defs_.count(id) != 0; }
 
     bool can_run(const std::string& id) const;
+    bool leads_on(const std::string& conversation, const ConversationNode& n) const;
     std::int32_t run(const std::string& id, const ConversationRun& how = {});
     void stop();
     bool skip_line();
@@ -163,8 +165,11 @@ public:
 
     void bind_speaker(const std::string& speaker, const ConversationSpeaker& to) { speakers_[speaker] = to; }
     void bind_speaker_unit(const std::string& speaker, std::uint32_t unit);
+    void unbind_speaker_unit(const std::string& speaker);
+    void bind_speaker_portrait(const std::string& speaker, bool on);
     const ConversationSpeaker* speaker(const std::string& speaker) const;
     void bind_camera(const std::string& camera, std::int64_t handle) { cameras_[camera] = handle; }
+    const std::map<std::string, std::int64_t>& cameras() const { return cameras_; }
 
     void write(script::StateWriter& w) const;
     bool read(script::StateReader& r);

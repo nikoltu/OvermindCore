@@ -170,6 +170,7 @@ void hud_frame_key(HudFrameKey& key, const HudContent& content, const sim::World
     if (backdrop) {
         put_extent(key, backdrop->extent);
         put_extent(key, backdrop->terrain_extent);
+        key.put(backdrop->light);
         key.put(backdrop->tw);
         key.put(backdrop->th);
         key.put(backdrop->terrain != nullptr);

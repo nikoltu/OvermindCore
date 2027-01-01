@@ -31,12 +31,17 @@ std::string object_of(const core::XmlNode& n, const char* index) {
     return {};
 }
 
+bool lone_states_old() {
+    const char* e = std::getenv("OMC_CONVERSATION_COUNT_OLD");
+    return e && *e && *e != '0';
+}
+
 void tests_and_acts(const core::XmlNode& n, ConversationNode& out) {
     for (const core::XmlNode& c : n.children) {
         if (c.name != "Conditions" && c.name != "Actions") continue;
         const std::string state = field(c, "State"), index = field(c, "Index");
-        if (state.empty() || index.empty()) continue;
-        const std::vector<std::string> args{state + "|" + index, field(c, "Operation"), field(c, "Value")};
+        if (state.empty() || (index.empty() && lone_states_old())) continue;
+        const std::vector<std::string> args{index.empty() ? state : state + "|" + index, field(c, "Operation"), field(c, "Value")};
         if (c.name == "Conditions") {
             ConversationTest t;
             t.kind = "State";

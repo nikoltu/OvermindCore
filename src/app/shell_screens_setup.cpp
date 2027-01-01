@@ -1,3 +1,4 @@
+#include "omc/app/setting_trouble.hpp"
 #include "omc/app/shell_screens.hpp"
 #include "omc/app/shell_glue_skin.hpp"
 
@@ -235,9 +236,8 @@ bool screen_setup(Ui& ui, ShellCtx& ctx) {
         Opts o;
         o.hint = "1v1, a team game or a free-for-all. A format needs as many start locations as it has players.";
         if (ui.segmented("setup/format", ui.at(kFormat), {"1v1", "2v2", "3v3", "4v4", "FFA"}, fmt, o) && !ctx.set_lobby_format(fmt))
-            ctx.fx.toast(std::string(fmt == 4 ? "FFA" : std::to_string(fmt + 1) + "v" + std::to_string(fmt + 1)) + " needs " +
-                             std::to_string(fmt == 4 ? 3 : 2 * (fmt + 1)) + " start locations - this map has " + std::to_string(starts),
-                         true);
+            ctx.fx.hint(std::string(fmt == 4 ? "FFA" : std::to_string(fmt + 1) + "v" + std::to_string(fmt + 1)) + " needs " +
+                             std::to_string(fmt == 4 ? 3 : 2 * (fmt + 1)) + " start locations - this map has " + std::to_string(starts));
     }
     const bool team_mode = ctx.lobby_format() != 0 && ctx.lobby_rows() > 0;
     if (team_mode) slot_rows(ui, ctx, false);
@@ -256,7 +256,7 @@ bool screen_setup(Ui& ui, ShellCtx& ctx) {
         o.hint = "Your race. Random is drawn at START, from the match's own seed.";
         if (ui.segmented("setup/race", ui.at(L::kRaceTerranZergProtoss), {"Terran", "Zerg", "Protoss", "Random"}, cell, o) &&
             !ctx.settings.set_profile_race(kRaceCells[cell]))
-            ctx.fx.toast("Setting could not be saved", true);
+            ctx.fx.toast(setting_trouble(), true);
     }
     if (!team_mode) ui.text(ui.at(L::kVs), "VS", v2::kLabel, v2::kTextFaint, Align::Centre);
     if (!team_mode) {
@@ -273,14 +273,14 @@ bool screen_setup(Ui& ui, ShellCtx& ctx) {
         Opts o;
         o.hint = "The computer's race.";
         if (ui.segmented("setup/ai_race", ui.at(L::kRaceTZP), {"Terran", "Zerg", "Protoss", "Random"}, cell, o) && !ctx.settings.set_opponent_race(kRaceCells[cell]))
-            ctx.fx.toast("Setting could not be saved", true);
+            ctx.fx.toast(setting_trouble(), true);
         int tier = ctx.settings.ai_difficulty();
         Opts d;
         d.hint = "Very Easy .. Elite: the game's own A.I. tiers.";
         const Rect minus = ui.at(L::kMinus), plus = ui.at(L::kPlus);
         if (ui.stepper("setup/difficulty", Rect{minus.x0, minus.y0, plus.x1, plus.y1}, tier, 1, 7, ShellSettings::difficulty_name(tier), d) &&
             !ctx.settings.set(ShellSettings::kAiDifficultyKey, std::to_string(tier)))
-            ctx.fx.toast("Setting could not be saved", true);
+            ctx.fx.toast(setting_trouble(), true);
     }
     const std::string& refusal = ctx.match_error();
     if (!refusal.empty()) {
@@ -307,7 +307,7 @@ bool screen_setup(Ui& ui, ShellCtx& ctx) {
         const bool pulldown = glue_lobby && !GlueSkin::pulldown_old();
         if ((pulldown ? ui.dropdown("setup/speed", ui.at(L::kSlowerSlowNormalFast), speeds, sp, o) : ui.segmented("setup/speed", ui.at(L::kSlowerSlowNormalFast), speeds, sp, o)) &&
             !ctx.settings.set(ShellSettings::kGameSpeedKey, std::to_string(sp)))
-            ctx.fx.toast("Setting could not be saved", true);
+            ctx.fx.toast(setting_trouble(), true);
     }
     {
         const Rect card = ui.at(L::kSummaryMatchup);

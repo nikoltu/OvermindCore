@@ -34,7 +34,16 @@ static const char* blend_name(std::uint32_t code) {
     return code < 6 ? kNames[code] : "?";
 }
 
-static void trace_layer(const formats::M3Layer& L, const formats::M3Material& mat) {
+static bool file_gone(const formats::Model& m, int mi, const SceneMesh& mesh, std::size_t d, const formats::M3Layer& L) {
+    static const char* const kSlots[11] = {"Diffuse", "Normal", "Emissive", "Specular", "AlphaMask", "EnvironmentVIO", "EnvironmentVIOMask", "Decal", "AmbientOcclusion", nullptr, "Emissive2"};
+    for (int s = 0; s < 11; ++s) {
+        const char* const usage = s == 9 ? second_mask_usage(m, mi) : kSlots[s];
+        if (usage && L.usage == usage && mesh.layer_gone(d, s)) return true;
+    }
+    return false;
+}
+
+static void trace_layer(const formats::M3Layer& L, const formats::M3Material& mat, bool gone) {
     const formats::M3Layer::AnimRefs& a = L.anim;
     std::fprintf(stderr, "[material]   %s '%s' select %u %s", L.usage.c_str(), L.const_colour ? "(colour)" : L.image_path.c_str(), unsigned(L.word44), select_name(L.word44));
     if (L.usage == "Emissive") std::fprintf(stderr, " op %u %s", unsigned(mat.emis_op), operation_name(mat.emis_op));
@@ -51,6 +60,7 @@ static void trace_layer(const formats::M3Layer& L, const formats::M3Material& ma
         std::fprintf(stderr, " fresnel %s exponent %.3f bias %.3f scale %.3f", mode == 2 ? "inverted" : "direct", double(exponent), double(bias), double(scale));
     else
         std::fprintf(stderr, " fresnel none");
+    if (gone) std::fprintf(stderr, " FILE MISSING, counts as no layer");
     std::fprintf(stderr, " flags 0x%x%s%s\n", unsigned(L.word36), (L.word36 & 0x10u) ? " invert" : "", (L.word36 & 0x20u) ? " clamp" : "");
 }
 
@@ -69,7 +79,8 @@ void trace_material(const SceneInstance& inst, const SceneMesh& mesh, std::size_
                  m.name.c_str(), mi, mat.name.c_str(), unsigned(mat.blend_mode), blend_name(mat.blend_mode), unsigned(mat.flags), unsigned(mat.cutout_thresh),
                  double(mat.specularity), double(mat.spec_mult), double(mat.emis_mult), inst.seq, double(inst.time_ms), double(inst.opacity), double(inst.tint[0]),
                  double(inst.tint[1]), double(inst.tint[2]));
-    for (const formats::M3Layer& L : mat.layers) trace_layer(L, mat);
+    if (lacks_diffuse(mat) || mesh.layer_gone(d, 0)) std::fprintf(stderr, "[material]   no diffuse layer, base %s, %s\n", black_base(m, mi, mesh.layer_gone(d, 0)) ? "black" : "white", (mat.flags & 0x10u) != 0 ? "unshaded" : "shaded");
+    for (const formats::M3Layer& L : mat.layers) trace_layer(L, mat, file_gone(m, mi, mesh, d, L));
     float anim[4];
     material_anim(m, mi, inst.seq, inst.time_ms, anim, &inst.global_layers);
     anim[3] = diffuse_layer_packed(m, mi, anim[3]);

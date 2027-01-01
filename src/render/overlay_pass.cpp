@@ -3,6 +3,7 @@
 
 #include <vulkan/vulkan.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <functional>
@@ -69,7 +70,7 @@ void record_upload(VkCommandBuffer cmd, const Layer& t) {
                          VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
 }
 
-Unique<VkPipeline> make_overlay_pipeline(VkDevice dev, VkRenderPass pass,
+Unique<VkPipeline> make_overlay_pipeline(SharedPipelines& shared, VkRenderPass pass,
                                          VkPipelineLayout layout, VkShaderModule vs,
                                          VkShaderModule fs, uint32_t w, uint32_t h,
                                          bool blend) {
@@ -123,17 +124,13 @@ Unique<VkPipeline> make_overlay_pipeline(VkDevice dev, VkRenderPass pass,
     gpi.pViewportState = &vps; gpi.pRasterizationState = &rs;
     gpi.pMultisampleState = &ms; gpi.pColorBlendState = &cb;
     gpi.layout = layout; gpi.renderPass = pass;
-    VkPipeline raw = VK_NULL_HANDLE;
-    const std::shared_ptr<SharedPipelines> shared = SharedPipelines::of(dev);
-    check(vkCreateGraphicsPipelines(dev, shared->cache(), 1, &gpi, nullptr, &raw),
-          "vkCreateGraphicsPipelines(overlay)");
-    return Unique<VkPipeline>(raw, [dev](VkPipeline p) { vkDestroyPipeline(dev, p, nullptr); });
+    return shared.create(gpi, "vkCreateGraphicsPipelines(overlay)");
 }
 
 }
 
 std::vector<OverlayRowSpan> overlay_changed_rows(std::vector<uint8_t>& shown, const std::vector<uint8_t>& next,
-                                                 uint32_t width, uint32_t height) {
+                                                 uint32_t width, uint32_t height, const std::vector<ui::PaintRect>* only) {
     std::vector<OverlayRowSpan> spans;
     const size_t row = size_t(width) * 4;
     if (!width || !height || next.size() != row * height) return spans;
@@ -144,7 +141,11 @@ std::vector<OverlayRowSpan> overlay_changed_rows(std::vector<uint8_t>& shown, co
     }
     constexpr uint32_t kGap = 8;
     constexpr size_t kMaxSpans = 64;
-    for (uint32_t y = 0; y < height; ++y) {
+    const auto told = [&](uint32_t y) {
+        return !only || std::any_of(only->begin(), only->end(), [&](const ui::PaintRect& r) { return int(y) >= r.y0 && int(y) < r.y1; });
+    };
+    for (uint32_t y = 0; y < height && !(only && only->empty()); ++y) {
+        if (!told(y)) continue;
         const size_t off = size_t(y) * row;
         if (std::memcmp(shown.data() + off, next.data() + off, row) == 0) continue;
         std::memcpy(shown.data() + off, next.data() + off, row);
@@ -164,9 +165,9 @@ static void record_overlay_copy(VkCommandBuffer cmd, VkBuffer stage, VkImage ima
                                 VkImageLayout settled_layout);
 
 bool record_overlay_upload(VkCommandBuffer cmd, FrameStage& stage, VkImage image, std::vector<uint8_t>& shown, const std::vector<uint8_t>& next,
-                           uint32_t width, uint32_t height, VkImageLayout settled_layout) {
+                           uint32_t width, uint32_t height, VkImageLayout settled_layout, const std::vector<ui::PaintRect>* only) {
     const bool first = shown.size() != next.size();
-    const std::vector<OverlayRowSpan> spans = overlay_changed_rows(shown, next, width, height);
+    const std::vector<OverlayRowSpan> spans = overlay_changed_rows(shown, next, width, height, only);
     if (spans.empty()) return false;
     const std::size_t row = std::size_t(width) * 4;
     std::size_t bytes = 0;
@@ -192,9 +193,9 @@ bool record_overlay_upload(VkCommandBuffer cmd, FrameStage& stage, VkImage image
 
 bool record_overlay_upload(VkDevice dev, VkCommandBuffer cmd, VkDeviceMemory stage_mem, VkBuffer stage, VkImage image,
                            std::vector<uint8_t>& shown, const std::vector<uint8_t>& next, uint32_t width, uint32_t height,
-                           VkImageLayout settled_layout) {
+                           VkImageLayout settled_layout, const std::vector<ui::PaintRect>* only) {
     const bool first = shown.size() != next.size();
-    const std::vector<OverlayRowSpan> spans = overlay_changed_rows(shown, next, width, height);
+    const std::vector<OverlayRowSpan> spans = overlay_changed_rows(shown, next, width, height, only);
     if (spans.empty()) return false;
     const VkDeviceSize row = VkDeviceSize(width) * 4;
     const VkDeviceSize lo = spans.front().y0 * row, hi = spans.back().y1 * row;
@@ -364,10 +365,10 @@ std::vector<uint8_t> composite_overlay(const std::vector<uint8_t>& base_rgba,
 
     Unique<VkShaderModule> vs = make_shader(dev, kOverlayVertSpv, sizeof(kOverlayVertSpv));
     Unique<VkShaderModule> fs = make_shader(dev, kOverlayFragSpv, sizeof(kOverlayFragSpv));
-    const std::shared_ptr<SharedPipelines> shared = SharedPipelines::of(dev);
-    Unique<VkPipeline> basePipe = make_overlay_pipeline(dev, rawPass, rawLayout, vs.get(),
+    const std::shared_ptr<SharedPipelines> shared = SharedPipelines::of(dev, pd);
+    Unique<VkPipeline> basePipe = make_overlay_pipeline(*shared, rawPass, rawLayout, vs.get(),
                                                         fs.get(), width, height, false);
-    Unique<VkPipeline> overlayPipe = make_overlay_pipeline(dev, rawPass, rawLayout, vs.get(),
+    Unique<VkPipeline> overlayPipe = make_overlay_pipeline(*shared, rawPass, rawLayout, vs.get(),
                                                            fs.get(), width, height, true);
 
     VkDeviceSize rbytes = VkDeviceSize(width) * height * 4;

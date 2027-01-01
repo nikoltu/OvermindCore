@@ -2,20 +2,67 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <limits>
 
+#include "omc/core/env_once.hpp"
 #include "omc/sim/combat.hpp"
+#include "omc/sim/rule_access.hpp"
 #include "omc/sim/weapon.hpp"
 
 namespace omc::sim {
 
-uint32_t World::acquire_target(const Unit& u, Fixed max_range) const {
+namespace {
+
+bool fights(const World& world, const Unit& u) {
+    const OrderType now = u.orders.empty() ? OrderType::Idle : u.orders.front().type;
+    if (now != OrderType::Idle && now != OrderType::Attack && now != OrderType::AttackMove && now != OrderType::HoldPosition &&
+        now != OrderType::Patrol)
+        return false;
+    const uint32_t at = now == OrderType::Attack ? u.orders.front().target : u.target;
+    if (!u.alive || at >= world.units().size()) return false;
+    const Unit& t = world.units()[at];
+    return t.alive && !world.is_neutral(t.player) && !world.are_allied(u.player, t.player);
+}
+
+bool priority_reach_old() {
+    static const bool old = std::getenv("OMC_PRIORITY_REACH_OLD") != nullptr;
+    return old;
+}
+
+struct Pick {
+    uint32_t id = kNoTarget;
+    Fixed key, tie;
+    int32_t priority = 0, in_range = 0;
+    bool worker = false, shunned = false;
+};
+
+bool beats(const Pick& a, const Pick& b, bool near_first, bool workers_last) {
+    if (b.id == kNoTarget) return true;
+    if (a.shunned != b.shunned) return b.shunned;
+    if (workers_last && a.worker != b.worker) return b.worker;
+    const int32_t first = near_first ? a.in_range - b.in_range : a.priority - b.priority;
+    const int32_t second = near_first ? a.priority - b.priority : a.in_range - b.in_range;
+    if (first != 0 || second != 0) return first > 0 || (first == 0 && second > 0);
+    return a.key < b.key || (a.key == b.key && a.tie < b.tie);
+}
+
+bool harmless_worker(const World& world, const Unit& u) {
+    static const bool every_worker = std::getenv("OMC_AI_WORKER_FIGHTS_OLD") != nullptr;
+    if (!u.is_worker || every_worker) return u.is_worker;
+    if (fights(world, u)) return false;
+    if (u.orders.empty() || u.orders.front().type != OrderType::Repair) return true;
+    const uint32_t mended = u.orders.front().target;
+    return mended >= world.units().size() || !fights(world, world.units()[mended]);
+}
+
+}
+
+uint32_t World::acquire_target(const Unit& u, Fixed max_range, bool leashed) const {
     if (power_disabled(u)) return kNoTarget;
-    if (passive(u)) return kNoTarget;
-    uint32_t best = kNoTarget;
-    Fixed best_tie;
-    Fixed best_key;
-    int32_t best_pri = 0;
-    int32_t best_in_range = 0;
+    if (passive(u) || (rules_.acquire_skips_neutral && is_neutral(u.player) && !OMC_ENV_ONCE("OMC_NEUTRAL_ACQUIRE_OLD"))) return kNoTarget;
+    Pick best, plain, walked_to;
+    int32_t least = std::numeric_limits<int32_t>::max();
+    const bool workers_last = u.player >= 0 && u.player < 32 && (rules_.workers_last_mask >> u.player & 1u);
     static const bool kScanBonusOld = std::getenv("OMC_LOCK_ON_OLD") != nullptr;
     const bool sort_on = rules_.target_sort && u.target_sort != kTargetSortDefault;
     auto sort_key = [&](const Unit& o) -> Fixed {
@@ -31,14 +78,32 @@ uint32_t World::acquire_target(const Unit& u, Fixed max_range) const {
         return kNoTarget;
     const bool w1_ready = !weapon_disabled(u, u.wpn_tag) && (u.wpn_damage.raw() > 0 || u.has_burrowed_wpn || hosts_interceptors(u.id));
     const bool w2_ready = !weapon_disabled(u, u.wpn2_tag) && u.wpn2_damage.raw() > 0;
+    const auto reach_first = [&] {
+        if (priority_reach_old() || u.fire_while_moving || !RuleAccess::may_walk(*this, u)) return true;
+        return u.target < units_.size() && units_[u.target].alive && RuleAccess::in_fire_range(*this, u, units_[u.target]);
+    };
+    const bool near_first = rules_.target_priority && reach_first();
+    const Fixed range1 = priority_reach_old() ? u.wpn_range : RuleAccess::fire_range(*this, u, false);
+    const Fixed range2 = priority_reach_old() ? u.wpn2_range : RuleAccess::fire_range(*this, u, true);
     const bool by_grid = in_step_ && grid_live_ && bounded;
     if (by_grid) {
         if (grid_audit_) grid_audit();
         const Fixed half = max_range + grid_max_radius_ + Fixed::from_int(1);
-        grid_.query_sorted(u.x - half, u.y - half, u.x + half, u.y + half, grid_cands_);
+        static const bool kSortOld = std::getenv("OMC_ACQUIRE_SORT_OLD") != nullptr;
+        if (kSortOld) grid_.query_sorted(u.x - half, u.y - half, u.x + half, u.y + half, grid_cands_);
+        else {
+            grid_cands_.clear();
+            grid_.any_in(u.x - half, u.y - half, u.x + half, u.y + half, [&](uint32_t id) {
+                if (units_[id].alive && !are_allied(units_[id].player, u.player)) grid_cands_.push_back(id);
+                return false;
+            });
+            std::sort(grid_cands_.begin(), grid_cands_.end());
+        }
     }
     const std::vector<uint32_t>& scan_list = by_grid ? grid_cands_ : scan_ids_;
     const size_t scan_n = in_step_ ? scan_list.size() : units_.size();
+    static const bool kSightFirst = std::getenv("OMC_TARGET_SIGHT_OLD") != nullptr;
+    const Unit* self = !kSightFirst && u.id < units_.size() && &units_[u.id] == &u ? &u : nullptr;
     for (size_t scan_k = 0; scan_k < scan_n; ++scan_k) {
         const Unit& o = units_[in_step_ ? scan_list[scan_k] : scan_k];
         if (!o.alive || are_allied(o.player, u.player)) continue;
@@ -47,8 +112,9 @@ uint32_t World::acquire_target(const Unit& u, Fixed max_range) const {
         if (rules_.acquire_skips_neutral && is_neutral(o.player)) continue;
         if (stance_any_ && passive_toward(u.player, o.player)) continue;
         if (o.loaded) continue;
-        if (untargetable(o)) continue;
+        if (untargetable(o) || out_of_weapons(o)) continue;
         if (benign(o)) continue;
+        if (leashed && RuleAccess::beyond_leash(*this, u, o)) continue;
         if (o.mimic_player >= 0 && are_allied(o.mimic_player, u.player)) continue;
         const uint32_t plane_bit = o.flying ? 2u : 1u;
         const bool w1 = w1_ready && (u.wpn_target_filter & plane_bit) != 0;
@@ -80,18 +146,20 @@ uint32_t World::acquire_target(const Unit& u, Fixed max_range) const {
             const bool w2_ok = w2 && !u.wpn2_acquire_no_structure && (kRefuseOld || !u.wpn2_target_no_structure);
             if (!w1_ok && !w2_ok) continue;
         }
-        if ((o.burrowed || o.cloaked_effective()) && !detected_by(u.player, o)) continue;
-        if (rules_.fog_acquire && !visible_to(u.player, o)) continue;
+        const auto hidden = [&] {
+            if ((o.burrowed || o.cloaked_effective()) && !detected_by(u.player, o)) return true;
+            return rules_.fog_acquire && !visible_to(u.player, o, self);
+        };
+        if (kSightFirst && hidden()) continue;
         const Fixed key = sort_key(o);
         int32_t in_range = 0;
         if (rules_.target_priority) {
-            Fixed wr;
-            if (w1) wr = u.wpn_range;
-            if (w2 && u.wpn2_range > wr) wr = u.wpn2_range;
-            const Fixed reach = wr + u.radius + o.radius;
-            in_range = d2 <= sq(reach) ? 1 : 0;
+            Fixed range = w1 ? range1 : Fixed();
+            if (w2) range = std::max(range, range2);
+            in_range = d2 <= sq(range + u.radius + o.radius) || (range.raw() > 0 && RuleAccess::choice_in_reach(*this, u, o, range + u.radius + o.radius)) ? 1 : 0;
         }
-        const int32_t pri = (rules_.target_priority && in_range) ? o.target_priority : 0;
+        const bool worker = harmless_worker(*this, o);
+        const int32_t pri = rules_.target_priority && (in_range || (!near_first && !worker)) ? o.target_priority : 0;
         Fixed tie = d2;
         if (u.acquire_sort == kAcquireSortByAngle) {
             const Fixed bearing = fixed_atan2(o.y - u.y, o.x - u.x);
@@ -104,19 +172,23 @@ uint32_t World::acquire_target(const Unit& u, Fixed max_range) const {
             const Fixed tx = units_[u.target].x - o.x, ty = units_[u.target].y - o.y;
             tie = tx * tx + ty * ty;
         }
-        const bool better = best == kNoTarget || in_range > best_in_range ||
-                            (in_range == best_in_range &&
-                             (pri > best_pri ||
-                              (pri == best_pri && (key < best_key || (key == best_key && tie < best_tie)))));
-        if (better) {
-            best = o.id;
-            best_tie = tie;
-            best_key = key;
-            best_pri = pri;
-            best_in_range = in_range;
+        const Pick next{o.id, key, tie, pri, in_range, worker, !in_range && !priority_reach_old() && RuleAccess::shunned(*this, u, o)};
+        if (!near_first && !worker && !next.shunned && (kSightFirst || !hidden())) {
+            least = std::min(least, pri);
+            if (o.id == u.target) walked_to = next;
+        }
+        Pick nearest = next;
+        nearest.priority = in_range ? pri : 0;
+        const bool better = beats(next, best, near_first, workers_last);
+        const bool nearer = !near_first && !workers_last && beats(nearest, plain, true, false);
+        if ((better || nearer) && (kSightFirst || !hidden())) {
+            if (better) best = next;
+            if (nearer) plain = nearest;
         }
     }
-    return best;
+    static const bool kWaverOld = std::getenv("OMC_PASSING_WAVER_OLD") != nullptr;
+    const bool passes_lesser = rules_.target_priority && !kWaverOld && walked_to.id != kNoTarget && !best.in_range && walked_to.priority == best.priority && least < best.priority;
+    return plain.worker ? plain.id : passes_lesser ? walked_to.id : best.id;
 }
 
 void World::apply_weapon_fire(uint32_t attacker, uint32_t target, Fixed w_dmg, uint32_t w_battr,
@@ -126,6 +198,8 @@ void World::apply_weapon_fire(uint32_t attacker, uint32_t target, Fixed w_dmg, u
         if (events_.hit_log.size() < 4096)
             events_.hit_log.push_back({attacker, target, w_slot, units_[target].x, units_[target].y, w_dmg,
                                 units_[target].shields.raw() > 0});
+        if (events_.event_tap && events_.tap_hits.size() < 4096 && !damage_events_old())
+            events_.tap_hits.push_back({attacker, target, w_slot, units_[target].x, units_[target].y, w_dmg, units_[target].shields.raw() > 0});
         EffectContext ctx;
         ctx.source = units_[attacker].id;
         ctx.target = units_[target].id;
@@ -171,15 +245,22 @@ void World::apply_weapon_fire(uint32_t attacker, uint32_t target, Fixed w_dmg, u
     execute_effect(side, ctx);
 }
 
+static Fixed line_edge(const Unit& victim) {
+    static const bool centre_old = std::getenv("OMC_LINE_SPLASH_CENTRE_OLD") != nullptr;
+    return centre_old ? Fixed() : victim.radius;
+}
+
+static PendingSpawn attack_spawn(const Unit& u, const Unit& at) {
+    PendingSpawn s{u.attack_spawn_proto, u.attack_spawn_count, at.x, at.y, u.player};
+    s.creator = u.id;
+    return s;
+}
+
 void World::apply_weapon_fire_core(uint32_t attacker, uint32_t target, Fixed w_dmg, uint32_t w_battr,
                              Fixed w_bamt, int hits, Fixed w_ar, std::uint8_t w_slot) {
     Unit& u = units_[attacker];
-    struct DeathScope {
-        std::uint8_t& slot;
-        std::uint8_t saved;
-        DeathScope(std::uint8_t& s, std::uint8_t v) : slot(s), saved(s) { slot = v; }
-        ~DeathScope() { slot = saved; }
-    } death_scope(combat_.firing_death, w_slot == 1 ? u.wpn2_death : u.wpn_death);
+    const ValueScope<std::uint8_t> death_scope(combat_.firing_death, w_slot == 1 ? u.wpn2_death : u.wpn_death);
+    const DamageSourceScope source_scope(combat_.damage_source, {0, w_slot});
     if (events_.hit_log.size() < 4096)
         events_.hit_log.push_back({attacker, target, w_slot, units_[target].x, units_[target].y, w_dmg,
                             units_[target].shields.raw() > 0});
@@ -192,6 +273,7 @@ void World::apply_weapon_fire_core(uint32_t attacker, uint32_t target, Fixed w_d
         KindScope(std::uint8_t& ref, std::uint8_t v) : k(ref), saved(ref) { k = v; }
         ~KindScope() { k = saved; }
     } kind_scope(combat_.hit_kind, w_slot == 1 ? u.wpn2_kind : u.wpn_kind);
+    const ValueScope<std::uint32_t> shield_scope(combat_.reaches_shielded, ((w_slot == 1 ? u.wpn2_target_filter : u.wpn_target_filter) & kFilterShielded) != 0 ? target : kNoTarget);
     Unit& tgt = units_[target];
     const uint32_t atk = target;
     const Fixed primary_dmg =
@@ -229,8 +311,7 @@ void World::apply_weapon_fire_core(uint32_t attacker, uint32_t target, Fixed w_d
     }
     if (u.attack_spawn_proto >= 0 && u.attack_spawn_count > 0 &&
         u.attack_spawn_proto < int32_t(spawn_protos_.size()))
-        effect_state_.pending_spawns.push_back(
-            {u.attack_spawn_proto, u.attack_spawn_count, tgt.x, tgt.y, u.player, kNoTarget, false});
+        effect_state_.pending_spawns.push_back(attack_spawn(u, tgt));
     const Fixed w_btot = w_bamt * Fixed::from_int(hits);
     static const bool kSlotAreaOld = std::getenv("OMC_WEAPON_SLOT_AREA_OLD") != nullptr;
     static const bool kCleaveOld = std::getenv("OMC_CLEAVE_BANDS_OLD") != nullptr;
@@ -263,7 +344,7 @@ void World::apply_weapon_fire_core(uint32_t attacker, uint32_t target, Fixed w_d
             if (!o.alive || o.id == atk || !splash_hits(u, area, o) || off_level(o)) continue;
             if (o.loaded || o.burrowed || o.flying || o.in_gas_structure) continue;
             if (in_line_splash(u.x, u.y, tx, ty, area.splash_line_first, area.splash_line_step,
-                               area.splash_line_count, area.splash_line_radius, o.x, o.y,
+                               area.splash_line_count, area.splash_line_radius + line_edge(o), o.x, o.y,
                                area.splash_line_from_source))
                 { const std::uint8_t sk = combat_.hit_kind; combat_.hit_kind = kDamageKindSplash; apply_weapon_hit(o.id, w_dmg, w_battr, w_btot, u.id, w_ar); combat_.hit_kind = sk; }
         }
@@ -360,8 +441,9 @@ void World::step_windup(Fixed dt) {
     const std::uint32_t n = std::uint32_t(units_.size());
     for (std::uint32_t i = 0; i < n; ++i) {
         Unit& u = units_[i];
+        if (u.free_shot.timer.raw() > 0) RuleAccess::step_free_shot(*this, u, dt);
         if (u.windup_timer.raw() <= 0) continue;
-        u.windup_timer = u.windup_timer - dt;
+        u.windup_timer = u.windup_timer - unit_dt(u, dt);
         if (u.windup_timer.raw() > 0) continue;
         u.windup_timer = Fixed();
         const std::uint32_t t = u.windup_target;
@@ -372,8 +454,8 @@ void World::step_windup(Fixed dt) {
         u.windup_reach = Fixed();
         if (slop_reach.raw() > 0 && u.alive && t < units_.size() && units_[t].alive) {
             const Fixed reach = slop_reach + u.radius + units_[t].radius;
-            if (dist2(u, units_[t]) > sq(reach)) {
-                u.cooldown = Fixed();
+            if (!within_reach(nav_, u, units_[t], reach)) {
+                (u.split_fire && u.windup_slot == 1 ? u.wpn2_cooldown : u.cooldown) = Fixed();
                 u.backswing_timer = Fixed();
                 continue;
             }
@@ -565,8 +647,12 @@ void World::step_bunker_fire(Fixed dt) {
             if (!p.alive || !p.loaded || p.transport_id != ti) continue;
             static const bool kFilterOld = std::getenv("OMC_RELAY_FILTER_OLD") != nullptr;
             if ((p.wpn_damage.raw() <= 0 && (kFilterOld || p.wpn2_damage.raw() <= 0)) || p.is_worker) continue;
+            if (p.split_fire && !kFilterOld && !OMC_ENV_ONCE("OMC_HOLD_SLOTS_OLD")) {
+                RuleAccess::fire_split_from_hold(*this, pi, ti, dt);
+                continue;
+            }
             if (p.cooldown.raw() > 0) {
-                p.cooldown = p.cooldown - dt;
+                p.cooldown = p.cooldown - unit_dt(p, dt);
                 if (p.cooldown.raw() < 0) p.cooldown = Fixed();
                 continue;
             }
@@ -636,9 +722,8 @@ void World::step_healers(Fixed dt) {
             if (!c.alive || !t.alive || (shields ? t.shields >= t.shields_max : t.hp >= t.hp_max))
                 retire = true;
             else {
-                const Fixed dx = t.x - c.x, dy = t.y - c.y;
                 const Fixed reach = h.range + c.radius + t.radius;
-                if (h.range.raw() > 0 && dx * dx + dy * dy > sq(reach)) {
+                if (h.range.raw() > 0 && !within_reach(nav_, c, t, reach)) {
                     retire = true;
                 } else {
                     const Fixed heal = h.heal_rate * dt;
@@ -795,6 +880,11 @@ void World::step_charge() {
     }
 }
 
+bool World::out_of_weapons(const Unit& u) const {
+    static const bool kOld = std::getenv("OMC_INVULNERABLE_TARGET_OLD") != nullptr;
+    return !kOld && is_invulnerable(u);
+}
+
 bool World::hidden_target_old() {
     static const bool kOld = [] {
         const char* e = std::getenv("OMC_HIDDEN_TARGET_OLD");
@@ -830,13 +920,17 @@ bool World::splash_hits(const Unit& attacker, const Unit& victim) const {
 }
 
 void World::cancel_windup(Unit& u) {
+    if (u.free_shot.timer.raw() > 0) {
+        (u.free_shot.slot == 1 ? u.wpn2_cooldown : u.cooldown) = Fixed();
+        u.free_shot = FreeShot{};
+    }
     if (u.windup_timer.raw() <= 0) return;
     u.windup_timer = Fixed();
     u.windup_target = kNoTarget;
     u.windup_ps = Fixed();
     u.windup_reach = Fixed();
     u.windup_total = Fixed();
-    u.cooldown = Fixed();
+    (u.split_fire && u.windup_slot == 1 ? u.wpn2_cooldown : u.cooldown) = Fixed();
     u.backswing_timer = Fixed();
 }
 
@@ -930,7 +1024,7 @@ int32_t World::add_force_field(Fixed x, Fixed y, Fixed radius, Fixed duration, s
 }
 
 bool World::attack_target_refused(const Unit& u, const Unit& o) const {
-    if (power_disabled(u)) return true;
+    if (power_disabled(u) || RuleAccess::weapon_kept_off(*this, u, o)) return true;
     if (u.wpn_damage.raw() <= 0 && u.wpn2_damage.raw() <= 0 && !hosts_interceptors(u.id))
         return true;
     const uint32_t plane_bit = o.flying ? 2u : 1u;

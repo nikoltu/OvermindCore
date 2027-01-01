@@ -1,3 +1,4 @@
+#include "omc/app/setting_trouble.hpp"
 #include "omc/app/shell_screens.hpp"
 #include "omc/app/shell_glue_skin.hpp"
 
@@ -80,7 +81,7 @@ bool screen_custom(Ui& ui, ShellCtx& ctx) {
         const bool pulldown = glue_lobby && !GlueSkin::pulldown_old();
         if ((pulldown ? ui.dropdown("custom/speed", ui.at(kSpeed), speeds, sp, o) : ui.segmented("custom/speed", ui.at(kSpeed), speeds, sp, o)) &&
             !ctx.settings.set(ShellSettings::kGameSpeedKey, std::to_string(sp)))
-            ctx.fx.toast("Setting could not be saved", true);
+            ctx.fx.toast(setting_trouble(), true);
     }
     ui.text(ui.at(kTeamsLabel), "TEAMS", v2::kSmall, v2::kTextBody);
     {

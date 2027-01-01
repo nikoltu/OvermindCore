@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(overmindcore VERSION 0.2.405 LANGUAGES C CXX)
+project(overmindcore VERSION 0.2.487 LANGUAGES C CXX)
 
 set(OVERMINDCORE_STAGE "alpha")
 set(OMC_GENERATED_DIR ${CMAKE_CURRENT_BINARY_DIR}/generated)
@@ -91,7 +91,9 @@ add_library(omc_core STATIC
   src/app/alerts.cpp
   src/app/camera_bookmarks.cpp
   src/app/camera_follow_data.cpp
+  src/app/ability_upgrades.cpp
   src/app/cast_policy.cpp
+  src/app/cast_choice.cpp
   src/app/creep_engulf.cpp
   src/app/kill_rank.cpp
   src/app/map_doodads.cpp
@@ -101,7 +103,17 @@ add_library(omc_core STATIC
   src/app/shield_flare.cpp
   src/app/splash_painter.cpp
   src/app/console_paint.cpp
+  src/app/label_room.cpp
+  src/app/panel_label.cpp
+  src/app/panel_tip.cpp
+  src/app/kept_paint.cpp
+  src/app/planet_tips.cpp
   src/app/planet_window.cpp
+  src/app/report_window.cpp
+  src/app/store_window.cpp
+  src/app/research_window.cpp
+  src/app/mercenary_window.cpp
+  src/app/window_film.cpp
   src/app/story_panels_view.cpp
   src/app/hub_rooms_view.cpp
   src/app/shell_ui.cpp
@@ -117,6 +129,8 @@ add_library(omc_core STATIC
   src/app/shell_screens_score_glue.cpp
   src/app/shell_glue_skin.cpp
   src/app/glue_backdrop.cpp
+  src/app/ground_cut.cpp
+  src/app/water_states.cpp
   src/app/menu_ahead.cpp
   src/app/menu_backdrop_worker.cpp
   src/app/front_end/layers.cpp
@@ -126,9 +140,12 @@ add_library(omc_core STATIC
   src/app/shell_screens_settings.cpp
   src/app/shell_screens_settings_glue.cpp
   src/app/shell_screens_settings_touch.cpp
+  src/app/graphics_locks.cpp
   src/app/settings_snapshot.cpp
+  src/app/player_options.cpp
   src/app/player_variables.cpp
   src/app/config_store.cpp
+  src/app/setting_trouble.cpp
   src/app/perf_overlay.cpp
   src/app/player_files.cpp
   src/app/shell_screens_profile.cpp
@@ -142,6 +159,7 @@ add_library(omc_core STATIC
   src/app/shell_screens_coop_pages.cpp
   src/app/shell_screens_help.cpp
   src/app/frame_monitor.cpp
+  src/app/frame_report.cpp
   src/app/map_list.cpp
   src/app/shell_screens_replays.cpp
   src/app/shell_screens_loadgame.cpp
@@ -160,10 +178,14 @@ add_library(omc_core STATIC
   src/app/shell_screens_widgets.cpp
   src/app/portrait_catalog.cpp
   src/core/inflate.cpp
+  src/core/upload_page.cpp
   src/core/xml.cpp
   src/formats/m3.cpp
   src/formats/m3_layer_colour.cpp
+  src/formats/m3_terrain_regions.cpp
   src/formats/dds.cpp
+  src/formats/face.cpp
+  src/formats/face_file.cpp
   src/formats/map_archive.cpp
   src/formats/mpq.cpp
   src/formats/placed_objects.cpp
@@ -174,6 +196,8 @@ add_library(omc_core STATIC
   src/formats/terrain.cpp
   src/formats/terrain_grid.cpp
   src/render/fog.cpp
+  src/render/fit_picture.cpp
+  src/render/pipeline_file.cpp
   src/render/unit_overlay.cpp
   src/formats/minimap.cpp
   src/casc/idx.cpp
@@ -184,6 +208,7 @@ add_library(omc_core STATIC
   src/data/abil_charge.cpp
   src/data/attach_query.cpp
   src/data/catalog.cpp
+  src/data/catalog_layer.cpp
   src/data/site_ops.cpp
   src/data/catalog_abilities.cpp
   src/data/catalog_ability_specs.cpp
@@ -203,6 +228,7 @@ add_library(omc_core STATIC
   src/data/environment.cpp
   src/data/economy.cpp
   src/rules/veterancy.cpp
+  src/rules/worker_research.cpp
   src/data/upgrades.cpp
   src/data/actor_model.cpp
   src/data/actor_catalog.cpp
@@ -213,22 +239,37 @@ add_library(omc_core STATIC
   src/sim/mule.cpp
   src/sim/sensor_tower.cpp
   src/sim/world.cpp
+  src/sim/world_settings.cpp
+  src/sim/behavior_switches.cpp
+  src/sim/weapon_fit.cpp
   src/sim/queries.cpp
   src/sim/movement.cpp
+  src/sim/path_ahead.cpp
   src/sim/separation.cpp
   src/sim/combat.cpp
   src/sim/damage.cpp
+  src/sim/damage_tap.cpp
   src/sim/behaviors.cpp
   src/sim/casting.cpp
   src/sim/effects.cpp
   src/sim/production.cpp
+  src/sim/restock.cpp
   src/sim/script_access.cpp
+  src/sim/unit_owner.cpp
+    src/sim/upgrade_places.cpp
+  src/sim/held_ground.cpp
   src/sim/construction.cpp
+  src/sim/nav_claims.cpp
+  src/sim/dead_footprints.cpp
   src/sim/economy.cpp
+  src/sim/custom_resource.cpp
   src/sim/morph.cpp
+  src/sim/state_bytes.cpp
   src/sim/state_hash.cpp
   src/sim/linked_behavior.cpp
   src/sim/innate_behaviors.cpp
+  src/sim/answer_shot.cpp
+  src/sim/chase.cpp
   src/sim/behavior_end.cpp
   src/sim/unit_timers.cpp
   src/sim/state_hash_wide.cpp
@@ -236,22 +277,40 @@ add_library(omc_core STATIC
   src/sim/validator_ext.cpp
   src/sim/spatial_grid.cpp
   src/sim/hangar.cpp
+  src/sim/set_down.cpp
+  src/sim/lifted_marks.cpp
   src/sim/transport.cpp
+  src/sim/cargo_death.cpp
   src/sim/creep_morph.cpp
   src/sim/relay_fire.cpp
+  src/sim/second_weapon.cpp
+  src/sim/weapon_channel.cpp
   src/sim/vision.cpp
   src/sim/detection.cpp
   src/sim/trigger.cpp
   src/campaign/flow.cpp
+  src/campaign/screen_marks.cpp
+  src/campaign/menu_items.cpp
+  src/campaign/portrait_waits.cpp
+  src/campaign/scene_state.cpp
+  src/campaign/scene_trace.cpp
   src/campaign/dialog_system.cpp
   src/campaign/conversation_player.cpp
   src/campaign/text_tags.cpp
   src/campaign/portraits.cpp
+  src/campaign/portrait_clips.cpp
   src/campaign/scene_animation.cpp
   src/campaign/script_sounds.cpp
+  src/campaign/sound_curve.cpp
   src/campaign/mission_sounds.cpp
+  src/campaign/actor_births.cpp
+  src/campaign/room_noises.cpp
+    src/campaign/mission_dev_call.cpp
     src/campaign/mission_dialogs.cpp
+    src/campaign/mission_buttons.cpp
     src/campaign/mission_hub_natives.cpp
+  src/campaign/computer_forms.cpp
+  src/campaign/unit_thinking.cpp
   src/campaign/conversation_data.cpp
   src/campaign/mission_talk.cpp
   src/campaign/hub_state.cpp
@@ -264,26 +323,40 @@ add_library(omc_core STATIC
   src/campaign/bank_files.cpp
   src/campaign/mission_load.cpp
   src/campaign/mission_panels.cpp
+  src/campaign/mission_pause.cpp
   src/campaign/mission_story_panels.cpp
   src/campaign/mission_story_overlay.cpp
   src/campaign/texture_defs.cpp
+  src/campaign/texture_words.cpp
   src/campaign/triggers.cpp
   src/campaign/trigger_vm.cpp
   src/campaign/mission_runtime.cpp
   src/campaign/mission_script.cpp
   src/campaign/mission_story.cpp
+  src/campaign/reward_note.cpp
+  src/campaign/good_banks.cpp
   src/campaign/mission_natives.cpp
   src/campaign/mission_natives_state.cpp
   src/campaign/mission_natives_ping.cpp
   src/campaign/mission_natives_units.cpp
   src/campaign/mission_natives_units_more.cpp
   src/campaign/mission_natives_players.cpp
+  src/campaign/mission_natives_play.cpp
+  src/campaign/mission_natives_damage.cpp
+  src/campaign/mission_natives_effects.cpp
+  src/campaign/mission_natives_spawn_point.cpp
   src/campaign/mission_natives_sight.cpp
   src/campaign/mission_natives_time.cpp
   src/campaign/mission_natives_view.cpp
   src/campaign/mission_natives_text.cpp
   src/campaign/mission_natives_ai.cpp
+  src/campaign/mission_ai_filter.cpp
+  src/campaign/unit_filter.cpp
+  src/campaign/film_over.cpp
   src/campaign/mission_natives_events.cpp
+  src/campaign/mission_ability_stages.cpp
+  src/campaign/mission_order_refusals.cpp
+  src/campaign/mission_autocast.cpp
   src/campaign/hub_view_state.cpp
   src/campaign/screen_state.cpp
   src/campaign/mission_natives_screens.cpp
@@ -292,15 +365,30 @@ add_library(omc_core STATIC
   src/campaign/mission_natives_data.cpp
   src/campaign/mission_natives_hub_view.cpp
   src/campaign/mission_natives_looks.cpp
+  src/campaign/mission_natives_ground.cpp
   src/campaign/mission_natives_room.cpp
   src/campaign/mission_cinematic.cpp
+  src/campaign/mission_waves.cpp
+  src/campaign/run_report.cpp
+  src/campaign/mission_wave_hunt.cpp
+  src/campaign/mission_wave_timing.cpp
+  src/campaign/mission_wave_members.cpp
+  src/campaign/mission_ai_settings.cpp
+  src/campaign/mission_harvest.cpp
+  src/campaign/guard_posts.cpp
+  src/campaign/mission_rebuild.cpp
+  src/campaign/mission_town.cpp
+  src/campaign/mission_wires.cpp
+  src/campaign/room_leave.cpp
   src/campaign/mission_world.cpp
   src/campaign/mission_objects.cpp
   src/campaign/mission_state.cpp
   src/campaign/mission_pings.cpp
   src/campaign/mission_waits.cpp
+  src/campaign/mission_pickups.cpp
   src/campaign/mission_hash.cpp
   src/campaign/conversation_state.cpp
+  src/campaign/state_members.cpp
   src/campaign/story_panels.cpp
   src/campaign/hub_rooms.cpp
   src/campaign/sound_lengths.cpp
@@ -309,6 +397,7 @@ add_library(omc_core STATIC
   src/script/compiler.cpp
   src/script/vm.cpp
   src/script/runtime.cpp
+  src/script/trigger_events.cpp
   src/script/state.cpp
   src/script/object_state.cpp
   src/script/runtime_state.cpp
@@ -325,13 +414,34 @@ add_library(omc_core STATIC
   src/ai/hunt_gather.cpp
   src/ai/strength.cpp
   src/ai/hd_builds.cpp
+  src/rules/command_links.cpp
+  src/rules/behavior_switch.cpp
+  src/rules/death_unload.cpp
+  src/rules/restock.cpp
   src/rules/spawn.cpp
+  src/rules/dead_footprints.cpp
+  src/rules/custom_resource.cpp
+  src/rules/repair_ability.cpp
+  src/rules/addon_kind.cpp
+  src/rules/train_row.cpp
+  src/rules/weapon_switch.cpp
   src/app/mission_overlay.cpp
+  src/app/story_map.cpp
+  src/app/effect_models_ahead.cpp
+  src/app/plan_duties.cpp
+  src/app/plan_hand.cpp
+  src/app/plan_read.cpp
+  src/app/plan_check.cpp
+  src/app/plan_steps.cpp
   src/rules/ability/ability_record.cpp
   src/rules/ability/ability_unit.cpp
+  src/rules/player_catalog.cpp
+  src/rules/script_writes.cpp
+  src/rules/upgrade_levels.cpp
   src/rules/ability/ability_validator.cpp
   src/rules/ability/ability_cast.cpp
   src/rules/ability/ability_effect.cpp
+  src/rules/ability/ability_campaign.cpp
   src/rules/ability/ability_effect_node.cpp
   src/rules/ability/ability_behavior.cpp
   src/app/stowed_weapon_upgrades.cpp
@@ -352,6 +462,7 @@ add_library(omc_core STATIC
   src/app/replay_states.cpp
   src/app/replay_bar.cpp
   src/app/front_end/recordings.cpp
+  src/app/front_end/save_writer.cpp
   src/app/front_end/replay.cpp
   src/app/front_end/display.cpp
   src/session/session_identity.cpp
@@ -363,7 +474,16 @@ add_library(omc_core STATIC
   src/app/mission_record.cpp
   src/app/mission_camera.cpp
   src/app/mission_pointer.cpp
+  src/app/drawn_body.cpp
+  src/app/room_pointer.cpp
   src/app/room_view.cpp
+  src/app/window_fit.cpp
+  src/app/room_walk.cpp
+  src/app/ship_report.cpp
+  src/app/ship_wires.cpp
+  src/app/campaign_shelf.cpp
+  src/app/match_bytes.cpp
+  src/app/campaign_shelf.cpp
   src/app/mission_rerun.cpp
   src/app/control.cpp
   src/app/melee.cpp
@@ -397,6 +517,7 @@ add_library(omc_core STATIC
   src/app/match/hud_view_unit.cpp
   src/app/match/match_setup.cpp
   src/app/match/match_shared.cpp
+  src/app/match/match_event_sound.cpp
   src/app/match/match_sound.cpp
   src/app/match/match_step.cpp
   src/app/match/step_input.cpp
@@ -407,11 +528,14 @@ add_library(omc_core STATIC
   src/app/match/melee_audio.cpp
   src/app/match/morph_rules.cpp
   src/app/match/order_build.cpp
+  src/app/match/cast_refusal.cpp
   src/app/match/order_rules.cpp
+  src/app/match/restock_card.cpp
   src/app/match/orders_script.cpp
   src/app/match/overlay.cpp
   src/app/match/pointer_input.cpp
   src/app/match/selection_click.cpp
+  src/app/match/card_faces.cpp
   src/app/match/card_press.cpp
   src/app/match/armed_click.cpp
   src/app/match/smart_click.cpp
@@ -423,8 +547,10 @@ add_library(omc_core STATIC
   src/app/match/scene_unit_rig.cpp
   src/app/match/scene_unit_look.cpp
   src/app/match/scene_unit_zone.cpp
+  src/app/match/plain_child.cpp
   src/app/match/scene_unit_child.cpp
   src/app/match/scene_unit_marks.cpp
+  src/app/match/scene_flyer_helper.cpp
   src/app/match/scene_effects.cpp
   src/app/match/scene_effect_actor.cpp
   src/app/match/scene_addon.cpp
@@ -433,22 +559,29 @@ add_library(omc_core STATIC
   src/app/match/scene_state.cpp
   src/app/match/script_actors.cpp
   src/app/match/script_commands.cpp
+  src/app/match/room_floor.cpp
   src/app/match/selection.cpp
   src/app/match/tech_rules.cpp
   src/app/card_queue.cpp
   src/app/script_orders.cpp
+  src/app/script_refusal.cpp
   src/app/match_stats.cpp
   src/app/match_stats_view.cpp
   src/app/tech_gate.cpp
   src/app/touch_controls.cpp
+  src/app/touch_keys.cpp
   src/app/touch_match.cpp
+  src/app/touch_reach.cpp
+  src/app/touch_hud.cpp
   src/app/order_cues.cpp
+  src/app/flyer_helper.cpp
   src/app/effect_actor_host.cpp
   src/app/death_filters.cpp
   src/app/dialog_view.cpp
   src/app/ui_page.cpp
   src/app/conversation_view.cpp
   src/app/text_tag_view.cpp
+  src/app/placed_portrait.cpp
   src/app/portraits_view.cpp
   src/app/script_sound_player.cpp
   src/app/scene_bones.cpp
@@ -459,6 +592,7 @@ add_library(omc_core STATIC
   src/app/front_end/map_choice.cpp
   src/app/front_end/map_setup.cpp
   src/app/front_end/load_steps.cpp
+  src/app/front_end/load_worker.cpp
   src/app/front_end/match_load.cpp
   src/app/front_end/match_scenery.cpp
   src/app/front_end/match_start.cpp
@@ -467,13 +601,21 @@ add_library(omc_core STATIC
   src/app/front_end/page_kit.cpp
   src/app/front_end/pages.cpp
   src/app/front_end/shell_host.cpp
+  src/app/front_end/menu_sound.cpp
   src/app/front_end/shell_pages.cpp
   src/app/front_end/shell_ctx.cpp
   src/app/front_end/saves.cpp
   src/app/front_end/screen_steps.cpp
   src/app/front_end/room_loading.cpp
+  src/app/front_end/room_trace.cpp
   src/app/front_end/story.cpp
+  src/app/front_end/ending.cpp
+  src/app/credits_roll.cpp
+  src/app/scene_film.cpp
+  src/app/front_end/story_ahead.cpp
+  src/app/front_end/story_sky.cpp
   src/app/story_scene.cpp
+    src/app/dialog_templates.cpp
     src/app/story_dialogs.cpp
     src/app/story_overlay.cpp
   src/app/front_end/net.cpp
@@ -487,20 +629,28 @@ add_library(omc_core STATIC
   src/app/hud_buttons.cpp
   src/app/hud_menu_ui.cpp
   src/app/hud_tips.cpp
+  src/app/tech_pages.cpp
   src/app/hud_message_log.cpp
   src/app/hud_pause_ui.cpp
+  src/app/pause_levels.cpp
   src/app/hud_minimap_ui.cpp
   src/app/hud_selection_ui.cpp
   src/app/hud_topbar_ui.cpp
   src/app/hud_chat_ui.cpp
   src/app/hud_mission_ui.cpp
+  src/app/hud_mission_boards.cpp
+  src/app/hud_ping_text.cpp
+  src/app/film_caption.cpp
+  src/app/live_portraits.cpp
   src/app/mission_portrait.cpp
+  src/app/mission_sound_hold.cpp
   src/app/hud_hero_ui.cpp
   src/app/ui_layout_source.cpp
   src/render/console_panel.cpp
   src/app/menu.cpp
   src/app/glue_screen.cpp
   src/app/shell_campaign_text.cpp
+  src/app/screen_layers.cpp
   src/app/screen_router.cpp
   src/app/control_groups.cpp
   src/render/anim.cpp
@@ -508,7 +658,9 @@ add_library(omc_core STATIC
   src/render/host_look.cpp
   src/render/site_rig.cpp
   src/render/bone_mix.cpp
+  src/render/clip_memory.cpp
   src/render/clip_tracks.cpp
+  src/render/face_pose.cpp
   src/render/frame_poses.cpp
   src/render/cloak_look.cpp
   src/render/texture_decode.cpp
@@ -521,12 +673,20 @@ add_library(omc_core STATIC
   src/render/font_cff.cpp
   src/formats/png.cpp
   src/asset/manager.cpp
+  src/app/melee_models/model_dress.cpp
   src/app/melee_models/model_load.cpp
+  src/app/melee_models/model_parts.cpp
+  src/app/melee_models/model_ready.cpp
+  src/app/melee_models/face_find.cpp
   src/app/melee_models/model_portrait.cpp
+  src/app/melee_models/model_sky.cpp
   src/app/melee_models/model_effect.cpp
   src/app/melee_models/model_world.cpp
+  src/ui/blur_sheet.cpp
+  src/ui/curve.cpp
   src/ui/layout.cpp
   src/ui/layout_anim.cpp
+  src/ui/layout_controllers.cpp
   src/ui/layout_paint.cpp
   src/ui/paint_probe.cpp
   src/ui/interact.cpp
@@ -535,12 +695,18 @@ add_library(omc_core STATIC
   src/audio/echo.cpp
   src/audio/ogg.cpp
   src/audio/pcm_cache.cpp
+  src/audio/pcm_loader.cpp
   src/audio/output_gate.cpp
+  src/audio/speaker_clock.cpp
   src/audio/variant.cpp
+  src/audio/voice_limit.cpp
   src/audio/vorbis.cpp
   src/audio/wasapi.cpp
   src/platform/file_desktop.cpp
+  src/platform/disk_room.cpp
+  src/platform/memory_size.cpp
   src/platform/touch_gestures.cpp
+  src/platform/key_move.cpp
   src/platform/touch_input.cpp
   src/platform/display_control.cpp
 )
@@ -587,6 +753,8 @@ add_library(omc::net ALIAS omc_net)
 add_subdirectory(third_party/xiph)
 add_library(omc_video STATIC
   src/video/film.cpp
+  src/video/film_feed.cpp
+  src/video/film_marks.cpp
   src/campaign/dialog_films.cpp
   src/campaign/unit_films.cpp
   src/video/film_sound.cpp
@@ -604,7 +772,7 @@ if(Vulkan_FOUND AND Vulkan_GLSLC_EXECUTABLE)
   set(SHADER_OUT ${CMAKE_CURRENT_BINARY_DIR}/shaders)
   file(MAKE_DIRECTORY ${SHADER_OUT})
   set(OMC_SHADER_HEADERS "")
-  foreach(shader mesh.vert mesh.frag scene.vert scene.frag terrain_splat.frag shadow.vert shadow.frag shadow_still.frag particle.vert particle.frag overlay.vert overlay.frag tonemap.frag ssao.frag bloom.frag)
+  foreach(shader mesh.vert mesh.frag scene.vert scene.frag terrain_splat.frag shadow.vert shadow.frag shadow_still.frag particle.vert particle.frag volume_depth.frag volume.frag overlay.vert overlay.frag tonemap.frag ssao.vert ssao.frag bloom.frag gamma.frag)
     add_custom_command(
       OUTPUT ${SHADER_OUT}/${shader}.spv.h
       COMMAND ${Vulkan_GLSLC_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/shaders/${shader}
@@ -622,6 +790,21 @@ if(Vulkan_FOUND AND Vulkan_GLSLC_EXECUTABLE)
     COMMENT "glslc scene.frag NO_AO_LAYER=1"
     VERBATIM)
   list(APPEND OMC_SHADER_HEADERS ${SHADER_OUT}/scene_no_ao.frag.spv.h)
+  foreach(shader scene.vert particle.vert scene.frag particle.frag terrain_splat.frag volume.frag)
+    if(shader MATCHES "vert$")
+      set(PIXEL_STAGE 1)
+    else()
+      set(PIXEL_STAGE 2)
+    endif()
+    add_custom_command(
+      OUTPUT ${SHADER_OUT}/pixel_ids_${shader}.spv.h
+      COMMAND ${Vulkan_GLSLC_EXECUTABLE} -DPIXEL_IDS=${PIXEL_STAGE} -Dmain=picture_main -DNO_AO_LAYER=1 ${CMAKE_CURRENT_SOURCE_DIR}/shaders/${shader}
+              -mfmt=c -o ${SHADER_OUT}/pixel_ids_${shader}.spv.h
+      DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/shaders/${shader} ${CMAKE_CURRENT_SOURCE_DIR}/shaders/layer_uv.glsl ${CMAKE_CURRENT_SOURCE_DIR}/shaders/pixel_ids.glsl
+      COMMENT "glslc ${shader} PIXEL_IDS=${PIXEL_STAGE}"
+      VERBATIM)
+    list(APPEND OMC_SHADER_HEADERS ${SHADER_OUT}/pixel_ids_${shader}.spv.h)
+  endforeach()
   foreach(tq 1 2)
     add_custom_command(
       OUTPUT ${SHADER_OUT}/terrain_splat_q${tq}.frag.spv.h
@@ -652,23 +835,32 @@ if(Vulkan_FOUND AND Vulkan_GLSLC_EXECUTABLE)
   add_library(omc_render STATIC
     src/render/vulkan_scene.cpp
     src/render/shadow_mesh.cpp
+    src/render/scene/clip_blend.cpp
+    src/render/scene/draw_boxes.cpp
+    src/render/shared_pipelines.cpp
     src/render/scene/frame_scratch.cpp
     src/render/scene/gpu_context.cpp
     src/render/scene/material_trace.cpp
     src/render/scene/mesh_materials.cpp
     src/render/scene/particle_emitter.cpp
+    src/render/scene/pipeline_batch.cpp
     src/render/scene/particle_look.cpp
+    src/render/scene/particle_reach.cpp
     src/render/scene/particle_points.cpp
     src/render/scene/particle_ribbons.cpp
+    src/render/scene/picture_limit.cpp
     src/render/scene/record_blended.cpp
     src/render/scene/record_bones.cpp
     src/render/scene/record_copies.cpp
     src/render/scene/record_globals.cpp
     src/render/scene/record_instances.cpp
+    src/render/scene/record_kept.cpp
     src/render/scene/record_opaque.cpp
     src/render/scene/record_particles.cpp
+    src/render/scene/record_pixel_ids.cpp
     src/render/scene/record_post.cpp
     src/render/scene/record_shadow.cpp
+    src/render/scene/record_volumes.cpp
     src/render/scene/scene_bones.cpp
     src/render/scene/scene_context.cpp
     src/render/scene/scene_environment.cpp
@@ -685,8 +877,13 @@ if(Vulkan_FOUND AND Vulkan_GLSLC_EXECUTABLE)
     src/render/scene/shadow_still.cpp
     src/render/scene/scene_targets.cpp
     src/render/scene/scene_textures.cpp
+    src/render/scene/upload_slices.cpp
     src/render/scene/surface_pictures.cpp
     src/render/block_texture.cpp
+    src/render/pixel_ids.cpp
+    src/render/look_trials.cpp
+    src/render/look_numbers.cpp
+    src/render/gpu_ledger.cpp
     src/render/vulkan_offscreen.cpp
     src/render/cutscene_render.cpp
     ${OMC_WINDOW_SOURCES}
@@ -694,6 +891,8 @@ if(Vulkan_FOUND AND Vulkan_GLSLC_EXECUTABLE)
     src/render/game_offscreen.cpp
     src/render/overlay_pass.cpp
     src/render/menu_layer_pass.cpp
+    src/render/blur_pass.cpp
+    src/render/gamma_pass.cpp
     src/render/terrain_tex.cpp
     ${OMC_SHADER_HEADERS})
   add_library(omc::render ALIAS omc_render)
@@ -703,7 +902,7 @@ if(Vulkan_FOUND AND Vulkan_GLSLC_EXECUTABLE)
 endif()
 
 get_target_property(OMC_LOCKSTEP_SOURCES omc_core SOURCES)
-list(FILTER OMC_LOCKSTEP_SOURCES INCLUDE REGEX "^src/(sim|ai|script|campaign|data|formats|app)/")
+list(FILTER OMC_LOCKSTEP_SOURCES INCLUDE REGEX "^src/(sim|rules|ai|script|campaign|data|formats|app)/")
 set_property(SOURCE ${OMC_LOCKSTEP_SOURCES} APPEND PROPERTY COMPILE_OPTIONS -ffp-contract=off)
 
 if(OMC_API)
@@ -723,6 +922,14 @@ if(OMC_API)
   target_link_libraries(omc_api PUBLIC omc_core omc_proto)
   if(WIN32)
     target_link_libraries(omc_api PUBLIC ws2_32)
+  endif()
+endif()
+
+if(NOT ANDROID)
+  add_executable(ship_report EXCLUDE_FROM_ALL tools/ship_report.cpp)
+  target_link_libraries(ship_report PRIVATE omc_video omc_core)
+  if(WIN32)
+    target_link_libraries(ship_report PRIVATE ole32 shell32 ws2_32)
   endif()
 endif()
 

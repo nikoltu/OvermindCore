@@ -1,4 +1,5 @@
 #include "scene_internal.hpp"
+#include "omc/render/volume_light.hpp"
 
 #include <algorithm>
 #include <cstdlib>
@@ -25,9 +26,9 @@ SceneRenderer::SceneRenderer(VkPhysicalDevice pd, VkDevice dev, VkQueue queue,
     targets_.width = width;
     targets_.height = height;
     targets_.ldr_format = ldr_format;
-    pipes_.shared = SharedPipelines::of(gpu_.dev);
+    pipes_.shared = SharedPipelines::of(gpu_.dev, gpu_.pd);
     if (tun_.live_quality) {
-        textures_.top_off = tun_.max_texture_dim == 0 && !texture_choice(gpu_.pd).top_level;
+        textures_.top_off = texture_cut();
         world_top_level_off() = textures_.top_off;
     }
     if (const char* sd = std::getenv("OMC_SHADOW_DIM")) {
@@ -55,22 +56,25 @@ SceneRenderer::SceneRenderer(VkPhysicalDevice pd, VkDevice dev, VkQueue queue,
 
     textures_.create_defaults(gpu_, uploads_, slots_);
 
+    PipelineBatch batch(*pipes_.shared);
     const FixedState fixed(targets_.width, targets_.height);
     pipes_.create_lit_passes(gpu_);
-    pipes_.create_lit(gpu_, fixed);
-    pipes_.create_splat(gpu_, fixed, tun_.live_quality);
+    pipes_.create_lit(batch, gpu_, fixed);
+    if (!volume_light_old()) pipes_.create_volume(gpu_, fixed);
+    pipes_.create_splat(batch, gpu_, fixed, tun_.live_quality);
     meshes_.create_splat_pool(gpu_);
     pipes_.create_shadow_pass(gpu_);
     shadow_.create_framebuffer(gpu_, pipes_.shadow_pass.get(), tun_.shadow_dim, "vkCreateFramebuffer(shadow)");
-    pipes_.create_shadow(fixed, tun_.shadow_dim, tun_.raster_const, tun_.raster_slope);
-    pipes_.create_particle(gpu_, fixed);
-    pipes_.create_tonemap_pass(gpu_, targets_.ldr_format);
+    pipes_.create_shadow(batch, fixed, tun_.shadow_dim, tun_.raster_const, tun_.raster_slope);
+    pipes_.create_particle(batch, gpu_, fixed);
+    pipes_.create_tonemap_pass(gpu_, targets_.ldr_format, tun_.live_quality);
     targets_.create_tonemap_set(gpu_, pipes_.tm_layout.get(), fog_.image.view.get());
     pipes_.create_ao_pass(gpu_);
     pipes_.create_bloom_pass(gpu_);
     targets_.create_bloom_sets(gpu_, pipes_.tm_layout.get());
     targets_.create(gpu_, uploads_, pipes_, slots_, tun_.shared_targets.get());
-    pipes_.create_post(gpu_, fixed, targets_.ldr_format);
+    pipes_.create_post(batch, gpu_, fixed, targets_.ldr_format);
+    batch.run();
 }
 
 void SceneRenderer::sync_live_quality() {
@@ -79,6 +83,25 @@ void SceneRenderer::sync_live_quality() {
     if (dim != tun_.shadow_dim) set_shadow_dim(dim);
     const std::uint8_t tq = pipes_.splat_q[0].get() ? std::min<std::uint8_t>(2, std::uint8_t(q.terrain)) : 0;
     if (tq != pipes_.terrain_q) set_terrain_quality(tq);
+}
+
+int SceneRenderer::texture_cut() const {
+    if (tun_.max_texture_dim != 0) return 0;
+    return std::max(render_quality().texture_cut(), texture_choice(gpu_.pd).top_level ? 0 : 1);
+}
+
+void SceneRenderer::follow_texture_level() {
+    const int cut = texture_cut();
+    if (cut == textures_.top_off) return;
+    uploads_.retire(true);
+    textures_.top_off = cut;
+    world_top_level_off() = cut;
+    drop_unused({});
+    for (auto& kv : meshes_.splats) {
+        frames_.after([this, set = kv.second.set] { meshes_.free_splat_sets.push_back(set); });
+        frames_.keep(std::move(kv.second));
+    }
+    meshes_.splats.clear();
 }
 
 void SceneRenderer::set_terrain_quality(std::uint8_t q) {

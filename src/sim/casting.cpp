@@ -1,8 +1,12 @@
+#include "omc/sim/effect_shares.hpp"
 #include "omc/sim/world.hpp"
 
 #include <algorithm>
 #include <cstdlib>
 
+#include "omc/sim/custom_resource.hpp"
+#include "omc/sim/rule_access.hpp"
+#include "omc/sim/script_access.hpp"
 #include "omc/sim/weapon.hpp"
 
 namespace omc::sim {
@@ -10,7 +14,7 @@ namespace omc::sim {
 bool World::cast_cost_payable(const Unit& u, const Order& o) const {
     if (!o.pay_due) return true;
     const CastCost& c = o.pay;
-    if (ability_cooldown_left(u.id, int32_t(o.ability)).raw() > 0) return false;
+    if (ScriptAccess::shared_cooldown(*this, u.id, int32_t(o.ability)).raw() > 0) return false;
     if (c.life.raw() > 0 && u.hp <= c.life) return false;
     if (c.energy.raw() > 0 && u.energy < c.energy) return false;
     if (c.charge >= 0 && std::size_t(c.charge) < effect_state_.cast_charges.size()) {
@@ -38,7 +42,8 @@ bool World::effect_would_pass(EffectRef ref, const EffectContext& ctx, int depth
 bool World::pay_cast_cost(Unit& u, Order& o) {
     if (!o.pay_due) return true;
     static const bool kBlindPreflightOld = std::getenv("OMC_BLIND_EFFECTS_OLD") != nullptr;
-    if (!kBlindPreflightOld && o.ability < abilities_.size() && o.target < units_.size()) {
+    const int32_t shape = o.ability < abilities_.size() ? RuleAccess::cast_variant(*this, u, int32_t(o.ability)) : -1;
+    if (!kBlindPreflightOld && shape >= 0 && o.target < units_.size()) {
         EffectContext pc;
         pc.source = u.id;
         pc.target = o.target;
@@ -47,7 +52,7 @@ bool World::pay_cast_cost(Unit& u, Order& o) {
         pc.sy = u.y;
         pc.tx = units_[o.target].x;
         pc.ty = units_[o.target].y;
-        if (!effect_would_pass(abilities_[o.ability].root, pc, 0)) return false;
+        if (!effect_would_pass(abilities_[std::size_t(shape)].root, pc, 0)) return false;
     }
     if (!cast_cost_payable(u, o)) return false;
     const CastCost c = o.pay;
@@ -94,11 +99,13 @@ struct World::Cast {
     const Fixed dt;
     Order& o;
     const uint32_t abil_ix;
+    const std::size_t shape;
     const AbilityDef& ab;
     EffectContext ctx;
 
     Cast(World& in, Unit& caster, Fixed step)
-        : world(in), u(caster), dt(step), o(u.orders.front()), abil_ix(o.ability), ab(in.abilities_[o.ability]) {
+        : world(in), u(caster), dt(step), o(u.orders.front()), abil_ix(o.ability),
+          shape(std::size_t(RuleAccess::cast_variant(in, caster, int32_t(o.ability)))), ab(in.abilities_[shape]) {
         ctx.source = u.id;
         ctx.origin = u.player;
         ctx.sx = u.x;
@@ -114,7 +121,21 @@ struct World::Cast {
 
     void drop() { u.orders.erase(u.orders.begin()); }
 
+    void walk(Fixed x, Fixed y, Fixed step) {
+        ScriptAccess::tap_stage(world, {u.id, abil_ix, o.target, -1, kStageApproach});
+        world.move_unit_toward(u, x, y, step);
+    }
+
+    void end_if_done(uint32_t id, std::uint8_t from) {
+        if (id >= world.units_.size()) return;
+        const Unit& c = world.units_[id];
+        if (c.alive && !cast_phase_old() && from <= 2 && ab.cast_outro.raw() > 0) return;
+        if (c.alive && (world.is_channelling(id) || c.channel_lock.raw() > 0)) return;
+        ScriptAccess::tap_stage(world, {id, abil_ix, kNoTarget, -1, kStageFinish});
+    }
+
     void hold_after(uint32_t id, std::uint8_t from) {
+        end_if_done(id, from);
         if (cast_phase_old() || id >= world.units_.size() || !world.units_[id].alive) return;
         Order hold;
         hold.type = OrderType::Cast;
@@ -133,12 +154,20 @@ struct World::Cast {
         world.units_[id].orders.insert(world.units_[id].orders.begin(), hold);
     }
 
+    bool counted_at_start() const {
+        static const bool kOld = std::getenv("OMC_CAST_COUNT_OLD") != nullptr;
+        if (kOld || ab.prep_time.raw() <= 0) return false;
+        return o.target == kNoTarget ? prepares_at_place() : !at_point() || prepares_at_unit();
+    }
+
     void fire() {
+        const bool counted = counted_at_start();
         drop();
         const uint32_t caster = u.id;
         world.execute_effect(ab.root, ctx);
-        ++world.units_[caster].cast_count;
+        if (!counted) ++world.units_[caster].cast_count;
         world.tap_cast(caster, abil_ix, ctx.target);
+        ScriptAccess::tap_stage(world, {caster, abil_ix, ctx.target, -1, kStageCast});
         hold_after(caster, 2);
     }
 
@@ -158,13 +187,13 @@ struct World::Cast {
         const bool log = kind != Release::Prepared;
         if (cost_at_cast() && ab.cast_intro.raw() > 0) {
             if (!world.cast_cost_payable(u, o)) return drop();
-            if (log) world.log_cast_start(u, ab, ctx);
+            if (log) world.log_cast_start(u, world.abilities_[abil_ix], ctx);
             return start_intro();
         }
         if (!world.pay_cast_cost(u, o)) return drop();
         if (kind != Release::Target) arm_if_ready();
         else if (ab.cooldown.raw() > 0) world.arm_cast_cooldown(u, abil_ix, world.cast_cooldown(u, int32_t(abil_ix), ab.cooldown));
-        if (log) world.log_cast_start(u, ab, ctx);
+        if (log) world.log_cast_start(u, world.abilities_[abil_ix], ctx);
         if (!cast_phase_old() && ab.cast_intro.raw() > 0) return start_intro();
         fire();
     }
@@ -190,6 +219,8 @@ struct World::Cast {
     bool has_point_part(EffectRef root, int depth = 0) const {
         if (depth > kMaxEffectDepth || root < 0 || root >= EffectRef(world.effects_.size())) return false;
         const EffectNode& n = world.effects_[root];
+        static const bool kAreaOld = std::getenv("OMC_AREA_DAMAGE_POINT_OLD") != nullptr;
+        if (!kAreaOld && n.kind == EffectKind::Damage && n.area_ring_count > 0) return true;
         if (n.kind != EffectKind::Set) return world.root_is_point_cast(root, depth);
         for (const EffectRef c : n.children)
             if (has_point_part(c, depth + 1)) return true;
@@ -213,13 +244,13 @@ struct World::Cast {
             const Fixed far = reach + ab.place_radius;
             if (dd > sq(reach) && !(o.approach_braked && dd <= far * far)) {
                 const Fixed before = u.cur_speed;
-                world.move_unit_toward(u, o.tx, o.ty, world.move_step(u, dt, isqrt(dd) - reach));
+                walk(o.tx, o.ty, world.move_step(u, dt, isqrt(dd) - reach));
                 if (u.cur_speed < before) o.approach_braked = true;
                 return true;
             }
             u.stop_slide = true;
         } else if (dd > sq(reach)) {
-            world.move_unit_toward(u, o.tx, o.ty, world.move_step(u, dt));
+            walk(o.tx, o.ty, world.move_step(u, dt));
             return true;
         }
         return false;
@@ -233,15 +264,34 @@ struct World::Cast {
                         : u.speed.raw() > 0 || (u.flying && u.speed_air.raw() > 0))) {
             const Unit& walk_tgt = world.units_[o.target];
             const Fixed reach = ab.range + u.radius + walk_tgt.radius;
-            if (dist2(u, walk_tgt) > sq(reach)) {
-                world.move_unit_toward(u, walk_tgt.x, walk_tgt.y, world.move_step(u, dt));
+            if (!within_reach(world.nav_, u, walk_tgt, reach)) {
+                walk(walk_tgt.x, walk_tgt.y, world.move_step(u, dt));
                 return true;
             }
         }
         return false;
     }
 
+    bool target_refused() const {
+        return o.target < world.units_.size() && o.target != u.id && world.units_[o.target].no_target();
+    }
+
+    bool prepares_at_place() const {
+        static const bool kOld = std::getenv("OMC_PLACE_PREP_OLD") != nullptr;
+        return !kOld && ab.prep_time.raw() > 0 && o.target == kNoTarget;
+    }
+
+    void prep_over() {
+        u.cast_prep = u.cast_prep - dt;
+        if (u.cast_prep.raw() > 0) return;
+        u.cast_prep = Fixed();
+        u.cast_prep_ability = -1;
+        release(Release::Prepared);
+    }
+
     void cast_at_point() {
+        if (prepares_at_place() && u.cast_prep.raw() > 0 && u.cast_prep_ability == int32_t(o.ability)) return prep_over();
+        if (target_refused()) return drop();
         if (o.walk_in && ab.range.raw() > 0 && o.target == kNoTarget && walk_to_point()) return;
         if (walk_to_target()) return;
         static const bool kCastFaceOldPt = std::getenv("OMC_CAST_FACE_OLD") != nullptr;
@@ -250,6 +300,7 @@ struct World::Cast {
             const Fixed fx = on_unit ? world.units_[o.target].x : o.tx, fy = on_unit ? world.units_[o.target].y : o.ty;
             if (!world.advance_turn(u, fx, fy, ab.face_arc.raw() > 0 ? ab.face_arc : Fixed::from_raw(1))) return;
         }
+        if (prepares_at_place()) return start_prep();
         release(Release::Point);
     }
 
@@ -259,7 +310,7 @@ struct World::Cast {
             const Fixed reach = ab.range + u.radius;
             const Fixed ddx = o.tx - u.x, ddy = o.ty - u.y;
             if (ddx * ddx + ddy * ddy > sq(reach)) {
-                world.move_unit_toward(u, o.tx, o.ty, world.move_step(u, dt));
+                walk(o.tx, o.ty, world.move_step(u, dt));
                 return;
             }
         }
@@ -270,7 +321,7 @@ struct World::Cast {
     void run_prep(Unit& tgt) {
         if (ab.range.raw() > 0) {
             const Fixed slop_reach = ab.range + ab.range_slop + u.radius + tgt.radius;
-            if (dist2(u, tgt) > sq(slop_reach)) {
+            if (!within_reach(world.nav_, u, tgt, slop_reach)) {
                 if (prep_loss_old()) {
                     u.cast_prep = Fixed();
                     u.cast_prep_ability = -1;
@@ -281,11 +332,7 @@ struct World::Cast {
                 return;
             }
         }
-        u.cast_prep = u.cast_prep - dt;
-        if (u.cast_prep.raw() > 0) return;
-        u.cast_prep = Fixed();
-        u.cast_prep_ability = -1;
-        release(Release::Prepared);
+        prep_over();
     }
 
     bool turn_to(const Unit& tgt) {
@@ -305,8 +352,13 @@ struct World::Cast {
         if (!o.pay.wait && !world.pay_cast_cost(u, o)) return drop();
         u.cast_prep = ab.prep_time;
         u.cast_prep_ability = int32_t(o.ability);
-        world.log_cast_start(u, ab, ctx);
+        world.log_cast_start(u, world.abilities_[abil_ix], ctx);
         ++u.cast_count;
+    }
+
+    bool prepares_at_unit() const {
+        static const bool kOld = std::getenv("OMC_PLACE_PREP_OLD") != nullptr;
+        return !kOld && ab.prep_time.raw() > 0 && o.target < world.units_.size() && o.target != u.id;
     }
 
     void cast_at_unit() {
@@ -317,10 +369,11 @@ struct World::Cast {
         }
         Unit& tgt = world.units_[tid];
         if (u.cast_prep.raw() > 0 && u.cast_prep_ability == int32_t(o.ability)) return run_prep(tgt);
+        if (target_refused()) return drop();
         if (ab.range.raw() > 0) {
             Fixed reach = ab.range + u.radius + tgt.radius;
-            if (dist2(u, tgt) > sq(reach)) {
-                world.move_unit_toward(u, tgt.x, tgt.y, world.move_step(u, dt));
+            if (!within_reach(world.nav_, u, tgt, reach)) {
+                walk(tgt.x, tgt.y, world.move_step(u, dt));
                 return;
             }
         }
@@ -342,7 +395,7 @@ void World::step_cast(Unit& u, Fixed dt) {
     }
     Cast cast(*this, u, dt);
     if (o.phase != 0) cast.run_phase();
-    else if (cast.at_point()) cast.cast_at_point();
+    else if (cast.at_point() && !cast.prepares_at_unit()) cast.cast_at_point();
     else if (o.target == kNoTarget) cast.cast_without_target();
     else cast.cast_at_unit();
 }
@@ -368,29 +421,7 @@ void World::release_deferred_cooldowns(Unit& u) {
     }
 }
 
-bool World::cancel_channel(uint32_t id) {
-    bool any = false;
-    for (std::size_t i = 0; i < effect_state_.persistents.size(); ++i) {
-        PersistentInstance& p = effect_state_.persistents[i];
-        if (!p.channeled || p.source != id || p.count <= 0 || p.expire_done) continue;
-        p.count = 0;
-        p.expire_done = true;
-        any = true;
-        if (p.final_effect < 0) continue;
-        EffectContext ctx;
-        ctx.source = p.source;
-        ctx.target = p.target;
-        ctx.origin = p.owner;
-        ctx.sx = ctx.tx = p.x;
-        ctx.sy = ctx.ty = p.y;
-        ctx.cast_x = p.x;
-        ctx.cast_y = p.y;
-        ctx.has_cast_point = true;
-        const EffectRef fi = p.final_effect;
-        execute_effect(fi, ctx);
-    }
-    return any;
-}
+bool World::cancel_channel(uint32_t id) { return RuleAccess::end_channel(*this, id, false); }
 
 bool World::ability_off(const Unit& u, std::uint32_t abil_tag) {
     for (std::uint32_t t : u.abils_off)
@@ -441,8 +472,8 @@ bool World::cancel_cast(uint32_t id) {
     return true;
 }
 
-bool World::cast(uint32_t caster, int32_t ability, uint32_t target, bool queued, const CastCost* pay) {
-    if (ability >= 0 && ability_cooldown_left(caster, ability).raw() > 0) return false;
+bool World::cast(uint32_t caster, int32_t ability, uint32_t target, bool queued, const CastCost* pay, bool by_script) {
+    if (ability >= 0 && ScriptAccess::shared_cooldown(*this, caster, ability).raw() > 0) return false;
     Order o;
     o.type = OrderType::Cast;
     o.ability = uint32_t(ability);
@@ -458,11 +489,11 @@ bool World::cast(uint32_t caster, int32_t ability, uint32_t target, bool queued,
         o.pay = *pay;
         o.pay_due = true;
     }
-    return issue(caster, o, queued);
+    return issue(caster, o, queued, true, by_script);
 }
 
-bool World::cast(uint32_t caster, int32_t ability, Fixed tx, Fixed ty, bool queued, const CastCost* pay) {
-    if (ability >= 0 && ability_cooldown_left(caster, ability).raw() > 0) return false;
+bool World::cast(uint32_t caster, int32_t ability, Fixed tx, Fixed ty, bool queued, const CastCost* pay, bool by_script) {
+    if (ability >= 0 && ScriptAccess::shared_cooldown(*this, caster, ability).raw() > 0) return false;
     Order o;
     o.type = OrderType::Cast;
     o.ability = uint32_t(ability);
@@ -473,16 +504,18 @@ bool World::cast(uint32_t caster, int32_t ability, Fixed tx, Fixed ty, bool queu
         o.pay = *pay;
         o.pay_due = true;
     }
-    return issue(caster, o, queued);
+    return issue(caster, o, queued, true, by_script);
 }
 
 int32_t World::cast_charge_spec(const std::string& link, int32_t start, int32_t max, int start_ticks, int use_ticks) {
-    for (std::size_t i = 0; i < effect_state_.cast_charges.size(); ++i) {
+    std::vector<uint32_t>& same = effect_state_.cast_charge_index[link];
+    for (const uint32_t i : same) {
         const CastChargeSpec& c = effect_state_.cast_charges[i];
-        if (c.link == link && c.start == start && c.max == max && c.start_ticks == start_ticks &&
+        if (c.start == start && c.max == max && c.start_ticks == start_ticks &&
             c.use_ticks == use_ticks)
             return int32_t(i);
     }
+    same.push_back(uint32_t(effect_state_.cast_charges.size()));
     effect_state_.cast_charges.push_back(CastChargeSpec{link, start, max, start_ticks, use_ticks});
     return int32_t(effect_state_.cast_charges.size()) - 1;
 }
@@ -574,26 +607,30 @@ void World::arm_ability_cooldown(uint32_t caster, int32_t slot, Fixed dur) {
 bool World::set_cloak(uint32_t id, bool engage) {
     if (id >= units_.size()) return false;
     Unit& u = units_[id];
-    if (engage && u.energy.raw() <= 0) return false;
+    if (engage && u.energy.raw() <= 0 && !u.cloak_free) return false;
     u.cloaked = engage;
     return u.cloaked;
 }
 
 int32_t World::charge_pool_count(int32_t player, const std::string& link, int32_t start, int32_t max, int start_ticks,
                           int use_ticks) const {
-    ChargePool p = find_charge_pool(player, link) ? *find_charge_pool(player, link)
-                                                  : fresh_charge_pool(player, link, start, max, start_ticks, use_ticks);
-    advance_charge_pool(p, tick_);
-    return p.count;
+    int32_t count = std::min(start, max);
+    int next = count < max && use_ticks > 0 ? 0 : -1;
+    if (const ChargePool* p = find_charge_pool(player, link)) {
+        count = p->count;
+        max = p->max;
+        use_ticks = p->use_ticks;
+        next = p->next_tick;
+    } else if (next == 0) {
+        next = charge_link_birth(link) + start_ticks;
+    }
+    for (; next >= 0 && next <= tick_; next = count < max && use_ticks > 0 ? next + use_ticks : -1) ++count;
+    return count;
 }
 
 bool World::charge_pool_take(int32_t player, const std::string& link, int32_t start, int32_t max, int start_ticks,
                       int use_ticks, int32_t n) {
-    ChargePool* p = find_charge_pool_mut(player, link);
-    if (!p) {
-        effect_state_.charge_pools.push_back(fresh_charge_pool(player, link, start, max, start_ticks, use_ticks));
-        p = &effect_state_.charge_pools.back();
-    }
+    ChargePool* p = &open_charge_pool(player, link, start, max, start_ticks, use_ticks);
     advance_charge_pool(*p, tick_);
     if (p->count < n) return false;
     const bool was_full = p->next_tick < 0;
@@ -602,15 +639,57 @@ bool World::charge_pool_take(int32_t player, const std::string& link, int32_t st
     return true;
 }
 
+bool World::unit_pool_stays(const ChargePool& p) {
+    static const bool kOld = std::getenv("OMC_UNIT_CHARGE_OWNER_OLD") != nullptr;
+    return !kOld && p.unit != kNoTarget;
+}
+
+int32_t World::charge_pool_owner(const ChargePool& p) const {
+    return unit_pool_stays(p) && p.unit < units_.size() ? units_[p.unit].player : p.player;
+}
+
+const ChargePool* World::find_charge_pool(int32_t player, const std::string& link) const {
+    const auto held = effect_state_.charge_index.find(link);
+    if (held == effect_state_.charge_index.end()) return nullptr;
+    for (const uint32_t i : held->second)
+        if (const ChargePool& p = effect_state_.charge_pools[i]; p.player == player || unit_pool_stays(p)) return &p;
+    return nullptr;
+}
+
+namespace {
+
+uint32_t charge_link_unit(const std::string& link) {
+    const std::size_t at = link.rfind('#');
+    if (at == std::string::npos || at + 1 == link.size() || link.find_first_not_of("0123456789", at + 1) != std::string::npos) return kNoTarget;
+    return uint32_t(std::strtoul(link.c_str() + at + 1, nullptr, 10));
+}
+
+}
+
+int World::charge_link_birth(const std::string& link) const {
+    static const bool kOld = std::getenv("OMC_UNIT_CHARGE_BIRTH_OLD") != nullptr;
+    const uint32_t unit = kOld ? kNoTarget : charge_link_unit(link);
+    return unit < units_.size() ? units_[unit].air_onset_tick : 0;
+}
+
+ChargePool& World::open_charge_pool(int32_t player, const std::string& link, int32_t start, int32_t max, int start_ticks,
+                                    int use_ticks) {
+    if (ChargePool* p = find_charge_pool_mut(player, link)) return *p;
+    effect_state_.charge_index[link].push_back(uint32_t(effect_state_.charge_pools.size()));
+    effect_state_.charge_pools.push_back(fresh_charge_pool(player, link, start, max, start_ticks, use_ticks));
+    return effect_state_.charge_pools.back();
+}
+
 ChargePool World::fresh_charge_pool(int32_t player, const std::string& link, int32_t start, int32_t max,
-                                    int start_ticks, int use_ticks) {
+                                    int start_ticks, int use_ticks) const {
     ChargePool p;
     p.player = player;
     p.link = link;
     p.max = max;
     p.count = start < max ? start : max;
     p.use_ticks = use_ticks;
-    p.next_tick = (p.count < max && use_ticks > 0) ? start_ticks : -1;
+    p.next_tick = (p.count < max && use_ticks > 0) ? charge_link_birth(link) + start_ticks : -1;
+    p.unit = charge_link_unit(link);
     return p;
 }
 

@@ -194,6 +194,7 @@ bool dialog_art(Ui& ui, ShellCtx& ctx, int& tab, bool can_load, DialogAct& act, 
     if (new_tab != tab) {
         tab = new_tab;
         ui.state().num["loadgame/sel"] = -1;
+        ui.state().num["loadgame/lost"] = 0;
         ui.state().scroll_px["loadgame/list"] = 0;
     }
     ui.publish_region("loadgame/window", glue_rect(rg->px_rect(s, rg->find(s, "BackgroundFrame"))), "LOAD GAME");
@@ -270,6 +271,10 @@ std::string save_problem(const ShellCtx::RecordingRow& r) {
     if (r.map_missing) return "Its map is not in the map library.";
     if (r.foreign) return "This client cannot load the installed game's saved games yet.";
     return std::string();
+}
+
+std::string version_note(const ShellCtx& ctx, const ShellCtx::RecordingRow& r) {
+    return save_version_old() || r.foreign || !r.readable ? std::string() : save_version_text(r.version, ctx.version());
 }
 
 std::string lower_name(std::string s) {
@@ -411,6 +416,9 @@ Rows rows_of_tab(const Rows& all, int tab) {
             (tab == 3 && r.kind == "Challenge") || (tab == 4 && automatic))
             rows.push_back(r);
     }
+    std::stable_sort(rows.begin(), rows.end(), [](const ShellCtx::RecordingRow& a, const ShellCtx::RecordingRow& b) {
+        return a.other_campaign != b.other_campaign ? b.other_campaign : a.other_campaign && a.campaign > b.campaign;
+    });
     return rows;
 }
 
@@ -493,16 +501,20 @@ void save_rows(Ui& ui, ShellCtx& ctx, SaveView& v, const Rect& list, const Rect&
         const Rect rr = ui.list_item_rect(i);
         const std::string bad = save_problem(r);
         Opts o;
-        o.hint = bad.empty() ? r.name : bad;
+        const std::string other = version_note(ctx, r);
+        o.hint = !bad.empty() ? bad : !other.empty() ? other : r.name;
         if (ui.item("loadgame/row/" + r.name, rr, i == v.sel, "", o)) {
             v.sel = i;
             picked = true;
-            v.load_now = ui.double_clicked();
+            v.load_now = pressed_twice(ui.double_clicked(), r.path, ui.state().str["loadgame/kept"]);
         }
         const theme::Rgb c = !bad.empty() ? theme::Rgb{214, 110, 90} : i == v.sel ? v2::kTextHi : v2::kTextBody;
         const int icon = ui.px(34.0f);
         if (const IconAtlas::Icon* ic = file_row_icon(ctx, r, true)) ui.picture(Rect{rr.x0 + ui.px(8.0f), rr.y0, rr.x0 + ui.px(8.0f) + icon, rr.y1}, ic);
-        ui.text(Rect{rr.x0 + ui.px(16.0f) + icon, rr.y0, name_head.x1, rr.y1}, (bad.empty() ? "" : "! ") + r.name, v2::kSmall, c);
+        const std::string mark = !other.empty() ? save_version_mark(compare_save_version(r.version, ctx.version())) : r.other_campaign ? "Other campaign" : "";
+        const int mark_x0 = name_head.x1 - (mark.empty() ? 0 : ui.text_width(mark, v2::kSmall) + ui.px(16.0f));
+        if (!mark.empty()) ui.text(Rect{mark_x0, rr.y0, name_head.x1, rr.y1}, mark, v2::kSmall, v2::kWarn, Align::Right);
+        ui.text(Rect{rr.x0 + ui.px(16.0f) + icon, rr.y0, mark_x0, rr.y1}, (bad.empty() ? "" : "! ") + r.name, v2::kSmall, c);
         ui.text(Rect{date_head.x0, rr.y0, date_x1, rr.y1}, short_date(r.date), v2::kSmall, c, Align::Right);
     }
     ui.list_end();
@@ -510,7 +522,7 @@ void save_rows(Ui& ui, ShellCtx& ctx, SaveView& v, const Rect& list, const Rect&
     if (picked && v.save && !v.rows[std::size_t(v.sel)].foreign && !v.rows[std::size_t(v.sel)].autosave) v.name = v.rows[std::size_t(v.sel)].name;
 }
 
-void problem_lines(Ui& ui, const std::string& problem) {
+void problem_lines(Ui& ui, const std::string& problem, theme::Rgb ink) {
     std::string rest = problem;
     for (float y = 510.0f; !rest.empty() && y < 640.0f; y += 24.0f) {
         std::size_t cut = rest.size();
@@ -519,7 +531,7 @@ void problem_lines(Ui& ui, const std::string& problem) {
             if (sp == std::string::npos || sp == 0) break;
             cut = sp;
         }
-        ui.text(ui.at(measured({1070, y, 212, 22})), rest.substr(0, cut), v2::kSmall, theme::Rgb{214, 110, 90});
+        ui.text(ui.at(measured({1070, y, 212, 22})), rest.substr(0, cut), v2::kSmall, ink);
         rest = cut < rest.size() ? rest.substr(cut + 1) : std::string();
     }
 }
@@ -532,7 +544,7 @@ void save_details(Ui& ui, ShellCtx& ctx, const SaveView& v) {
     if (!cur) return;
     const Rect picture = ui.at(measured(box::kPicture));
     ui.publish_region("loadgame/picture", picture);
-    const IconAtlas::Icon* shot = cur->foreign && !cur->image.empty() ? ctx.data_image(cur->image) : nullptr;
+    const IconAtlas::Icon* shot = !cur->image.empty() ? ctx.data_image(cur->image) : nullptr;
     const int map_index = ctx.map_by_title(cur->map);
     if (shot) ui.image(picture, shot, draw::Fit::Cover, "", 0.0f);
     else ui.image(picture, map_index >= 0 ? ctx.map_preview(map_index) : nullptr, draw::Fit::Contain, cur->map_missing ? "Map missing" : "No picture", 2.0f);
@@ -544,10 +556,12 @@ void save_details(Ui& ui, ShellCtx& ctx, const SaveView& v) {
         std::snprintf(dur, sizeof dur, "%lld:%02lld", secs / 60, secs % 60);
         if (!cur->foreign || cur->ticks > 0) line(236, std::string("Duration: ") + dur, v2::kTextBody);
         if (!cur->version.empty()) line(262, "Version: " + std::string(cur->old_build ? "Old " : "") + cur->version, v2::kTextBody);
+        if (cur->other_campaign) line(288, "Campaign " + cur->campaign, v2::kTextBody);
         if (!cur->map.empty()) line(442, cur->map, v2::kTextBody);
         if (!cur->difficulty.empty()) line(box::kDifficultyY, "Difficulty: " + cur->difficulty, v2::kTextBody);
     }
-    problem_lines(ui, v.problem);
+    if (!v.problem.empty()) problem_lines(ui, v.problem, theme::Rgb{214, 110, 90});
+    else problem_lines(ui, version_note(ctx, *cur), v2::kWarn);
 }
 
 using Steps = std::function<void()>;
@@ -560,17 +574,21 @@ void save_pressed(Ui& ui, ShellCtx& ctx, SaveView& v, const Rows& all, const Ste
             if (pressed == std::string("loadgame/tab/") + kTabs[i] && i != v.tab) {
                 v.tab = i;
                 st.num["loadgame/sel"] = -1;
+                st.num["loadgame/lost"] = 0;
                 st.scroll_px["loadgame/list"] = 0;
             }
     } else if (pressed == "loadgame/open_folder") {
         if (!ctx.open_folder(ctx.saves_dir())) ctx.fx.toast("The folder could not be opened.", true);
     } else if (pressed == "loadgame/delete") {
         ui.open_modal("loadgame/ask_delete");
+        st.str["loadgame/asked"] = v.cur->path;
     } else if (pressed == "loadgame/keep_replay") {
         const bool kept = ctx.copy_save_to_replays(v.cur->path);
         ctx.fx.toast(kept ? "Saved to the replays." : "The replay could not be written.", !kept);
     } else if (v.save && pressed == "loadgame/confirm") {
-        bool taken = false;
+        static const bool listed_only = std::getenv("OMC_SAVE_TAKEN_OLD") != nullptr;
+        std::error_code none;
+        bool taken = !listed_only && std::filesystem::exists(omc::platform::u8path(ctx.saves_dir() + "/" + v.name + ".omcorders"), none);
         for (const ShellCtx::RecordingRow& r : all) taken = taken || (!r.foreign && !r.autosave && lower_name(r.name) == lower_name(v.name));
         if (taken) ui.open_modal("loadgame/ask_replace");
         else store();
@@ -599,6 +617,7 @@ bool save_window(Ui& ui, ShellCtx& ctx) {
     const auto leave = [&] {
         st.num["loadgame/named"] = 0;
         v.name.clear();
+        st.num["loadgame/lost"] = 0;
         st.edit_field.clear();
         if (over_match) ctx.router.follow("SavesCloseButton");
         else ctx.router.cancel();
@@ -607,11 +626,13 @@ bool save_window(Ui& ui, ShellCtx& ctx) {
     const Rows all = ctx.recordings(true);
     v.rows = rows_of_tab(all, v.tab);
     std::string& kept = st.str["loadgame/kept"];
-    v.sel = kept_row(v.rows, st.num.count("loadgame/sel") ? st.num["loadgame/sel"] : -1, kept);
-    if (v.sel < 0 && !v.rows.empty() && !save) v.sel = 0;
+    int& lost = st.num["loadgame/lost"];
+    v.sel = chosen_row(v.rows, st.num.count("loadgame/sel") ? st.num["loadgame/sel"] : -1, kept, lost);
+    if (v.sel < 0 && !v.rows.empty() && !save && !lost) v.sel = 0;
     v.cur = v.sel >= 0 ? &v.rows[std::size_t(v.sel)] : nullptr;
     v.problem = v.cur ? save_problem(*v.cur) : "Select a saved game first.";
     v.own = v.cur && !v.cur->foreign;
+    if (!row_choice_old() && st.modal == "loadgame/ask_delete" && (!v.cur || v.cur->path != st.str["loadgame/asked"])) st.modal.clear();
 
     SaveWindowArt art(ui, ctx, v.title);
     tab_buttons(art, v);
@@ -626,7 +647,7 @@ bool save_window(Ui& ui, ShellCtx& ctx) {
     const Rect list = ui.at(measured({506, box::kRowsTop, 536, (save ? box::kSaveListEnd : box::kLoadListEnd) - box::kRowsTop}));
     ui.publish_region("loadgame/rows", list);
     if (!v.rows.empty()) save_rows(ui, ctx, v, list, name_head, date_head);
-    kept = ctx.recordings_fresh() ? row_path(v.rows, v.sel) : std::string();
+    kept = path_to_keep(v.rows, v.sel, ctx.recordings_fresh(), kept);
     st.num["loadgame/sel"] = v.sel;
     if (save) {
         Opts o;
@@ -642,12 +663,12 @@ bool save_window(Ui& ui, ShellCtx& ctx) {
             ctx.fx.toast(why, true);
             return;
         }
-        ctx.fx.toast("Game saved.", false);
         leave();
     };
     save_pressed(ui, ctx, v, all, store, leave);
     if (st.modal == "loadgame/ask_delete" && confirm(ui, "loadgame/ask_delete", "DELETE", "Delete this saved game?", "Keep", "Delete", true) == Confirm::Yes && v.own) {
-        if (!ctx.delete_recording(v.cur->path)) ctx.fx.toast("The file could not be deleted.", true);
+        const std::string asked = row_choice_old() ? v.cur->path : st.str["loadgame/asked"];
+        if (!ctx.delete_recording(asked)) ctx.fx.toast("The file could not be deleted.", true);
         st.num["loadgame/sel"] = -1;
     }
     if (st.modal == "loadgame/ask_replace" &&
@@ -661,6 +682,63 @@ bool save_window(Ui& ui, ShellCtx& ctx) {
     return true;
 }
 
+}
+
+namespace {
+
+struct TextWindow {
+    const char* id;
+    const char* title;
+    const char* choice;
+    const char* choice_hint;
+    const char* close;
+};
+
+bool text_window(Ui& ui, std::string& text, bool start, const TextWindow& w) {
+    const std::string kId = w.id;
+    if (text.empty()) return false;
+    UiState& st = ui.state();
+    if (st.modal.empty() && ui.input()) ui.open_modal(kId);
+    if (st.modal != kId) return false;
+    const layout::R box{746.0f, 400.0f, 640.0f, 400.0f}, body{794.0f, 492.0f, 544.0f, 184.0f}, close{start ? 1074.0f : 934.0f, 696.0f, 264.0f, 72.0f}, again{794.0f, 696.0f, 264.0f, 72.0f};
+    const std::vector<FluidSpan> spans = ui.fluid_spans();
+    const std::vector<Ui::Remap> boxes = ui.remaps();
+    ui.remap({});
+    ui.fluid_centred(box.x, box.x + box.w);
+    bool chosen = false, done = !ui.modal_begin(kId, ui.at(box), w.title);
+    if (!done) {
+        const Rect all = ui.at(body);
+        ui.publish_region(kId + "/text", all, text);
+        int y = all.y0;
+        for (std::size_t at = 0; at < text.size();) {
+            const std::size_t end = std::min(text.find('\n', at), text.size());
+            y += text_block(ui, Rect{all.x0, y, all.x1, all.y1}, text.substr(at, end - at), v2::kBody, v2::kTextBody, ui.px(32.0f)) + ui.px(8.0f);
+            at = end + 1;
+        }
+        Opts o, first;
+        o.hint = "Enter";
+        first.hint = w.choice_hint;
+        chosen = start && ui.button(kId + "/start", ui.at(again), w.choice, ButtonKind::Normal, first);
+        done = ui.button(kId + "/close", ui.at(close), w.close, ButtonKind::Primary, o) || chosen;
+        ui.modal_end();
+        if (done) ui.close_modal();
+    }
+    ui.fluid(spans);
+    ui.remap(boxes);
+    if (done) text.clear();
+    return chosen;
+}
+
+}
+
+bool load_failed_window(Ui& ui, std::string& text, bool start) {
+    return text_window(ui, text, start, {"loadgame/failed", "SAVED GAME NOT LOADED", "Load the start",
+                                         "Begin this mission again as it was when the save was started.", "Close"});
+}
+
+bool load_question_window(Ui& ui, std::string& text) {
+    return text_window(ui, text, true, {"loadgame/lost", "RUNNING GAME NOT SAVED", "Load anyway",
+                                        "Leave the running game without saving it.", "Stay"});
 }
 
 // The window the game opens for saved games: filter buttons on the left, the list of saves with name and date,
@@ -698,6 +776,7 @@ bool screen_load_game(Ui& ui, ShellCtx& ctx) {
         if (hit && tab != i) {
             tab = i;
             st.num["loadgame/sel"] = -1;
+            st.num["loadgame/lost"] = 0;
             st.scroll_px["loadgame/list"] = 0;
         }
     }
@@ -739,8 +818,9 @@ bool screen_load_game(Ui& ui, ShellCtx& ctx) {
 
     int sel = st.num.count("loadgame/sel") ? st.num["loadgame/sel"] : -1;
     std::string& kept = st.str["loadgame/kept"];
-    sel = kept_row(rows, sel, kept);
-    if (sel < 0 && !rows.empty() && !load_first_old()) sel = 0;  // the game opens with the first save chosen
+    int& lost = st.num["loadgame/lost"];
+    sel = chosen_row(rows, sel, kept, lost);
+    if (sel < 0 && !rows.empty() && !load_first_old() && !lost) sel = 0;  // the game opens with the first save chosen
     bool load_now = false;
     if (!rows.empty()) {
         const Rect vp = ui.at(rp(509, 234, 470, 420));
@@ -757,7 +837,7 @@ bool screen_load_game(Ui& ui, ShellCtx& ctx) {
             else if (r.map_missing) o.tag = "MAP MISSING";
             if (ui.item("loadgame/row/" + r.name, rr, i == sel, "", o)) {
                 sel = i;
-                load_now = ui.double_clicked();
+                load_now = pressed_twice(ui.double_clicked(), r.path, kept);
             }
             const theme::Rgb c = i == sel ? v2::kTextHi : v2::kTextBody;
             const auto col = [&](float x0, float x1, const std::string& s) {
@@ -770,7 +850,7 @@ bool screen_load_game(Ui& ui, ShellCtx& ctx) {
         ui.list_end();
         ui.scrollbar("loadgame/list", ui.at(rp(974, 234, 6, 420)));
     }
-    kept = ctx.recordings_fresh() ? row_path(rows, sel) : std::string();
+    kept = path_to_keep(rows, sel, ctx.recordings_fresh(), kept);
     st.num["loadgame/sel"] = sel;
 
     const bool have = sel >= 0 && sel < int(rows.size());

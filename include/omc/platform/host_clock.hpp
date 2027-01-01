@@ -7,6 +7,7 @@ namespace omc::platform {
 std::int64_t host_ticks();
 std::int64_t host_tick_rate();
 void host_sleep_ms(int ms);
+void host_sleep_precise(double ms);
 
 class FrameClock {
 public:

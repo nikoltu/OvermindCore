@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <map>
 #include <string>
@@ -54,7 +55,13 @@ struct TextTag {
     std::int64_t created = 0;
     std::int64_t end_tick = 0;
     std::int64_t fade_ticks = 0;
+    bool paused = false;
+    std::int64_t paused_at = 0;
+    bool border_set = false;
+    TagScreen border;
 
+    std::int64_t clock(std::int64_t tick) const { return paused ? std::min(tick, paused_at) : tick; }
+    double clock(double tick) const { return paused ? std::min(tick, double(paused_at)) : tick; }
     void drift(double tick, double& x, double& y, double& z) const;
     void screen_drift(double tick, double& x, double& y) const;
     float alpha(double tick) const;
@@ -82,10 +89,12 @@ public:
     bool set_velocity(std::int32_t tag, const TagPoint& per_second, std::int64_t tick);
     bool set_screen_velocity(std::int32_t tag, std::int32_t x, std::int32_t y, std::int64_t tick);
     bool set_background(std::int32_t tag, const DialogImage& image, const DialogColor& color);
+    bool set_border(std::int32_t tag, std::int32_t width, std::int32_t height);
     bool set_background_shown(std::int32_t tag, bool on);
     bool set_visible(std::int32_t tag, PlayerMask players, bool on);
     bool set_life(std::int32_t tag, std::int64_t ticks, std::int64_t tick);
     bool set_fade(std::int32_t tag, std::int64_t ticks);
+    bool pause(std::int32_t tag, bool on, std::int64_t tick);
     bool fade_out(std::int32_t tag, std::int64_t ticks, std::int64_t tick);
     void unit_gone(std::uint32_t unit, bool keep, const TagPoint& where);
 

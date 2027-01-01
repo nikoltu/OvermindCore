@@ -1,4 +1,5 @@
 #include "particle_build.hpp"
+#include "clip_blend.hpp"
 
 
 namespace omc::render {
@@ -12,11 +13,9 @@ static void take_tile(const formats::M3Layer& L, float* out) {
 
 static float layer_bright(const ParticleSource& src, const formats::M3Layer& L) {
     const SceneInstance& inst = src.inst;
-    const formats::Model& m = src.m;
     float v = L.anim.bright_mult;
     if (inst.seq >= 0 && L.anim.bright_mult_flags != 0)
-        animated_layer_field(m, src.seq, L.anim.bright_mult_interp, L.anim.bright_mult_flags, L.anim.bright_mult_id, src.time, 1,
-                             &L.anim.bright_mult, &v, glayers(inst));
+        layer_field_now(inst, L.anim.bright_mult_interp, L.anim.bright_mult_flags, L.anim.bright_mult_id, 1, &L.anim.bright_mult, &v);
     return v;
 }
 
@@ -165,7 +164,7 @@ static bool look_displace(const ParticleFrame& pf, const ParticleSource& src, in
     const formats::M3Material& dmat = m.materials[std::size_t(pdm)];
     float ds = dmat.displace;
     if (inst.seq >= 0)
-        animated_layer_field(m, src.seq, dmat.displace_interp, dmat.displace_flags, dmat.displace_id, src.time, 1, &dmat.displace, &ds, glayers(inst));
+        layer_field_now(inst, dmat.displace_interp, dmat.displace_flags, dmat.displace_id, 1, &dmat.displace, &ds);
     static const float kParDisplaceScale = std::getenv("OMC_DISPLACE_SCALE") ? float(std::atof(std::getenv("OMC_DISPLACE_SCALE"))) : 0.05f;
     look.disp = true;
     look.tex = -1;
@@ -176,7 +175,7 @@ static bool look_displace(const ParticleFrame& pf, const ParticleSource& src, in
     look.mask_mul = std::clamp(ds, 0.0f, 50.0f) * kParDisplaceScale;
     look.mask_add = 0.0f;
     look.mask2 = pf.sr.resolve_texture(m, pdm, "AlphaMask", -1);
-    look.mask2_code = 0;
+    look.mask2_code = 1 + formats::displacement_strength_channel(dmat);
     look.mask2_mul = 1.0f;
     look.mask2_add = 0.0f;
     look.fog = 0;

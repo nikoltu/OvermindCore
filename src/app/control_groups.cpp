@@ -55,4 +55,8 @@ void ControlGroups::replace(uint32_t from, uint32_t to) {
     }
 }
 
+void ControlGroups::drop(uint32_t id) {
+    for (std::vector<uint32_t>& ids : slots_) ids.erase(std::remove(ids.begin(), ids.end(), id), ids.end());
+}
+
 }

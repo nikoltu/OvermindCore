@@ -83,7 +83,7 @@ void GpuContext::create_samplers() {
     clamp = Unique<VkSampler>(rawFogSampler, [dev = dev](VkSampler s) { vkDestroySampler(dev, s, nullptr); });
 }
 
-void GpuContext::one_time(UploadQueue& uploads, const std::function<void(VkCommandBuffer)>& rec, Buffer* keep, std::size_t keep_bytes) const {
+void GpuContext::one_time(UploadQueue& uploads, const std::function<void(VkCommandBuffer)>& rec, Buffer* keep, std::size_t keep_bytes, std::shared_ptr<const void> hold) const {
     VkCommandBufferAllocateInfo ab{};
     ab.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
     ab.commandPool = pool.get();
@@ -97,10 +97,10 @@ void GpuContext::one_time(UploadQueue& uploads, const std::function<void(VkComma
     check(vkBeginCommandBuffer(cb, &bi), "vkBeginCommandBuffer(one_time)");
     rec(cb);
     check(vkEndCommandBuffer(cb), "vkEndCommandBuffer(one_time)");
-    if (keep && !UploadQueue::old()) {
+    if ((keep || hold) && !UploadQueue::old()) {
         std::vector<Buffer> kept;
-        kept.push_back(std::move(*keep));
-        uploads.submit(dev, queue, pool.get(), cb, std::move(kept), keep_bytes);
+        if (keep) kept.push_back(std::move(*keep));
+        uploads.submit(dev, queue, pool.get(), cb, std::move(kept), keep_bytes, std::move(hold));
         if (!upload_limit_old()) limit_uploads(uploads);
         return;
     }

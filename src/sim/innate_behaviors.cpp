@@ -6,7 +6,7 @@ namespace omc::sim {
 
 bool innate_switched_off(const BehaviorInstance& b) {
     static const bool kOld = std::getenv("OMC_INNATE_DISABLED_OLD") != nullptr;
-    return b.innate_full && b.disabled && !kOld;
+    return b.switched_off || (b.innate_full && b.disabled && !kOld);
 }
 
 bool innate_stats_old() {
@@ -57,6 +57,33 @@ void World::refresh_morph_behaviors(Unit& u) const {
         if (!b.dis_roots.empty() || (b.innate_full && b.off_constructing)) b.disabled = !innate_enabled(u, b);
     }
     sync_innate_stats(u);
+}
+
+bool World::owner_need_met(const Unit& u, const ValidatorOp& need) const {
+    if (!rules_.requirement_gate || u.player < 0) return need.owner_need != 0;
+    if (!in_step_) return rules_.requirement_gate(u.player, need.requirement);
+    if (owner_needs_tick_ != tick_) {
+        owner_needs_.clear();
+        owner_needs_tick_ = tick_;
+    }
+    for (const OwnerNeed& n : owner_needs_)
+        if (n.player == u.player && n.requirement == need.requirement) return n.met;
+    const bool met = rules_.requirement_gate(u.player, need.requirement);
+    owner_needs_.push_back({u.player, need.requirement, met});
+    return met;
+}
+
+bool World::owner_needs_met(const Unit& u, const BehaviorInstance& b) const {
+    for (const std::uint16_t r : b.dis_roots)
+        if (b.dis_ops[r].owner_need >= 0 && !owner_need_met(u, b.dis_ops[r])) return false;
+    return true;
+}
+
+Fixed World::behavior_life_regen(const Unit& u) {
+    Fixed s;
+    for (const BehaviorInstance& b : u.behaviors)
+        if (b.life_regen.raw() != 0 && !b.disabled && behavior_live(b)) s = s + b.life_regen;
+    return s;
 }
 
 static bool innate_attack_speed_old() {

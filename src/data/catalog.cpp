@@ -144,17 +144,18 @@ void Catalog::merge(XmlNode root) {
     resolved_cache_.clear();
     resolved_copies_.clear();
     burrowed_forms_.clear();
+    weapon_switches_.clear();
 }
 
 const Catalog::Entry* Catalog::find(const std::string& family,
                                     const std::string& id) const {
-    auto fit = families_.find(family);
-    if (fit == families_.end()) return nullptr;
-    auto it = fit->second.find(id);
-    return it == fit->second.end() ? nullptr : &it->second;
+    if (auto fit = families_.find(family); fit != families_.end())
+        if (auto it = fit->second.find(id); it != fit->second.end()) return &it->second;
+    return under_ ? under_->find(family, id) : nullptr;
 }
 
 std::vector<std::string> Catalog::ids(const std::string& family) const {
+    if (under_) return under_->ids(family);
     auto oit = family_order_.find(family);
     if (oit == family_order_.end()) return {};
     return oit->second;
@@ -239,6 +240,8 @@ std::string Catalog::family_of(const std::string& tag) {
     if (tag.rfind("CButton", 0) == 0) return "CButton";
     if (tag.rfind("CTurret", 0) == 0) return "CTurret";
     if (tag.rfind("CTargetSort", 0) == 0) return "CTargetSort";
+    static std::mutex lock;
+    const std::lock_guard<std::mutex> hold(lock);
     if (tag.rfind("C", 0) == 0 &&
         std::find(unlisted_families_.begin(), unlisted_families_.end(), tag) ==
             unlisted_families_.end())
@@ -247,11 +250,13 @@ std::string Catalog::family_of(const std::string& tag) {
 }
 
 const std::string* Catalog::const_value(const std::string& id) const {
+    if (under_) return under_->const_value(id);
     auto it = consts_.find(id);
     return it == consts_.end() ? nullptr : &it->second;
 }
 
 const std::vector<core::XmlNode>& Catalog::singleton_fields(const std::string& family) const {
+    if (under_) return under_->singleton_fields(family);
     static const std::vector<core::XmlNode> kEmpty;
     auto it = singletons_.find(family);
     return it == singletons_.end() ? kEmpty : it->second;
@@ -259,6 +264,7 @@ const std::vector<core::XmlNode>& Catalog::singleton_fields(const std::string& f
 
 std::optional<std::string> Catalog::tag_default_scalar(const std::string& tag,
                                                        const std::string& field) const {
+    if (under_) return under_->tag_default_scalar(tag, field);
     auto it = tag_defaults_.find(tag);
     if (it == tag_defaults_.end()) return std::nullopt;
     for (auto f = it->second.rbegin(); f != it->second.rend(); ++f) {
@@ -303,7 +309,7 @@ std::vector<Catalog::NodeSlot> Catalog::resolve_node_slots(const std::string& fa
     static thread_local int parent_depth = 0;
     if (!e->parent.empty() && e->parent != id && parent_depth < 64) {
         ++parent_depth;
-        try { base = resolve_node_slots(family, e->parent, field, self); } catch (...) { --parent_depth; throw; }
+        try { base = ground().resolve_node_slots(family, e->parent, field, self); } catch (...) { --parent_depth; throw; }
         --parent_depth;
     }
 
@@ -381,6 +387,10 @@ std::vector<Catalog::NodeSlot> Catalog::resolve_node_slots(const std::string& fa
 }
 
 const core::XmlNodeList& Catalog::resolve_chain(const std::string& family, const std::string& id) const {
+    if (under_) {
+        const auto own = families_.find(family);
+        if (own == families_.end() || !own->second.count(id)) return under_->resolve_chain(family, id);
+    }
     std::unique_lock<std::recursive_mutex> hold(share_mutex(), std::defer_lock);
     if (g_catalog_shares.load(std::memory_order_acquire) > 0) hold.lock();
     std::string key = family + "\x1f" + id;
@@ -395,7 +405,7 @@ const core::XmlNodeList& Catalog::resolve_chain(const std::string& family, const
         resolved_cache_.emplace(key, core::XmlNodeList{});
         if (!e->parent.empty() && e->parent != id) {
             const std::string& pf = find(family, e->parent) ? family : sibling_actor_family(family, e->parent);
-            const auto& base = resolve_chain(pf, e->parent);
+            const auto& base = ground().resolve_chain(pf, e->parent);
             if (kCopies) for (const XmlNode& n : base) copies.push_back(n);
             else out.append(base);
         }
@@ -411,6 +421,7 @@ const core::XmlNodeList& Catalog::resolve_chain(const std::string& family, const
 
 std::string Catalog::sibling_actor_family(const std::string& family, const std::string& id) const {
     if (family.rfind("CActor", 0) != 0) return family;
+    if (under_) return under_->sibling_actor_family(family, id);
     const std::string* best = nullptr;
     for (const auto& [name, ids] : families_)
         if (name != family && name.rfind("CActor", 0) == 0 && ids.count(id) && (!best || name < *best)) best = &name;

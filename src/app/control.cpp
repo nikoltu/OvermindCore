@@ -225,19 +225,43 @@ std::vector<Control::RayHit> Control::ray_hits(const sim::World& world, const Sc
     return out;
 }
 
+static bool stands_in_front(const PickVolumes& bodies, std::uint32_t id, const float o[3], const float d[3], float t) {
+    std::vector<PickVolume> vols;
+    if (!bodies.volumes(id, vols)) return false;
+    const float far_end[3] = {o[0] + d[0], o[1] + d[1], o[2] + d[2]}, back[3] = {-d[0], -d[1], -d[2]};
+    for (const PickVolume& v : vols) {
+        const float left = ray_volume_t(v, far_end, back);
+        if (left <= 0.0f || 1.0f - left > t) return false;
+    }
+    return !vols.empty();
+}
+
+bool Control::order_pick_old() {
+    static const bool old = std::getenv("OMC_ORDER_PICK_OLD") != nullptr;
+    return old;
+}
+
 std::uint32_t Control::click_pick(const sim::World& world, const ScreenPoint& p, ClickRule rule) const {
+    return volume_pick(world, p, rule, [&](const sim::Unit& u) {
+        return !hidden_from(world, u, player_) && (!u.script_state(sim::kScriptUnselectable) || pick_unselectable_);
+    });
+}
+
+std::uint32_t Control::volume_pick(const sim::World& world, const ScreenPoint& p, ClickRule rule, const std::function<bool(const sim::Unit&)>& seen, float* at) const {
+    static const bool front_old = std::getenv("OMC_PICK_FRONT_OLD") != nullptr;
     std::uint32_t best = kNoTarget;
-    float best_t = 0.0f;
+    float best_t = 0.0f, best_near = 0.0f, front_size = 0.0f;
     int best_rank = 0;
+    std::vector<RayHit> whole;
     for (const RayHit& h : ray_hits(world, p)) {
         const sim::Unit& u = world.units()[h.id];
-        if (hidden_from(world, u, player_)) continue;
+        if (!seen(u)) continue;
         int rank = 0;
         float t = h.t;
         if (rule == ClickRule::TightFirst) {
             rank = h.tight ? 0 : 1;
             if (h.tight) t = h.tight_t;
-            if (h.whole > 0.0f) rank = 2, t = h.whole;
+            if (h.whole > 0.0f) rank = 2, t = h.whole, whole.push_back(h);
         } else if (rule == ClickRule::OwnFirst) {
             rank = u.player == player_ ? 0 : 1;
         } else if (rule == ClickRule::TightOnly) {
@@ -250,8 +274,19 @@ std::uint32_t Control::click_pick(const sim::World& world, const ScreenPoint& p,
         if (best == kNoTarget || rank < best_rank || (rank == best_rank && t < best_t)) {
             best = h.id;
             best_t = t;
+            best_near = h.t;
             best_rank = rank;
         }
+    }
+    if (at) *at = best_near;
+    float o[3], d[3];
+    if (front_old || best == kNoTarget || best_rank == 2 || whole.empty() || !view_ray(p, o, d)) return best;
+    for (const RayHit& h : whole) {
+        if (front_size > 0.0f && h.whole >= front_size) continue;
+        if (h.t >= best_near || !stands_in_front(*volumes_, h.id, o, d, best_near)) continue;
+        best = h.id;
+        front_size = h.whole;
+        if (at) *at = h.t;
     }
     return best;
 }
@@ -331,7 +366,7 @@ std::vector<uint32_t> Control::box_select_672(const sim::World& world, const Scr
     std::vector<Foreign> foreign;
     auto rank_of = [&](const sim::Unit& u) { return box_rules_.rank ? box_rules_.rank(u) : 0; };
     for (const sim::Unit& u : world.units()) {
-        if (!u.alive || u.unselectable || u.in_gas_structure) continue;
+        if (!u.alive || u.no_select() || u.in_gas_structure) continue;
         if (sim::World::not_drawn(u)) continue;
         if (u.loaded && world.cargo_hidden()) continue;
         if (u.hidden) continue;
@@ -408,7 +443,7 @@ std::vector<uint32_t> Control::box_select(const sim::World& world, const ScreenR
     bool have_foreign = false;
     const float cxr = 0.5f * (minx + maxx), cyr = 0.5f * (miny + maxy);
     for (const sim::Unit& u : world.units()) {
-        if (!u.alive || u.unselectable) continue;
+        if (!u.alive || u.no_select()) continue;
         if ((u.loaded && world.cargo_hidden()) || u.hidden) continue;
         const bool own = u.player == player_;
         if (!own && u.player < 0) continue;
@@ -546,8 +581,13 @@ float column_t(const Control& c, const sim::Unit& u, const float o[3], const flo
     return capsule_t(lo, d, r, half - r);
 }
 
+bool pick_bounds_old() {
+    static const bool old = std::getenv("OMC_PICK_BOUNDS_OLD") != nullptr;
+    return old;
+}
+
 template <class Seen>
-uint32_t drawn_body_at(const Control& c, const sim::World& world, const ScreenPoint& p, Seen&& seen) {
+uint32_t drawn_body_at(const Control& c, const sim::World& world, const ScreenPoint& p, float* at, Seen&& seen) {
     uint32_t best = kNoTarget;
     int best_rank = 0;
     float best_t = 0.0f;
@@ -557,25 +597,75 @@ uint32_t drawn_body_at(const Control& c, const sim::World& world, const ScreenPo
         best_rank = rank;
         best_t = t;
     };
-    for (const Control::RayHit& h : c.ray_hits(world, p))
+    if (!Control::order_pick_old()) best = c.volume_pick(world, p, Control::ClickRule::TightFirst, seen, &best_t);
+    else for (const Control::RayHit& h : c.ray_hits(world, p))
         if (seen(world.units()[h.id])) offer(h.id, h.tight ? 0 : 1, h.tight ? h.tight_t : h.t);
     float o[3], d[3];
-    if (best != kNoTarget || !c.view_ray(p, o, d)) return best;
+    if ((pick_bounds_old() && best != kNoTarget) || !c.view_ray(p, o, d)) return best;
+    const bool struck = best != kNoTarget;
+    if (!struck) {
+        const auto drawn = [&](std::uint32_t id) { return !world.units()[id].unselectable && seen(world.units()[id]) && c.reached_by_foot(id); };
+        best = c.drawn_body(world, o, d, drawn, best_t);
+        if (best != kNoTarget) {
+            if (at) *at = best_t;
+            return best;
+        }
+    }
+    std::vector<PickVolume> box;
     for (const sim::Unit& u : world.units()) {
-        if (!u.alive || u.player < 0 || u.unselectable || u.loaded || u.in_gas_structure || sim::World::not_drawn(u) || !seen(u)) continue;
+        if (!u.alive || u.unselectable || u.loaded || u.in_gas_structure || sim::World::not_drawn(u) || !seen(u)) continue;
+        box.clear();
+        if (!pick_bounds_old() && c.body_bounds(u.id, box)) {
+            for (const PickVolume& v : box) {
+                const float t = ray_volume_t(v, o, d);
+                if (t > 0.0f && (best == kNoTarget || t < best_t)) offer(u.id, best == kNoTarget ? 2 : best_rank, t);
+            }
+            continue;
+        }
+        if (struck || u.player < 0) continue;
         const float t = column_t(c, u, o, d);
         if (t >= 0.0f && !c.body_has_volumes(u.id)) offer(u.id, 2, t);
     }
+    if (at) *at = best_t;
     return best;
 }
 
 }
 
+std::uint32_t Control::drawn_body(const sim::World& world, const float o[3], const float d[3], const std::function<bool(std::uint32_t)>& wanted, float& t) const {
+    static const bool kOld = std::getenv("OMC_PICK_DRAWN_OLD") != nullptr;
+    if (kOld || !volumes_) return kNoTarget;
+    const auto stands = [&](std::uint32_t id) {
+        if (id >= world.units().size()) return false;
+        const sim::Unit& u = world.units()[id];
+        return u.alive && !u.loaded && !u.in_gas_structure && !sim::World::not_drawn(u) && pick_allowed(id) && wanted(id);
+    };
+    return volumes_->drawn_at(o, d, stands, &t);
+}
+
+std::uint32_t Control::drawn_pick(const sim::World& world, const ScreenPoint& p) const {
+    float o[3], d[3], t = 0.0f;
+    if (!volumes_ || !view_ray(p, o, d)) return kNoTarget;
+    return drawn_body(world, o, d, [&](std::uint32_t id) {
+        const sim::Unit& u = world.units()[id];
+        return !u.hidden && !u.no_select() && !body_has_volumes(id) && !hidden_from(world, u, player_);
+    }, t);
+}
+
+uint32_t Control::front_body(const sim::World& world, const ScreenPoint& p, float* t) const {
+    static const bool kBodyOld = std::getenv("OMC_PICK_BODY_OLD") != nullptr;
+    if (kBodyOld) return kNoTarget;
+    return drawn_body_at(*this, world, p, t, [&](const sim::Unit& u) {
+        if (u.hidden) return false;
+        if (u.player == player_) return true;
+        return !hidden_from(world, u, player_) && (!pick_seen_ || pick_seen_(u));
+    });
+}
+
 uint32_t Control::pick_target(const sim::World& world, const ScreenPoint& p) const {
     static const bool kHostileOld = std::getenv("OMC_PICK_HOSTILE_OLD") != nullptr;
-    static const bool kBodyOld = std::getenv("OMC_PICK_BODY_OLD") != nullptr;
     auto wanted = [&](const sim::Unit& u) {
-        if (!u.alive || u.player == player_ || u.resource_left > 0) return false;
+        if (!u.alive || u.player == player_ || u.resource_left > 0 || u.no_target()) return false;
         if ((u.loaded && world.cargo_hidden()) || u.hidden) return false;
         if (u.is_gas && u.player < 0 && world.gas_harvest_ordered()) return false;
         if (!kHostileOld) {
@@ -585,14 +675,66 @@ uint32_t Control::pick_target(const sim::World& world, const ScreenPoint& p) con
         }
         return true;
     };
-    if (!kBodyOld) {
-        const uint32_t body = drawn_body_at(*this, world, p, [&](const sim::Unit& u) {
-            if (u.hidden) return false;
-            if (u.player == player_) return true;
-            return !hidden_from(world, u, player_) && (!pick_seen_ || pick_seen_(u));
-        });
-        if (body != kNoTarget && wanted(world.units()[body]) && !(world.units()[body].player < 0 && world.is_invulnerable(world.units()[body]))) return body;
+    float front_t = 0.0f, o[3], d[3];
+    const uint32_t body = front_body(world, p, &front_t);
+    if (body != kNoTarget && wanted(world.units()[body])) return body;
+    Fixed gx, gy;
+    if (!ground_point(world, p, gx, gy)) return kNoTarget;
+    bool covered = false;
+    if (body != kNoTarget && !pick_bounds_old() && view_ray(p, o, d)) {
+        const sim::Unit& f = world.units()[body];
+        covered = f.player == player_ || f.resource_left > 0 || (player_ >= 0 && f.player >= 0 && world.are_allied(f.player, player_));
     }
+    auto behind = [&](const sim::Unit& u) {
+        const float x = float(u.x.to_double()), y = float(u.y.to_double());
+        const float t = (x - o[0]) * d[0] + (y - o[1]) * d[1] + (ground_z(x, y) - o[2]) * d[2];
+        return t > front_t * (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+    };
+
+    uint32_t best = kNoTarget;
+    Fixed best_d2;
+    for (const sim::Unit& u : world.units()) {
+        if (!wanted(u) || (covered && behind(u))) continue;
+        Fixed r = std::max(u.radius, pick_radius_);
+        Fixed dx = u.x - gx, dy = u.y - gy;
+        Fixed d2 = dx * dx + dy * dy;
+        if (d2 > r * r || !reached_by_foot(u.id)) continue;
+        if (best == kNoTarget || d2 < best_d2) {
+            best = u.id;
+            best_d2 = d2;
+        }
+    }
+    return best;
+}
+
+uint32_t Control::pick_ally(const sim::World& world, const ScreenPoint& p) const {
+    auto wanted = [&](const sim::Unit& u) {
+        if (!u.alive || u.resource_left > 0 || !world.are_allied(u.player, player_) || u.no_target()) return false;
+        return !(u.loaded && world.cargo_hidden()) && !u.hidden;
+    };
+    const uint32_t body = front_body(world, p);
+    if (body != kNoTarget && wanted(world.units()[body])) return body;
+    Fixed gx, gy;
+    if (!ground_point(world, p, gx, gy)) return kNoTarget;
+    uint32_t best = kNoTarget;
+    Fixed best_d2;
+    for (const sim::Unit& u : world.units()) {
+        if (!wanted(u)) continue;
+        const Fixed r = std::max(u.radius, pick_radius_);
+        const Fixed dx = u.x - gx, dy = u.y - gy, d2 = dx * dx + dy * dy;
+        if (d2 > r * r || !reached_by_foot(u.id)) continue;
+        if (best == kNoTarget || d2 < best_d2) { best = u.id; best_d2 = d2; }
+    }
+    return best;
+}
+
+uint32_t Control::pick_own(const sim::World& world, const ScreenPoint& p) const {
+    auto wanted = [&](const sim::Unit& u) {
+        if (!u.alive || u.player != player_ || u.resource_left > 0 || u.no_select()) return false;
+        return !(u.loaded && world.cargo_hidden()) && !u.hidden;
+    };
+    const uint32_t body = front_body(world, p);
+    if (body != kNoTarget && wanted(world.units()[body])) return body;
     Fixed gx, gy;
     if (!ground_point(world, p, gx, gy)) return kNoTarget;
 
@@ -603,44 +745,7 @@ uint32_t Control::pick_target(const sim::World& world, const ScreenPoint& p) con
         Fixed r = std::max(u.radius, pick_radius_);
         Fixed dx = u.x - gx, dy = u.y - gy;
         Fixed d2 = dx * dx + dy * dy;
-        if (d2 > r * r) continue;
-        if (best == kNoTarget || d2 < best_d2) {
-            best = u.id;
-            best_d2 = d2;
-        }
-    }
-    return best;
-}
-
-uint32_t Control::pick_ally(const sim::World& world, const ScreenPoint& p) const {
-    Fixed gx, gy;
-    if (!ground_point(world, p, gx, gy)) return kNoTarget;
-    uint32_t best = kNoTarget;
-    Fixed best_d2;
-    for (const sim::Unit& u : world.units()) {
-        if (!u.alive || u.resource_left > 0 || !world.are_allied(u.player, player_)) continue;
-        if ((u.loaded && world.cargo_hidden()) || u.hidden) continue;
-        const Fixed r = std::max(u.radius, pick_radius_);
-        const Fixed dx = u.x - gx, dy = u.y - gy, d2 = dx * dx + dy * dy;
-        if (d2 > r * r) continue;
-        if (best == kNoTarget || d2 < best_d2) { best = u.id; best_d2 = d2; }
-    }
-    return best;
-}
-
-uint32_t Control::pick_own(const sim::World& world, const ScreenPoint& p) const {
-    Fixed gx, gy;
-    if (!ground_point(world, p, gx, gy)) return kNoTarget;
-
-    uint32_t best = kNoTarget;
-    Fixed best_d2;
-    for (const sim::Unit& u : world.units()) {
-        if (!u.alive || u.player != player_ || u.resource_left > 0 || u.unselectable) continue;
-        if ((u.loaded && world.cargo_hidden()) || u.hidden) continue;
-        Fixed r = std::max(u.radius, pick_radius_);
-        Fixed dx = u.x - gx, dy = u.y - gy;
-        Fixed d2 = dx * dx + dy * dy;
-        if (d2 > r * r) continue;
+        if (d2 > r * r || !reached_by_foot(u.id)) continue;
         if (best == kNoTarget || d2 < best_d2) {
             best = u.id;
             best_d2 = d2;
@@ -650,17 +755,20 @@ uint32_t Control::pick_own(const sim::World& world, const ScreenPoint& p) const 
 }
 
 uint32_t Control::pick_resource(const sim::World& world, const ScreenPoint& p) const {
+    auto wanted = [](const sim::Unit& u) { return u.alive && u.resource_left > 0; };
+    const uint32_t body = front_body(world, p);
+    if (body != kNoTarget && wanted(world.units()[body])) return body;
     Fixed gx, gy;
     if (!ground_point(world, p, gx, gy)) return kNoTarget;
 
     uint32_t best = kNoTarget;
     Fixed best_d2;
     for (const sim::Unit& u : world.units()) {
-        if (!u.alive || u.resource_left <= 0) continue;
+        if (!wanted(u)) continue;
         Fixed r = std::max(u.radius, pick_radius_);
         Fixed dx = u.x - gx, dy = u.y - gy;
         Fixed d2 = dx * dx + dy * dy;
-        if (d2 > r * r) continue;
+        if (d2 > r * r || !reached_by_foot(u.id)) continue;
         if (best == kNoTarget || d2 < best_d2) {
             best = u.id;
             best_d2 = d2;

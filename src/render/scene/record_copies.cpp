@@ -3,6 +3,8 @@
 #include <cmath>
 #include <cstdlib>
 
+#include "omc/render/look_env.hpp"
+
 namespace omc::render {
 
 void SceneRenderer::copy_depth(const FrameRecord& fr) {
@@ -52,7 +54,7 @@ void SceneRenderer::plan_copies(FrameRecord& fr) {
     }
     fr.copies_after = record_switches().displace_copy_after && fr.need_copy && displacer_drawn;
     fr.first_copy = fr.need_copy && (record_switches().pass_cut_old || fr.refracts || !fr.copies_after);
-    fr.one_cut = !record_switches().pass_cut_old && fr.copies_after && !fr.refracts && !fr.ssao_on && !writes_depth;
+    fr.one_cut = !record_switches().pass_cut_old && fr.copies_after && !fr.refracts && !fr.ssao_on && !writes_depth && !fr.soft_mesh.depth && fr.volumes.empty();
 }
 
 void SceneRenderer::record_ssao(const FrameRecord& fr) {
@@ -88,14 +90,17 @@ void SceneRenderer::record_ssao(const FrameRecord& fr) {
     vkCmdSetViewport(cmd, 0, 1, &avp);
     vkCmdSetScissor(cmd, 0, 1, &asc);
     const float th = std::tan(cam.fovy * 0.5f);
-    static const float kAoSamples = std::getenv("OMC_SSAO_SAMPLES") ? float(std::atof(std::getenv("OMC_SSAO_SAMPLES"))) : 16.0f;
-    static const float kAoRadiusScale = std::getenv("OMC_SSAO_RADIUS") ? float(std::atof(std::getenv("OMC_SSAO_RADIUS"))) : 1.0f;
-    static const float kAoUnit = std::getenv("OMC_SSAO_UNIT") ? float(std::atof(std::getenv("OMC_SSAO_UNIT"))) : 1.0f;
-    static const float kAoLimiter = std::getenv("OMC_SSAO_LIMITER") ? float(std::atof(std::getenv("OMC_SSAO_LIMITER"))) : 0.0f;
-    static const bool kAoDetail = std::getenv("OMC_SSAO_NO_DETAIL") == nullptr;
+    const float kAoSamplesEnv = look_number(OMC_LOOK_ENV("OMC_SSAO_SAMPLES"), 0.0f);
+    const int ao_level_samples = tun_.live_quality ? render_quality().ssao_samples() : 0;
+    const float ao_samples = kAoSamplesEnv > 0.0f ? kAoSamplesEnv : ao_level_samples > 0 ? float(ao_level_samples) : 16.0f;
+    const bool per_pixel = ao_samples > 16.0f || OMC_LOOK_ENV("OMC_SSAO_NOISE_OLD");
+    const float kAoRadiusScale = look_number(OMC_LOOK_ENV("OMC_SSAO_RADIUS"), 1.0f);
+    const float kAoUnit = look_number(OMC_LOOK_ENV("OMC_SSAO_UNIT"), 1.0f);
+    const float kAoLimiter = look_number(OMC_LOOK_ENV("OMC_SSAO_LIMITER"), 0.0f);
+    const bool kAoDetail = OMC_LOOK_ENV("OMC_SSAO_NO_DETAIL") == nullptr;
     float apc[16] = {th * float(targets_.width) / float(targets_.height), th, cam.znear, cam.zfar,
                      tun_.ao_radius * 0.15f * kAoRadiusScale * kAoUnit, tun_.ao_power, tun_.ao_no_occlusion * kAoUnit, 0.0f,
-                     0.0f, kAoSamples, 0.01f * kAoUnit, kAoLimiter,
+                     0.0f, per_pixel ? -ao_samples : ao_samples, 0.01f * kAoUnit, kAoLimiter,
                      kAoDetail ? tun_.ao_detail_radius * 0.15f * kAoRadiusScale * kAoUnit : 0.0f, tun_.ao_detail_power,
                      tun_.ao_detail_no_occlusion * kAoUnit, 0.0f};
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipes_.tm_pipe_layout.get(), 0, 1, &targets_.tm_set, 0, nullptr);
@@ -141,11 +146,14 @@ void SceneRenderer::copy_colour(const FrameRecord& fr) {
 }
 
 void SceneRenderer::record_copies(FrameRecord& fr) {
-    const VkCommandBuffer cmd = fr.cmd;
     plan_copies(fr);
-    if ((fr.need_copy || fr.ssao_on || fr.need_depth) && !fr.one_cut) {
+    const bool cut = (fr.need_copy || fr.ssao_on || fr.need_depth) && !fr.one_cut;
+    if (cut) end_parts(fr);
+    const VkCommandBuffer cmd = fr.cmd;
+    if (cut) {
         vkCmdEndRenderPass(cmd);
         if (fr.need_depth) copy_depth(fr);
+        if (!fr.volumes.empty()) record_volumes(fr);
         if (fr.ssao_on) record_ssao(fr);
         if (fr.first_copy) copy_colour(fr);
         VkImageMemoryBarrier hb{};
@@ -178,7 +186,8 @@ void SceneRenderer::record_copies(FrameRecord& fr) {
     now().timer.mark(cmd, "gpu.copy_ao");
 }
 
-void SceneRenderer::copy_for_displacers(const FrameRecord& fr) {
+void SceneRenderer::copy_for_displacers(FrameRecord& fr) {
+    end_parts(fr);
     const VkCommandBuffer cmd = fr.cmd;
     vkCmdEndRenderPass(cmd);
     if (fr.one_cut && fr.need_depth) copy_depth(fr);

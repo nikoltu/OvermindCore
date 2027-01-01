@@ -67,10 +67,26 @@ int finger_px(float view_h) {
     return mm > 0.0f ? int(std::ceil(kFingerMm * view_h / mm)) : 0;
 }
 
+static bool g_old_contact = false;
+
+static bool begins_contact(const Gesture& g) { return g.kind == GestureKind::Press; }
+
+void forget_touch() {
+    g_old_contact = std::none_of(g_batch.gestures.begin(), g_batch.gestures.end(), begins_contact);
+    g_batch = TouchBatch{};
+    g_unread = false;
+}
+
 TouchBatch take_touch() {
     TouchBatch out = std::move(g_batch);
     g_batch = TouchBatch{};
     g_unread = false;
+    if (!g_old_contact) return out;
+    std::vector<Gesture>& all = out.gestures;
+    const auto next = std::find_if(all.begin(), all.end(), begins_contact);
+    g_old_contact = !out.gap && next == all.end();
+    if (out.gap) return out;
+    all.erase(std::remove_if(all.begin(), next, [](const Gesture& g) { return g.kind != GestureKind::Hover && g.kind != GestureKind::HoverEnd; }), next);
     return out;
 }
 

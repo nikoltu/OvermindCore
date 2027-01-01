@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <string>
 #include <vector>
 
@@ -91,6 +92,22 @@ std::string key_token(xcb_keysym_t s) {
     }
 }
 
+std::string move_name(xcb_keysym_t s, xcb_keysym_t pad) {
+    if (pad > kPad9 - 10 && pad <= kPad9) return "NumPad" + std::to_string(pad + 9 - kPad9);
+    if (s >= 'a' && s <= 'z') return std::string(1, char(s - 'a' + 'A'));
+    if (s >= '0' && s <= '9') return std::string(1, char(s));
+    switch (s) {
+        case kUp: return "Up";
+        case kDown: return "Down";
+        case kLeft: return "Left";
+        case kRight: return "Right";
+        case kCtrlL: case kCtrlR: return "Control";
+        case kShiftL: case kShiftR: return "Shift";
+        case kAltL: case kAltR: return "Alt";
+        default: return key_token(s);
+    }
+}
+
 std::uint32_t code_point(xcb_keysym_t s) {
     if ((s >= 0x20 && s <= 0x7E) || (s >= 0xA0 && s <= 0xFF)) return s;
     if (s >= kPadStar && s <= kPad9) return s - kPadFirst;
@@ -140,12 +157,21 @@ public:
     }
 
     void pump() override {
-        std::vector<Reply<xcb_generic_event_t>> events;
-        while (xcb_generic_event_t* e = xcb_poll_for_event(c_)) events.push_back(owned(e));
-        for (std::size_t i = 0; i < events.size(); ++i) {
-            const xcb_generic_event_t* next = i + 1 < events.size() ? events[i + 1].get() : nullptr;
-            if (next && repeats(events[i].get(), next)) take_key(*reinterpret_cast<const xcb_key_press_event_t*>(events[++i].get()), true, true);
-            else take(events[i].get());
+        const std::size_t waited = events_.size();
+        while (xcb_generic_event_t* e = xcb_poll_for_event(c_)) events_.push_back(owned(e));
+        static const bool old = std::getenv("OMC_KEY_AGAIN_OLD") != nullptr, quick_old = std::getenv("OMC_QUICK_CLICK_OLD") != nullptr;
+        const std::size_t later = !old && events_.size() > waited && (events_.back()->response_type & 0x7F) == XCB_KEY_RELEASE;
+        std::uint32_t turned = 0;
+        while (events_.size() > later) {
+            if (!quick_old && next_frame(*events_.front(), turned)) break;
+            const Reply<xcb_generic_event_t> e = std::move(events_.front());
+            events_.pop_front();
+            if (events_.size() > later && repeats(e.get(), events_.front().get())) {
+                take_key(*reinterpret_cast<const xcb_key_press_event_t*>(events_.front().get()), true, true);
+                events_.pop_front();
+            } else {
+                take(e.get());
+            }
         }
         if (xcb_connection_has_error(c_)) input.quit = true;
     }
@@ -225,6 +251,18 @@ private:
         return up->detail == down->detail && up->time == down->time;
     }
 
+    static bool next_frame(const xcb_generic_event_t& e, std::uint32_t& turned) {
+        const int type = e.response_type & 0x7F;
+        if (type == XCB_MOTION_NOTIFY) return turned != 0;
+        if (type != XCB_BUTTON_PRESS && type != XCB_BUTTON_RELEASE) return false;
+        const int button = reinterpret_cast<const xcb_button_press_event_t&>(e).detail;
+        if ((button >= 4 && button <= 7) || button > 9) return false;
+        const std::uint32_t bit = 1u << button;
+        if (turned & bit) return true;
+        turned |= bit;
+        return false;
+    }
+
     void take(const xcb_generic_event_t* e) {
         switch (e->response_type & 0x7F) {
             case XCB_KEY_PRESS: take_key(*reinterpret_cast<const xcb_key_press_event_t*>(e), true, false); break;
@@ -268,17 +306,17 @@ private:
             case 3: input.right = down; break;
             case 4: if (down) input.wheel += 1.0f; break;
             case 5: if (down) input.wheel -= 1.0f; break;
+            case 8: input.side[0] = down; break;
+            case 9: input.side[1] = down; break;
             default: break;
         }
     }
 
     void take_key(const xcb_key_press_event_t& e, bool down, bool repeat) {
         const xcb_keysym_t s = sym(e.detail, 0);
-        if (down && !repeat)
-            if (std::string token = key_token(s); !token.empty()) input.key_tokens.push_back(std::move(token));
         if (down && !(e.state & (XCB_MOD_MASK_CONTROL | XCB_MOD_MASK_1)))
             if (const std::uint32_t cp = code_point(typed(e.detail, e.state))) put_utf8(input.text, cp);
-        if (down && s >= 'a' && s <= 'z') input.key_char = char(s - 'a' + 'A');
+        omc::platform::take_key(input, {key_token(s), move_name(s, sym(e.detail, 1)), s >= 'a' && s <= 'z' ? char(s - 'a' + 'A') : char(0), s == kEscape, down, repeat});
         hold(s, down);
     }
 
@@ -299,7 +337,6 @@ private:
             case kCtrlL: case kCtrlR: input.ctrl = down; break;
             case kShiftL: case kShiftR: input.shift = down; break;
             case kAltL: case kAltR: input.alt = down; break;
-            case kEscape: if (down) input.esc = true; break;
             default:
                 if (s >= '0' && s <= '9') input.num[s - '0'] = down;
                 break;
@@ -310,7 +347,7 @@ private:
         input.active = false;
         for (const xcb_keysym_t s : {kUp, kDown, kLeft, kRight, kInsert, kDelete, kF4, kCtrlL, kShiftL, kAltL}) hold(s, false);
         for (const char s : {'t', 'b', 'h', 'x', 'p', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9'}) hold(xcb_keysym_t(s), false);
-        input.left = input.right = input.middle = false;
+        input.left = input.right = input.middle = input.side[0] = input.side[1] = false;
     }
 
     void show_cursor() {
@@ -373,6 +410,7 @@ private:
     xcb_keycode_t first_key_ = 0;
     int per_key_ = 0;
     std::vector<xcb_keysym_t> syms_;
+    std::deque<Reply<xcb_generic_event_t>> events_;
     DisplayInfo info_;
     DisplayWish applied_;
 };

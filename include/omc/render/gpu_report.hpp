@@ -14,6 +14,12 @@
 
 namespace omc::render {
 
+#if defined(__ANDROID__)
+inline constexpr bool kMobileBuild = true;
+#else
+inline constexpr bool kMobileBuild = false;
+#endif
+
 inline std::uint64_t device_local_mb(VkPhysicalDevice pd) {
     VkPhysicalDeviceMemoryProperties mp{};
     vkGetPhysicalDeviceMemoryProperties(pd, &mp);
@@ -30,7 +36,7 @@ struct TextureBudgetRow {
     std::uint64_t heap_below_mb, budget_mb;
 };
 
-inline constexpr TextureBudgetRow kMobileTextureBudgets[] = {{3072, 512}, {6144, 1024}, {8192, 2048}};
+inline constexpr TextureBudgetRow kMobileTextureBudgets[] = {{3072, 512}, {8192, 1024}};
 
 constexpr std::uint64_t texture_budget_for_heap(std::uint64_t heap_mb, bool mobile) {
     if (!mobile) return kNoTextureBudget;
@@ -74,16 +80,25 @@ inline std::string texture_choice_line(const TextureChoice& c) {
 
 inline const TextureChoice& texture_choice(VkPhysicalDevice pd) {
     static const TextureChoice choice = [pd] {
-#if defined(__ANDROID__)
-        constexpr bool mobile = true;
-#else
-        constexpr bool mobile = false;
-#endif
-        const TextureChoice c = choose_texture_budget(device_local_mb(pd), mobile);
+        const TextureChoice c = choose_texture_budget(device_local_mb(pd), kMobileBuild);
         std::fprintf(stderr, "%s\n", texture_choice_line(c).c_str());
         return c;
     }();
     return choice;
+}
+
+constexpr std::uint64_t picture_limit_for_heap(std::uint64_t heap_mb, bool mobile) {
+    const std::uint64_t budget = texture_budget_for_heap(heap_mb, mobile);
+    return budget != kNoTextureBudget ? budget : mobile ? kFullWorldTexturesMb : heap_mb / 2;
+}
+
+inline std::uint64_t picture_limit_mb(VkPhysicalDevice pd) {
+    static const std::uint64_t limit = [pd]() -> std::uint64_t {
+        if (std::getenv("OMC_PICTURE_LIMIT_OLD")) return 0;
+        if (const char* e = std::getenv("OMC_PICTURE_LIMIT_MB")) return std::uint64_t(std::max(0L, std::atol(e)));
+        return picture_limit_for_heap(device_local_mb(pd), kMobileBuild);
+    }();
+    return limit;
 }
 
 inline std::string gpu_memory_line() {

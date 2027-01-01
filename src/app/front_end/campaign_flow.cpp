@@ -2,15 +2,20 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 
+#include "omc/app/campaign_shelf.hpp"
 #include "omc/app/match_stats.hpp"
+#include "omc/app/mission_overlay.hpp"
 #include "omc/core/install_ids.hpp"
+#include "omc/sim/score.hpp"
 
 namespace omc::app {
 
 void CampaignFlow::read_flows(casc::Storage& store) {
     if (camp_flows_read) return;
     camp_flows_read = true;
+    mend_campaign_change();
     try {
         camp_flows = campaign::load_campaign_flow(store);
         for (const std::string& id : load_campaign_progress()) camp_done.insert(id);
@@ -23,9 +28,11 @@ void CampaignFlow::read_flows(casc::Storage& store) {
 void CampaignFlow::adopt_flows(std::vector<campaign::CampaignFlow> flows) {
     if (camp_flows_read) return;
     camp_flows_read = true;
+    mend_campaign_change();
     camp_flows = std::move(flows);
-    if (!camp_flows.empty())
-        for (const std::string& id : load_campaign_progress()) camp_done.insert(id);
+    if (camp_flows.empty()) return;
+    for (const std::string& id : load_campaign_progress()) camp_done.insert(id);
+    if (!campaign::native_switch("OMC_CAMPAIGN_PAGE_OLD")) camp_shown = load_campaign_shown();
 }
 
 const std::vector<ChallengeInfo>& CampaignFlow::read_challenges(casc::Storage& store) {
@@ -60,10 +67,34 @@ MissionStart CampaignFlow::mission_start(const OrderLog* saved) const {
     return s;
 }
 
+void CampaignFlow::note_page(MissionRecord& m) const {
+    m.page.reset();
+    if (!room_page || room_page->map_path != mission_map_path || campaign::native_switch("OMC_SAVE_PAGE_OLD")) return;
+    const campaign::MissionInfo& p = *room_page;
+    const campaign::LoadingText& t = p.loading_text;
+    m.page = LoadingNote{p.loading_image, p.title, p.subtitle, p.summary, t.text, last_loading.restart_help, p.loading_scale, t.anchor, t.x, t.y, t.w, t.h};
+}
+
+void CampaignFlow::take_page(const MissionRecord& m) {
+    if (!m.page || campaign::native_switch("OMC_SAVE_PAGE_OLD")) return;
+    const LoadingNote& n = *m.page;
+    campaign::MissionInfo p;
+    p.map_path = mission_map_path;
+    p.loading_image = n.image;
+    p.title = n.title;
+    p.subtitle = n.subtitle;
+    p.summary = n.summary;
+    p.loading_text = {n.text, n.x, n.y, n.w, n.h, n.anchor};
+    p.loading_scale = n.scale;
+    room_page = std::move(p);
+    last_loading.restart_help = n.help;
+}
+
 void CampaignFlow::restore(casc::Storage& store, const OrderLog& log) {
     const MissionRecord& m = log.mission;
     restarting = false;
     mission_map_path = log.map_id;
+    take_page(m);
     camp_active = m.campaign_active;
     camp_pick = m.campaign_active ? m.mission : std::string();
     if (camp_active && m.difficulty > 0) camp_difficulty = std::min(4, int(m.difficulty));
@@ -87,9 +118,17 @@ void CampaignFlow::enter(const std::string& map_path) {
 }
 
 void CampaignFlow::leave() {
+    if (!campaign::native_switch("OMC_LOADING_LEFT_OLD")) {
+        last_transition = campaign::MissionScript::Transition{};
+        last_loading = campaign::LoadingLayout{};
+    }
     restarting = false;
     camp_active = false;
     mission_map_path.clear();
+}
+
+void CampaignFlow::take_saved_difficulty() {
+    if (const int kept = saved_campaign_difficulty(); kept > 0) camp_difficulty = kept;
 }
 
 void CampaignFlow::select(int index) {
@@ -123,7 +162,7 @@ void CampaignFlow::keep_script_pages(const campaign::MissionScript& script) {
     save_campaign_shown(camp_shown);
 }
 
-static std::string tracked_value(const std::string& id, const StatLog* counted, int player) {
+static std::string tracked_value(const std::string& id, const StatLog* counted, int player, const sim::ScoreKeeper* score) {
     static const std::pair<const char*, StatTotal> kKnown[] = {{"UnitsKilledCount", StatTotal::UnitsKilled},
                                                                {"UnitsTrainedCount", StatTotal::UnitsTrained},
                                                                {"UnitsLostCount", StatTotal::UnitsLost},
@@ -132,10 +171,16 @@ static std::string tracked_value(const std::string& id, const StatLog* counted, 
                                                                {"StructuresLostCount", StatTotal::StructuresLost}};
     for (const auto& [name, total] : kKnown)
         if (counted && id == name) return std::to_string(std::llround(counted->total(player, total)));
+    static const bool old = std::getenv("OMC_VICTORY_COUNTER_OLD") != nullptr;
+    static const std::pair<const char*, std::int32_t sim::PlayerScore::*> kScored[] = {{"UnitsProduced", &sim::PlayerScore::units_produced},
+                                                                                       {"MineralsCurrent", &sim::PlayerScore::minerals},
+                                                                                       {"VespeneCurrent", &sim::PlayerScore::gas}};
+    for (const auto& [name, field] : kScored)
+        if (!old && score && id == name && player >= 0 && std::size_t(player) < score->players()) return std::to_string(score->player(player).*field);
     return {};
 }
 
-void CampaignFlow::keep_result(bool won, const StatLog* counted, int player) {
+void CampaignFlow::keep_result(bool won, const StatLog* counted, int player, const sim::ScoreKeeper* score) {
     last_mission_objectives.clear();
     last_mission_panel = MissionPanelRows{};
     last_transition = mission_match ? mission_match->script().transition() : campaign::MissionScript::Transition{};
@@ -149,8 +194,9 @@ void CampaignFlow::keep_result(bool won, const StatLog* counted, int player) {
         std::size_t next = 0;
         const auto tracked_until = [&](std::size_t line) {
             for (; next < vp.tracked.size() && std::size_t(std::max(0, vp.tracked_at[next])) <= line; ++next)
-                if (const std::string n = tracked_value(vp.tracked[next], counted, player); !n.empty())
+                if (const std::string n = tracked_value(vp.tracked[next], counted, player, score); !n.empty())
                     last_mission_panel.stats.emplace_back("@ScoreValue/Name/" + vp.tracked[next], n);
+                else last_mission_panel.uncounted.push_back(vp.tracked[next]);
         };
         for (const auto& st : vp.stats) {
             tracked_until(std::size_t(&st - vp.stats.data()));
@@ -160,7 +206,7 @@ void CampaignFlow::keep_result(bool won, const StatLog* counted, int player) {
     }
     if (mission_match)
         for (const campaign::MissionScript::Objective& o : mission_match->script().objectives()) {
-            if (o.destroyed || !o.shown || o.state <= 0 || o.name.empty()) continue;
+            if (o.destroyed || !mission_match->script().objective_shown(std::int64_t(&o - mission_match->script().objectives().data()) + 1, 1) || o.state <= 0 || o.name.empty()) continue;
             last_mission_objectives.push_back({strip_text_markup(o.name), o.state, o.primary});
         }
     std::stable_sort(last_mission_objectives.begin(), last_mission_objectives.end(),

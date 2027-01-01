@@ -11,6 +11,7 @@ std::string config_path();
 std::string get_config(const std::string& key);
 bool set_config(const std::string& key, const std::string& value);
 bool save_folder(const std::string& key, const std::string& folder, const char* done, std::string& note);
+bool config_started_empty();
 std::size_t config_read_count();
 std::size_t config_stat_count();
 

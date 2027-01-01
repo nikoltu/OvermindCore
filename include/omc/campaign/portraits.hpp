@@ -23,6 +23,8 @@ enum class PortraitEventType : std::uint8_t { Loaded, LoadFailed, AnimationFinis
 struct PortraitTalk {
     std::string speaker, model, animation;
     std::int64_t start_tick = 0;
+    std::string sound;
+    std::int64_t unit = -1;
 };
 
 std::optional<PortraitTalk> talk_of(const ConversationPlayer& talk);
@@ -36,17 +38,25 @@ struct PortraitFollow {
     bool hide_when_silent = false;
 };
 
+struct PortraitClip {
+    std::string name, animation;
+    bool holds = false;
+    std::int64_t start = 0;
+};
+
 struct Portrait {
     std::int32_t id = 0;
     PortraitSource source = PortraitSource::Model;
-    std::string model, camera;
+    std::string model, camera, light;
     DialogFilm film;
     DialogSize size;
     DialogPlace place;
     bool full_screen = false;
     std::string animation, idle;
     bool animation_loops = true;
-    std::int64_t animation_start = 0, animation_end = 0;
+    std::int64_t animation_start = 0, animation_end = 0, paused_at = -1;
+    bool turns = false;
+    std::int64_t turned_at = -1;
     DialogImage border, background, waiting;
     DialogColor background_color, tint;
     bool border_shown = true, background_shown = true;
@@ -62,6 +72,9 @@ struct Portrait {
     std::int64_t talk_start = 0;
     std::int64_t film_length = 0;
     bool film_reported = false;
+    bool holds = false;
+    std::string clip, closing;
+    PortraitClip base;
 
     bool shown(int player) const { return (visible & player_bit(player)) && !(following && follow.hide_when_silent && !talking); }
 };
@@ -110,6 +123,9 @@ public:
     bool set_size(std::int32_t id, std::int32_t w, std::int32_t h);
     bool set_full_screen(std::int32_t id, bool on);
     bool set_visible(std::int32_t id, PlayerMask players, bool on);
+    bool set_turns(std::int32_t id, bool on);
+    bool turn(std::int32_t id, std::int64_t tick);
+    bool appear(std::int32_t id, PlayerMask players, bool on, std::int64_t tick);
     bool set_border(std::int32_t id, const DialogImage& image);
     bool set_border_shown(std::int32_t id, bool on);
     bool set_background(std::int32_t id, const DialogImage& image, const DialogColor& color);
@@ -121,8 +137,11 @@ public:
     bool set_order(std::int32_t id, std::int32_t order);
     bool set_muted(std::int32_t id, bool on);
     bool set_offscreen(std::int32_t id, bool on);
+    bool set_paused(std::int32_t id, bool on, std::int64_t tick);
+    bool set_light(std::int32_t id, const std::string& light);
 
     bool play(std::int32_t id, const std::string& animation, bool loop, std::int64_t tick);
+    bool clip_message(std::int32_t id, const std::string& message, std::int64_t tick);
     bool set_idle(std::int32_t id, const std::string& animation, std::int64_t tick);
     bool follow(std::int32_t id, const PortraitFollow& how);
     bool unfollow(std::int32_t id, std::int64_t tick);
@@ -141,6 +160,8 @@ private:
     Portrait* find(std::int32_t id);
     std::int32_t add(Portrait p, DialogAnchor anchor, std::int32_t x, std::int32_t y, std::int32_t w, std::int32_t h);
     void start(Portrait& p, const std::string& animation, bool loop, std::int64_t tick);
+    void start_base(Portrait& p, std::int64_t tick);
+    void resume_base(Portrait& p, std::int64_t tick);
     void reload(Portrait& p);
     void hear(Portrait& p, const std::vector<PortraitTalk>& talks, std::int64_t tick);
 

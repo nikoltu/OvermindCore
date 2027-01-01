@@ -1,4 +1,5 @@
 #include "omc/app/recording_list.hpp"
+#include "omc/campaign/mission_script.hpp"
 #include "omc/app/shell_screens.hpp"
 #include "omc/app/shell_scene_lease.hpp"
 #include "omc/platform/file.hpp"
@@ -55,7 +56,8 @@ static bool replays_old_look(Ui& ui, ShellCtx& ctx) {
     int sel = ctx.selected_recording();
     if (saves) sel = st.num.count("replays/save_sel") ? st.num["replays/save_sel"] : -1;
     std::string& kept = st.str["replays/kept"];
-    sel = kept_row(rows, sel, kept);
+    sel = chosen_row(rows, sel, kept, st.num["replays/lost"]);
+    if (!row_choice_old() && sel < 0 && st.modal == "replays/delete") st.modal.clear();
     const Rect vp = ui.at(kList);
     if (rows.empty()) {
         ui.fill(vp, v2::kSurface1);
@@ -78,7 +80,7 @@ static bool replays_old_look(Ui& ui, ShellCtx& ctx) {
             else if (r.map_missing) o.tag = "MAP MISSING";
             if (ui.item(r.name, rr, i == sel, "", o)) {
                 sel = i;
-                open_now = ui.double_clicked();
+                open_now = pressed_twice(ui.double_clicked(), r.path, kept);
             }
             const theme::Rgb c = i == sel ? v2::kTextHi : v2::kTextBody;
             const auto col = [&](float x0, float x1, const std::string& s) {
@@ -91,7 +93,7 @@ static bool replays_old_look(Ui& ui, ShellCtx& ctx) {
         }
         ui.list_end();
         ui.scrollbar("replays/list", ui.at(L::kScrollbar));
-        kept = ctx.recordings_fresh() ? row_path(rows, sel) : std::string();
+        kept = path_to_keep(rows, sel, ctx.recordings_fresh(), kept);
         if (saves) st.num["replays/save_sel"] = sel;
         else ctx.select_recording(sel);
         if (open_now && sel >= 0 && rows[std::size_t(sel)].readable && !rows[std::size_t(sel)].map_missing) {
@@ -339,7 +341,7 @@ bool replay_rows(Ui& ui, ShellCtx& ctx, const Rows& rows, int& sel, std::string&
         o.hint = r.path;
         if (ui.item(r.name, rr, i == sel, "", o)) {
             sel = i;
-            open_now = ui.double_clicked();
+            open_now = pressed_twice(ui.double_clicked(), r.path, kept);
         }
         const theme::Rgb c = i == sel ? v2::kTextHi : v2::kTextBody;
         const auto col = [&](float x0, float x1, const std::string& s, theme::Rgb cc) {
@@ -351,7 +353,7 @@ bool replay_rows(Ui& ui, ShellCtx& ctx, const Rows& rows, int& sel, std::string&
     }
     ui.list_end();
     ui.scrollbar("replays/list", ui.at(rp(814, 202, 6, 466)));
-    kept = ctx.recordings_fresh() ? row_path(rows, sel) : std::string();
+    kept = path_to_keep(rows, sel, ctx.recordings_fresh(), kept);
     ctx.select_recording(sel);
     if (open_now && sel >= 0 && rows[std::size_t(sel)].readable && !rows[std::size_t(sel)].map_missing && !rows[std::size_t(sel)].foreign) {
         const std::string path = rows[std::size_t(sel)].path;
@@ -369,15 +371,21 @@ void replay_details(Ui& ui, ShellCtx& ctx, const ShellCtx::RecordingRow* cur) {
     };
     const Rect pic = ui.at(rp(856, 200, 367, 146));
     box(pic);
-    ui.image(pic.inset(ui.px(4.0f)), map_index >= 0 ? ctx.map_preview(map_index) : nullptr, draw::Fit::Contain,
+    const bool old = campaign::native_switch("OMC_REPLAY_PICTURE_OLD");
+    const IconAtlas::Icon* shot = old || cur->image.empty() ? nullptr : ctx.data_image(cur->image);
+    ui.publish_region("replays/picture", pic, shot ? cur->image : std::string());
+    if (shot) ui.image(pic.inset(ui.px(4.0f)), shot, draw::Fit::Cover, "", 0.0f);
+    else ui.image(pic.inset(ui.px(4.0f)), map_index >= 0 ? ctx.map_preview(map_index) : nullptr, draw::Fit::Contain,
              cur->map_missing ? "Map not in the library" : "No preview in this map", 8.0f);
     const auto line = [&](float y, const std::string& s, theme::Type t, theme::Rgb c, Align a = Align::Left) { ui.text(ui.at(rp(868, y, 343, 20)), s, t, c, a); };
     box(ui.at(rp(856, 350, 367, 92)));
     line(356, cur->readable ? cur->map : cur->name, v2::kBody, v2::kTextHi);
     if (cur->readable) {
         line(380, "Duration:  " + clock_text(cur->ticks, ctx.ticks_per_second()), v2::kSmall, v2::kTextBody);
-        line(398, "Version:  " + (cur->old_build && !cur->version.empty() ? cur->version : std::string("Current")), v2::kSmall,
-             v2::kTextBody);
+        const std::string mark = old || cur->foreign ? std::string() : save_version_mark(compare_save_version(cur->version, ctx.version()));
+        const std::string version = !mark.empty() ? (cur->version.empty() ? mark : cur->version + " (" + mark + ")") : cur->old_build && !cur->version.empty() ? cur->version : "Current";
+        line(398, "Version:  " + version, v2::kSmall, mark.empty() ? v2::kTextBody : v2::kWarn);
+        ui.publish_region("replays/version", ui.at(rp(868, 398, 343, 20)), version);
         line(416, short_date(cur->date), v2::kSmall, v2::kTextMuted);
     } else {
         line(380, "This file does not read as a recording.", v2::kSmall, v2::kErr);
@@ -471,10 +479,16 @@ bool screen_replays(Ui& ui, ShellCtx& ctx) {
 
     int sel = ctx.selected_recording();
     std::string& kept = st.str["replays/kept"];
-    sel = kept_row(rows, sel, kept);
-    if (sel < 0 && !rows.empty() && !st.num["replays/none"]) {
+    int& lost = st.num["replays/lost"];
+    sel = chosen_row(rows, sel, kept, lost);
+    if (!row_choice_old() && sel < 0 && st.modal == "replays/delete") st.modal.clear();
+    std::string& first_pick = st.str["replays/first_pick"];
+    const bool foreign_pick = !row_choice_old() && sel > 0 && rows[std::size_t(sel)].foreign && !rows.front().foreign && rows[std::size_t(sel)].path == first_pick;
+    if (foreign_pick || (sel < 0 && !rows.empty() && !st.num["replays/none"] && !lost)) {
         sel = 0;
         ctx.select_recording(0);
+        kept.clear();
+        first_pick = rows.front().path;
     }
     files_line(ui, rows);
     if (rows.empty()) no_replays(ui, ctx, dir);

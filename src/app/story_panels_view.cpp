@@ -4,6 +4,8 @@
 #include <cmath>
 #include <cstdlib>
 
+#include "omc/app/panel_label.hpp"
+
 namespace omc::app {
 
 using campaign::StoryAccess;
@@ -682,7 +684,7 @@ struct StoryPanelsView::Build : console::Pen {
     void from_template(const StoryTemplate& t0) const {
         const float s = float(v.h_) / t0.ref_height;
         std::vector<ui::PaintProps> props;
-        std::vector<ui::SolvedFrame> frames = ui::solve_layout(t0.root, {0, 0, float(v.w_) / s, t0.ref_height}, t0.options, &props);
+        std::vector<ui::SolvedFrame> frames = ui::solve_layout(t0.root, {0, 0, float(v.w_) / s, t0.ref_height}, panel_solve_options(t0.glue, t0.options, s), &props);
         const StoryEntry* e = entry(v.shown_);
         const std::vector<std::int32_t> ids = rows(), tabs = m.visible_entries(v.player_, StoryKind::Category);
         int per_page = 0;

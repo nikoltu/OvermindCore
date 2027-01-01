@@ -368,7 +368,7 @@ void button_connectors(RetailGlue& glue, const MenuFrameTarget& t, const ui::Rec
     if (result_art_old() || glue.skin() == "Prot") return;
     const ui::PaintImage im = glue.image("@@UI/InGameFrameMenuButtonConnector");
     if (!im.ok()) return;
-    const float k = float(t.h) / RetailGlue::kRefH;
+    const float k = RetailGlue::tall(t.w, t.h) / RetailGlue::kRefH;
     const float w = float(im.w) * k, h = float(im.h) * k, y = px.y + (px.h - h) * 0.5f;
     blend(t, *im.rgba, int(im.w), int(im.h), {px.x - 30.0f * k, y, w, h}, false, false);
     blend(t, *im.rgba, int(im.w), int(im.h), {px.x + px.w + 30.0f * k - w, y, w, h}, true, false);
@@ -378,7 +378,7 @@ void button_connectors(RetailGlue& glue, const MenuFrameTarget& t, const ui::Rec
 
 void paint_menu_frame(RetailGlue* glue, const MenuFrameTarget& t, const ui::Rect& px, const std::string& title) {
     if (!t.w || !t.h || t.rgba.size() < std::size_t(t.w) * t.h * 4) return;
-    const float k = float(t.h) / RetailGlue::kRefH;
+    const float k = RetailGlue::tall(t.w, t.h) / RetailGlue::kRefH;
     bool titled = title.empty();
     RetailGlue::Scene part;
     const RetailGlue::Scene* s = menu_scene(glue, t);
@@ -425,11 +425,11 @@ void paint_menu_button(RetailGlue* glue, const MenuFrameTarget& t, const ui::Rec
     }
     const bool lit = look.hover > 0.5f || look.pressed;
     flat_box(t, px, theme::kMenuBtnTop, theme::kMenuBtnBottom, lit ? theme::kAccent : theme::kBorderCtl);
-    flat_text(t, px, label, std::max(8, int(std::lround(20.0f * float(t.h) / RetailGlue::kRefH))), lit ? theme::kTextHi : theme::kTextBody);
+    flat_text(t, px, label, std::max(8, int(std::lround(20.0f * RetailGlue::tall(t.w, t.h) / RetailGlue::kRefH))), lit ? theme::kTextHi : theme::kTextBody);
 }
 
 ui::Rect replay_panel_rect(std::uint32_t w, std::uint32_t h, float scale, const omc::platform::ScreenCover& cover) {
-    const float base = float(h) / RetailGlue::kRefH, edge = 7.0f * base;
+    const float base = RetailGlue::tall(w, h) / RetailGlue::kRefH, edge = 7.0f * base;
     const float left = cover.left * float(w) + edge, right = (1.0f - cover.right) * float(w) - edge;
     const float top = cover.top * float(h) + edge, bottom = float(h) - 396.0f * base;
     const float k = std::max(base, std::min({base * scale, (right - left) / kReplayPanelW, (bottom - top) / kReplayPanelH}));
@@ -455,7 +455,7 @@ bool paint_replay_panel(RetailGlue& glue, const MenuFrameTarget& t, float progre
         return f.type == "Button" || f.type == "Minimap" || f.name == "PlayFromHerePanel" || f.name == "PreviewMinimapBackgroundImage" ||
                f.name.rfind("ProgressSliderFill", 0) == 0 || f.name == "SliderButton";
     };
-    if (k <= float(t.h) / RetailGlue::kRefH * 1.001f) {
+    if (k <= RetailGlue::tall(t.w, t.h) / RetailGlue::kRefH * 1.001f) {
         if (glue.paint_template_at("ReplayPanel/ReplayPanelTemplate", px, t.rgba, t.w, t.h, {{"TimeValue", std::string()}, {"SpeedValue", std::string()}}, ui::FrameLook{}, skip) <= 0)
             return false;
     } else {
@@ -521,7 +521,7 @@ bool paint_victory_art(RetailGlue& glue, const MenuFrameTarget& t, int race_grou
     }
     std::sort(wide.begin(), wide.end(), [](const Bitmap* a, const Bitmap* b) { return a->w > b->w; });
     if (!emblem || wide.size() < 3) return false;
-    const float k = float(t.h) / RetailGlue::kRefH, mid_x = float(t.w) * 0.5f, mid_y = float(t.h) * 0.5f;
+    const float k = RetailGlue::tall(t.w, t.h) / RetailGlue::kRefH, mid_x = float(t.w) * 0.5f, mid_y = float(t.h) * 0.5f;
     const auto draw_at = [&](const Bitmap& m, float cx, float cy, bool mirror) {
         blend(t, m.rgba, m.w, m.h, {cx - float(m.w) * 0.5f * k, cy - float(m.h) * 0.5f * k, float(m.w) * k, float(m.h) * k}, mirror, true);
     };
@@ -553,7 +553,7 @@ void paint_glow_word(RetailGlue& glue, const MenuFrameTarget& t, const ui::Rect&
     const bool layer = ui::paint_premultiplied();
     std::vector<std::uint8_t> sheet(std::size_t(t.w) * t.h * 4, 0);
     glue.draw_label(sheet, t.w, t.h, x0, y0, x1, y1, word, style, px_per_unit, ui::FrameLook{}, 1.0f);
-    const float k = float(t.h) / RetailGlue::kRefH;
+    const float k = RetailGlue::tall(t.w, t.h) / RetailGlue::kRefH;
     const int reach = std::max(2, int(std::lround(9.0f * k))), bw = x1 - x0 + 4 * reach, bh = y1 - y0 + 4 * reach, ox = x0 - 2 * reach, oy = y0 - 2 * reach;
     std::vector<float> mask(std::size_t(bw) * std::size_t(bh), 0.0f);
     for (int y = y0; y < y1; ++y)

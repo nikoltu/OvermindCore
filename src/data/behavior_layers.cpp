@@ -64,6 +64,7 @@ void fold_modification_layers(const Catalog& cat, const std::string& behavior_id
         {"Benign", &bb.benign},
         {"Summoned", &bb.summoned},
         {"Passive", &bb.passive},
+        {"Stasis", &bb.stasis},
         {"SuppressLifeRegen", &bb.no_life_regen},
         {"SuppressShieldsRegen", &bb.no_shield_regen},
         {"SuppressEnergyRegen", &bb.no_energy_regen},

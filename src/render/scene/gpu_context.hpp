@@ -15,6 +15,7 @@
 namespace omc::render {
 
 constexpr VkFormat kHdr = VK_FORMAT_R16G16B16A16_SFLOAT;
+constexpr VkFormat kVolumeSum = VK_FORMAT_R16G16B16A16_SFLOAT;
 constexpr VkFormat kTexColor = VK_FORMAT_R8G8B8A8_UNORM;
 constexpr VkFormat kTexColorSrgb = VK_FORMAT_R8G8B8A8_SRGB;
 
@@ -39,7 +40,7 @@ struct GpuContext {
     void create_pool();
     void create_samplers();
 
-    void one_time(UploadQueue& uploads, const std::function<void(VkCommandBuffer)>& rec, Buffer* keep = nullptr, std::size_t keep_bytes = 0) const;
+    void one_time(UploadQueue& uploads, const std::function<void(VkCommandBuffer)>& rec, Buffer* keep = nullptr, std::size_t keep_bytes = 0, std::shared_ptr<const void> hold = nullptr) const;
     void limit_uploads(UploadQueue& uploads) const;
     void wait_frames(FrameRing& frames) const;
     VkDescriptorSet alloc_set(const Unique<VkDescriptorPool>& main, std::vector<Unique<VkDescriptorPool>>& extra, VkDescriptorSetLayout layout,

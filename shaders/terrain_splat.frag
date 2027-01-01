@@ -1,4 +1,7 @@
 #version 450
+#ifdef PIXEL_IDS
+#extension GL_GOOGLE_include_directive : require
+#endif
 #ifndef TQ
 #define TQ 0
 #endif
@@ -32,6 +35,11 @@ layout(set = 2, binding = 0) uniform Globals {
     vec4 lightSpot[64];
     vec4 lightCone[64];
     vec4 terrainHeight[8];
+    vec4 rigSpec[3];
+    mat4 lampVP[4];
+    vec4 lampLight;
+    vec4 lampMeta;
+    uvec4 lampKinds;
 } g;
 
 vec3 to_gamma(vec3 c) {
@@ -45,6 +53,7 @@ vec3 point_lights(vec3 p, vec3 n) {
     const int cnt = int(g.lightMeta.x + 0.5);
     for (int i = 0; i < 64; ++i) {
         if (i >= cnt) break;
+        if (((i < 32 ? g.lampKinds.x : g.lampKinds.y) >> (i & 31) & 1u) == 0u) continue;
         vec3 d = g.lightPos[i].xyz - p;
         const float reach = max(max(g.lightPos[i].w, g.lightCol[i].w + 1e-3), 1e-3) * 1.0001;
         if (dot(d, d) > reach * reach) continue;
@@ -69,12 +78,13 @@ vec3 point_lights(vec3 p, vec3 n) {
 float ground_lambert(float nl) {
     return clamp((g.lightDir.w > 0.5 || pc.team.x > 0.5) ? 2.0 * nl - 1.0 : nl, 0.0, 1.0);
 }
+float heeds(int i, float ao) { return g.rigColor[i].w > 1.5 ? 1.0 : (g.rigColor[i].w > 0.5 || i > 0) ? ao : 1.0; }
 vec3 rig_shade(vec3 n, float shF, float dg, float ao) {
     if (g.keySpec.w > 0.5) {
         vec3 s = g.rigAmbient.rgb * ao;
         for (int i = 0; i < 3; ++i) {
             if (g.rigDir[i].w < 0.5) continue;
-            s += g.rigColor[i].rgb * ground_lambert(dot(n, -g.rigDir[i].xyz)) * (i == 0 ? shF : ao) * dg;
+            s += g.rigColor[i].rgb * ground_lambert(dot(n, -g.rigDir[i].xyz)) * (i == 0 ? shF * heeds(0, ao) : heeds(i, ao)) * dg;
         }
         return s;
     }
@@ -283,8 +293,11 @@ void main() {
     const vec3 total = diff * (shadeRGB + point_lights(vWorldPos, n) * (g.keySpec.w > 0.5 ? 1.0 : dgain)) + spec;
     outColor = vec4(fog_veil(height_fog(total)), 1.0);
     if (g.screen.w > 0.5 && g.keySpec.w > 0.5 && g.rigAmbient.w > 0.5) {
-        const vec3 key = g.rigDir[0].w > 0.5 ? g.rigColor[0].rgb * ground_lambert(dot(n, -g.rigDir[0].xyz)) * shF * dgain : vec3(0.0);
+        const vec3 key = rig_shade(n, shF, dgain, 0.0);
         const vec3 occl = diff * max(shadeRGB - key, vec3(0.0));
         outColor.a = 1.0 - clamp(max(occl.r, max(occl.g, occl.b)) / max(max(total.r, max(total.g, total.b)), 1e-4), 0.0, 1.0);
     }
 }
+#ifdef PIXEL_IDS
+#include "pixel_ids.glsl"
+#endif

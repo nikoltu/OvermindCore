@@ -9,12 +9,14 @@
 #include "omc/core/env_once.hpp"
 #include "omc/data/actor_model.hpp"
 #include "omc/data/catalog.hpp"
+#include "omc/data/upgrades.hpp"
 #include "omc/render/actor_rules.hpp"
 #include "omc/render/actor_support.hpp"
 #include "omc/render/anim_select.hpp"
 #include "omc/render/audio_sink.hpp"
 #include "omc/core/frame_prof.hpp"
 #include "omc/render/quality.hpp"
+#include "omc/sim/rule_access.hpp"
 #include "omc/sim/weapon.hpp"
 #include "omc/sim/world.hpp"
 
@@ -137,10 +139,13 @@ void ActorDriver::observe_upgrades(const sim::World& world) {
         for (int p : players) {
             const std::vector<std::string>& done = world.researched(p);
             std::size_t& seen = upgrades_seen[p];
-            for (; seen < done.size(); ++seen)
+            for (std::size_t k = sim::RuleAccess::upgrades_below(world, p, std::uint32_t(seen)); k < done.size(); ++k) {
+                if (data::is_script_write(done[k])) continue;
                 for (std::size_t i = 0; i < units.size() && i < shadows.size(); ++i)
                     if (shadows[i].known && units[i].alive && units[i].player == p)
-                        actors[i].raise("Upgrade", done[seen], "Add");
+                        actors[i].raise("Upgrade", done[k], "Add");
+            }
+            seen = sim::RuleAccess::upgrade_level(world, p);
         }
     }
 }
@@ -157,9 +162,19 @@ void ActorDriver::finish_burrow(const sim::Unit& u, Shadow& s, ActorInstance& a)
                          {"MorphTo", down ? bp.variant : u.catalog_id}});
 }
 
+const formats::Model* ActorDriver::late_model() {
+    static const formats::Model late;
+    return &late;
+}
+
+const formats::Model* ActorDriver::model_of(std::uint32_t unit_id) const {
+    if (unit_id >= models.size() || !models[unit_id]) return default_model;
+    return models[unit_id] == late_model() ? nullptr : models[unit_id];
+}
+
 void ActorDriver::first_sight(const sim::World& world, const sim::Unit& u, Shadow& s, ActorInstance& a) {
     a.unit_body = true;
-    a.model = (u.id < models.size() && models[u.id]) ? models[u.id] : default_model;
+    a.model = model_of(u.id);
     a.rules = (u.id < rules.size() && rules[u.id]) ? rules[u.id] : default_rules;
     a.seed = u.id + 1;
     if (unit_rules && !u.catalog_id.empty()) a.bind_event_rules(unit_rules(u.catalog_id));
@@ -182,6 +197,8 @@ void ActorDriver::first_sight(const sim::World& world, const sim::Unit& u, Shado
     if (u.id < spawn_facing_set.size() && spawn_facing_set[u.id]) {
         a.facing = spawn_facing[u.id];
         a.facing_known = true;
+        static const bool kFirstFacingOld = std::getenv("OMC_FIRST_FACING_OLD") != nullptr;
+        if (!kFirstFacingOld && u.speed.raw() != 0 && u.facing.raw() != 0) a.facing = float(u.facing.to_double());
     } else if (!(u.attributes & sim::kAttrStructure)) {
         a.facing = float(u.facing.to_double());
         a.facing_known = true;
@@ -509,12 +526,14 @@ void ActorDriver::heading(const sim::World& world, const sim::Unit& u, Shadow& s
     if (mining) s.sim_facing_follow = false;
     if (!kSimFacingOld && !immobile_placed && !mining && s.sim_facing_seen && u.facing.raw() != s.sim_facing_raw)
         s.sim_facing_follow = true;
+    static const bool kJumpOld = std::getenv("OMC_JUMP_HEADING_OLD") != nullptr;
+    const bool put_elsewhere = !kJumpOld && dx * dx + dy * dy > 9.0;
     static const bool kTurnHoldOld = std::getenv("OMC_FIDGET_TURN_HOLD_OLD") != nullptr;
     const bool keep_idle_turn = !kTurnHoldOld && dx == 0.0 && dy == 0.0 && u.target == sim::kNoTarget && u.facing.raw() == s.sim_facing_raw;
     if (!kSimFacingOld && !immobile_placed && !mining && s.sim_facing_follow && !keep_idle_turn) {
         a.facing = float(u.facing.to_double());
         a.facing_known = true;
-    } else if (dx != 0.0 || dy != 0.0) {
+    } else if ((dx != 0.0 || dy != 0.0) && !put_elsewhere) {
         a.facing = std::atan2(float(dy), float(dx));
         a.facing_known = true;
     } else if (u.mine_cd.raw() > 0 && size_t(u.gather_target) < units.size() && !kKeepHeading) {
@@ -665,11 +684,13 @@ void ActorDriver::observe(const sim::World& world, float dt_ms, bool sim_ticked)
         if (!s.known) {
             first_sight(world, u, s, a);
         }
-        if (u.id < models.size() && models[u.id] && models[u.id] != a.model) {
+        if (u.id < models.size() && models[u.id] && models[u.id] != late_model() && models[u.id] != a.model) {
+            const bool first_model = !a.model;
             a.model = models[u.id];
             for (int& c : a.cached_seq) c = -2;
             for (AnimSlot& sl : a.slots)
                 sl.sequence = select_sequence(*a.model, sl.props, a.seed);
+            if (first_model) a.late_clips();
             static const bool kBlendFromOldSwap = std::getenv("OMC_ANIM_BLEND_FROM_OLD") != nullptr;
             if (!kBlendFromOldSwap) a.reset_blend();
         }
@@ -792,6 +813,7 @@ void ActorDriver::observe(const sim::World& world, float dt_ms, bool sim_ticked)
             a.model_link = model_link_of(*catalog, shown);
         }
         a.advance(dt_ms);
+        a.raise_model_events();
         a.pump(dt_ms);
         trace_drops(u.catalog_id, a.dropped_verbs);
         a.fit_next_ms = 0.0f;

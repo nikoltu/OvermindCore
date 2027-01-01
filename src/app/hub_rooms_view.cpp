@@ -5,6 +5,8 @@
 #include <cstdlib>
 #include <map>
 
+#include "omc/app/panel_label.hpp"
+
 namespace omc::app {
 
 using campaign::HubAction;
@@ -218,7 +220,7 @@ struct HubRoomsView::Build : Pen {
     void from_template(const HubTemplate& t0) const {
         const float s = clip.h / t0.ref_height;
         std::vector<ui::PaintProps> props;
-        std::vector<ui::SolvedFrame> frames = ui::solve_layout(t0.root, {0, 0, clip.w / s, t0.ref_height}, t0.options, &props);
+        std::vector<ui::SolvedFrame> frames = ui::solve_layout(t0.root, {0, 0, clip.w / s, t0.ref_height}, panel_solve_options(t0.glue, t0.options, s), &props);
         const std::vector<std::int32_t> ids = rooms();
         const HubLayer* top = top_layer(m);
         const bool film = is_film(top);

@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <cstring>
 
+#include "omc/core/frame_prof.hpp"
 #include "omc/formats/film_name.hpp"
 #include "scene_internal.hpp"
 
@@ -12,9 +13,16 @@ namespace omc::render {
 
 namespace {
 
-constexpr std::uint32_t kSlotW = 1280, kSlotH = 720;
+constexpr std::uint32_t kSlotW = kSurfaceWide, kSlotH = kSurfaceTall;
 constexpr std::size_t kChannelAt = 92;
 constexpr std::uint32_t kChannelVersion = 22;
+
+struct UploadBuffer final : core::UploadPage {
+    UploadBuffer(VkDevice on, Buffer&& from, std::size_t size) : UploadPage(static_cast<std::uint8_t*>(from.at), size), dev(on), buffer(std::move(from)) {}
+    void release() override { buffer = {}; }
+    VkDevice dev;
+    Buffer buffer;
+};
 
 }
 
@@ -43,29 +51,6 @@ const SurfacePicture* picture_for(const std::vector<SurfacePicture>& pictures, s
     return film;
 }
 
-std::vector<std::uint8_t> fit_picture(const SurfacePicture& in, std::uint32_t w, std::uint32_t h) {
-    if (in.w == w && in.h == h) return *in.rgba;
-    std::vector<std::uint8_t> out(std::size_t(w) * h * 4);
-    const std::vector<std::uint8_t>& src = *in.rgba;
-    const float sx = float(in.w) / float(w), sy = float(in.h) / float(h);
-    for (std::uint32_t y = 0; y < h; ++y) {
-        const float fy = std::max(0.0f, (float(y) + 0.5f) * sy - 0.5f);
-        const std::uint32_t y0 = std::min(std::uint32_t(fy), in.h - 1), y1 = std::min(y0 + 1, in.h - 1);
-        const float ty = fy - float(y0);
-        for (std::uint32_t x = 0; x < w; ++x) {
-            const float fx = std::max(0.0f, (float(x) + 0.5f) * sx - 0.5f);
-            const std::uint32_t x0 = std::min(std::uint32_t(fx), in.w - 1), x1 = std::min(x0 + 1, in.w - 1);
-            const float tx = fx - float(x0);
-            for (int k = 0; k < 4; ++k) {
-                const auto at = [&](std::uint32_t px, std::uint32_t py) { return float(src[(std::size_t(py) * in.w + px) * 4 + std::size_t(k)]); };
-                const float a = at(x0, y0) * (1.0f - tx) + at(x1, y0) * tx, b = at(x0, y1) * (1.0f - tx) + at(x1, y1) * tx;
-                out[(std::size_t(y) * w + x) * 4 + std::size_t(k)] = std::uint8_t(a * (1.0f - ty) + b * ty + 0.5f);
-            }
-        }
-    }
-    return out;
-}
-
 int TextureCache::moving_slot(const GpuContext& gpu, UploadQueue& uploads, const formats::Model& m, const formats::M3Layer& layer, bool srgb) {
     const std::uint64_t key = SceneRenderer::model_key(m);
     const std::pair<std::uint64_t, const void*> own{key, &layer};
@@ -79,6 +64,8 @@ int TextureCache::moving_slot(const GpuContext& gpu, UploadQueue& uploads, const
     s.channel = channel;
     s.srgb = srgb;
     const GpuUseScope use(GpuUse::Textures);
+    const GpuNameScope name(layer.image_path);
+    const GpuHowScope how("moving picture");
     Image img = make_image(gpu.pd, gpu.dev, srgb ? kTexColorSrgb : kTexColor, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
                            VK_IMAGE_ASPECT_COLOR_BIT, kSlotW, kSlotH, 1);
     std::vector<std::uint8_t> dark(std::size_t(kSlotW) * kSlotH * 4, 0);
@@ -115,23 +102,40 @@ void TextureCache::write_whole(VkCommandBuffer cb, VkImage image, VkBuffer from,
     vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
 }
 
+TextureCache::PagesOwner::~PagesOwner() { core::UploadPages::shared().withdraw(this); }
+
 void TextureCache::show_moving(const GpuContext& gpu, UploadQueue& uploads, const std::vector<SurfacePicture>& shown) {
+    OMC_PROF_SCOPE("films.upload");
+    if (!moving.empty())
+        core::UploadPages::shared().offer(&pages_owner, [pd = gpu.pd, dev = gpu.dev](std::size_t bytes) -> std::shared_ptr<core::UploadPage> {
+            return std::make_shared<UploadBuffer>(dev, make_mapped_buffer(pd, dev, bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, nullptr), bytes);
+        });
     for (Moving& s : moving) {
         const SurfacePicture* p = picture_for(shown, s.model, s.layer, s.channel);
         const std::uint64_t serial = p ? p->serial : 0;
         if (serial == s.serial) continue;
         s.serial = serial;
+        const VkImage image = pictures[std::size_t(s.idx)].img.get();
+        const std::size_t bytes = std::size_t(kSlotW) * kSlotH * 4;
+        if (const auto page = p ? std::dynamic_pointer_cast<UploadBuffer>(p->page) : nullptr; page && page->dev == gpu.dev && page->bytes() == bytes) {
+            page->use([&](std::uint8_t*) {
+                const VkBuffer from = page->buffer.buf.get();
+                gpu.one_time(uploads, [image, from](VkCommandBuffer cb) { write_whole(cb, image, from, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL); }, nullptr, bytes, page);
+            });
+            continue;
+        }
+        if (p && !p->rgba) continue;
+        const bool fits = p && p->w == kSlotW && p->h == kSlotH;
         std::vector<std::uint8_t> rgba;
-        if (p) {
+        if (p && !fits) {
             rgba = fit_picture(*p, kSlotW, kSlotH);
-        } else {
+        } else if (!p) {
             rgba.assign(std::size_t(kSlotW) * kSlotH * 4, 0);
             for (std::size_t i = 3; i < rgba.size(); i += 4) rgba[i] = 255;
         }
-        Buffer stg = make_mapped_buffer(gpu.pd, gpu.dev, rgba.size(), VK_BUFFER_USAGE_TRANSFER_SRC_BIT, rgba.data());
-        const VkImage image = pictures[std::size_t(s.idx)].img.get();
+        Buffer stg = make_mapped_buffer(gpu.pd, gpu.dev, bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, fits ? p->rgba->data() : rgba.data());
         const VkBuffer from = stg.buf.get();
-        gpu.one_time(uploads, [image, from](VkCommandBuffer cb) { write_whole(cb, image, from, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL); }, &stg, rgba.size());
+        gpu.one_time(uploads, [image, from](VkCommandBuffer cb) { write_whole(cb, image, from, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL); }, &stg, bytes);
     }
 }
 

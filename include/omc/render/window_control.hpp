@@ -13,6 +13,8 @@ enum class PresentChoice : int { Fifo = 0, Mailbox = 1, Immediate = 2 };
 struct WindowControl {
     std::atomic<int> mode{int(WindowMode::Unset)};
     std::atomic<int> vsync{1};
+    std::atomic<float> gamma{1.0f};
+    std::atomic<bool> gamma_works{true};
 };
 
 inline WindowControl& window_control() {

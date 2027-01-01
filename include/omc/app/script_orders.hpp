@@ -52,8 +52,12 @@ struct ScriptOrders {
     bool first_orders = false;
     bool player_roads = true;
 
-    std::optional<bool> toggle_cloak(const MatchContext& ctx, const ScriptCommand& order);
-    std::optional<bool> toggle_behavior(const MatchContext& ctx, const ScriptCommand& order);
+    static bool toggled_on(const MatchContext& ctx, std::uint32_t id, const std::string& abil);
+    bool toggle_cooling(const MatchContext& ctx, std::uint32_t id, const std::string& abil) const;
+    float cooldown_shown(const MatchContext& ctx, const std::vector<std::uint32_t>& units, const std::string& abil, const std::string& command) const;
+    void cool_toggle(const MatchContext& ctx, std::uint32_t id, const std::string& abil);
+    std::optional<bool> toggle_cloak(const MatchContext& ctx, const OrderRules& rules, const ScriptCommand& order);
+    std::optional<bool> toggle_behavior(const MatchContext& ctx, const OrderRules& rules, const ScriptCommand& order);
     static std::optional<bool> repair(const MatchContext& ctx, const ScriptCommand& order);
     static std::optional<bool> fill_hangar(const MatchContext& ctx, const ScriptCommand& order);
     static std::optional<bool> land(const MatchContext& ctx, const CameraRig& camera, const ScriptCommand& order);

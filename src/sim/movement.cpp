@@ -1,3 +1,5 @@
+#include "omc/sim/behavior_senses.hpp"
+#include "omc/sim/script_access.hpp"
 #include "omc/sim/world.hpp"
 
 #include <algorithm>
@@ -18,10 +20,38 @@ Fixed World::top_speed(const Unit& u) const {
     if (creep_.is_creep(u.x, u.y)) speed = speed * u.speed_mult_creep;
     if (!u.behaviors.empty()) speed = speed * behavior_speed_mult(u);
     if (!u.behaviors.empty()) {
+        speed = floored_speed(u, speed);
         const Fixed cap = behavior_speed_cap(u);
         if (cap.raw() >= 0 && speed > cap) speed = cap;
     }
     return speed;
+}
+
+static constexpr int kCrawlScale = 256;
+
+static bool crawls(const Unit& u) {
+    static const bool kOld = std::getenv("OMC_CRAWL_STEP_OLD") != nullptr;
+    const Fixed base = (u.flying && u.speed_air.raw() > 0) ? u.speed_air : u.speed;
+    return !kOld && base.raw() > 0 && base <= Fixed::from_ratio(2, 5);
+}
+
+static Fixed crawl_step(Unit& u, Fixed speed, Fixed dt) {
+    if (!crawls(u)) return speed * dt;
+    u.crawl_due = std::int32_t(std::int64_t(speed.raw()) * dt.raw() * kCrawlScale / Fixed::kOne) + u.crawl_lag;
+    return Fixed::from_raw(u.crawl_due / kCrawlScale);
+}
+
+static void settle_crawl(Unit& u, Fixed dx, Fixed dy) {
+    if (u.crawl_due == 0) return;
+    const std::int64_t q = (std::int64_t(dx.raw()) * dx.raw() + std::int64_t(dy.raw()) * dy.raw()) * kCrawlScale * kCrawlScale;
+    std::int64_t lo = 0, hi = 0x7FFFFFFF;
+    while (lo < hi) {
+        const std::int64_t mid = lo + ((hi - lo + 1) >> 1);
+        if (mid * mid <= q) lo = mid;
+        else hi = mid - 1;
+    }
+    u.crawl_lag = std::int32_t(std::clamp<std::int64_t>(u.crawl_due - lo, 0, 4 * kCrawlScale));
+    u.crawl_due = 0;
 }
 
 Fixed World::move_step(Unit& u, Fixed dt, Fixed brake_dist) {
@@ -31,7 +61,7 @@ Fixed World::move_step(Unit& u, Fixed dt, Fixed brake_dist) {
         if (u.burrow_speed.raw() > 0) return u.burrow_speed * dt;
     }
     Fixed speed = top_speed(u);
-    if (!rules_.acceleration || u.accel.raw() <= 0) return speed * dt;
+    if (!rules_.acceleration || u.accel.raw() <= 0) return crawl_step(u, speed, dt);
     u.moving_now = true;
     static const bool kFlyerBrakeOld = std::getenv("OMC_FLYER_BRAKE_OLD") != nullptr;
     const bool step_brake = u.flying && !kFlyerBrakeOld;
@@ -56,7 +86,7 @@ Fixed World::move_step(Unit& u, Fixed dt, Fixed brake_dist) {
         u.cur_speed = u.cur_speed - d * dt;
         if (u.cur_speed < speed && (!braking || u.cur_speed.raw() <= 0)) u.cur_speed = speed;
     }
-    return u.cur_speed * dt;
+    return crawl_step(u, u.cur_speed, dt);
 }
 
 bool World::advance_turret(Unit& u, Fixed tx, Fixed ty, Fixed fire_arc_deg) {
@@ -75,7 +105,7 @@ bool World::advance_turret(Unit& u, Fixed tx, Fixed ty, Fixed fire_arc_deg) {
     }
     const Fixed desired = fixed_atan2(dy, dx);
     const Fixed err = wrap(desired - u.turret_facing);
-    const Fixed budget = (u.turret_rate * World::dt()) * Fixed::from_raw(kPi) / Fixed::from_int(180);
+    const Fixed budget = (u.turret_rate * unit_dt(u, World::dt())) * Fixed::from_raw(kPi) / Fixed::from_int(180);
     const int32_t mag = err.raw() >= 0 ? err.raw() : -err.raw();
     if (budget.raw() <= 0 || mag <= budget.raw())
         u.turret_facing = desired;
@@ -100,10 +130,15 @@ bool World::advance_turn(Unit& u, Fixed tx, Fixed ty, Fixed fire_arc_deg) {
     };
     const Fixed desired = fixed_atan2(dy, dx);
     const Fixed err = wrap(desired - u.facing);
+    if (u.script_state(kScriptTurnSuppressed)) {
+        const int32_t off = err.raw() >= 0 ? err.raw() : -err.raw();
+        return off <= (fire_arc_deg.raw() > 0 ? int32_t(std::int64_t(kPi) * fire_arc_deg.raw() / (std::int64_t(180) * Fixed::from_int(1).raw()))
+                                              : kPi / 16);
+    }
     if (rules_.arc_movement && rules_.acceleration && !u.from_rest && u.cur_speed.raw() > 0 && u.lateral_accel.raw() > 0) {
-        Fixed budget = (u.lateral_accel * World::dt()) / u.cur_speed;
+        Fixed budget = (u.lateral_accel * unit_dt(u, World::dt())) / u.cur_speed;
         if (u.turn_rate.raw() > 0) {
-            const Fixed rate_budget = (u.turn_rate * World::dt()) * Fixed::from_raw(kPi) / Fixed::from_int(180);
+            const Fixed rate_budget = (u.turn_rate * unit_dt(u, World::dt())) * Fixed::from_raw(kPi) / Fixed::from_int(180);
             if (rate_budget.raw() > 0 && rate_budget < budget) budget = rate_budget;
         }
         if (budget.raw() > 0) {
@@ -115,7 +150,7 @@ bool World::advance_turn(Unit& u, Fixed tx, Fixed ty, Fixed fire_arc_deg) {
     }
     const Fixed rate = (rules_.acceleration && u.from_rest) ? u.stationary_turn_rate : u.turn_rate;
     if (rate.raw() <= 0) return true;
-    const Fixed budget = (rate * World::dt()) * Fixed::from_raw(kPi) / Fixed::from_int(180);
+    const Fixed budget = (rate * unit_dt(u, World::dt())) * Fixed::from_raw(kPi) / Fixed::from_int(180);
     if (budget.raw() <= 0) return true;
     const int32_t mag = err.raw() >= 0 ? err.raw() : -err.raw();
     if (mag <= budget.raw()) {
@@ -134,7 +169,8 @@ bool World::advance_turn(Unit& u, Fixed tx, Fixed ty, Fixed fire_arc_deg) {
 void World::displace_from_force_field(const ForceFieldInstance& ff) {
     if (ff.radius.raw() <= 0) return;
     for (Unit& u : units_) {
-        if (!u.alive || u.flying || u.crushes_ff || u.loaded || u.in_gas_structure || (u.attributes & kAttrStructure))
+        if (!u.alive || u.flying || u.crushes_ff || u.loaded || u.in_gas_structure || (u.attributes & kAttrStructure) ||
+            u.script_state(kScriptMoveSuppressed))
             continue;
         const Fixed dx = u.x - ff.x, dy = u.y - ff.y;
         if (dx * dx + dy * dy >= ff.radius * ff.radius) continue;
@@ -152,10 +188,14 @@ void World::displace_from_force_field(const ForceFieldInstance& ff) {
 }
 
 void World::glide_idle(Unit& u, Fixed step) {
+    if (u.script_state(kScriptMoveSuppressed)) {
+        u.cur_speed = Fixed();
+        return;
+    }
     Fixed c, s;
     fixed_sincos(u.facing, c, s);
     const Fixed nx = u.x + c * step, ny = u.y + s * step;
-    if (!u.flying && nav_.has_blocked() && !nav_.segment_walkable(u.x, u.y, nx, ny, u.walks_cliffs, u.radius)) {
+    if (!u.flying && !u.glides && nav_.has_blocked() && !nav_.segment_walkable(u.x, u.y, nx, ny, u.walks_cliffs, u.radius)) {
         u.cur_speed = Fixed();
         return;
     }
@@ -169,7 +209,7 @@ void World::step_builder_fidget(Fixed dt) {
     static const int8_t kOy[8] = {-1, -1, -1, 0, 0, 1, 1, 1};
     for (size_t k_u = 0, n_u = scan_count(); k_u < n_u; ++k_u) {
         Unit& u = units_[scan_id(k_u)];
-        if (!u.alive || u.fidget_max.raw() <= 0 || u.speed.raw() <= 0 || u.in_gas_structure) continue;
+        if (!u.alive || u.fidget_max.raw() <= 0 || u.speed.raw() <= 0 || u.in_gas_structure || u.script_state(kScriptMoveSuppressed)) continue;
         if (!is_building_now(u.id)) {
             u.fidget_site = kNoTarget;
             u.fidget_going = false;
@@ -217,6 +257,10 @@ void World::step_builder_fidget(Fixed dt) {
 }
 
 bool World::move_unit_toward(Unit& u, Fixed gx, Fixed gy, Fixed step) {
+    if (u.script_state(kScriptMoveSuppressed)) {
+        u.cur_speed = Fixed();
+        return false;
+    }
     const Fixed from_x = u.x, from_y = u.y;
     if (u.loco_moved.raw() == 0) {
         u.loco_x0 = from_x;
@@ -225,6 +269,7 @@ bool World::move_unit_toward(Unit& u, Fixed gx, Fixed gy, Fixed step) {
     }
     const bool done = move_unit_toward_impl(u, gx, gy, step);
     grid_touch(u);
+    settle_crawl(u, u.x - from_x, u.y - from_y);
     u.loco_moved = u.loco_moved + raw_length(u.x - from_x, u.y - from_y);
     return done;
 }
@@ -272,7 +317,8 @@ bool World::move_unit_direct(Unit& u, Fixed gx, Fixed gy, Fixed step) {
         }
         return move_toward(u, gx, gy, step);
     }
-    if (rules_.arc_movement && rules_.acceleration && !u.from_rest && u.cur_speed.raw() > 0 && u.lateral_accel.raw() > 0) {
+    if (rules_.arc_movement && rules_.acceleration && !u.from_rest && u.cur_speed.raw() > 0 && u.lateral_accel.raw() > 0 &&
+        !u.script_state(kScriptTurnSuppressed)) {
         const Fixed dgx = gx - u.x, dgy = gy - u.y;
         if (dgx * dgx + dgy * dgy <= step * step) {
             u.x = gx;
@@ -288,20 +334,18 @@ bool World::move_unit_direct(Unit& u, Fixed gx, Fixed gy, Fixed step) {
     return move_toward(u, gx, gy, step);
 }
 
-void World::plan_unit_path(Unit& u, Fixed gx, Fixed gy, int scx, int scy, int gcx, int gcy) {
+void World::plan_unit_path(Unit& u, Fixed gx, Fixed gy, int gcx, int gcy) {
     std::vector<NavCell> cells;
-    int leap = 1;
-    if (rules_.cliff_leap && u.can_jump && u.jump_range.raw() > 0 && nav_.cell_size().raw() > 0)
-        leap = std::max(1, int(u.jump_range.raw() / nav_.cell_size().raw()));
     nav_.set_gap_slack(wall_gap_slack());
-    static const bool kJumpDataOld = std::getenv("OMC_REAPER_JUMP_DATA_OLD") != nullptr;
-    if (!kJumpDataOld && u.can_jump && u.jump_dh_max.raw() > 0 && !level_heights_.empty())
-        nav_.set_jump_window(u.jump_dh_min, u.jump_dh_max, &level_heights_);
-    find_path(nav_, scx, scy, gcx, gcy, cells, u.can_jump, u.crushes_ff, u.walks_cliffs, &gx, &gy, wall_fit_radius(u), leap,
-              rules_.path_nearest_fallback);
-    nav_.set_jump_window(Fixed(), Fixed(), nullptr);
-    ++nav_plans_;
-    if (cells.empty()) ++nav_plan_failures_;
+    const PathAsk ask = path_ask(u, gx, gy);
+    if (const std::vector<NavCell>* ready = scratch_.ahead.find(nav_, u.id, ask)) cells = *ready;
+    else {
+        if (ask.window) nav_.set_jump_window(u.jump_dh_min, u.jump_dh_max, &level_heights_);
+        ask.solve(nav_, cells, &scratch_.path);
+        nav_.set_jump_window(Fixed(), Fixed(), nullptr);
+    }
+    ++scratch_.nav_plans;
+    if (cells.empty()) ++scratch_.nav_plan_failures;
     u.path.clear();
     u.path_next = 0;
     u.leg_ticks = 0;
@@ -328,6 +372,8 @@ void World::plan_unit_path(Unit& u, Fixed gx, Fixed gy, int scx, int scy, int gc
             u.path.push_back(Waypoint{wx, wy});
         }
         nav_.cell_center(cells[k].x, cells[k].y, wx, wy);
+        if (!nav_.admits(cells[k].x, cells[k].y, wall_fit_radius(u)) && !nav_.corner_flank(cells[k].x, cells[k].y, wall_fit_radius(u)))
+            nav_.fits_off_centre(cells[k].x, cells[k].y, wall_fit_radius(u), wx, wy);
         u.path.push_back(Waypoint{wx, wy});
     }
     if (!u.path.empty()) {
@@ -690,15 +736,27 @@ struct World::WallGuard {
 
 bool World::move_unit_toward_impl(Unit& u, Fixed gx, Fixed gy, Fixed step) {
     u.moved_this_tick = true;
+    if (u.glides) {
+        u.move_target_x = gx;
+        u.move_target_y = gy;
+        advance_turn(u, gx, gy);
+        return move_toward(u, gx, gy, step);
+    }
     if (!nav_.has_blocked() || u.flying) return move_unit_direct(u, gx, gy, step);
 
-    int scx, scy, gcx, gcy;
-    nav_.to_cell(u.x, u.y, scx, scy);
+    int gcx, gcy;
     nav_.to_cell(gx, gy, gcx, gcy);
 
     const bool need_plan = u.path.empty() || u.path_next >= u.path.size() ||
                            u.path_gx != gcx || u.path_gy != gcy || u.path_rev != nav_.revision();
-    if (need_plan) plan_unit_path(u, gx, gy, scx, scy, gcx, gcy);
+    if (need_plan) plan_unit_path(u, gx, gy, gcx, gcy);
+    static const bool kSameCellOld = std::getenv("OMC_SAME_CELL_GOAL_OLD") != nullptr;
+    if (!need_plan && !kSameCellOld && !u.path_partial && !u.orders.empty() && u.orders.front().type == OrderType::Move && u.orders.front().lone &&
+        u.orders.front().tx == gx && u.orders.front().ty == gy) {
+        int ex = 0, ey = 0;
+        nav_.to_cell(u.path.back().x, u.path.back().y, ex, ey);
+        if (ex == gcx && ey == gcy) u.path.back() = Waypoint{gx, gy};
+    }
 
     if (rules_.path_lookahead) {
         const Fixed near = u.radius * Fixed::from_int(4) + Fixed::from_int(1);
@@ -786,8 +844,10 @@ bool World::teleport_unit(uint32_t id, Fixed tx, Fixed ty) {
     if (!u.alive) return false;
     const Fixed jdx = tx - u.x, jdy = ty - u.y;
     const Fixed jump2 = jdx * jdx + jdy * jdy;
+    const bool held = ScriptAccess::leave_ground_to_move(*this, id);
     u.x = tx;
     u.y = ty;
+    if (held) register_footprint_block(id);
     grid_touch(u);
     u.path.clear();
     u.path_next = 0;
@@ -806,6 +866,7 @@ bool World::teleport_unit(uint32_t id, Fixed tx, Fixed ty) {
             if (reset.raw() < 0) continue;
             if (jump2 <= reset * reset) continue;
             a.target = kNoTarget;
+            if (a.free_shot.target == id) a.free_shot = FreeShot{};
             if (a.windup_target == id) {
                 a.windup_timer = Fixed();
                 a.windup_target = kNoTarget;

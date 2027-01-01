@@ -11,7 +11,7 @@ namespace omc::campaign {
 
 namespace {
 
-constexpr std::uint32_t kStateVersion = 1;
+constexpr std::uint32_t kOldestVersion = 2, kStateVersion = 4;
 constexpr std::size_t kMostText = 65535;
 
 template <typename T, typename F>
@@ -47,6 +47,21 @@ std::string cut_text(const std::string& s, std::size_t limit) {
     return s.substr(0, limit);
 }
 
+}
+
+DialogItemType dialog_item_type(std::int64_t v) {
+    switch (v) {
+    case 2: return DialogItemType::Image;
+    case 3: return DialogItemType::Button;
+    case 4: return DialogItemType::CheckBox;
+    case 5: return DialogItemType::List;
+    case 6: return DialogItemType::PullDown;
+    case 7: return DialogItemType::Progress;
+    case 8: return DialogItemType::Slider;
+    case 9: return DialogItemType::Edit;
+    case 13: return DialogItemType::Film;
+    default: return DialogItemType::Label;
+    }
 }
 
 std::string encode_dialog_input(const DialogInput& in) {
@@ -93,20 +108,35 @@ std::int32_t DialogSystem::create_dialog(std::int32_t w, std::int32_t h, DialogA
     return last_dialog_;
 }
 
-std::int32_t DialogSystem::create_item(std::int32_t dialog, DialogItemType type) {
+std::int32_t DialogSystem::create_item(std::int32_t dialog, DialogItemType type, const std::string& look) {
     if (!find_dialog(dialog) || next_id_ == std::numeric_limits<std::int32_t>::max()) return 0;
     DialogItem i;
     i.id = next_id_++;
     i.dialog = dialog;
     i.type = type;
+    i.look = look;
     i.mouse = type != DialogItemType::Label && type != DialogItemType::Image && type != DialogItemType::Progress && type != DialogItemType::Film;
     last_item_ = i.id;
     items_.emplace(i.id, std::move(i));
     return last_item_;
 }
 
+std::int32_t DialogSystem::create_part(std::int32_t item, DialogItemType type, const std::string& part) {
+    const DialogItem* whole = find_item(item);
+    const std::int32_t id = whole ? create_item(whole->dialog, type) : 0;
+    if (DialogItem* made = find_item(id)) {
+        made->part_of = item;
+        made->part = part;
+    }
+    return id;
+}
+
 bool DialogSystem::destroy_item(std::int32_t item) {
     if (!items_.erase(item)) return false;
+    std::vector<std::int32_t> parts;
+    for (const auto& [id, other] : items_)
+        if (other.part_of == item) parts.push_back(id);
+    for (const std::int32_t id : parts) destroy_item(id);
     for (auto& [id, other] : items_)
         edit(other.place, kAllPlayers, [item](DialogPlace& p) {
             if (p.beside == item) p.beside = 0;
@@ -183,9 +213,12 @@ bool DialogSystem::set_dialog_order(std::int32_t d, std::int32_t order) {
 }
 
 bool DialogSystem::set_size(std::int32_t i, PlayerMask p, std::int32_t w, std::int32_t h) {
+    set_full(i, p, false);
     return assign(find_item(i), &DialogItem::size, p, size_of(w, h));
 }
+bool DialogSystem::set_full(std::int32_t i, PlayerMask p, bool on) { return assign(find_item(i), &DialogItem::full, p, on); }
 bool DialogSystem::set_place(std::int32_t i, PlayerMask p, DialogAnchor anchor, std::int32_t x, std::int32_t y) {
+    set_full(i, p, false);
     return assign(find_item(i), &DialogItem::place, p, DialogPlace{anchor, x, y, 0, anchor});
 }
 
@@ -222,6 +255,7 @@ bool DialogSystem::set_place_beside(std::int32_t i, PlayerMask p, DialogAnchor a
     if (!to || !by || to->dialog != by->dialog) return false;
     for (int player = 0; player < kPlayers; ++player)
         if ((p & player_bit(player)) && reaches(other, i, player)) return false;
+    set_full(i, p, false);
     to->place.set(p, DialogPlace{anchor, x, y, other, other_anchor});
     return true;
 }
@@ -243,10 +277,32 @@ bool DialogSystem::set_hover_image(std::int32_t i, PlayerMask p, const DialogIma
     return assign(find_item(i), &DialogItem::hover_image, p, image);
 }
 bool DialogSystem::set_transparency(std::int32_t i, PlayerMask p, std::int32_t percent) {
+    assign(find_item(i), &DialogItem::fade, p, DialogFade{});
     return assign(find_item(i), &DialogItem::transparency, p, percent_of(percent));
 }
+std::int32_t DialogItem::transparency_at(int player, std::int64_t tick) const {
+    const DialogFade& f = fade.of(player);
+    const std::int32_t to = transparency.of(player);
+    if (tick >= f.end_tick) return to;
+    if (tick <= f.start_tick) return f.from;
+    return f.from + std::int32_t((to - f.from) * (tick - f.start_tick) / (f.end_tick - f.start_tick));
+}
+bool DialogSystem::fade_transparency(std::int32_t i, PlayerMask p, std::int32_t percent, std::int64_t tick, std::int64_t ticks) {
+    DialogItem* item = find_item(i);
+    if (!item || ticks <= 0) return set_transparency(i, p, percent);
+    const auto from_now = [&](int player) { return DialogFade{item->transparency_at(player, tick), tick, tick + ticks}; };
+    if ((p & kAllPlayers) == kAllPlayers && item->transparency.own().empty() && item->fade.own().empty()) item->fade.set(p, from_now(0));
+    else
+        for (int player = 0; player < kPlayers; ++player)
+            if (p & player_bit(player)) item->fade.set(player_bit(player), from_now(player));
+    item->transparency.set(p, percent_of(percent));
+    return true;
+}
 bool DialogSystem::set_enabled(std::int32_t i, PlayerMask p, bool on) { return assign(find_item(i), &DialogItem::enabled, p, on); }
-bool DialogSystem::set_visible(std::int32_t i, PlayerMask p, bool on) { return assign(find_item(i), &DialogItem::visible, p, on); }
+bool DialogSystem::set_visible(std::int32_t i, PlayerMask p, bool on) {
+    if (DialogItem* item = find_item(i)) item->visible_set = true;
+    return assign(find_item(i), &DialogItem::visible, p, on);
+}
 bool DialogSystem::set_desaturated(std::int32_t i, PlayerMask p, bool on) { return assign(find_item(i), &DialogItem::desaturated, p, on); }
 bool DialogSystem::set_checked(std::int32_t i, PlayerMask p, bool on) {
     return assign(find_item(i, DialogItemType::CheckBox, DialogItemType::Button), &DialogItem::checked, p, on);
@@ -351,7 +407,8 @@ bool DialogSystem::rewind_film(std::int32_t i, PlayerMask p, std::int64_t tick) 
 bool DialogSystem::shown(std::int32_t id, int player) const {
     const DialogItem* i = item(id);
     const Dialog* d = i ? dialog(i->dialog) : nullptr;
-    return d && d->visible.of(player) && i->visible.of(player);
+    if (!d || !d->visible.of(player) || !i->visible.of(player)) return false;
+    return !i->part_of || shown(i->part_of, player);
 }
 
 void DialogSystem::submit(const DialogInput& in) { queue_.push_back(in); }
@@ -413,6 +470,11 @@ bool DialogSystem::apply(const DialogInput& in, DialogEvent& out) {
     }
 }
 
+constexpr std::uint32_t kPartsVersion = 3, kFullVersion = 4;
+
+struct WholeItem : DialogItem {};
+struct PartItem : DialogItem {};
+
 template <typename S>
 static auto state_fields(S& o) {
     using T = std::remove_const_t<S>;
@@ -422,21 +484,33 @@ static auto state_fields(S& o) {
     else if constexpr (std::is_same_v<T, DialogSize>) return std::tie(o.w, o.h);
     else if constexpr (std::is_same_v<T, DialogRange>) return std::tie(o.low, o.high, o.step);
     else if constexpr (std::is_same_v<T, DialogFilm>) return std::tie(o.path, o.loop, o.playing, o.start_tick, o.played_ticks);
+    else if constexpr (std::is_same_v<T, DialogFade>) return std::tie(o.from, o.start_tick, o.end_tick);
     else if constexpr (std::is_same_v<T, DialogInput>) return std::tie(o.type, o.player, o.item, o.value, o.text);
     else if constexpr (std::is_same_v<T, Dialog>)
         return std::tie(o.id, o.size, o.place, o.visible, o.image, o.image_visible, o.transparency, o.color, o.title, o.full_screen, o.channel,
                         o.order);
+    else if constexpr (std::is_same_v<T, WholeItem>)
+        return std::tie(o.id, o.dialog, o.type, o.size, o.place, o.text, o.style, o.tooltip, o.color, o.image, o.hover_image, o.transparency,
+                        o.enabled, o.visible, o.desaturated, o.mouse, o.checked, o.selected, o.entries, o.range, o.value, o.text_limit, o.film,
+                        o.fade);
+    else if constexpr (std::is_same_v<T, PartItem>)
+        return std::tie(o.id, o.dialog, o.type, o.size, o.place, o.text, o.style, o.tooltip, o.color, o.image, o.hover_image, o.transparency,
+                        o.enabled, o.visible, o.desaturated, o.mouse, o.checked, o.selected, o.entries, o.range, o.value, o.text_limit, o.film,
+                        o.fade, o.look, o.part, o.part_of, o.visible_set);
     else
         return std::tie(o.id, o.dialog, o.type, o.size, o.place, o.text, o.style, o.tooltip, o.color, o.image, o.hover_image, o.transparency,
-                        o.enabled, o.visible, o.desaturated, o.mouse, o.checked, o.selected, o.entries, o.range, o.value, o.text_limit, o.film);
+                        o.enabled, o.visible, o.desaturated, o.mouse, o.checked, o.selected, o.entries, o.range, o.value, o.text_limit, o.film,
+                        o.fade, o.look, o.part, o.part_of, o.visible_set, o.full);
 }
 
 static int state_most(DialogAnchor) { return int(DialogAnchor::BottomRight); }
 static int state_most(DialogItemType) { return int(DialogItemType::Film); }
-static int state_most(DialogImageShape) { return int(DialogImageShape::Border); }
+static int state_most(DialogImageShape) { return int(DialogImageShape::Across); }
 static int state_most(DialogEventType) { return kDialogEventTypes - 1; }
 
 void DialogSystem::write(script::StateWriter& w) const {
+    [[maybe_unused]] const auto& [
+        dialogs_, items_, queue_, due_, next_id_, last_dialog_, last_item_] = *this;
     w.u32(kStateVersion);
     w.i32(next_id_);
     w.i32(last_dialog_);
@@ -456,6 +530,7 @@ bool DialogSystem::consistent() const {
         if (!known(id)) return false;
     for (const auto& [id, i] : items_) {
         if (!known(id) || dialogs_.count(id) || !dialogs_.count(i.dialog)) return false;
+        if (i.part_of && (i.part_of >= id || !items_.count(i.part_of) || items_.at(i.part_of).dialog != i.dialog)) return false;
         for (int p = 0; p < kPlayers; ++p) {
             const std::int32_t by = i.place.of(p).beside;
             if (by && (!items_.count(by) || items_.at(by).dialog != i.dialog || reaches(by, id, p))) return false;
@@ -468,7 +543,8 @@ bool DialogSystem::consistent() const {
 
 bool DialogSystem::read(script::StateReader& r) {
     DialogSystem in;
-    if (r.u32() != kStateVersion) r.reject();
+    const std::uint32_t version = r.u32();
+    if (version < kOldestVersion || version > kStateVersion) r.reject();
     in.next_id_ = r.i32();
     in.last_dialog_ = r.i32();
     in.last_item_ = r.i32();
@@ -480,7 +556,17 @@ bool DialogSystem::read(script::StateReader& r) {
     }
     for (std::size_t n = r.count(1), i = 0; i < n && r.ok(); ++i) {
         DialogItem item;
-        StateIo::get(r, item);
+        if (version < kPartsVersion) {
+            WholeItem whole;
+            StateIo::get(r, whole);
+            item = std::move(whole);
+        } else if (version < kFullVersion) {
+            PartItem part;
+            StateIo::get(r, part);
+            item = std::move(part);
+        } else {
+            StateIo::get(r, item);
+        }
         const std::int32_t id = item.id;
         if (!in.items_.emplace(id, std::move(item)).second) r.reject();
     }

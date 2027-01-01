@@ -1,3 +1,4 @@
+#include "omc/app/graphics_locks.hpp"
 #include "omc/app/shell_glue_skin.hpp"
 
 #include <algorithm>
@@ -93,7 +94,7 @@ int GlueSkin::button(Ui& ui, Rect r, const std::string& label, ButtonKind kind, 
         return kind == ButtonKind::Menu || label.empty() ? 1 : 2;
     }
     const char* style = kind == ButtonKind::Primary ? "BattlenetAlternateButton" : kind == ButtonKind::Ghost ? "BattlenetSmallButton" : "BattlenetStandardButton";
-    const float k = float(ui.view_h()) / RetailGlue::kRefH * ui.zoom();
+    const float k = RetailGlue::tall(ui.view_w(), ui.view_h()) / RetailGlue::kRefH * ui.zoom();
     float fit = 1.0f;
     if (kind != ButtonKind::Menu && !label.empty()) {
         const float avail = float(r.w() - ui.px(ui.touch_row(0) > 0 ? 32.0f : 12.0f));
@@ -166,7 +167,7 @@ bool GlueSkin::pulldown_geom(Ui& ui, PulldownGeom& g) {
     const RetailGlue::ListGeom& lg = list_geom(tpl);
     if (!lg.ok) return false;
     g.tpl = tpl;
-    const float k = float(ui.view_h()) / RetailGlue::kRefH;
+    const float k = RetailGlue::tall(ui.view_w(), ui.view_h()) / RetailGlue::kRefH;
     const auto s = [k](float v) { return int(std::lround(v * k)); };
     g.item_h = std::max(1, s(lg.item_h));
     g.gap = s(lg.gap);
@@ -188,7 +189,7 @@ bool GlueSkin::pulldown_menu(Ui& ui, Rect lr, const std::vector<std::string>& ro
     if (rg_.paint_template_at(bg, to_ui(lr), *out, ui.view_w(), ui.view_h(), std::string(),
                               ui::FrameLook{}) <= 0)
         return false;
-    const float k = float(ui.view_h()) / RetailGlue::kRefH;
+    const float k = RetailGlue::tall(ui.view_w(), ui.view_h()) / RetailGlue::kRefH;
     const int inset = int(std::lround(10.0f * k));
     for (int i = 0; i < int(rows.size()); ++i) {
         const Rect row = g.row(lr, i);
@@ -196,7 +197,7 @@ bool GlueSkin::pulldown_menu(Ui& ui, Rect lr, const std::vector<std::string>& ro
             rg_.paint_template_at(i == sel ? sel_art : hot_art,
                                   to_ui(row), *out, ui.view_w(), ui.view_h(), std::string(), ui::FrameLook{});
         rg_.draw_label(*out, ui.view_w(), ui.view_h(), row.x0 + inset, row.y0, row.x1 - inset, row.y1, rows[std::size_t(i)], row_style, k,
-                       ui::FrameLook{}, 1.0f);
+                       ui::FrameLook{}, item_locked(ui.pulldown_locked(), i) ? 0.35f : 1.0f);
     }
     return true;
 }

@@ -54,10 +54,17 @@ void MeleeGame::emit_fog_snapshots(bool kept, std::vector<render::SceneInstance>
     }
 }
 
+static void run_on(render::SceneInstance& inst, double clock_ms) {
+    if (!inst.model || (inst.model->particles.empty() && inst.model->ribbons.empty())) return;
+    if (inst.fx_clock_ms < 0.0) inst.fx_clock_ms = clock_ms;
+    if (inst.looped < 0) inst.looped = clock_ms > double(inst.time_ms) + 1.0 ? 1 : 0;
+}
+
 void MeleeGame::emit_scene(std::vector<render::SceneInstance>& scene) {
     OMC_PROF_SCOPE("emit_scene");
     rebuild_subgroups();
     ++scene_.pick_frame;
+    scene_.pick_parts.clear();
     scene.clear();
     SceneEmitter out(ctx_, scene_, fog_view_, script_actors_, camera_, armed_, pointer_, order_rules_, mission_view_,
         accum_ms_, scene);
@@ -91,12 +98,18 @@ void MeleeGame::emit_scene(std::vector<render::SceneInstance>& scene) {
     out.emit_beams();
     out.emit_missiles();
     const std::size_t fluff_from = out.tag_pass(fx_from, render::PassGroup::Effects);
+    const std::size_t scenery_from = scene.size();
     out.emit_fluff();
     const std::size_t doodads_from = out.tag_pass(fluff_from, render::PassGroup::Foliage);
     out.emit_doodads();
     const std::size_t cliffs_from = out.tag_pass(doodads_from, render::PassGroup::Doodads);
     out.emit_cliffs();
     out.tag_pass(cliffs_from, render::PassGroup::Terrain);
+    for (std::size_t i = scenery_from; i < scene.size(); ++i) scene[i].scenery = true;
+    static const bool kWallClockOld = std::getenv("OMC_PARTICLE_WALL_CLOCK_OLD") != nullptr;
+    const double run_ms = kWallClockOld ? clock_ms_ : scene_.cloak_clock_ms;
+    for (render::SceneInstance& inst : scene) run_on(inst, run_ms);
+    scene_.clips.follow(scene, run_ms);
 }
 
 }

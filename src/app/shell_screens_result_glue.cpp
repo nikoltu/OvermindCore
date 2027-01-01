@@ -65,8 +65,9 @@ bool screen_result_dialog(Ui& ui, ShellCtx& ctx) {
     ui.publish_region("result/dialog", Rect{0, 0, int(ui.view_w()), int(ui.view_h())}, v.victory ? "VICTORY" : v.draw ? "DRAW" : "DEFEAT");
     if (std::vector<std::uint8_t>* out = ui.canvas()) {
         const std::string word = rg->text(v.victory ? "@UI/Text/Victory" : v.draw ? "@UI/Text/Tie" : "@UI/Text/Defeat");
-        const float k = float(ui.view_h()) / RetailGlue::kRefH;
-        const int y0 = int(std::lround((RetailGlue::kRefH / 2.0f - 160.0f) * k)), y1 = int(std::lround((RetailGlue::kRefH / 2.0f + 40.0f) * k));
+        const float k = RetailGlue::tall(ui.view_w(), ui.view_h()) / RetailGlue::kRefH;
+        const float mid = float(ui.view_h()) * 0.5f;
+        const int y0 = int(std::lround(mid - 160.0f * k)), y1 = int(std::lround(mid + 40.0f * k));
         const ui::FrameLook none;
         rg->draw_label(*out, ui.view_w(), ui.view_h(), 0, y0, int(ui.view_w()), y1, word.empty() ? (v.victory ? "VICTORY!" : v.draw ? "DRAW!" : "DEFEAT!") : word,
                        "VictoryPanelVictory", k, none, 1.0f);

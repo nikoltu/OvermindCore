@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstdlib>
 
+#include "omc/sim/rule_access.hpp"
 #include "omc/sim/weapon.hpp"
 
 namespace omc::sim {
@@ -111,6 +112,7 @@ int32_t World::add_ability(AbilityDef def) {
     n.beh_dmg_period = def.beh_dmg_period;
     n.persist_affiliation = def.persist_affiliation;
     n.persist_excludes_structure = def.persist_excludes_structure;
+    n.persist_rocks = def.persist_rocks;
     n.period_count = def.period_count;
     n.spawn_proto = def.spawn_proto;
     n.spawn_count = def.spawn_count;
@@ -183,15 +185,18 @@ BehaviorInstance World::behavior_from_node(const EffectNode& n, const EffectCont
     b.suppress_collision = n.beh_suppress_collision;
     b.suppress_passenger = n.beh_suppress_passenger;
     b.no_life_regen = n.beh_no_life_regen;
+    b.life_regen = n.beh_life_regen;
     b.no_shield_regen = n.beh_no_shield_regen;
     b.no_energy_regen = n.beh_no_energy_regen;
     b.scan_bonus = n.beh_scan_bonus;
     b.resp_fatal = n.beh_resp_fatal;
+    b.resp_chance = n.beh_resp_chance;
     b.rv_frames[0] = ctx.frames[0];
     b.rv_frames[1] = ctx.frames[1];
     b.benign = n.beh_benign;
     b.summoned = n.beh_summoned;
     b.passive = n.beh_passive;
+    b.stasis = n.beh_stasis;
     if (!n.beh_remove_roots.empty()) {
         b.rv_ops = n.beh_remove_ops;
         b.rv_roots = n.beh_remove_roots;
@@ -212,12 +217,15 @@ BehaviorInstance World::behavior_from_node(const EffectNode& n, const EffectCont
     b.dmg_timer = n.beh_dmg_period;
     b.atk_speed_mult = n.attack_speed_mult.raw() > 0 ? n.attack_speed_mult : Fixed::from_int(1);
     b.fx_periodic = n.periodic;
+    b.fx_marker = n.marks_ticks ? ctx.marker : 0;
     b.fx_final = n.final_effect;
     b.fx_expire = n.expire;
     b.fx_px = ctx.cast_x;
     b.fx_py = ctx.cast_y;
     b.fx_has_point = ctx.has_cast_point;
     b.fx_resp_handled = n.resp_handled;
+    b.fx_death = n.death_resp;
+    b.death_off = n.death_resp_off;
     b.food = n.beh_food;
     b.life_max = n.beh_life_max;
     if (n.beh_permanent) b.permanent = true;
@@ -228,6 +236,18 @@ BehaviorInstance World::behavior_from_node(const EffectNode& n, const EffectCont
     b.ranged_range = n.beh_ranged_range;
     b.no_detect = n.beh_no_detect;
     b.update_disabled = n.beh_update_disabled;
+    b.sight_cap = n.beh_sight_cap;
+    b.speed_floor = n.beh_speed_floor;
+    b.time_scale = n.beh_time_scale;
+    b.shields_max = n.beh_shields_max;
+    b.sight_bonus = n.beh_sight_bonus;
+    b.detected = n.beh_detected;
+    b.energy_cost = n.beh_energy_cost;
+    b.regen_life = n.beh_regen_life;
+    b.regen_shields = n.beh_regen_shields;
+    b.regen_energy = n.beh_regen_energy;
+    b.queue_rate = n.beh_queue_rate;
+    b.progress_rate = n.beh_progress_rate;
     b.fx_frame_tag = n.frame_saved ? n.frame_tag : 0;
     if (!n.beh_disable_roots.empty()) {
         b.dis_ops = n.beh_disable_ops;
@@ -272,7 +292,7 @@ BehaviorInstance World::innate_instance(Unit& u, const EffectNode& n) {
             b.permanent = n.beh_permanent;
             static const bool kCloakOld = std::getenv("OMC_BEHAVIOR_CLOAK_OLD") != nullptr;
             b.cloak = n.beh_cloak && !kCloakOld;
-            if (n.initial != kNoEffect)
+            if (n.initial != kNoEffect && owner_needs_met(u, b))
                 effect_state_.behavior_fx.push_back({n.initial, u.id, u.id, u.player, u.x, u.y, false});
         } else {
             b.permanent = true;
@@ -288,8 +308,12 @@ BehaviorInstance World::innate_instance(Unit& u, const EffectNode& n) {
         b.fx_death = n.death_resp;
         b.death_off = n.death_resp_off;
         b.off_constructing = n.beh_off_constructing;
+        b.checks_lost = n.beh_checks_lost;
         b.fx_resp_handled = u.barrier_max.raw() > 0 ? kNoEffect : n.resp_handled;
         b.resp_fatal = n.beh_resp_fatal;
+        b.resp_chance = n.beh_resp_chance;
+        b.queue_count = n.beh_queue_count;
+        b.queue_size = n.beh_queue_size;
         b.resp_kinds = n.beh_resp_kinds;
         b.resp_min = n.beh_resp_min;
         b.resp_clamp_min = n.beh_resp_clamp_min;
@@ -308,8 +332,15 @@ bool World::add_script_behavior(uint32_t id, EffectRef r) {
     Unit& u = units_[id];
     if (!u.alive) return false;
     const EffectNode& n = effects_[std::size_t(r)];
-    for (const BehaviorInstance& e : u.behaviors)
-        if (e.src == n.behavior_tag && !e.innate) return true;
+    static const bool kRenewOld = std::getenv("OMC_SCRIPT_BEHAVIOR_RENEW_OLD") != nullptr;
+    for (BehaviorInstance& e : u.behaviors)
+        if (e.src == n.behavior_tag && !e.innate) {
+            if (!kRenewOld && !e.permanent && n.duration > e.timer) {
+                e.timer = n.duration;
+                e.stamped = tick_;
+            }
+            return true;
+        }
     BehaviorInstance b = innate_instance(u, n);
     b.innate = false;
     return add_behavior(id, b);
@@ -332,7 +363,7 @@ int World::remove_script_behavior(uint32_t id, EffectRef r) {
 }
 
 bool World::innate_enabled(const Unit& u, const BehaviorInstance& b) const {
-    if (b.off_constructing && u.constructing) return false;
+    if (b.switched_off || (b.off_constructing && u.constructing)) return false;
     if (b.dis_roots.empty()) return true;
     EffectContext c;
     c.source = b.fx_caster;
@@ -342,7 +373,7 @@ bool World::innate_enabled(const Unit& u, const BehaviorInstance& b) const {
     c.sx = c.tx = u.x;
     c.sy = c.ty = u.y;
     for (const std::uint16_t r : b.dis_roots)
-        if (!validator_passes(b.dis_ops, r, c)) return false;
+        if (b.dis_ops[r].owner_need >= 0 ? !owner_need_met(u, b.dis_ops[r]) : !validator_passes(b.dis_ops, r, c)) return false;
     return true;
 }
 
@@ -389,6 +420,8 @@ bool World::add_behavior(uint32_t id, const BehaviorInstance& applied) {
         if (!kBornOld) e.born = kept_born;
         if (keep_tick) e.fx_timer = tick_left;
         if (keep_dmg) e.dmg_timer = dmg_left;
+        RuleAccess::switch_behaviors(*this, u);
+        sync_shields_max(u);
     };
     if (b.kind != 0) {
         int32_t same = 0, mine = 0;
@@ -421,10 +454,14 @@ bool World::add_behavior(uint32_t id, const BehaviorInstance& applied) {
     if (b.innate_full) {
         hold_innate_stats(u.behaviors.back());
         sync_innate_stats(u);
+        RuleAccess::switch_behaviors(*this, u);
         return true;
     }
     u.supply_provides = u.supply_provides + b.food;
     u.hp_max = u.hp_max + b.life_max;
+    sync_shields_max(u);
+    if (b.sight_bonus.raw() > 0) grid_touch(u);
+    RuleAccess::switch_behaviors(*this, u);
     return true;
 }
 
@@ -587,13 +624,6 @@ Fixed World::ranged_range_bonus(const Unit& u) const {
     return a;
 }
 
-bool World::is_invulnerable(const Unit& u) const {
-    if (u.invulnerable_flag) return true;
-    for (const BehaviorInstance& b : u.behaviors)
-        if (b.invulnerable && !innate_switched_off(b)) return true;
-    return false;
-}
-
 bool World::is_charging(uint32_t id) const {
     if (id >= units_.size()) return false;
     for (const BehaviorInstance& b : units_[id].behaviors)
@@ -660,7 +690,7 @@ void World::apply_stat_delta(Unit& u, StatKind stat, Fixed d) {
 Fixed World::response_clamp(const Unit& u, Fixed eff, std::uint8_t kind) const {
     for (const BehaviorInstance& b : u.behaviors) {
         if (b.resp_clamp_min.raw() <= 0 && b.resp_clamp_max.raw() <= 0) continue;
-        if (!(b.resp_kinds & kind) || !(b.permanent || b.timer.raw() > 0) || (b.innate && !innate_enabled(u, b))) continue;
+        if (b.switched_off || b.resp_missed || !(b.resp_kinds & kind) || !(b.permanent || b.timer.raw() > 0) || (b.innate && !innate_enabled(u, b))) continue;
         if (eff < b.resp_min) continue;
         if (b.resp_clamp_max.raw() > 0 && eff > b.resp_clamp_max) eff = b.resp_clamp_max;
         if (eff < b.resp_clamp_min) eff = b.resp_clamp_min;

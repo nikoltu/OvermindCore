@@ -1,5 +1,7 @@
 #include "scene_emitter.hpp"
 
+#include "omc/render/clip_clock.hpp"
+
 namespace omc::app {
 
 void SceneEmitter::emit_zone_marker(UnitFrame& uf, const std::string& actor) {
@@ -10,6 +12,7 @@ void SceneEmitter::emit_zone_marker(UnitFrame& uf, const std::string& actor) {
     if (const formats::Model* mm = actor.empty() ? nullptr : models_->scaffold_model(*ui_store_, actor, zsc)) {
         render::SceneInstance zi;
         zi.model = mm;
+        zi.source_id = render::source_id(render::SourceKind::Zone, u.id);
         const float zx = float(u.zone_x.to_double()), zy = float(u.zone_y.to_double());
         zi.world = render::translation(zx, zy, ground_z_at(zx, zy)) * render::scaling(zsc[0], zsc[1], zsc[2]);
         zi.team = inst.team;
@@ -26,7 +29,7 @@ void SceneEmitter::emit_zone_marker(UnitFrame& uf, const std::string& actor) {
         } else if (stand >= 0) {
             zi.seq = stand;
             const float sl = float(mm->sequences[std::size_t(stand)].length_ms());
-            zi.time_ms = sl > 0.0f ? float(std::fmod(run_ms - double(blen), double(sl))) : 0.0f;
+            if (sl > 0.0f) render::show_clip(zi, render::clip_clock(run_ms - double(blen), double(sl)), double(blen));
         } else {
             zi.seq = -1;
         }

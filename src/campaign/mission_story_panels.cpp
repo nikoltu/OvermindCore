@@ -1,9 +1,11 @@
 #include <algorithm>
 #include <cstdlib>
+#include <functional>
 #include <initializer_list>
 #include <string>
 
 #include "omc/campaign/mission_script.hpp"
+#include "omc/formats/film_name.hpp"
 
 namespace omc::campaign {
 
@@ -109,12 +111,17 @@ struct StoryBinder : Binder {
 }
 
 StoryPanel MissionScript::story_panel_shown() const {
-    if (story_.entries(StoryKind::Category).empty() && story_.entries(StoryKind::Track).empty() && story_.entries(StoryKind::Troop).empty() &&
-        story_.entries(StoryKind::Report).empty())
-        return StoryPanel::Count;
+    const bool empty = story_.entries(StoryKind::Category).empty() && story_.entries(StoryKind::Track).empty() && story_.entries(StoryKind::Troop).empty() &&
+                       story_.entries(StoryKind::Report).empty();
+    if (empty && switched("OMC_EMPTY_WINDOW_OLD")) return StoryPanel::Count;
     for (const PanelFrame& f : kPanelFrames)
-        if (panel_frame_shown(f.name, f.fallback)) return f.panel;
+        if (panel_frame_shown(f.name, f.fallback) && (!empty || ui_frames_named_.count(1000 + panel_frame(f.name, f.fallback)))) return f.panel;
     return StoryPanel::Count;
+}
+
+bool MissionScript::window_lost(std::int64_t frame) const {
+    if (switched("OMC_EMPTY_WINDOW_OLD") || story_panel_shown() != StoryPanel::Count) return false;
+    return std::any_of(std::begin(kPanelFrames), std::end(kPanelFrames), [&](const PanelFrame& f) { return panel_frame(f.name, f.fallback) == frame; });
 }
 
 bool MissionScript::story_input(StoryPanel panel, StoryAction action, std::int32_t entry, int value) {
@@ -173,10 +180,13 @@ bool MissionScript::story_input(StoryPanel panel, StoryAction action, std::int32
             else if (panel == StoryPanel::Research) raise("ResearchPanelPurchase", entry);
             else if (panel == StoryPanel::Troops) raise("MercenaryPanelPurchase", entry);
             else return false;
+            ++purchases_;
             return true;
         case StoryAction::Launch:
             if (panel != StoryPanel::Report || !story_.launchable(0, entry)) return false;
-            raise("BattleReportPanelPlayMission", 0);
+            if (!switched("OMC_REPORT_PICK_OLD")) story_.select(0, panel, entry);
+            if (story_.extra(entry, StoryExtra::Scene) && story_.select(0, panel, entry)) raise("BattleReportPanelPlayScene", 0);
+            else raise("BattleReportPanelPlayMission", 0);
             return true;
         default: return false;
     }
@@ -201,15 +211,98 @@ bool MissionScript::victory_panel_heard(bool again) const {
 }
 
 bool MissionScript::leave_victory_panel(bool again, int difficulty) {
-    constexpr int kMostTicks = 4 * script::Vm::kTicksPerSecond;
     if (!victory_panel_heard(again)) return false;
     script::EventContext ev;
     ev.player = 1;
     ev.property = difficulty;
     const char* event = again ? "VictoryPanelPlayMissionAgain" : "VictoryPanelExit";
-    if (rt_.fire(event, [](const script::EventReg& r) { return story_event_matches(r, 1, 0); }, ev) == 0) return false;
-    step_to(rt_.vm().now() + kMostTicks);
+    const std::string named = switched("OMC_ENDING_NAMED_MAP_OLD") ? std::string() : transition_.next_map;
+    ending_.left = !again && !ending_.called && !switched("OMC_CAMPAIGN_ENDING_OLD");
+    if (rt_.fire(event, [](const script::EventReg& r) { return story_event_matches(r, 1, 0); }, ev) == 0) {
+        ending_.left = false;
+        return false;
+    }
+    if (ending_.left) {
+        const StepGuard guard(in_step_);
+        rt_.vm().run_ready();
+    }
+    if (ending_.left && !ending_.called && transition_.next_map == named && panel_handler_running(event)) {
+        game_over_player_ = game_over_type_ = -1;
+        victory_panel_.shown = false;
+        return true;
+    }
+    ending_.left = true;
+    close_ending();
     return true;
+}
+
+bool MissionScript::panel_handler_running(const char* event) const {
+    return std::any_of(rt_.registrations().begin(), rt_.registrations().end(),
+                       [&](const script::EventReg& r) { return r.event == event && rt_.trigger_running(r.trigger); });
+}
+
+void MissionScript::close_ending() {
+    if (!ending_.left) return;
+    ending_.left = false;
+    ending_.film.clear();
+    ending_.quiet_from = 0;
+    step_to(rt_.vm().now() + kLeaveTicks);
+}
+
+void MissionScript::step_ending(std::int64_t tick) {
+    if (!ending_open() || switched("OMC_ENDING_NEXT_MAP_OLD")) return;
+    const bool quiet = !transition_.next_map.empty() && !panel_handler_running("VictoryPanelExit") && !credits_shown() && !ending_film_shown();
+    if (!quiet) {
+        ending_.quiet_from = 0;
+    } else if (ending_.quiet_from == 0) {
+        ending_.quiet_from = tick;
+    } else if (tick - ending_.quiet_from >= kLeaveTicks) {
+        const script::Value* win = rt_.vm().global("c_gameOverVictory");
+        game_over_player_ = 1;
+        game_over_type_ = int(win ? win->i : 1);
+        rt_.log("game_over", "the next map is set and the victory window is done");
+    }
+}
+
+bool MissionScript::ending_film_shown() const {
+    const std::int64_t now = rt_.vm().now();
+    if (ending_.film.empty() || credits_shown() || now >= ending_.film_end) return false;
+    const bool playing = std::any_of(transmissions_.rbegin(), transmissions_.rend(), [&](const Transmission& t) { return t.start_tick == ending_.film_start && t.end_tick >= ending_.film_end; });
+    return playing || switched("OMC_FILM_CLEAR_OLD");
+}
+
+bool MissionScript::skip_ending_film() {
+    const std::string film = ending_.film;
+    const std::int64_t start = ending_.film_start;
+    if (!ending_film_shown() || !skip_cinematic()) return false;
+    if (switched("OMC_FILM_HOLD_OLD")) ending_.film.clear();
+    else if (ending_.film == film && ending_.film_start == start) ending_.film_end = rt_.vm().now();
+    return true;
+}
+
+bool MissionScript::ending_film_held() const {
+    return ending_open() && (ending_.quiet_from > 0 || rt_.vm().now() <= ending_.film_end) && !ending_.film.empty() && !ending_film_shown() && !credits_shown() && !switched("OMC_FILM_HOLD_OLD");
+}
+
+bool MissionScript::credits_shown() const { return ending_.left && panel_frame_shown("c_syncFrameTypeCreditsPanel", 17); }
+
+double MissionScript::film_source_seconds(const NativeCall& c) {
+    if ((!ending_.left && switched("OMC_SCENE_FILM_OLD")) || !film_length_) return 0.0;
+    const std::string path = speaker_from_args(c, 0, 5).animation;
+    if (!formats::film_file(path)) return 0.0;
+    ending_.film = path;
+    ending_.film_start = ending_.film_end = rt_.vm().now();
+    return film_length_(path) * rt_.speed_multiplier();
+}
+
+bool MissionScript::raise_credits_finished(int script_player) {
+    if (!credits_shown()) return false;
+    const StepGuard guard(in_step_);
+    script::EventContext ev;
+    ev.player = script_player;
+    const bool heard = rt_.fire("GameCreditsFinished", [&](const script::EventReg& r) { return story_event_matches(r, script_player, 0); }, ev) != 0;
+    rt_.vm().run_ready();
+    return heard;
 }
 
 void MissionScript::bind_victory_events() {
@@ -319,7 +412,7 @@ void MissionScript::bind_store_panel() {
     bind.number_to("PurchaseItemSetSlot", StoryNumber::Order);
     bind.state_to("PurchaseItemSetState", 1, 2, 3);
     bind.destroy("PurchaseItemDestroy");
-    bind.ignore("PurchaseItemSetRecentlyPurchased");
+    bind.extra_to("PurchaseItemSetRecentlyPurchased", StoryExtra::Recent);
     bind("PurchaseItemPurchase", [this](NativeCall& c) {
         story_.set_number(id_of(c, 0), StoryNumber::Bought, 1);
         return Value{};
@@ -382,7 +475,7 @@ void MissionScript::bind_research_panel() {
     bind.number_to("ResearchItemSetSlot", StoryNumber::Order);
     bind.state_to("ResearchItemSetState", 1, 2, -1);
     bind.destroy("ResearchItemDestroy");
-    bind.ignore("ResearchItemSetRecentlyPurchased");
+    bind.extra_to("ResearchItemSetRecentlyPurchased", StoryExtra::Recent);
     bind("ResearchItemPurchase", [this](NativeCall& c) {
         story_.set_number(id_of(c, 0), StoryNumber::Bought, 1);
         return Value{};
@@ -447,6 +540,7 @@ void MissionScript::bind_report_panel() {
         const int s = int(c.i(3));
         story_.set_number(id, StoryNumber::State, s);
         story_.set_number(id, StoryNumber::Archived, 1);
+        story_.set_extra(id, StoryExtra::Scene, switched("OMC_REPORT_WINDOW_OLD") ? 0 : std::int32_t(c.i(2)));
         story_.set_number(id, StoryNumber::Replay, s == 1 ? 1 : 0);
         story_.set_number(id, StoryNumber::Won, s == 1 ? 1 : 0);
         story_.set_visible(id, 1u, s != 2);
@@ -474,6 +568,38 @@ void MissionScript::bind_report_panel() {
     bind.text_to("BattleReportSetResearchText", StoryText::TechText);
     bind.text_to("BattleReportSetBonusTitle", StoryText::Contact);
     bind.text_to("BattleReportSetBonusText", StoryText::ContactText);
+    if (!switched("OMC_REPORT_WINDOW_OLD")) {
+        bind.text_to("BattleReportSetBestTimeText", StoryText::Tip);
+        bind.text_to("BattleReportSetButtonImage", StoryText::ContactImage);
+        bind.text_to("BattleReportSetSceneText", StoryText::Text);
+        bind.text_to("BattleReportSetSceneImage", StoryText::Image);
+        bind.extra_to("BattleReportSetShownInMissionTotal", StoryExtra::InTotal);
+        const auto level = [this](std::int32_t id, int which, const std::function<void(StoryLine&)>& change) {
+            constexpr int kMostLevels = 8;
+            const StoryEntry* e = story_.find(id);
+            if (!e || which < 1 || which > kMostLevels) return;
+            while (int(e->list(StoryList::Statistics).size()) < which) story_.add_line(id, StoryList::Statistics, StoryLine{});
+            StoryLine line = e->list(StoryList::Statistics)[std::size_t(which - 1)];
+            change(line);
+            story_.set_line(id, StoryList::Statistics, which - 1, line);
+        };
+        bind("BattleReportSetDifficultyLevelCompleted", [level](NativeCall& c) {
+            const bool done = c.i(2) != 0;
+            level(id_of(c, 0), int(c.i(1)), [done](StoryLine& l) { l.done = done; });
+            return Value{};
+        });
+        bind("BattleReportSetDifficultyLevelBestTimeText", [level](NativeCall& c) {
+            const std::string text = c.s(2);
+            level(id_of(c, 0), int(c.i(1)), [&text](StoryLine& l) { l.text = text; });
+            return Value{};
+        });
+        bind("BattleReportAddAchievement", [this](NativeCall& c) {
+            StoryLine line;
+            line.text = c.s(1);
+            story_.add_line(id_of(c, 0), StoryList::Rewards, line);
+            return Value{};
+        });
+    }
     bind.ignore("BattleReportSetBestTimeText");
     bind.ignore("BattleReportSetButtonImage");
     bind.ignore("BattleReportSetSceneText");

@@ -52,6 +52,10 @@ bool read_channel(const XmlNode& c, AnimTrack& tr) {
         tr.channel = AnimChannel::Visible;
         return true;
     }
+    if (type == "Blur") {
+        tr.channel = AnimChannel::Blur;
+        return true;
+    }
     if (type == "LayerUV") {
         if (side != "Left" && side != "Right") return false;
         if (!truthy(c.attr_or("sidelock", ""))) return false;
@@ -75,7 +79,7 @@ bool read_channel(const XmlNode& c, AnimTrack& tr) {
 void read_controller(const XmlNode& c, AnimClip& clip) {
     const std::string label = "controller " + c.attr_or("type", "");
     AnimTrack tr;
-    if (!read_channel(c, tr)) {
+    if (!read_channel(c, tr) && !read_more_channel(c, tr)) {
         note(clip.unread, label);
         return;
     }
@@ -83,20 +87,42 @@ void read_controller(const XmlNode& c, AnimClip& clip) {
     tr.loop = end == "Loop";
     if (!tr.loop && !end.empty() && end != "Pause") note(clip.unread, "end " + end);
     tr.frame = c.attr_or("frame", "");
+    const bool words = tr.channel == AnimChannel::Texture || tr.channel == AnimChannel::Event || tr.channel == AnimChannel::Text || tr.channel == AnimChannel::Sound;
+    const bool flags = tr.channel == AnimChannel::Visible || tr.channel == AnimChannel::Grey || tr.channel == AnimChannel::Enabled;
+    AnimTrack green, blue;
     for (const XmlNode& k : c.children) {
         if (k.name != "Key") {
             note(clip.unread, label + "/" + k.name);
             continue;
         }
         const std::string type = k.attr_or("type", "");
-        if (!type.empty() && type != "Linear") note(clip.unread, "key " + type);
+        if (!type.empty() && type != "Linear" && type != "Curve" && type != "Bool" && type != c.attr_or("type", "") && !(type == "Image" && tr.channel == AnimChannel::Texture)) note(clip.unread, "key " + type);
         LoopKey key;
+        std::string unknown;
+        if (!read_curve_words(k, key, &unknown)) note(clip.unread, "key " + unknown);
         const std::string value = k.attr_or("value", "");
         bool ok = number(k.attr_or("time", "0"), key.t);
-        if (tr.channel == AnimChannel::Visible && (truthy(value) || value == "false" || value == "False" || value == "0"))
+        if (const std::string more = k.attr_or("timeinc", ""); !more.empty() && !controllers_old()) {
+            ok = number(more, key.t);
+            if (!tr.keys.empty()) key.t += tr.keys.back().t;
+        }
+        if (words) {
+            std::string word;
+            ok = ok && read_key_word(k, tr, word);
+            key.v = float(tr.words.size());
+            tr.words.push_back(std::move(word));
+        } else if (tr.channel == AnimChannel::Red) {
+            const std::vector<std::string> part = split(value, ',');
+            LoopKey g = key, b = key;
+            ok = ok && part.size() == 3 && number(part[0], key.v) && number(part[1], g.v) && number(part[2], b.v);
+            g.t = b.t = key.t;
+            green.keys.push_back(g);
+            blue.keys.push_back(b);
+        } else if (flags && (truthy(value) || value == "false" || value == "False" || value == "0")) {
             key.v = truthy(value) ? 1.0f : 0.0f;
-        else
-            ok = ok && tr.channel != AnimChannel::Visible && number(value, key.v);
+        } else {
+            ok = ok && !flags && number(value, key.v);
+        }
         if (!ok || key.t < 0.0f || (!tr.keys.empty() && key.t < tr.keys.back().t)) {
             note(clip.unread, label + " keys");
             return;
@@ -107,24 +133,33 @@ void read_controller(const XmlNode& c, AnimClip& clip) {
         note(clip.unread, label + " keys");
         return;
     }
+    clip.tracks.push_back(tr);
+    if (tr.channel != AnimChannel::Red) return;
+    tr.channel = AnimChannel::Green;
+    tr.keys = std::move(green.keys);
+    clip.tracks.push_back(tr);
+    tr.channel = AnimChannel::Blue;
+    tr.keys = std::move(blue.keys);
     clip.tracks.push_back(std::move(tr));
 }
 
 float value_at(const AnimTrack& tr, double t) {
-    const std::vector<LoopKey>& k = tr.keys;
-    for (std::size_t i = k.size(); i-- > 0;) {
-        if (t < k[i].t) continue;
-        if (i + 1 == k.size() || tr.channel == AnimChannel::Visible) return k[i].v;
-        const LoopKey &a = k[i], &b = k[i + 1];
-        return float(a.v + (b.v - a.v) * ((t - a.t) / (double(b.t) - a.t)));
-    }
-    return k.front().v;
+    if (!steps(tr.channel)) return curve_value(tr.keys, t, tr.loop);
+    std::size_t i = tr.keys.size() - 1;
+    while (i > 0 && t < tr.keys[i].t) --i;
+    return tr.keys[i].v;
 }
 
 Rect join(const Rect& a, const Rect& b) {
     const float x0 = std::min(a.x, b.x), y0 = std::min(a.y, b.y);
     const float x1 = std::max(a.x + a.w, b.x + b.w), y1 = std::max(a.y + a.h, b.y + b.h);
     return Rect{x0, y0, x1 - x0, y1 - y0};
+}
+
+Rect turned_box(const Rect& r, const PaintProps& p) {
+    if (!p.turns) return r;
+    const float span = std::sqrt(r.w * r.w + r.h * r.h);
+    return Rect{r.x + 0.5f * (r.w - span), r.y + 0.5f * (r.h - span), span, span};
 }
 
 bool draws_itself(const PaintProps& p) {
@@ -187,6 +222,8 @@ float still_loop_value(const std::vector<LoopKey>& keys) {
     for (const LoopKey& k : keys) peak = std::max(peak, k.v);
     return peak * 0.5f;
 }
+
+float track_value(const AnimTrack& track, double seconds) { return track.keys.empty() ? 0.0f : value_at(track, seconds); }
 
 AnimClip read_clip(const XmlNode& animation) {
     AnimClip clip;
@@ -273,12 +310,12 @@ std::size_t LayoutAnimator::resolve(std::size_t from, const std::string& path) c
 double LayoutAnimator::position(const Playback& p) const {
     if (!p.playing) return p.at;
     if (reduced_motion()) return p.dir > 0 ? p.length : 0.0;
-    return std::clamp(p.at + p.dir * (now_ - p.since) / 1000.0, 0.0, p.length);
+    return std::clamp(p.at + p.dir * gone(p, now_), 0.0, p.length);
 }
 
 double LayoutAnimator::phase_of(const Playback& p, std::size_t track) const {
     if (!p.playing) return p.phase[track];
-    const double run = (now_ - p.since) / 1000.0;
+    const double run = gone(p, now_);
     if (p.dir < 0) return reduced_motion() ? 0.0 : std::max(0.0, p.phase[track] - run);
     return std::fmod(p.phase[track] + run, double(clip_of(p).tracks[track].keys.back().t));
 }
@@ -301,21 +338,30 @@ void LayoutAnimator::anchor(Playback& p) {
     p.since = now_;
 }
 
-void LayoutAnimator::act(Playback& p, const AnimCue& cue) {
+void LayoutAnimator::act(std::size_t play, const AnimCue& cue) {
+    Playback& p = plays_[play];
+    for (Playback& q : plays_)
+        if (std::any_of(q.paces.begin(), q.paces.end(), [play](const Pace& x) { return x.play == play; })) anchor(q);
     bool directed = false;
     for (AnimAct a : cue.acts) {
         anchor(p);
+        const bool ran = p.playing;
         if (a == AnimAct::Reset) {
             p.at = 0.0;
             std::fill(p.phase.begin(), p.phase.end(), 0.0);
             p.dir = 1;
             p.playing = false;
         } else if (a == AnimAct::Play) {
-            if (!directed && !p.looping && p.dir > 0 && p.at >= p.length) p.at = 0.0;
+            if (!directed && !p.looping && p.dir > 0 && p.at >= p.length) {
+                p.at = 0.0;
+                p.playing = false;
+            }
+            if (!p.playing) p.heard = now_ - 1.0e-3;
             p.playing = true;
         } else {
             directed = true;
             p.dir = a == AnimAct::Forward ? 1 : -1;
+            if (!ran) p.heard = now_ - 1.0e-3;
             p.playing = true;
         }
     }
@@ -324,10 +370,10 @@ void LayoutAnimator::act(Playback& p, const AnimCue& cue) {
 }
 
 void LayoutAnimator::deliver(std::size_t frame, const std::string& event) {
-    for (Playback& p : plays_) {
-        const AnimClip& clip = clip_of(p);
+    for (std::size_t p = 0; p < plays_.size(); ++p) {
+        const AnimClip& clip = clip_of(plays_[p]);
         for (std::size_t c = 0; c < clip.cues.size(); ++c)
-            if (p.sources[c] == frame && clip.cues[c].event == event) act(p, clip.cues[c]);
+            if (plays_[p].sources[c] == frame && clip.cues[c].event == event) act(p, clip.cues[c]);
     }
 }
 
@@ -345,7 +391,7 @@ void LayoutAnimator::hover(const std::string& owner, bool on) {
 }
 
 void LayoutAnimator::bind(const std::vector<SolvedFrame>& frames, const std::vector<PaintProps>& props, double t_ms) {
-    now_ = std::max(now_, t_ms);
+    hear(t_ms);
     const std::vector<std::string> old_path = std::move(path_);
     const std::vector<char> old_shown = std::move(shown_);
     const std::vector<Playback> old_plays = std::move(plays_);
@@ -366,6 +412,7 @@ void LayoutAnimator::bind(const std::vector<SolvedFrame>& frames, const std::vec
     shown_.assign(n, 0);
     unseen_.assign(n, 0);
     plays_.clear();
+    plain_.clear();
     changed_.clear();
     unresolved_.clear();
 
@@ -384,7 +431,8 @@ void LayoutAnimator::bind(const std::vector<SolvedFrame>& frames, const std::vec
         const int twin = twins[path]++;
         if (twin > 0) path += "#" + std::to_string(twin);
         path_[i] = std::move(path);
-        base_[i] = {frames_[i].rect, props_[i].alpha, props_[i].hidden};
+        base_[i] = {frames_[i].rect, props_[i].alpha, props_[i].hidden, props_[i].blur_amount, frames_[i].text, props_[i].has_text};
+        props_[i].blur_driven = true;
         shown_[i] = !props_[i].hidden && (up == kNone || shown_[up]);
         unseen_[i] = !shown_[i];
     }
@@ -415,6 +463,7 @@ void LayoutAnimator::bind(const std::vector<SolvedFrame>& frames, const std::vec
                 const std::size_t to = resolve(i, tr.frame);
                 if (to == kNone) note(unresolved_, "controller frame " + tr.frame);
                 p.targets.push_back(to);
+                if (to != kNone && tr.channel >= AnimChannel::LeftAt) plain_.try_emplace(to, props_[to]);
                 p.phase.push_back(0.0);
                 if (tr.loop) p.looping = true;
                 else p.length = std::max(p.length, double(tr.keys.back().t));
@@ -428,6 +477,7 @@ void LayoutAnimator::bind(const std::vector<SolvedFrame>& frames, const std::vec
                     p.phase = q.phase;
                     p.at = q.at;
                     p.since = q.since;
+                    p.heard = q.heard;
                     p.serial = q.serial;
                     p.dir = q.dir;
                     p.playing = q.playing;
@@ -436,6 +486,7 @@ void LayoutAnimator::bind(const std::vector<SolvedFrame>& frames, const std::vec
             plays_.push_back(std::move(p));
         }
     }
+    pair_paces();
 
     for (std::size_t i = 0; i < n; ++i) {
         const auto before = old_index.find(path_[i]);
@@ -461,7 +512,7 @@ void LayoutAnimator::bind(const std::vector<SolvedFrame>& frames, const std::vec
 }
 
 void LayoutAnimator::step(double t_ms) {
-    now_ = std::max(now_, t_ms);
+    hear(t_ms);
     pose();
 }
 
@@ -480,7 +531,7 @@ void LayoutAnimator::pose() {
     }
     if (plays_.empty()) return;
 
-    constexpr std::size_t kChannels = 7;
+    constexpr std::size_t kChannels = 8;
     struct Pose {
         bool set[kChannels] = {};
         float v[kChannels] = {};
@@ -488,6 +539,7 @@ void LayoutAnimator::pose() {
         float layer[PaintProps::kLayers] = {};
     };
     std::vector<Pose> poses(n);
+    Extras extras;
     std::vector<const Playback*> order;
     for (const Playback& p : plays_)
         if (p.touched) order.push_back(&p);
@@ -501,6 +553,14 @@ void LayoutAnimator::pose() {
             const AnimTrack& tr = clip.tracks[k];
             Pose& to = poses[p->targets[k]];
             float v = 0.0f;
+            if (tr.channel >= AnimChannel::LeftAt) {
+                if (tr.channel == AnimChannel::Event || tr.channel == AnimChannel::Sound || tr.channel == AnimChannel::Speed || (still && tr.loop)) continue;
+                v = value_at(tr, tr.loop ? phase_of(*p, k) : at);
+                std::vector<Extra>& own = extras[p->targets[k]];
+                own.erase(std::remove_if(own.begin(), own.end(), [&tr](const Extra& x) { return x.track->channel == tr.channel && x.track->layer == tr.layer; }), own.end());
+                own.push_back({&tr, v});
+                continue;
+            }
             if (still && tr.loop && p->playing && p->dir > 0) {
                 if (tr.channel == AnimChannel::Visible) v = 1.0f;
                 else if (tr.channel == AnimChannel::Fade) v = still_loop_value(tr.keys);
@@ -530,6 +590,7 @@ void LayoutAnimator::pose() {
         pos += d;
         return d;
     };
+    const std::vector<Rect> laid = resized(extras);
     std::vector<float> dx(n, 0.0f), dy(n, 0.0f), group(n, 1.0f);
     std::vector<char> unseen(n, 0);
     for (std::size_t i = 0; i < n; ++i) {
@@ -541,7 +602,9 @@ void LayoutAnimator::pose() {
             dy[i] = dy[up];
             group[i] = group[up];
         }
-        Rect r = base_[i].rect;
+        const auto own = extras.find(i);
+        const bool dressed = !plain_.empty() && dress(i, own == extras.end() ? nullptr : &own->second);
+        Rect r = laid[i];
         r.x += dx[i];
         r.y += dy[i];
         dx[i] += edges(p, AnimChannel::Left, AnimChannel::Right, (out.anchored & kAnchorLeft) != 0, (out.anchored & kAnchorRight) != 0, r.x, r.w);
@@ -555,17 +618,18 @@ void LayoutAnimator::pose() {
         const bool hidden = p.set[std::size_t(AnimChannel::Visible)] ? p.v[std::size_t(AnimChannel::Visible)] < 0.5f : base_[i].hidden;
         unseen[i] = hidden || (up != kNone && unseen[up]);
         const Rect& was = frames_[i].rect;
-        bool differs = r.x != was.x || r.y != was.y || r.w != was.w || r.h != was.h || alpha != out.alpha || group[i] != out.group_alpha ||
+        bool differs = dressed || r.x != was.x || r.y != was.y || r.w != was.w || r.h != was.h || alpha != out.alpha || group[i] != out.group_alpha ||
                        unseen[i] != unseen_[i];
         for (int l = 0; l < PaintProps::kLayers; ++l) {
             const float u = p.layer_set[l] ? p.layer[l] : 0.0f;
             differs = differs || u != out.layer[l].u_off;
             out.layer[l].u_off = u;
         }
-        if (differs && !(unseen[i] && unseen_[i])) changed_.push_back(join(was, r));
+        if (differs && !(unseen[i] && unseen_[i])) changed_.push_back(turned_box(join(was, r), out));
         frames_[i].rect = r;
         out.alpha = alpha;
         out.group_alpha = group[i];
+        out.blur_amount = p.set[std::size_t(AnimChannel::Blur)] ? p.v[std::size_t(AnimChannel::Blur)] : base_[i].blur;
         out.hidden = hidden;
     }
     unseen_ = std::move(unseen);

@@ -14,6 +14,12 @@ static const uint32_t kSceneNoAoFragSpv[] =
 static const uint32_t kSceneFragSpv[] =
 #include "scene.frag.spv.h"
     ;
+static const uint32_t kVolumeDepthFragSpv[] =
+#include "volume_depth.frag.spv.h"
+    ;
+static const uint32_t kVolumeFragSpv[] =
+#include "volume.frag.spv.h"
+    ;
 static const uint32_t kShadowVertSpv[] =
 #include "shadow.vert.spv.h"
     ;
@@ -34,6 +40,9 @@ static const uint32_t kOverlayVertSpv[] =
     ;
 static const uint32_t kTonemapFragSpv[] =
 #include "tonemap.frag.spv.h"
+    ;
+static const uint32_t kSsaoVertSpv[] =
+#include "ssao.vert.spv.h"
     ;
 static const uint32_t kSsaoFragSpv[] =
 #include "ssao.frag.spv.h"
@@ -199,7 +208,7 @@ void ScenePipelines::create_layouts(const GpuContext& gpu) {
     tm_layout = Unique<VkDescriptorSetLayout>(rawTmLayout, [dev = gpu.dev](VkDescriptorSetLayout l) { vkDestroyDescriptorSetLayout(dev, l, nullptr); });
 }
 
-void ScenePipelines::create_lit(const GpuContext& gpu, const FixedState& fixed) {
+void ScenePipelines::create_lit(PipelineBatch& batch, const GpuContext& gpu, const FixedState& fixed) {
     VkPushConstantRange pcr{VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 128};
     VkDescriptorSetLayout set_layouts[3] = {tex_layout.get(), bone_layout.get(), global_layout.get()};
     VkPipelineLayoutCreateInfo pli{};
@@ -248,22 +257,23 @@ void ScenePipelines::create_lit(const GpuContext& gpu, const FixedState& fixed) 
     gpi.pColorBlendState = &cb;
     gpi.layout = layout.get();
     gpi.renderPass = lit_pass.get();
-    lit = shared->pipeline(gpi, "vkCreateGraphicsPipelines(lit)");
     const VkBool32 light[3] = {VK_TRUE, VK_TRUE, VK_TRUE};
     const VkSpecializationMapEntry light_entry[3] = {{1, 0, sizeof(VkBool32)}, {2, sizeof(VkBool32), sizeof(VkBool32)}, {3, 2 * sizeof(VkBool32), sizeof(VkBool32)}};
     const VkSpecializationInfo plain_info{2, light_entry, sizeof(light), light};
     const VkSpecializationInfo one_sided_info{3, light_entry, sizeof(light), light};
     const VkSpecializationInfo no_fx_info{1, light_entry, sizeof(light), light};
-    const auto pair_up = [&](VkPipeline general, const char* what) {
+    const auto add_pair = [&](Unique<VkPipeline>& general, const char* what) {
+        no_fx.emplace_back();
+        batch.add(general, gpi, what, VK_FORMAT_UNDEFINED, &no_fx.back().first);
         stages[1].pSpecializationInfo = &no_fx_info;
-        no_fx.emplace_back(general, shared->pipeline(gpi, (std::string(what) + " no fx").c_str()));
+        batch.add(no_fx.back().second, gpi, std::string(what) + " no fx");
         stages[1].pSpecializationInfo = nullptr;
     };
-    pair_up(lit.get(), "vkCreateGraphicsPipelines(lit)");
+    add_pair(lit, "vkCreateGraphicsPipelines(lit)");
     stages[1].pSpecializationInfo = &plain_info;
-    lit_plain = shared->pipeline(gpi, "vkCreateGraphicsPipelines(lit plain)");
+    batch.add(lit_plain, gpi, "vkCreateGraphicsPipelines(lit plain)");
     stages[1].pSpecializationInfo = &one_sided_info;
-    lit_plain_one_sided = shared->pipeline(gpi, "vkCreateGraphicsPipelines(lit plain one-sided)");
+    batch.add(lit_plain_one_sided, gpi, "vkCreateGraphicsPipelines(lit plain one-sided)");
     stages[1].pSpecializationInfo = nullptr;
 
     ds.depthWriteEnable = VK_FALSE;
@@ -272,43 +282,41 @@ void ScenePipelines::create_lit(const GpuContext& gpu, const FixedState& fixed) 
     cba.alphaBlendOp = VK_BLEND_OP_ADD;
     cba.srcAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
     cba.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
-    auto make_blended = [&](VkBlendFactor src, VkBlendFactor dst, const char* what) {
+    auto make_blended = [&](Unique<VkPipeline>& into, VkBlendFactor src, VkBlendFactor dst, const char* what) {
         cba.srcColorBlendFactor = src;
         cba.dstColorBlendFactor = dst;
-        Unique<VkPipeline> made = shared->pipeline(gpi, what);
-        pair_up(made.get(), what);
-        return made;
+        add_pair(into, what);
     };
-    add = make_blended(VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE, "vkCreateGraphicsPipelines(lit add)");
-    alpha_add = make_blended(VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_ONE,
+    make_blended(add, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE, "vkCreateGraphicsPipelines(lit add)");
+    make_blended(alpha_add, VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_ONE,
                                      "vkCreateGraphicsPipelines(lit alpha-add)");
-    alpha_blend = make_blended(VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+    make_blended(alpha_blend, VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
                                        "vkCreateGraphicsPipelines(lit alpha-blend)");
-    modulate = make_blended(VK_BLEND_FACTOR_DST_COLOR, VK_BLEND_FACTOR_ZERO, "vkCreateGraphicsPipelines(lit modulate)");
-    modulate_2x = make_blended(VK_BLEND_FACTOR_DST_COLOR, VK_BLEND_FACTOR_SRC_COLOR, "vkCreateGraphicsPipelines(lit modulate 2x)");
+    make_blended(modulate, VK_BLEND_FACTOR_DST_COLOR, VK_BLEND_FACTOR_ZERO, "vkCreateGraphicsPipelines(lit modulate)");
+    make_blended(modulate_2x, VK_BLEND_FACTOR_DST_COLOR, VK_BLEND_FACTOR_SRC_COLOR, "vkCreateGraphicsPipelines(lit modulate 2x)");
     cba.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
-    add_glow = make_blended(VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE, "vkCreateGraphicsPipelines(lit add glow)");
-    alpha_add_glow = make_blended(VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_ONE,
+    make_blended(add_glow, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE, "vkCreateGraphicsPipelines(lit add glow)");
+    make_blended(alpha_add_glow, VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_ONE,
                                          "vkCreateGraphicsPipelines(lit alpha-add glow)");
     ds.depthCompareOp = VK_COMPARE_OP_LESS_OR_EQUAL;
-    add_glow_equal = make_blended(VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE, "vkCreateGraphicsPipelines(lit add glow at prepass depth)");
-    alpha_add_glow_equal = make_blended(VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_ONE, "vkCreateGraphicsPipelines(lit alpha-add glow at prepass depth)");
+    make_blended(add_glow_equal, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE, "vkCreateGraphicsPipelines(lit add glow at prepass depth)");
+    make_blended(alpha_add_glow_equal, VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_ONE, "vkCreateGraphicsPipelines(lit alpha-add glow at prepass depth)");
     cba.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
-    add_equal = make_blended(VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE, "vkCreateGraphicsPipelines(lit add at prepass depth)");
-    alpha_add_equal = make_blended(VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_ONE, "vkCreateGraphicsPipelines(lit alpha-add at prepass depth)");
-    alpha_blend_equal = make_blended(VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+    make_blended(add_equal, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE, "vkCreateGraphicsPipelines(lit add at prepass depth)");
+    make_blended(alpha_add_equal, VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_ONE, "vkCreateGraphicsPipelines(lit alpha-add at prepass depth)");
+    make_blended(alpha_blend_equal, VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
                                             "vkCreateGraphicsPipelines(lit alpha-blend at prepass depth)");
     cba.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
     cba.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
-    alpha_blend_equal_cover = make_blended(VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+    make_blended(alpha_blend_equal_cover, VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
                                            "vkCreateGraphicsPipelines(lit alpha-blend at prepass depth, coverage)");
     ds.depthCompareOp = VK_COMPARE_OP_LESS;
-    alpha_blend_cover = make_blended(VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+    make_blended(alpha_blend_cover, VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
                                      "vkCreateGraphicsPipelines(lit alpha-blend, coverage)");
     ds.depthWriteEnable = VK_TRUE;
     cba.blendEnable = VK_FALSE;
     cba.colorWriteMask = 0;
-    depth_prepass = make_blended(VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ZERO, "vkCreateGraphicsPipelines(lit depth prepass)");
+    make_blended(depth_prepass, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ZERO, "vkCreateGraphicsPipelines(lit depth prepass)");
 }
 
 bool ScenePipelines::cover_old() {
@@ -316,7 +324,103 @@ bool ScenePipelines::cover_old() {
     return old;
 }
 
-void ScenePipelines::create_splat(const GpuContext& gpu, const FixedState& fixed, bool live_quality) {
+void ScenePipelines::create_volume(const GpuContext& gpu, const FixedState& fixed) {
+    const VkDescriptorSetLayoutBinding sum{0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
+    VkDescriptorSetLayoutCreateInfo sli = vk_init<VkDescriptorSetLayoutCreateInfo>(VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO);
+    sli.bindingCount = 1;
+    sli.pBindings = &sum;
+    VkDescriptorSetLayout set = VK_NULL_HANDLE;
+    check(vkCreateDescriptorSetLayout(gpu.dev, &sli, nullptr, &set), "vkCreateDescriptorSetLayout(volume)");
+    volume_set = Unique<VkDescriptorSetLayout>(set, [dev = gpu.dev](VkDescriptorSetLayout l) { vkDestroyDescriptorSetLayout(dev, l, nullptr); });
+    const VkPushConstantRange range{VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 128};
+    const VkDescriptorSetLayout sets[4] = {tex_layout.get(), bone_layout.get(), global_layout.get(), set};
+    VkPipelineLayoutCreateInfo pli = vk_init<VkPipelineLayoutCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO);
+    pli.setLayoutCount = 4;
+    pli.pSetLayouts = sets;
+    pli.pushConstantRangeCount = 1;
+    pli.pPushConstantRanges = &range;
+    VkPipelineLayout whole = VK_NULL_HANDLE;
+    check(vkCreatePipelineLayout(gpu.dev, &pli, nullptr, &whole), "vkCreatePipelineLayout(volume)");
+    volume_layout = Unique<VkPipelineLayout>(whole, [dev = gpu.dev](VkPipelineLayout l) { vkDestroyPipelineLayout(dev, l, nullptr); });
+
+    VkAttachmentDescription att{};
+    att.format = kVolumeSum;
+    att.samples = VK_SAMPLE_COUNT_1_BIT;
+    att.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    att.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    att.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    att.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    att.finalLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    const VkAttachmentReference ref{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+    VkSubpassDescription sub{};
+    sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+    sub.colorAttachmentCount = 1;
+    sub.pColorAttachments = &ref;
+    const VkAccessFlags colour = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    const VkSubpassDependency deps[2] = {
+        {VK_SUBPASS_EXTERNAL, 0, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+         VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, colour, 0},
+        {0, VK_SUBPASS_EXTERNAL, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, 0}};
+    VkRenderPassCreateInfo rpi = vk_init<VkRenderPassCreateInfo>(VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO);
+    rpi.attachmentCount = 1;
+    rpi.pAttachments = &att;
+    rpi.subpassCount = 1;
+    rpi.pSubpasses = &sub;
+    rpi.dependencyCount = 2;
+    rpi.pDependencies = deps;
+    VkRenderPass pass = VK_NULL_HANDLE;
+    check(vkCreateRenderPass(gpu.dev, &rpi, nullptr, &pass), "vkCreateRenderPass(volume)");
+    volume_pass = Unique<VkRenderPass>(pass, [dev = gpu.dev](VkRenderPass p) { vkDestroyRenderPass(dev, p, nullptr); });
+
+    volume_depth_fs = shared->shader(kVolumeDepthFragSpv, sizeof(kVolumeDepthFragSpv));
+    volume_fs = shared->shader(kVolumeFragSpv, sizeof(kVolumeFragSpv));
+    VkPipelineShaderStageCreateInfo stages[2]{};
+    for (VkPipelineShaderStageCreateInfo& s : stages) {
+        s.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        s.pName = "main";
+    }
+    stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+    stages[0].module = vs.get();
+    stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+    stages[1].module = volume_depth_fs.get();
+    const VkPipelineDepthStencilStateCreateInfo ds = vk_init<VkPipelineDepthStencilStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO);
+    VkPipelineColorBlendAttachmentState cba{};
+    cba.blendEnable = VK_TRUE;
+    cba.srcColorBlendFactor = cba.dstColorBlendFactor = cba.srcAlphaBlendFactor = cba.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+    VkPipelineColorBlendStateCreateInfo cb = vk_init<VkPipelineColorBlendStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO);
+    cb.attachmentCount = 1;
+    cb.pAttachments = &cba;
+    VkGraphicsPipelineCreateInfo gpi = vk_init<VkGraphicsPipelineCreateInfo>(VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO);
+    gpi.stageCount = 2;
+    gpi.pStages = stages;
+    gpi.pVertexInputState = &fixed.vin;
+    gpi.pInputAssemblyState = &fixed.ia;
+    gpi.pViewportState = &fixed.vps;
+    gpi.pDynamicState = &fixed.dyn;
+    gpi.pRasterizationState = &fixed.rs;
+    gpi.pMultisampleState = &fixed.ms;
+    gpi.pDepthStencilState = &ds;
+    gpi.pColorBlendState = &cb;
+    gpi.layout = whole;
+    gpi.renderPass = pass;
+    cba.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT;
+    volume_sum[0] = shared->pipeline(gpi, "vkCreateGraphicsPipelines(volume sum)");
+    cba.colorWriteMask = VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+    volume_sum[1] = shared->pipeline(gpi, "vkCreateGraphicsPipelines(volume sum)");
+    stages[1].module = volume_fs.get();
+    gpi.renderPass = lit_pass.get();
+    cba.colorWriteMask |= VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT;
+    cba.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+    cba.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+    cba.srcAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
+    volume_over = shared->pipeline(gpi, "vkCreateGraphicsPipelines(volume)");
+    cba.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+    cba.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+    volume_over_cover = shared->pipeline(gpi, "vkCreateGraphicsPipelines(volume, coverage)");
+}
+
+void ScenePipelines::create_splat(PipelineBatch& batch, const GpuContext& gpu, const FixedState& fixed, bool live_quality) {
     VkDescriptorSetLayoutBinding sb[3]{};
     for (int s = 0; s < 3; ++s) {
         sb[s].binding = uint32_t(s);
@@ -384,7 +488,7 @@ void ScenePipelines::create_splat(const GpuContext& gpu, const FixedState& fixed
     gpi.pColorBlendState = &cb;
     gpi.layout = rawSpl;
     gpi.renderPass = lit_pass.get();
-    splat = shared->pipeline(gpi, "vkCreateGraphicsPipelines(splat)");
+    batch.add(splat, gpi, "vkCreateGraphicsPipelines(splat)");
     if (live_quality) {
         const uint32_t* q_code[2] = {kTerrainSplatQ1FragSpv, kTerrainSplatQ2FragSpv};
         const std::size_t q_size[2] = {sizeof(kTerrainSplatQ1FragSpv), sizeof(kTerrainSplatQ2FragSpv)};
@@ -392,7 +496,7 @@ void ScenePipelines::create_splat(const GpuContext& gpu, const FixedState& fixed
         for (int q = 0; q < 2; ++q) {
             splatfs_q[q] = shared->shader(q_code[q], q_size[q]);
             stages[1].module = splatfs_q[q].get();
-            splat_q[q] = shared->pipeline(gpi, "vkCreateGraphicsPipelines(splat quality)");
+            batch.add(splat_q[q], gpi, "vkCreateGraphicsPipelines(splat quality)");
             VkSamplerCreateInfo qsi = gpu.linear_info;
             qsi.anisotropyEnable = (gpu.linear_info.anisotropyEnable && q_aniso[q] > 1.0f) ? VK_TRUE : VK_FALSE;
             qsi.maxAnisotropy = qsi.anisotropyEnable ? std::min(gpu.linear_info.maxAnisotropy, q_aniso[q]) : 1.0f;
@@ -404,7 +508,7 @@ void ScenePipelines::create_splat(const GpuContext& gpu, const FixedState& fixed
     }
 }
 
-void ScenePipelines::create_shadow(const FixedState& fixed, std::uint32_t shadow_dim, float raster_const, float raster_slope) {
+void ScenePipelines::create_shadow(PipelineBatch& batch, const FixedState& fixed, std::uint32_t shadow_dim, float raster_const, float raster_slope) {
     svs = shared->shader(kShadowVertSpv, sizeof(kShadowVertSpv));
     VkPipelineShaderStageCreateInfo sstage{};
     sstage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
@@ -457,9 +561,9 @@ void ScenePipelines::create_shadow(const FixedState& fixed, std::uint32_t shadow
     sgpi.pColorBlendState = &scb;
     sgpi.layout = layout.get();
     sgpi.renderPass = shadow_pass.get();
-    shadow = shared->pipeline(sgpi, "vkCreateGraphicsPipelines(shadow)");
+    batch.add(shadow, sgpi, "vkCreateGraphicsPipelines(shadow)");
     srs.cullMode = VK_CULL_MODE_BACK_BIT;
-    shadow_facing = shared->pipeline(sgpi, "vkCreateGraphicsPipelines(shadow facing)");
+    batch.add(shadow_facing, sgpi, "vkCreateGraphicsPipelines(shadow facing)");
     srs.cullMode = VK_CULL_MODE_NONE;
     sfs = shared->shader(kShadowFragSpv, sizeof(kShadowFragSpv));
     VkPipelineShaderStageCreateInfo cstages[2]{};
@@ -470,9 +574,9 @@ void ScenePipelines::create_shadow(const FixedState& fixed, std::uint32_t shadow
     cstages[1].pName = "main";
     sgpi.stageCount = 2;
     sgpi.pStages = cstages;
-    shadow_cutout = shared->pipeline(sgpi, "vkCreateGraphicsPipelines(shadow cutout)");
+    batch.add(shadow_cutout, sgpi, "vkCreateGraphicsPipelines(shadow cutout)");
     srs.cullMode = VK_CULL_MODE_BACK_BIT;
-    shadow_facing_cutout = shared->pipeline(sgpi, "vkCreateGraphicsPipelines(shadow facing cutout)");
+    batch.add(shadow_facing_cutout, sgpi, "vkCreateGraphicsPipelines(shadow facing cutout)");
     srs.cullMode = VK_CULL_MODE_NONE;
     stvs = shared->shader(kOverlayVertSpv, sizeof(kOverlayVertSpv));
     stfs = shared->shader(kShadowStillFragSpv, sizeof(kShadowStillFragSpv));
@@ -481,10 +585,10 @@ void ScenePipelines::create_shadow(const FixedState& fixed, std::uint32_t shadow
     const VkPipelineVertexInputStateCreateInfo none = vk_init<VkPipelineVertexInputStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO);
     sgpi.pVertexInputState = &none;
     srs.depthBiasEnable = VK_FALSE;
-    shadow_still = shared->pipeline(sgpi, "vkCreateGraphicsPipelines(shadow still)");
+    batch.add(shadow_still, sgpi, "vkCreateGraphicsPipelines(shadow still)");
 }
 
-void ScenePipelines::create_particle(const GpuContext& gpu, const FixedState& fixed) {
+void ScenePipelines::create_particle(PipelineBatch& batch, const GpuContext& gpu, const FixedState& fixed) {
     VkPushConstantRange ppcr{VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 128};
     VkPipelineLayoutCreateInfo ppli{};
     ppli.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
@@ -553,26 +657,26 @@ void ScenePipelines::create_particle(const GpuContext& gpu, const FixedState& fi
     pgpi.pColorBlendState = &pcb;
     pgpi.layout = rawPartPipeLayout;
     pgpi.renderPass = lit_pass.get();
-    auto make_part = [&](VkBlendFactor src, VkBlendFactor dst, const char* what) {
+    auto make_part = [&](Unique<VkPipeline>& into, VkBlendFactor src, VkBlendFactor dst, const char* what) {
         pcba.srcColorBlendFactor = src;
         pcba.dstColorBlendFactor = dst;
-        return shared->pipeline(pgpi, what);
+        batch.add(into, pgpi, what);
     };
-    part = make_part(VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_ONE, "vkCreateGraphicsPipelines(particle)");
-    part_add = make_part(VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE, "vkCreateGraphicsPipelines(particle add)");
-    part_alpha_blend = make_part(VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+    make_part(part, VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_ONE, "vkCreateGraphicsPipelines(particle)");
+    make_part(part_add, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE, "vkCreateGraphicsPipelines(particle add)");
+    make_part(part_alpha_blend, VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
                                         "vkCreateGraphicsPipelines(particle alpha)");
     pcba.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
-    part_glow = make_part(VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_ONE, "vkCreateGraphicsPipelines(particle glow)");
-    part_glow_add = make_part(VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE, "vkCreateGraphicsPipelines(particle glow add)");
-    part_glow_alpha_blend = make_part(VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+    make_part(part_glow, VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_ONE, "vkCreateGraphicsPipelines(particle glow)");
+    make_part(part_glow_add, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE, "vkCreateGraphicsPipelines(particle glow add)");
+    make_part(part_glow_alpha_blend, VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
                                             "vkCreateGraphicsPipelines(particle glow alpha)");
     pcba.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
-    part_alpha_blend_cover = make_part(VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+    make_part(part_alpha_blend_cover, VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
                                        "vkCreateGraphicsPipelines(particle alpha, coverage)");
 }
 
-void ScenePipelines::create_post(const GpuContext& gpu, const FixedState& fixed, VkFormat ldr_format) {
+void ScenePipelines::create_post(PipelineBatch& batch, const GpuContext& gpu, const FixedState& fixed, VkFormat ldr_format) {
     VkPushConstantRange tmpcr{VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(TonemapPC)};
     VkPipelineLayoutCreateInfo tmpli{};
     tmpli.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
@@ -621,12 +725,18 @@ void ScenePipelines::create_post(const GpuContext& gpu, const FixedState& fixed,
     tmgpi.pColorBlendState = &tmcb;
     tmgpi.layout = rawTmPipeLayout;
     tmgpi.renderPass = tm_pass.get();
-    tonemap = shared->pipeline(tmgpi, "vkCreateGraphicsPipelines(tonemap)", ldr_format);
+    batch.add(tonemap, tmgpi, "vkCreateGraphicsPipelines(tonemap)", ldr_format);
+    if (tm_pass_rooms.get()) {
+        tmgpi.renderPass = tm_pass_rooms.get();
+        batch.add(tonemap_rooms, tmgpi, "vkCreateGraphicsPipelines(tonemap)", kRoomFormat);
+    }
     bloomfs = shared->shader(kBloomFragSpv, sizeof(kBloomFragSpv));
     tmstages[1].module = bloomfs.get();
     tmgpi.renderPass = bloom_pass.get();
-    bloom = shared->pipeline(tmgpi, "vkCreateGraphicsPipelines(bloom)");
+    batch.add(bloom, tmgpi, "vkCreateGraphicsPipelines(bloom)");
     aofs = shared->shader(kSsaoFragSpv, sizeof(kSsaoFragSpv));
+    aovs = shared->shader(kSsaoVertSpv, sizeof(kSsaoVertSpv));
+    tmstages[0].module = aovs.get();
     tmstages[1].module = aofs.get();
     tmstages[1].pSpecializationInfo = nullptr;
     tmgpi.renderPass = ao_pass.get();
@@ -638,11 +748,11 @@ void ScenePipelines::create_post(const GpuContext& gpu, const FixedState& fixed,
     tmcba.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
     tmcba.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
     tmcba.colorWriteMask = VK_COLOR_COMPONENT_A_BIT;
-    ao_a = shared->pipeline(tmgpi, "vkCreateGraphicsPipelines(ssao A)");
+    batch.add(ao_a, tmgpi, "vkCreateGraphicsPipelines(ssao A)");
     tmcba.dstColorBlendFactor = VK_BLEND_FACTOR_DST_ALPHA;
     tmcba.dstAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
     tmcba.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
-    ao_b = shared->pipeline(tmgpi, "vkCreateGraphicsPipelines(ssao B)");
+    batch.add(ao_b, tmgpi, "vkCreateGraphicsPipelines(ssao B)");
 }
 
 }

@@ -13,10 +13,12 @@ HudView::~HudView() {
 }
 
 void HudView::ensure_overlay_font(const MatchContext& ctx) {
-    if (overlay_font_tried_) {
-        if (overlay_font_.valid()) draw::set_active_font(&overlay_font_);
-        return;
-    }
+    load_overlay_font(ctx);
+    if (overlay_font_.valid()) draw::set_active_font(&overlay_font_);
+}
+
+void HudView::load_overlay_font(const MatchContext& ctx) {
+    if (overlay_font_tried_) return;
     overlay_font_tried_ = true;
     if (!ctx.store) return;
     if (const ui::StyleSet* ss = style_set(ctx)) {
@@ -24,10 +26,7 @@ void HudView::ensure_overlay_font(const MatchContext& ctx) {
         if (!rp.font.empty()) {
             try {
                 auto bytes = ctx.store->read_by_name("mods/core.sc2mod/base.sc2data/" + rp.font);
-                if (overlay_font_.load(bytes)) {
-                    draw::set_active_font(&overlay_font_);
-                    return;
-                }
+                if (overlay_font_.load(bytes)) return;
             } catch (const std::exception&) {   }
         }
     }
@@ -41,7 +40,7 @@ void HudView::ensure_overlay_font(const MatchContext& ctx) {
     for (const char* path : kCandidates) {
         try {
             auto bytes = ctx.store->read_by_name(path);
-            if (overlay_font_.load(bytes)) { draw::set_active_font(&overlay_font_); return; }
+            if (overlay_font_.load(bytes)) return;
         } catch (const std::exception&) {   }
     }
 }
@@ -104,11 +103,24 @@ LabelLook HudView::look(const MatchContext& ctx, const std::string& authored_id,
     return out;
 }
 
+void HudView::refresh_edges(const MatchContext& ctx, std::uint32_t view_w, std::uint32_t view_h) {
+    if (!view_w || !view_h) return;
+    edges = hud_edges(ctx.store ? hud_authored_rects(*ctx.store, float(view_w) / float(view_h)) : nullptr, view_w, view_h);
+    edges_h_ = view_h;
+}
+
 void HudView::ensure_console(const MatchContext& ctx, int race, bool race_open, std::uint32_t view_w, std::uint32_t view_h) {
+    refresh_edges(ctx, view_w, view_h);
     const bool resized = console_renderer && ctx.cat && view_w && view_h && console_view_w_ && console_view_h_ &&
-                         (view_w != console_view_w_ || view_h != console_view_h_);
+                         (view_w != console_view_w_ || view_h != console_view_h_ ||
+                          edges.left + edges.right != console_left_ + console_right_);
     static const bool kFromHallOld = std::getenv("OMC_HUD_RACE_FROM_HALL_OLD") != nullptr;
     const bool race_changed = !kFromHallOld && console_tried_ && console_race_ != race;
+    if (console_view_w_ && !resized && console_tex.ok() && edges.left != console_left_) {
+        console_tex = console_between(console_inner(console_tex, console_left_, console_right_), edges.left, edges.right);
+        console_left_ = edges.left;
+        console_right_ = edges.right;
+    }
     if (console_tried_ && !resized && !race_changed) return;
     if (race_open) return;
     console_tried_ = true;
@@ -116,11 +128,14 @@ void HudView::ensure_console(const MatchContext& ctx, int race, bool race_open, 
     if (!ctx.store) return;
     if (console_renderer && ctx.cat) {
         console_tex = console_renderer(*ctx.store, *ctx.cat,
-                                         console_skin_id_for_race(race), view_w ? view_w : kConsoleFrameWidth, view_h);
+                                         console_skin_id_for_race(race), view_w ? view_w - std::uint32_t(edges.left + edges.right) : kConsoleFrameWidth, view_h);
         render::mem_mark("hud: console picture (offscreen render of the console models)");
         if (console_tex.ok()) {
             console_view_w_ = view_w;
             console_view_h_ = view_h;
+            console_left_ = edges.left;
+            console_right_ = edges.right;
+            if (console_left_ || console_right_) console_tex = console_between(console_tex, console_left_, console_right_);
             return;
         }
     }
@@ -143,7 +158,19 @@ ConsolePanel HudView::console_view(int race) const {
 void HudView::refresh_layout(const MatchContext& ctx, std::uint32_t view_w, std::uint32_t view_h) {
     if (!ctx.store || !view_w || !view_h) return;
     const bool first = authored == nullptr;
-    authored = hud_authored_rects(*ctx.store, float(view_w) / float(view_h));
+    refresh_edges(ctx, view_w, view_h);
+    authored = hud_authored_rects(*ctx.store, float(view_w - std::uint32_t(edges.left + edges.right)) / float(view_h));
+    if (authored && edges.any()) {
+        if (moved_from_ != authored || moved_edges_ != edges || moved_h_ != view_h) {
+            const float unit = ref_height() / float(view_h);
+            moved_ = *authored;
+            hud_move(moved_, float(edges.left) * unit, float(edges.left - (edges.top_right - edges.right)) * unit);
+            moved_from_ = authored;
+            moved_edges_ = edges;
+            moved_h_ = view_h;
+        }
+        authored = &moved_;
+    }
     if (first && authored) render::mem_mark("hud: layout set + GameUI solve");
 }
 

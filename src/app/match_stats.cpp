@@ -350,7 +350,7 @@ void StatRecorder::walk(const sim::World& w, bool beat) {
         }
         if (!beat) continue;
         const std::size_t p = std::size_t(s.player);
-        used_[p] = used_[p] + u.supply_uses;
+        used_[p] = used_[p] + u.supply_counted();
         if (u.constructing) continue;
         provided_[p] = provided_[p] + u.supply_provides;
         if (u.is_worker) ++now_[p].workers;

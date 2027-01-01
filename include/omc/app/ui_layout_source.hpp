@@ -22,6 +22,7 @@ namespace omc::app {
 
 inline constexpr char kCoreLayoutRoot[] = "mods/core.sc2mod/base.sc2data/";
 
+std::vector<std::string> layout_parts(const ui::Layout& layout, const std::string& file);
 const ui::LayoutSet* layout_namespace(casc::Storage& store,
                                       const std::string& mod_prefix = kCoreLayoutRoot);
 
@@ -30,6 +31,7 @@ const ui::LayoutSet* layout_namespace(casc::Storage& store, const std::string& m
                                       const ui::ConstScope& scope, const LayoutTick& tick = LayoutTick{});
 
 const ui::StyleSet* style_namespace(casc::Storage& store);
+ui::StyleHeight layout_line_heights(casc::Storage& store);
 
 ui::TextureFetcher layout_texture_fetcher(casc::Storage& store, const data::Catalog& cat,
                                           IconAtlas& atlas);

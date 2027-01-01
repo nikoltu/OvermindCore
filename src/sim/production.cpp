@@ -3,9 +3,21 @@
 #include <algorithm>
 #include <cstdlib>
 
+#include "omc/sim/addon_forms.hpp"
+#include "omc/sim/behavior_senses.hpp"
+#include "omc/sim/rule_access.hpp"
+#include "omc/sim/set_down.hpp"
 #include "omc/sim/weapon.hpp"
 
 namespace omc::sim {
+
+static void make_room(Unit& u) {
+    static const bool on = std::getenv("OMC_TRAIN_SPREAD") != nullptr;
+    if (!on || u.flying || u.loaded || u.speed.raw() <= 0) return;
+    u.arrived = true;
+    u.arrive_x = u.x;
+    u.arrive_y = u.y;
+}
 
 bool World::queue_train(uint32_t producer, const Unit& proto, int32_t mineral_cost,
                         int32_t gas_cost, Fixed build_time, int32_t count) {
@@ -16,25 +28,44 @@ bool World::queue_train(uint32_t producer, const Unit& proto, int32_t mineral_co
         refuse(units_[producer].player, CmdError::TechRequirementsNotMet);
         return false;
     }
-    if (!tech_requirements_met(units_[producer].player, proto.catalog_id)) return false;
+    static const bool tech_kept = std::getenv("OMC_CAMPAIGN_TECH_OLD") != nullptr;
+    const bool any_tech = !tech_kept && supply_ceiling(units_[producer].player).raw() < 0;
+    if (!any_tech && !tech_requirements_met(units_[producer].player, proto.catalog_id)) return false;
     if (!unit_allowed(units_[producer].player, proto.catalog_id)) {
         refuse(units_[producer].player, CmdError::TechRequirementsNotMet);
         return false;
     }
-    if (rules_.train_gate && !rules_.train_gate(producer, proto.catalog_id, false)) return false;
+    if (!any_tech && rules_.train_gate && !rules_.train_gate(producer, proto.catalog_id, false)) return false;
     if (!rules_.techlab_gated.empty() && rules_.techlab_gated.count(proto.catalog_id) &&
-        units_[producer].addon != kAddonTechLab)
+        !addon_has(units_[producer].addon, kAddonTechLab))
         return false;
     const bool larva_morph = (units_[producer].train_morphs_self || units_[producer].spawner_proto >= 0) &&
                              proto.speed.raw() > 0 && !proto.hall_trained;
     if (const int32_t depth = queue_depth(producer); depth > 0 && !larva_morph)
         if (queue_count(producer) >= depth) return false;
+    const TrainRow row = train_row(producer, proto.catalog_id, true);
+    const int32_t row_player = units_[producer].player;
+    const int32_t row_count = count > 1 ? count : 1;
+    const int32_t minerals_due = std::max(0, mineral_cost * row_count + row.minerals);
+    const int32_t gas_due = std::max(0, gas_cost * row_count + row.gas);
+    if (!train_row_ready(row_player, row)) {
+        refuse(row_player, CmdError::Cooldown);
+        return false;
+    }
+    if (row.minerals != 0 && player(row_player).minerals < minerals_due) {
+        refuse(row_player, CmdError::NotEnoughMinerals);
+        return false;
+    }
+    if (row.gas != 0 && player(row_player).gas < gas_due) {
+        refuse(row_player, CmdError::NotEnoughVespene);
+        return false;
+    }
     if (rules_.train_affordability) {
         const int32_t pl_gate = units_[producer].player;
         const Player& pg = player(pl_gate);
         const int32_t n_gate = count > 1 ? count : 1;
-        if (pg.minerals < mineral_cost * n_gate) { refuse(pl_gate, CmdError::NotEnoughMinerals); return false; }
-        if (pg.gas < gas_cost * n_gate) { refuse(pl_gate, CmdError::NotEnoughVespene); return false; }
+        if (pg.minerals < minerals_due) { refuse(pl_gate, CmdError::NotEnoughMinerals); return false; }
+        if (pg.gas < gas_due) { refuse(pl_gate, CmdError::NotEnoughVespene); return false; }
         if (!supply_room(pl_gate, proto.supply_uses, n_gate)) {
             refuse(pl_gate, CmdError::NotEnoughFood);
             return false;
@@ -72,15 +103,22 @@ bool World::queue_train(uint32_t producer, const Unit& proto, int32_t mineral_co
     }
     int32_t pl = units_[producer].player;
     Player& pp = player(pl);
-    const int32_t n = count > 1 ? count : 1;
-    pp.minerals -= mineral_cost * n;
-    pp.gas -= gas_cost * n;
+    const int32_t n = row_count;
+    pp.minerals -= minerals_due;
+    pp.gas -= gas_due;
+    spend_train_row(pl, row);
     Unit u = proto;
     u.player = pl;
     Pending pd{producer, u, build_time, build_time};
     pd.count = n;
-    pd.mineral_cost = mineral_cost * n;
-    pd.gas_cost = gas_cost * n;
+    pd.mineral_cost = minerals_due;
+    pd.gas_cost = gas_due;
+    pd.effect = row.effect;
+    pd.at_rally = row.at_rally;
+    if (row.charge_max > 0) {
+        pd.charge = row.charge;
+        pd.charge_use = row.charge_use;
+    }
     pd.consumed_larva = consumed_larva;
     pd.rally_from = larva_hall;
     if (egg_id != kNoTarget) {
@@ -102,6 +140,52 @@ bool World::queue_train(uint32_t producer, const Unit& proto, int32_t mineral_co
         report_command(producer, cmd);
     }
     return true;
+}
+
+int32_t World::train_row_charges(int32_t player, const TrainRow& row) const {
+    if (row.charge_max <= 0) return -1;
+    return charge_pool_count(player, row.charge, row.charge_start, row.charge_max, row.charge_start_ticks, row.charge_ticks);
+}
+
+Fixed World::train_row_cooldown(int32_t player, const TrainRow& row) const {
+    if (row.cooldown.empty()) return Fixed();
+    const ChargePool* p = find_charge_pool(player, row.cooldown);
+    const int ready = p ? p->next_tick : charge_link_birth(row.cooldown) + row.cooldown_start_ticks;
+    const int whole = p ? p->use_ticks : row.cooldown_start_ticks;
+    if (ready <= tick_ || whole <= 0) return Fixed();
+    const Fixed left = Fixed::from_ratio(ready - tick_, whole);
+    return left > Fixed::from_int(1) ? Fixed::from_int(1) : left;
+}
+
+bool World::train_row_ready(int32_t player, const TrainRow& row) const {
+    if (train_row_cooldown(player, row).raw() > 0) return false;
+    return row.charge_max <= 0 || train_row_charges(player, row) >= row.charge_use;
+}
+
+void World::spend_train_row(int32_t player, const TrainRow& row) {
+    if (row.charge_max > 0)
+        charge_pool_take(player, row.charge, row.charge_start, row.charge_max, row.charge_start_ticks, row.charge_ticks,
+                         row.charge_use);
+    if (row.cooldown.empty() || row.cooldown_ticks <= 0) return;
+    ChargePool* p = &open_charge_pool(player, row.cooldown, 0, 1, 0, 0);
+    p->cooldown = true;
+    p->count = 0;
+    p->use_ticks = row.cooldown_ticks;
+    p->next_tick = tick_ + row.cooldown_ticks;
+}
+
+void World::run_train_effect(EffectRef effect, uint32_t producer, const std::vector<uint32_t>& delivered) {
+    for (const uint32_t id : delivered) {
+        EffectContext ctx;
+        ctx.source = producer < units_.size() ? producer : id;
+        ctx.target = id;
+        ctx.origin = units_[id].player;
+        ctx.sx = units_[ctx.source].x;
+        ctx.sy = units_[ctx.source].y;
+        ctx.tx = units_[id].x;
+        ctx.ty = units_[id].y;
+        execute_effect(effect, ctx);
+    }
 }
 
 bool World::cancel_train(uint32_t producer) {
@@ -131,6 +215,11 @@ bool World::cancel_pending_at(std::size_t idx) {
     Player& pp = player(pd.proto.player);
     pp.minerals += pd.mineral_cost;
     pp.gas += pd.gas_cost;
+    if (ChargePool* p = pd.charge.empty() ? nullptr : find_charge_pool_mut(pd.proto.player, pd.charge)) {
+        advance_charge_pool(*p, tick_);
+        p->count = std::min(p->count + pd.charge_use, p->max);
+        if (p->count >= p->max) p->next_tick = -1;
+    }
     if (pd.egg != kNoTarget) {
         if (pd.egg < units_.size()) units_[pd.egg].alive = false;
     } else if (pd.consumed_larva < units_.size() && !units_[pd.consumed_larva].alive) {
@@ -358,8 +447,9 @@ void World::step_production(Fixed dt) {
             if (production_disabled(pr)) { ++i; continue; }
         }
         if (pd.producer < units_.size() && pd.egg == kNoTarget) {
-            const int32_t slots = units_[pd.producer].train_slots;
+            int32_t slots = units_[pd.producer].train_slots;
             if (slots > 0) {
+                slots += RuleAccess::queue_bonus(*this, units_[pd.producer], &BehaviorInstance::queue_count);
                 const int ahead = production_.prod_rank[i] - (pd.producer < production_.prod_done.size() ? production_.prod_done[pd.producer] : 0);
                 if (ahead >= slots) { ++i; continue; }
             }
@@ -367,6 +457,8 @@ void World::step_production(Fixed dt) {
         Fixed adv = dt;
         if (pd.producer < units_.size() && units_[pd.producer].chrono_timer.raw() > 0)
             adv = adv * units_[pd.producer].chrono_mult;
+        else if (pd.producer < units_.size())
+            adv = behavior_scaled(units_[pd.producer], &BehaviorExtras::queue_rate, adv);
         pd.timer = pd.timer - adv;
         if (pd.timer.raw() <= 0) {
             if (train_sink_) train_sink_->on_train_finish(tick_, pd.producer, pd.egg, pd.proto.catalog_id);
@@ -438,31 +530,23 @@ void World::step_production(Fixed dt) {
                     ry = pr.rally_y;
                 }
             }
+            if (pd.at_rally && rally && u.speed.raw() > 0) {
+                rally = false;
+                u.x = rx;
+                u.y = ry;
+                if (rules_.exit_open_spot && !u.flying) nearest_open_spot(u.x, u.y, u.radius, u.mover_avoids_nospawn);
+            }
             uint32_t nid = add_unit(u);
+            events_.tap_created(pd.producer, nid, TapCreated::By::Train);
+            std::vector<uint32_t> delivered{nid};
             if (rally) {
-                uint32_t node = kNoTarget;
-                if (units_[nid].is_worker) {
-                    Fixed best;
-                    for (const Unit& o : units_) {
-                        if (o.resource_left <= 0) continue;
-                        const Fixed dx = o.x - rx, dy = o.y - ry, d = dx * dx + dy * dy;
-                        const Fixed near = o.radius + Fixed::from_int(2);
-                        if (d <= near * near && (node == kNoTarget || d < best)) {
-                            node = o.id;
-                            best = d;
-                        }
-                    }
-                }
+                const uint32_t node = units_[nid].is_worker ? SetDown::field_at(*this, rx, ry) : kNoTarget;
                 if (node != kNoTarget) {
                     units_[nid].gather_target = node;
                     units_[nid].home_depot = pd.rally_from != kNoTarget ? pd.rally_from : pd.producer;
                     issue(nid, Order{OrderType::Gather, Fixed(), Fixed(), kNoTarget}, false);
                 } else {
-                    Order o;
-                    o.type = OrderType::Move;
-                    o.tx = rx;
-                    o.ty = ry;
-                    issue(nid, o, false);
+                    issue(nid, Order{OrderType::Move, rx, ry}, false);
                 }
             }
             for (int32_t k = 1; k < pd.count; ++k) {
@@ -475,9 +559,18 @@ void World::step_production(Fixed dt) {
                 if (rules_.exit_open_spot && !extra.flying)
                     nearest_open_spot(extra.x, extra.y, extra.radius, extra.mover_avoids_nospawn);
                 const uint32_t enid = add_unit(extra);
+                events_.tap_created(pd.producer, enid, TapCreated::By::Train);
+                delivered.push_back(enid);
                 if (rally) issue(enid, Order{OrderType::Move, rx, ry, kNoTarget}, false);
             }
+            if (rally)
+                for (const uint32_t id : delivered) SetDown::trained(*this, pd.egg != kNoTarget && pd.rally_from != kNoTarget ? pd.rally_from : pd.producer, id);
+            if (!rally)
+                for (const uint32_t id : delivered) make_room(units_[id]);
+            const EffectRef effect = pd.effect;
+            const uint32_t producer = pd.producer;
             drop(i);
+            if (effect != kNoEffect) run_train_effect(effect, producer, delivered);
         } else {
             ++i;
         }
@@ -504,8 +597,10 @@ void World::begin_research(int32_t player, const std::string& id, Fixed delay, u
     }
 }
 
-void World::grant_upgrade(int32_t player, const std::string& id) {
-    if (!has_upgrade(player, id)) production_.researched[player].push_back(id);
+void World::grant_upgrade(int32_t player, const std::string& id, std::uint32_t written_tag) {
+    if (written_tag != 0) production_.written_tags.insert(written_tag);
+    if (has_upgrade(player, id)) return;
+    RuleAccess::add_upgrade_level(*this, player, id);
 }
 
 std::vector<std::pair<int32_t, std::string>> World::take_completed_research() {
@@ -545,7 +640,9 @@ void World::step_research(Fixed dt) {
             }
             busy.push_back(pr);
         }
-        production_.research_pending[i].timer = production_.research_pending[i].timer - dt;
+        const uint32_t host = production_.research_pending[i].producer;
+        const Fixed adv = host < units_.size() ? behavior_scaled(units_[host], &BehaviorExtras::queue_rate, dt) : dt;
+        production_.research_pending[i].timer = production_.research_pending[i].timer - adv;
         if (production_.research_pending[i].timer.raw() <= 0) {
             if (stat_sink_) stat_sink_->on_research(StatSink::Step::Finish, production_.research_pending[i].player, production_.research_pending[i].id);
             if (!has_upgrade(production_.research_pending[i].player, production_.research_pending[i].id)) {
@@ -563,7 +660,7 @@ bool World::is_building_now(uint32_t id) const {
     if (id >= units_.size()) return false;
     const uint32_t bld = units_[id].construct_target;
     return bld != kNoTarget && bld < units_.size() && units_[bld].alive && units_[bld].constructing &&
-           units_[bld].builder == id;
+           (units_[bld].builder == id || (units_[bld].builder != kNoTarget && worker_research(units_[bld]).crew > 1));
 }
 
 size_t World::pending_count(int32_t player) const {
@@ -682,7 +779,7 @@ int32_t World::queue_depth(uint32_t building) const {
     if (building >= units_.size()) return 0;
     const Unit& u = units_[building];
     if (u.queue_size <= 0) return u.train_slots;
-    return u.queue_size + (u.addon == kAddonReactor ? u.queue_bonus_reactor : 0);
+    return u.queue_size + RuleAccess::queue_bonus(*this, u, &BehaviorInstance::queue_size) + (addon_has(u.addon, kAddonReactor) ? u.queue_bonus_reactor : 0);
 }
 
 void World::begin_spawner(uint32_t id, int32_t proto, int32_t cap, Fixed period, int32_t hard_cap) {
@@ -753,7 +850,7 @@ bool World::train_larva(uint32_t larva, const Unit& proto, Fixed build_time,
 }
 
 bool World::warp_train(uint32_t gate, const Unit& proto, Fixed tx, Fixed ty, Fixed forming_time,
-                Fixed cooldown, int32_t mineral_cost, int32_t gas_cost) {
+                Fixed cooldown, int32_t mineral_cost, int32_t gas_cost, bool needs_field) {
     if (gate >= units_.size()) return false;
     Unit& g = units_[gate];
     if (!g.alive || g.warp_cd.raw() > 0 || proto.hp_max.raw() <= 0) return false;
@@ -762,7 +859,9 @@ bool World::warp_train(uint32_t gate, const Unit& proto, Fixed tx, Fixed ty, Fix
         refuse(owner, CmdError::TechRequirementsNotMet);
         return false;
     }
-    if (!powered_at(tx, ty, owner)) return false;
+    if (needs_field && !powered_at(tx, ty, owner)) return false;
+    static const bool kNeutralPaysOld = std::getenv("OMC_NEUTRAL_WARP_OLD") != nullptr;
+    if (is_neutral(owner) && !kNeutralPaysOld) mineral_cost = gas_cost = 0;
     Player& pl = player(owner);
     if (pl.minerals < mineral_cost || pl.gas < gas_cost) return false;
     if (!supply_room(owner, proto.supply_uses)) {
@@ -777,6 +876,7 @@ bool World::warp_train(uint32_t gate, const Unit& proto, Fixed tx, Fixed ty, Fix
     u.x = tx;
     u.y = ty;
     const uint32_t id = add_unit(u);
+    events_.tap_created(gate, id, TapCreated::By::Train);
     start_construction(id, forming_time, units_[id].hp_max);
     units_[id].warp_forming = true;
     return true;

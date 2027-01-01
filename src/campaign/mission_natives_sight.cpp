@@ -14,6 +14,8 @@ constexpr double kRegionStep = 4096.0;
 
 float region_shift(double from, double to) { return float(std::floor((to - from) * kRegionStep + 0.5) / kRegionStep); }
 
+}
+
 void move_region(formats::MapRegion& region, double x, double y) {
     float x0 = 0, y0 = 0, x1 = 0, y1 = 0;
     if (!region.bounds(x0, y0, x1, y1)) return;
@@ -30,8 +32,6 @@ void move_region(formats::MapRegion& region, double x, double y) {
             s.y1 += dy;
         }
     }
-}
-
 }
 
 void MissionScript::move_attached_regions() {

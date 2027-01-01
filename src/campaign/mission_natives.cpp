@@ -8,8 +8,12 @@
 #include <string>
 
 #include "omc/campaign/mission_script.hpp"
+#include "omc/data/environment.hpp"
 #include "omc/data/catalog.hpp"
+#include "omc/rules/command_gate.hpp"
 #include "omc/script/script_math.hpp"
+#include "omc/sim/rule_access.hpp"
+#include "omc/sim/lifted_marks.hpp"
 #include "omc/sim/world.hpp"
 
 namespace omc::campaign {
@@ -254,6 +258,18 @@ void MissionScript::bind_conversation_data() {
     vm.bind("ConversationDataSaveNodeState", [](NativeCall&) { return Value{}; });
 }
 
+static std::string script_set_mark(int player) { return "S|" + std::to_string(player) + "|"; }
+
+void MissionScript::open_suppressed(int player) {
+    if (!cat_ || rules::suppressed_commands_old() || player < 0 || world_.restrictions_off(player)) return;
+    if (!suppressed_) suppressed_ = std::make_unique<std::vector<rules::SuppressedCommand>>(rules::suppressed_commands(*cat_));
+    const std::string mark = script_set_mark(player);
+    std::set<std::string> by_script;
+    for (auto it = tech_disallowed_.lower_bound(mark); it != tech_disallowed_.end() && it->compare(0, mark.size(), mark) == 0; ++it)
+        by_script.insert(it->substr(mark.size()));
+    rules::open_needed_commands(world_, *suppressed_, player, by_script);
+}
+
 void MissionScript::bind_tech_tree() {
     script::Vm& vm = rt_.vm();
     auto ability_key = [this](NativeCall& c) {
@@ -265,9 +281,20 @@ void MissionScript::bind_tech_tree() {
         const std::string k = ability_key(c);
         if (c.b(2)) tech_disallowed_.erase(k);
         else tech_disallowed_.insert(k);
+        if (const script::AbilCmdObj* a = rt_.vm().as<script::AbilCmdObj>(c.i(1)))
+        {
+            const int player = world_player(int(c.i(0)));
+            rules::set_command_allowed(world_, player, a->ability, int(a->index), c.b(2));
+            if (!rules::suppressed_commands_old()) {
+                tech_disallowed_.insert(script_set_mark(player) + rules::gated_command(a->ability, int(a->index)));
+                open_suppressed(player);
+            }
+        }
         return Value{};
     });
     vm.bind("TechTreeAbilityIsAllowed", [this, ability_key](NativeCall& c) {
+        const script::AbilCmdObj* a = rt_.vm().as<script::AbilCmdObj>(c.i(1));
+        if (a && !rules::suppressed_commands_old() && !world_.unit_allowed(world_player(int(c.i(0))), rules::gated_command(a->ability, int(a->index)))) return Value::of_bool(false);
         return Value::of_bool(tech_disallowed_.count(ability_key(c)) == 0);
     });
     vm.bind("TechTreeAbilityCount", [this, ability_key](NativeCall& c) {
@@ -332,7 +359,13 @@ void MissionScript::bind_tech_tree() {
         const int level = upgrade_levels_[std::to_string(c.i(0)) + "|" + c.s(1)] += int(c.i(2));
         const int owner = world_player(int(c.i(0)));
         static const bool old = std::getenv("OMC_SCRIPT_UPGRADE_OLD") != nullptr;
-        if (!old && level > 0 && owner >= 0 && !c.s(1).empty()) world_.grant_upgrade(owner, c.s(1));
+        if (old || owner < 0 || c.s(1).empty()) return Value{};
+        if (!native_switch("OMC_UPGRADE_LEVELS_OLD")) {
+            for (std::int64_t n = c.i(2); n > 0; --n) sim::RuleAccess::add_upgrade_level(world_, owner, c.s(1));
+            for (std::int64_t n = c.i(2); n < 0 && sim::RuleAccess::take_upgrade_level(world_, owner, c.s(1)); ++n) {}
+            return Value{};
+        }
+        if (level > 0) world_.grant_upgrade(owner, c.s(1));
         return Value{};
     });
     vm.bind("TechTreeUpgradeCount", [this](NativeCall& c) {
@@ -366,6 +399,21 @@ void MissionScript::bind_small_values() {
     vm.bind("GameMapIsBlizzard", [this](NativeCall&) { return Value::of_bool(map_from_install_); });
 
     vm.bind("Color", [](NativeCall& c) { return Value::of_handle(pack_color(c.f(0), c.f(1), c.f(2), 0)); });
+    if (!native_switch("OMC_COLOR_INDEX_OLD"))
+        vm.bind_since(script::kRunVersion, "ColorFromIndex", [this](NativeCall& c) {
+            const std::int64_t slot = c.i(0), kind = c.i(1);
+            if (kind < 0 || kind > 1) {
+                note_unsupported("ColorFromIndex type " + std::to_string(kind));
+                return Value{};
+            }
+            if (cat_)
+                for (const data::TeamColor& t : data::team_colors(*cat_))
+                    if (t.slot == slot) {
+                        const float* rgb = kind == 0 ? t.diffuse : t.emissive;
+                        return Value::of_handle(pack_color(rgb[0] * 100.0, rgb[1] * 100.0, rgb[2] * 100.0, 0));
+                    }
+            return Value{};
+        });
     vm.bind("ColorWithAlpha", [](NativeCall& c) {
         return Value::of_handle(pack_color(c.f(0), c.f(1), c.f(2), c.f(3)));
     });
@@ -512,6 +560,15 @@ void MissionScript::bind_victory_panel() {
     {
         const char* e = std::getenv("OMC_CAMPAIGN_TRANSITION_OLD");
         if (!(e && *e && *e != '0')) {
+            rt_.vm().bind("GameIsTransitionMap", [this](NativeCall&) {
+                static const bool old = std::getenv("OMC_TRANSITION_MAP_OLD") != nullptr;
+                return Value::of_bool(map_from_install_ && !old);
+            });
+            rt_.vm().bind("PlayerHasLicense", [this](NativeCall& c) {
+                static const bool old = std::getenv("OMC_FULL_CAMPAIGN_OLD") != nullptr;
+                const Value* first = rt_.vm().global("c_playerLicenseLibertyFull");
+                return Value::of_bool(!old && first && first->i == c.i(1));
+            });
             rt_.vm().bind("GameSetNextMap", [this](NativeCall& c) {
                 transition_.next_map = c.s(0);
                 rt_.log("transition", "next map " + transition_.next_map);
@@ -570,6 +627,16 @@ void MissionScript::bind_victory_panel() {
         if (c.i(0) == kHuman && std::find(got.begin(), got.end(), c.s(1)) == got.end()) got.push_back(c.s(1));
         return Value{};
     });
+    if (!native_switch("OMC_AWARD_TERMS_OLD")) {
+        vm.bind_since(script::kRunVersion, "AchievementTermQuantitySet", [this](NativeCall& c) {
+            if (c.i(0) == 1) natives_.award_counts[c.s(1)] = c.i(2);
+            return Value{};
+        });
+        vm.bind_since(script::kRunVersion, "AchievementTermQuantityAdd", [this](NativeCall& c) {
+            if (c.i(0) == 1) natives_.award_counts[c.s(1)] += c.i(2);
+            return Value{};
+        });
+    }
     vm.bind("AchievementErase", [this](NativeCall& c) {
         std::vector<std::string>& got = victory_panel_.awarded;
         got.erase(std::remove(got.begin(), got.end(), c.s(1)), got.end());
@@ -581,7 +648,7 @@ void MissionScript::bind_victory_panel() {
             const char* old = std::getenv("OMC_VICTORY_PANEL_OLD");
             return Value::of_bool(!(c.i(1) == victory_frame() && !(old && *old && *old != '0')));
         }
-        return Value::of_bool(it->second);
+        return Value::of_bool(it->second && !(c.i(0) == 1 && window_lost(c.i(1))));
     });
 }
 
@@ -657,14 +724,54 @@ void MissionScript::bind_transmission_ends() {
     });
 }
 
+namespace {
+
+struct ScriptedState {
+    std::int64_t id;
+    sim::ScriptState bit;
+    bool set_when;
+};
+
+const ScriptedState* scripted_state(std::int64_t id) {
+    static const bool old = std::getenv("OMC_SCRIPT_UNIT_STATES_OLD") != nullptr;
+    static const ScriptedState kStates[] = {
+        {8, sim::kScriptInvulnerable, true},    {16, sim::kScriptNoFidget, false},      {17, sim::kScriptUnselectable, false},
+        {18, sim::kScriptUntargetable, false},  {19, sim::kScriptNoStatusBar, false},   {20, sim::kScriptNoTooltip, false},
+        {24, sim::kScriptMoveSuppressed, true}, {25, sim::kScriptTurnSuppressed, true}, {26, sim::kScriptHighlighted, true},
+        {27, sim::kScriptNoSupply, false},
+    };
+    if (old) return nullptr;
+    for (const ScriptedState& s : kStates)
+        if (s.id == id) return &s;
+    return nullptr;
+}
+
+bool script_states_on() { return scripted_state(8) != nullptr; }
+
+void lift_lasting_mark(sim::Unit& u, sim::ScriptState state) {
+    static const bool shield_old = std::getenv("OMC_SCRIPT_LASTING_SHIELD_OLD") != nullptr;
+    static const bool mark_old = std::getenv("OMC_SCRIPT_LASTING_MARK_OLD") != nullptr;
+    if (state == sim::kScriptInvulnerable && !shield_old) sim::lift_mark(u, sim::kScriptShieldLifted);
+    if (state == sim::kScriptUnselectable && !mark_old) sim::lift_mark(u, sim::kScriptSelectLifted);
+    if (state == sim::kScriptUntargetable && !mark_old) sim::lift_mark(u, sim::kScriptTargetLifted);
+}
+
+}
+
 void MissionScript::bind_unit_states() {
     script::Vm& vm = rt_.vm();
     vm.bind("UnitSetState", [this](NativeCall& c) {
         sim::Unit* u = unit(c.i(0));
         if (!u) return Value{};
-        if (c.i(1) == 9 && !std::getenv("OMC_CINEMATIC_OLD")) u->script_paused = c.b(2);
+        if (const ScriptedState* s = scripted_state(c.i(1))) {
+            if (c.b(2) == s->set_when) u->script_states = std::uint16_t(u->script_states | s->bit);
+            else u->script_states = std::uint16_t(u->script_states & ~s->bit);
+            if (c.b(2) != s->set_when) lift_lasting_mark(*u, s->bit);
+        }
+        if (c.i(1) == 9 && !std::getenv("OMC_CINEMATIC_OLD")) pause_alone(*u, c.b(2));
         if (c.i(1) == 10) {
             u->hidden = c.b(2);
+            if (!u->hidden && u->script_state(sim::kScriptFreeWhenShown)) pause_alone(*u, false);
             if (u->hidden) hidden_.insert(c.i(0));
             else hidden_.erase(c.i(0));
         }
@@ -682,6 +789,18 @@ void MissionScript::bind_unit_states() {
     const auto unit_state = [this](NativeCall& c) {
         sim::Unit* u = unit(c.i(0));
         if (!u) return Value::of_bool(false);
+        if (script_states_on()) {
+            switch (c.i(1)) {
+                case 8: return Value::of_bool(world_.is_invulnerable(*u));
+                case 15:
+                    return Value::of_bool((u->orders.empty() || (u->orders.size() == 1 && u->orders.front().type == sim::OrderType::Idle)) &&
+                                          !world_.is_building_now(u->id));
+                case 17: return Value::of_bool(!u->no_select());
+                case 18: return Value::of_bool(!world_.untargetable(*u));
+                default: break;
+            }
+            if (const ScriptedState* s = scripted_state(c.i(1))) return Value::of_bool(u->script_state(s->bit) == s->set_when);
+        }
         switch (c.i(1)) {
             case 0: return Value::of_bool(u->burrowed);
             case 1: return Value::of_bool(u->cloaked_effective());
@@ -718,6 +837,7 @@ void MissionScript::bind_data() {
     bind_story_overlay();
     bind_story_dialogs();
     bind_hub_natives();
+    bind_button_natives();
     bind_story_panels();
     bind_tech_tree();
     bind_vision();

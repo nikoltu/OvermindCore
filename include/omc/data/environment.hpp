@@ -44,6 +44,7 @@ struct EnvLight {
 };
 
 EnvLight resolve_environment_light(const Catalog& cat, const std::string& tileset);
+std::string light_for_level(const Catalog& cat, const std::string& light_id, int lighting_level);
 std::vector<EnvLight> environment_day_frames(const Catalog& cat, const std::string& light_id);
 EnvLight resolve_map_environment(const Catalog& cat, const std::string& tileset);
 void overlay_map_light(EnvLight& env, const std::vector<uint8_t>& light_xml);

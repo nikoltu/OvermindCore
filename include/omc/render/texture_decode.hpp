@@ -86,11 +86,12 @@ inline bool& console_texture_half() {
     return on;
 }
 void halve_decoded(DecodedTexture& t);
-inline std::atomic<bool>& world_top_level_off() {
-    static std::atomic<bool> off{false};
+inline std::atomic<int>& world_top_level_off() {
+    static std::atomic<int> off{0};
     return off;
 }
-void drop_top_level(DecodedTexture& t);
+inline const char* level_cut_tag(int levels) { return levels > 1 ? "#low2" : levels > 0 ? "#low" : ""; }
+void drop_top_level(DecodedTexture& t, int levels = 1);
 
 class TextureDecodePool {
 public:

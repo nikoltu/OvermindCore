@@ -2,7 +2,9 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include "omc/core/xml.hpp"
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -13,8 +15,10 @@ class Storage;
 
 namespace omc::data {
 
+class Catalog;
+
 struct UpgradeEffect {
-    enum class Op { Add, Subtract, Multiply, Set };
+    enum class Op { Add, Subtract, Multiply, Set, Divide };
 
     std::string catalog;
     std::string entry;
@@ -31,9 +35,16 @@ struct UpgradeEffect {
     double apply(double cur) const;
 };
 
+std::string script_write_id(std::size_t order, const std::string& reference, const std::string& value);
+bool is_script_write(const std::string& id);
+std::string script_write_reference(const std::string& id);
+std::string script_write_value(const std::string& id);
+
 class UpgradeCatalog {
 public:
     void load_melee(const casc::Storage& store);
+    void load_roots(const casc::Storage& store, const std::vector<std::string>& roots);
+    const std::vector<std::string>& roots() const { return roots_; }
 
     void load_files(const casc::Storage& store,
                     const std::vector<std::string>& basenames);
@@ -47,9 +58,11 @@ public:
     std::vector<std::string> ids() const;
 
     const std::vector<UpgradeEffect>& resolve(const std::string& id) const;
+    std::shared_ptr<const Catalog>& layer(const Catalog& cat, const std::string& key) const;
 
 private:
     std::vector<std::string> load_skips_;
+    std::vector<std::string> roots_;
 
     struct Write {
         core::XmlNode node;
@@ -73,6 +86,9 @@ private:
     std::unordered_map<std::string, Upgrade> upgrades_;
     std::vector<std::string> order_;
     mutable std::unordered_map<std::string, std::vector<UpgradeEffect>> resolved_cache_;
+    mutable std::deque<std::string> writes_kept_;
+    mutable std::uint64_t layers_stamp_ = 0;
+    mutable std::unordered_map<std::string, std::shared_ptr<const Catalog>> layers_;
 };
 
 inline double fold_upgrade_field(const UpgradeCatalog& up,
@@ -85,6 +101,17 @@ inline double fold_upgrade_field(const UpgradeCatalog& up,
             if (e.catalog == catalog && e.entry == entry && e.field == field) v = e.apply(v);
     }
     return v;
+}
+
+inline std::string fold_upgrade_text(const UpgradeCatalog& up, const std::vector<std::string>& researched,
+                                     const char* catalog, const std::string& entry, const std::string& field,
+                                     std::string base) {
+    for (const std::string& upg : researched) {
+        if (!up.contains(upg)) continue;
+        for (const UpgradeEffect& e : up.resolve(upg))
+            if (e.catalog == catalog && e.entry == entry && e.field == field) base = e.value;
+    }
+    return base;
 }
 
 inline double fold_upgrade_whole_field(const UpgradeCatalog& up, const std::vector<std::string>& researched,

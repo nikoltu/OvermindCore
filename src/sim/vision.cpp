@@ -55,7 +55,8 @@ void VisionGrid::compute(const World& world, int32_t player, Fixed sight_radius,
     for (const Unit& u : world.units()) {
         if (!u.alive || World::aboard_unseeing(u) || !world.are_allied(u.player, player)) continue;
 
-        const Fixed sr = u.sight.raw() > 0 ? u.sight : sight_radius;
+        const Fixed sr = unit_sight(u, u.sight.raw() > 0 ? u.sight : sight_radius);
+        if (sr.raw() <= 0) continue;
         const Fixed reach = sr + half;
         const int64_t r2 = int64_t(reach.raw()) * int64_t(reach.raw());
         const Fixed eye_x = bounds_.min_x + cell_ * Fixed::from_int(((u.x - bounds_.min_x) / cell_).floor()) + half;

@@ -35,6 +35,21 @@ std::int64_t MissionPings::create(std::vector<int> players, std::string model, s
     return last_;
 }
 
+void MissionPings::create_minimap(std::vector<int> players, sim::Fixed x, sim::Fixed y, std::int64_t now, std::int64_t duration_ticks,
+                                  std::uint8_t r, std::uint8_t g, std::uint8_t b) {
+    if (players.empty() || duration_ticks <= 0) return;
+    MissionPing p;
+    p.players = std::move(players);
+    p.model = kMinimapPing;
+    p.x = x;
+    p.y = y;
+    p.r = r;
+    p.g = g;
+    p.b = b;
+    p.end_tick = now + duration_ticks;
+    items_.emplace(items_.empty() || items_.begin()->first > 0 ? -1 : items_.begin()->first - 1, std::move(p));
+}
+
 MissionPing* MissionPings::get(std::int64_t id) {
     const auto it = items_.find(id);
     return it == items_.end() ? nullptr : &it->second;

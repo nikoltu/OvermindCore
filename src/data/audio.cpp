@@ -73,16 +73,18 @@ std::vector<SoundAsset> resolve_assets(const core::XmlNodeList& fields,
 
 }
 
-Soundtrack resolve_soundtrack(const Catalog& cat, const std::string& id) {
+Soundtrack resolve_soundtrack(const Catalog& cat, const std::string& id, int cue) {
     Soundtrack st;
     st.id = id;
     if (!cat.find("CSoundtrack", id)) return st;
     st.found = true;
     for (const XmlNode& c : cat.resolved("CSoundtrack", id)) {
         if (c.name == "CueArray") {
+            ++st.cues;
+            st.cue_sounds.emplace_back();
             for (const XmlNode& k : c.children)
                 if (k.name == "MasterLayer")
-                    if (const std::string* snd = k.attr("Sound")) st.master_sound = expand_id(*snd, id);
+                    if (const std::string* snd = k.attr("Sound")) st.cue_sounds.back() = st.master_sound = expand_id(*snd, id);
         } else if (c.name == "Delay") {
             const std::string v = c.attr_or("value", "");
             const std::size_t comma = v.find(',');
@@ -96,7 +98,20 @@ Soundtrack resolve_soundtrack(const Catalog& cat, const std::string& id) {
             if (c.attr_or("index", "") == "Continuous") st.continuous = c.attr_or("value", "1") != "0";
         }
     }
+    if (cue >= 0 && std::size_t(cue) < st.cue_sounds.size() && !st.cue_sounds[std::size_t(cue)].empty()) st.master_sound = st.cue_sounds[std::size_t(cue)];
     return st;
+}
+
+std::string terrain_ambience(const Catalog& cat, const std::string& terrain) {
+    std::string only;
+    if (terrain.empty() || !cat.find("CTerrain", terrain)) return only;
+    for (const XmlNode& c : cat.resolved("CTerrain", terrain)) {
+        const std::string id = c.attr_or("value", "");
+        if (id.empty() || !cat.find("CSoundtrack", id)) continue;
+        if (c.name.find("Ambien") != std::string::npos) return id;
+        if (only.empty()) only = id;
+    }
+    return only;
 }
 
 void AudioCatalog::build(const Catalog& cat) {

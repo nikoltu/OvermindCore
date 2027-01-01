@@ -2,6 +2,7 @@
 
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "omc/data/requirements.hpp"
@@ -56,12 +57,16 @@ public:
     bool can_produce(const Catalog& cat, const std::string& ability,
                      const std::string& product, const TechState& st) const;
 
+    void follow_forms(const Catalog& cat);
+    bool comes_about(const std::string& type) const { return reached_.count(type) != 0; }
+
     size_t edge_count() const { return edges_.size(); }
 
 private:
     std::vector<ProductInfo> edges_;
     std::unordered_map<std::string, std::vector<ProductInfo>> by_ability_;
     std::unordered_map<std::string, std::vector<ProductInfo>> by_product_;
+    std::unordered_set<std::string> reached_;
 };
 
 }

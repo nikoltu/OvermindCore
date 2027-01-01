@@ -18,6 +18,8 @@ struct ChargeSpec {
     bool time_queuing = false;
     bool from_attr = false;
     bool from_child = false;
+    bool starts_empty = false;
+    double cast_start() const { return count_start > 0 || starts_empty ? count_start : count_max; }
 };
 
 struct SlotCharge {

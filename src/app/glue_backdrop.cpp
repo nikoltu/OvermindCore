@@ -8,6 +8,7 @@
 #include <exception>
 #include <functional>
 
+#include "omc/render/clip_clock.hpp"
 #include "omc/render/console_panel.hpp"
 #include "omc/app/melee_models.hpp"
 #include "omc/casc/storage.hpp"
@@ -299,7 +300,7 @@ float cutscene_timeline_ms(const GlueCutscene& c, double since_open_ms, Cutscene
     const float loop_len = c.loop_end_ms - c.loop_start_ms;
     if (c.birth_ms < 0.0f) {
         if (loop_len <= 0.0f) return float(since_open_ms);
-        const double since = std::max(since_open_ms, 0.0), in = std::fmod(since, double(loop_len));
+        const double since = std::max(since_open_ms, 0.0), in = render::clip_clock(since, double(loop_len)).at_ms;
         if (rewind) *rewind = {c.loop_start_ms, c.loop_end_ms, since - in};
         return c.loop_start_ms + float(in);
     }
@@ -317,7 +318,7 @@ float cutscene_timeline_ms(const GlueCutscene& c, double since_open_ms, Cutscene
         left -= double(hit->start_ms - pos);
         if (to->start_ms < hit->start_ms) {
             const double len = double(hit->start_ms - to->start_ms);
-            const double in = std::fmod(left, len);
+            const double in = render::clip_clock(left, len).at_ms;
             if (rewind) *rewind = {to->start_ms, hit->start_ms, len + left - in};
             return to->start_ms + float(in);
         }
@@ -531,6 +532,7 @@ const GlueBackdrop::Frame* GlueBackdrop::scene_frame(const std::string& cutscene
         static const bool holo_fit = std::getenv("OMC_ADD_DEPTH_FIRST_OLD") != nullptr;
         if (holo_fit && !holo_old && a.model.find("PrePurchase") != std::string::npos) pose.tint = {a.tint[0] * 0.9f, a.tint[1] * 0.35f, a.tint[2] * 0.42f};
         pose.time_ms = float(t_ms);
+        pose.run_ms = double(t_ms);
         if (!a.anim_elems.empty()) {
             float now = float(t_ms) + kVersusSampleMs;
             if (timed) now = scene_now;

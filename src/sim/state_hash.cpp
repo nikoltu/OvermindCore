@@ -56,7 +56,9 @@ uint64_t World::state_hash_marked(std::vector<HashMark>* marks) const {
     }
     mark(kHashSectionEffects, kNoTarget);
     if (rules_.cooldown_paused_mask) h = mix(h, rules_.cooldown_paused_mask);
+    if (rules_.unharmed_mask) h = mix(h, rules_.unharmed_mask);
     if (rules_.restrictions_off_mask) h = mix(h, rules_.restrictions_off_mask ^ 0x85ebca6bu);
+    if (rules_.workers_last_mask) h = mix(h, rules_.workers_last_mask ^ 0xc2b2ae35u);
     if (rules_.charge_paused_mask) h = mix(h, rules_.charge_paused_mask ^ 0x9e3779b9u);
     if (!map_.script_revealers.empty()) {
         h = mix(h, uint32_t(map_.script_revealers.size()));
@@ -181,15 +183,18 @@ uint64_t World::state_hash_marked(std::vector<HashMark>* marks) const {
         if (u.has_rally) {
             h = mix(h, uint32_t(u.rally_x.raw()));
             h = mix(h, uint32_t(u.rally_y.raw()));
+            for (const Order& leg : u.rally_path) h = mix(mix(mix(h, leg.target), uint32_t(leg.tx.raw())), uint32_t(leg.ty.raw()));
         }
         if (u.has_worker_rally) {
             h = mix(h, 0xA17Au ^ uint32_t(u.worker_rally_x.raw()));
             h = mix(h, uint32_t(u.worker_rally_y.raw()));
+            for (const Order& leg : u.worker_rally_path) h = mix(mix(mix(h, leg.target), uint32_t(leg.tx.raw())), uint32_t(leg.ty.raw()));
         }
         if (u.air_expand) { h = mix(h, 0xA13Eu); h = mix(h, uint32_t(u.air_expand)); }
         h = mix(h, uint32_t(u.hp.raw()));
         h = mix(h, uint32_t(u.shields.raw()));
         h = mix(h, uint32_t(u.cooldown.raw()));
+        if (u.split_fire) h = mix(h, uint32_t(u.wpn2_cooldown.raw()) ^ 0x5F17u);
         h = mix(h, u.target);
         h = mix(h, u.alive ? 1u : 0u);
         h = mix(h, u.flying ? 2u : 0u);
@@ -208,6 +213,10 @@ uint64_t World::state_hash_marked(std::vector<HashMark>* marks) const {
         h = mix(h, u.gather_target);
         if (u.is_gas) h = mix(h, 0x6A5Eu);
         if (u.gathers_gas) h = mix(h, 0x6A5Fu);
+        if (u.resource_kind != 0) h = mix(h, u.resource_kind ^ 0x6A60u);
+        if (u.gathers_kind != 0) h = mix(h, u.gathers_kind ^ 0x6A61u);
+        if (u.carry_kind != 0) h = mix(h, u.carry_kind ^ 0x6A62u);
+        if (u.extract_from != kNoTarget) h = mix(h, u.extract_from ^ 0x6A630000u);
         if (u.supply_uses.raw() != 0) h = mix(h, uint32_t(u.supply_uses.raw()) ^ 0x50F1u);
         if (u.supply_provides.raw() != 0) h = mix(h, uint32_t(u.supply_provides.raw()) ^ 0x50F2u);
         h = mix(h, uint64_t(u.xp));
@@ -230,6 +239,8 @@ uint64_t World::state_hash_marked(std::vector<HashMark>* marks) const {
             h = mix(h, u.guarding ? 1u : 0u);
             if (u.guard_set) h = mix(h, 2u);
         }
+        if (u.chase.target != kNoTarget) h = mix(mix(h, u.chase.target), uint32_t(u.chase.since));
+        if (u.chase.shunned != kNoTarget) h = mix(mix(h, u.chase.shunned), uint32_t(u.chase.until));
         if (u.reveal_timer.raw() > 0) {
             h = mix(h, uint32_t(u.reveal_timer.raw()));
             h = mix(h, uint32_t(u.reveal_to));
@@ -398,6 +409,8 @@ uint64_t World::state_hash_marked(std::vector<HashMark>* marks) const {
         h = mix(h, uint32_t(pd.timer.raw()));
         if (!pd.proto.catalog_id.empty()) h = mix(h, type_identity(pd.proto.catalog_id));
         if (pd.proto.type_id != 0) h = mix(h, uint32_t(pd.proto.type_id));
+        if (pd.effect != kNoEffect) h = mix(h, 0x7d20u);
+        if (pd.at_rally) h = mix(h, 0x7a11u);
         if (pd.count != 1) h = mix(h, uint32_t(pd.count));
         if (pd.has_pos) {
             h = mix(h, uint32_t(pd.px.raw()));
@@ -427,6 +440,11 @@ uint64_t World::state_hash_marked(std::vector<HashMark>* marks) const {
         if (hb.vital != HealVital::Life) h = mix(h, uint32_t(hb.vital));
     }
     mark(kHashSectionPersistents, kNoTarget);
+    for (const Restock& r : production_.restocks) {
+        h = mix(h, r.unit ^ 0x5e70u);
+        h = mix(h, r.ability);
+        h = mix(h, uint32_t(r.timer.raw()));
+    }
     for (const PendingHit& p : combat_.pending_hits) {
         h = mix(h, p.attacker);
         h = mix(h, p.target);

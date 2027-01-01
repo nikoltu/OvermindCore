@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <sstream>
 #include <string>
@@ -115,7 +116,9 @@ void android_main(android_app* app) {
     bool check = false;
     for (std::string a; is >> a;) {
         if (a == "--surface-check") check = true;
-        else args.push_back(a);
+        else if (const std::size_t eq = a.find('='); a.rfind("OMC_", 0) == 0 && eq != std::string::npos) {
+            if (platform::host_debuggable()) setenv(a.substr(0, eq).c_str(), a.substr(eq + 1).c_str(), 1);
+        } else args.push_back(a);
     }
     int rc = 0;
     try {

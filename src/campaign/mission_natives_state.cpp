@@ -2,6 +2,8 @@
 
 namespace omc::campaign {
 
+static constexpr int kWatchShift = 24;
+
 void NativeState::save(script::StateWriter& w) const {
     w.count(ping_tooltips.size());
     for (const auto& [id, t] : ping_tooltips) {
@@ -80,7 +82,7 @@ void NativeState::save(script::StateWriter& w) const {
         w.flag(u.idle);
         w.flag(u.constructing);
         w.flag(u.alive);
-        w.i32(u.cast_ability);
+        w.i32((u.cast_ability + 1) + ((std::int32_t(u.unloading) * 2 + std::int32_t(u.aloft)) << kWatchShift));
         w.flag(u.cast_done);
     }
     w.count(attacks.size());
@@ -106,7 +108,7 @@ void NativeState::save(script::StateWriter& w) const {
 
 bool NativeState::has_more() const {
     return !camera_bounds.empty() || !region_units.empty() || time_paused_at >= 0 || time_paused != 0 || seed_locked || speed_minimum != 0 ||
-           !muted_channels.empty();
+           !muted_channels.empty() || !stages.empty() || targeting || !forms.empty() || !warps.empty() || !computer_forms.state().empty() || refs.kept();
 }
 
 void NativeState::save_more(script::StateWriter& w) const {
@@ -132,6 +134,46 @@ void NativeState::save_more(script::StateWriter& w) const {
         w.i32(p);
         w.i32(channel);
     }
+    const bool own_forms = !computer_forms.state().empty() || refs.kept();
+    if (stages.empty() && !targeting && forms.empty() && warps.empty() && !own_forms) return;
+    w.count(stages.size());
+    for (const auto& [id, s] : stages) {
+        w.u32(id);
+        w.i32(s.waiting);
+        w.i32(s.running);
+        w.flag(s.walked);
+        w.flag(s.channel);
+    }
+    if (!targeting && forms.empty() && warps.empty() && !own_forms) return;
+    w.count(targets.size());
+    for (const auto& [id, target] : targets) {
+        w.u32(id);
+        w.u32(target);
+    }
+    if (forms.empty() && warps.empty() && !own_forms) return;
+    w.flag(targeting);
+    w.count(forms.size());
+    for (const auto& [id, name] : forms) {
+        w.u32(id);
+        w.text(name);
+    }
+    if (warps.empty() && !own_forms) return;
+    w.count(warps.size());
+    for (const auto& [id, gate] : warps) {
+        w.u32(id);
+        w.u32(gate);
+    }
+    if (!own_forms) return;
+    for (const std::set<std::uint32_t>* ids : {&computer_forms.state().given, &computer_forms.state().told, &computer_forms.state().depots}) {
+        w.count(ids->size());
+        for (const std::uint32_t id : *ids) w.u32(id);
+    }
+    w.count(computer_forms.state().home.size());
+    for (const auto& [id, type] : computer_forms.state().home) {
+        w.u32(id);
+        w.text(type);
+    }
+    if (refs.kept()) refs.save(w);
 }
 
 void NativeState::restore_more(script::StateReader& r) {
@@ -157,6 +199,46 @@ void NativeState::restore_more(script::StateReader& r) {
         const int p = r.i32(), channel = r.i32();
         muted_channels.insert({p, channel});
     }
+    if (!r.ok() || r.at_end()) return;
+    n = r.count(1);
+    for (std::size_t i = 0; i < n && r.ok(); ++i) {
+        StageWatch& s = stages[r.u32()];
+        s.waiting = r.i32();
+        s.running = r.i32();
+        s.walked = r.flag();
+        s.channel = r.flag();
+    }
+    targeting = r.ok() && !r.at_end();
+    if (!targeting) return;
+    n = r.count(1);
+    for (std::size_t i = 0; i < n && r.ok(); ++i) {
+        const std::uint32_t id = r.u32();
+        targets[id] = r.u32();
+    }
+    if (!r.ok() || r.at_end()) return;
+    targeting = r.flag();
+    n = r.count(1);
+    for (std::size_t i = 0; i < n && r.ok(); ++i) {
+        const std::uint32_t id = r.u32();
+        forms[id] = r.text();
+    }
+    if (!r.ok() || r.at_end()) return;
+    n = r.count(1);
+    for (std::size_t i = 0; i < n && r.ok(); ++i) {
+        const std::uint32_t id = r.u32();
+        warps[id] = r.u32();
+    }
+    if (!r.ok() || r.at_end()) return;
+    for (std::set<std::uint32_t>* ids : {&computer_forms.state().given, &computer_forms.state().told, &computer_forms.state().depots}) {
+        n = r.count(1);
+        for (std::size_t i = 0; i < n && r.ok(); ++i) ids->insert(r.u32());
+    }
+    n = r.count(1);
+    for (std::size_t i = 0; i < n && r.ok(); ++i) {
+        const std::uint32_t id = r.u32();
+        computer_forms.state().home[id] = r.text();
+    }
+    if (r.ok() && !r.at_end()) refs.restore(r);
 }
 
 bool NativeState::restore(script::StateReader& r) {
@@ -240,7 +322,10 @@ bool NativeState::restore(script::StateReader& r) {
         u.idle = r.flag();
         u.constructing = r.flag();
         u.alive = r.flag();
-        u.cast_ability = r.i32();
+        const std::int32_t packed = r.i32();
+        u.cast_ability = packed < 0 ? packed : (packed & ((1 << kWatchShift) - 1)) - 1;
+        u.aloft = packed > 0 && ((packed >> kWatchShift) & 1) != 0;
+        u.unloading = std::uint8_t(packed > 0 ? packed >> (kWatchShift + 1) : 0);
         u.cast_done = r.flag();
     }
     n = r.count(1);

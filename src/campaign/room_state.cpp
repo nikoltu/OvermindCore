@@ -5,6 +5,8 @@
 #include <cstdio>
 #include <utility>
 
+#include "omc/campaign/mission_natives_state.hpp"
+
 namespace omc::campaign {
 
 namespace {
@@ -74,7 +76,30 @@ std::string RoomDay::text(double now) const {
 
 bool RoomState::empty() const {
     return looks.empty() && fog_enabled < 0 && !day.set && !day.paused && day.length == 0.0 && echo.empty() && !chat_seq &&
-           cameras.empty() && smoothing.empty() && background.empty() && films.empty() && textures.empty();
+           cameras.empty() && smoothing.empty() && fov_upright.empty() && background.empty() && backgrounds[0].model.empty() && backgrounds[1].model.empty() && films.empty() && textures.empty() && heights.empty() && bars.empty() && forced_bars.empty() &&
+           hidden_abilities.empty() && !play_seq && !click_held.unit && !click_sent.unit;
+}
+
+double ScriptHeight::at(double tick) const {
+    if (ticks <= 0 || tick >= double(start_tick + ticks)) return to;
+    return from + (to - from) * std::max(0.0, tick - double(start_tick)) / double(ticks);
+}
+
+double ScriptBar::left(double tick) const {
+    return ticks > 0 ? 1.0 - (tick - double(start_tick)) / double(ticks) : 0.0;
+}
+
+double RoomBackground::ms(double tick) const {
+    return std::max(0.0, tick - double(start_tick)) * 1000.0 / double(kRoomTicksPerSecond) * std::max(0.0, speed) / 100.0;
+}
+
+void RoomState::set_background(std::int64_t kind, const std::string& model, double speed, std::int64_t tick) {
+    if (native_switch("OMC_ROOM_SKY_OLD")) {
+        background = model;
+        return;
+    }
+    if (kind < 0 || kind >= std::int64_t(kBackgroundKinds)) return;
+    backgrounds[std::size_t(kind)] = model.empty() ? RoomBackground{} : RoomBackground{model, speed, tick};
 }
 
 double RoomCamera::part(double tick) const { return eased(tick, start_tick, ticks); }
@@ -88,6 +113,11 @@ bool RoomState::stop_film(std::int64_t unit, const std::string& slot) {
     const bool any = gone != films.end();
     films.erase(gone, films.end());
     return any;
+}
+
+void RoomState::forget_films(std::int64_t unit) {
+    stop_films(unit);
+    textures.erase(std::remove_if(textures.begin(), textures.end(), [&](const UnitTexture& t) { return t.unit == unit; }), textures.end());
 }
 
 void RoomState::stop_films(std::int64_t unit) {
@@ -114,12 +144,19 @@ void RoomState::play_film(UnitFilm film) {
     films.push_back(std::move(film));
 }
 
+void RoomState::join_group(std::int32_t player, std::int32_t group, std::int64_t unit) {
+    const auto same = [&](const GroupJoin& j) { return j.player == player && j.group == group && j.unit == unit; };
+    joins.erase(std::remove_if(joins.begin(), joins.end(), same), joins.end());
+    joins.push_back({++play_seq, unit, player, group});
+}
+
 void RoomState::say(std::uint32_t players, const std::string& text) {
     chat.push_back({++chat_seq, players, text});
     if (chat.size() > kRoomChatKept) chat.erase(chat.begin());
 }
 
 void RoomState::step(std::int64_t tick) {
+    for (auto it = bars.begin(); it != bars.end();) it = it->second.left(double(tick)) <= 0.0 ? bars.erase(it) : std::next(it);
     looks.erase(std::remove_if(looks.begin(), looks.end(),
                                [tick](const ActorLook& l) { return l.to <= 0.0 && tick >= l.fade_tick + l.fade_ticks; }),
                 looks.end());
@@ -197,6 +234,65 @@ void RoomState::save(script::StateWriter& w) const {
         w.i64(t.unit);
         w.text(t.slot);
         w.text(t.file);
+    }
+    w.count(heights.size());
+    for (const auto& [unit, h] : heights) {
+        w.i64(unit);
+        w.bits(h.from);
+        w.bits(h.to);
+        w.i64(h.start_tick);
+        w.i64(h.ticks);
+    }
+    w.count(bars.size());
+    for (const auto& [unit, b] : bars) {
+        w.i64(unit);
+        w.text(b.behavior);
+        w.i64(b.start_tick);
+        w.i64(b.ticks);
+    }
+    w.count(forced_bars.size());
+    for (const std::int64_t unit : forced_bars) w.i64(unit);
+    w.count(fov_upright.size());
+    for (const auto& [player, on] : fov_upright) {
+        w.i32(player);
+        w.flag(on);
+    }
+    w.count(backgrounds.size());
+    for (const RoomBackground& b : backgrounds) {
+        w.text(b.model);
+        w.bits(b.speed);
+        w.i64(b.start_tick);
+    }
+    const bool clicks = click_held.unit || click_sent.unit;
+    if (hidden_abilities.empty() && !play_seq && !clicks) return;
+    w.count(hidden_abilities.size());
+    for (const auto& [unit, names] : hidden_abilities) {
+        w.i64(unit);
+        w.count(names.size());
+        for (const std::string& n : names) w.text(n);
+    }
+    w.i64(play_seq);
+    w.count(joins.size());
+    for (const GroupJoin& j : joins) {
+        w.i64(j.seq);
+        w.i64(j.unit);
+        w.i32(j.player);
+        w.i32(j.group);
+    }
+    w.count(follows.size());
+    for (const auto& [player, f] : follows) {
+        w.i32(player);
+        w.i64(f.seq);
+        w.flag(f.offset);
+        w.count(f.units.size());
+        for (const std::int64_t unit : f.units) w.i64(unit);
+    }
+    if (!clicks) return;
+    for (const RoomClick* c : {&click_held, &click_sent}) {
+        w.i64(c->unit);
+        w.i64(c->room);
+        w.i32(c->player);
+        w.i64(c->tick);
     }
 }
 
@@ -277,6 +373,64 @@ bool RoomState::restore(script::StateReader& r) {
             t.unit = r.i64();
             t.slot = r.text();
             t.file = r.text();
+        }
+    if (!r.at_end()) {
+        for (std::size_t n = r.count(1); n > 0 && r.ok(); --n) {
+            ScriptHeight& h = s.heights[r.i64()];
+            h.from = r.bits();
+            h.to = r.bits();
+            h.start_tick = r.i64();
+            h.ticks = r.i64();
+        }
+        for (std::size_t n = r.count(1); n > 0 && r.ok(); --n) {
+            ScriptBar& b = s.bars[r.i64()];
+            b.behavior = r.text();
+            b.start_tick = r.i64();
+            b.ticks = r.i64();
+        }
+        for (std::size_t n = r.count(1); n > 0 && r.ok(); --n) s.forced_bars.insert(r.i64());
+    }
+    if (!r.at_end())
+        for (std::size_t n = r.count(1); n > 0 && r.ok(); --n) {
+            const std::int32_t player = r.i32();
+            s.fov_upright[player] = r.flag();
+        }
+    if (r.at_end()) {
+        s.set_background(std::int64_t(kTerrainBackground), s.background, 100.0, 0);
+    } else {
+        if (r.count(1) != kBackgroundKinds) r.reject();
+        for (RoomBackground& b : s.backgrounds) {
+            b.model = r.text();
+            b.speed = r.bits();
+            b.start_tick = r.i64();
+        }
+    }
+    if (r.ok() && !r.at_end()) {
+        for (std::size_t n = r.count(1); n > 0 && r.ok(); --n) {
+            std::set<std::string>& names = s.hidden_abilities[r.i64()];
+            for (std::size_t k = r.count(1); k > 0 && r.ok(); --k) names.insert(r.text());
+        }
+        s.play_seq = r.i64();
+        for (std::size_t n = r.count(1); n > 0 && r.ok(); --n) {
+            GroupJoin& j = s.joins.emplace_back();
+            j.seq = r.i64();
+            j.unit = r.i64();
+            j.player = r.i32();
+            j.group = r.i32();
+        }
+        for (std::size_t n = r.count(1); n > 0 && r.ok(); --n) {
+            GroupFollow& f = s.follows[r.i32()];
+            f.seq = r.i64();
+            f.offset = r.flag();
+            for (std::size_t k = r.count(1); k > 0 && r.ok(); --k) f.units.push_back(r.i64());
+        }
+    }
+    if (r.ok() && !r.at_end())
+        for (RoomClick* c : {&s.click_held, &s.click_sent}) {
+            c->unit = r.i64();
+            c->room = r.i64();
+            c->player = r.i32();
+            c->tick = r.i64();
         }
     if (!r.ok()) return false;
     *this = std::move(s);

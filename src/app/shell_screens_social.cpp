@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdlib>
 
+#include "omc/app/match_leave.hpp"
 #include "omc/app/shell_retail.hpp"
 
 namespace omc::app::shell {
@@ -168,7 +169,7 @@ void emoticon_panel(Ui& ui, UiState& st) {
 }  // namespace
 
 void social_overlay(Ui& ui, ShellCtx& ctx) {
-    if (social_old() || ctx.retail() == nullptr) return;
+    if (social_old() || ctx.retail() == nullptr || (!ui.chat_bar_drawn && !result_bar_old())) return;
     const Spots sp = chat_bar_spots(ui, ctx);
     if (!sp.ok) return;
     UiState& st = ui.state();

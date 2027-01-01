@@ -11,6 +11,7 @@
 #include <utility>
 #include <vector>
 
+#include "omc/sim/behavior_senses.hpp"
 #include "omc/sim/creep.hpp"
 #include "omc/sim/death_reveal.hpp"
 #include "omc/core/fixed.hpp"
@@ -27,8 +28,12 @@
 
 namespace omc::sim {
 
+bool in_board_reach(const Unit& transport, const Unit& unit);
+bool touches_body(const NavGrid& grid, const Unit& unit, const Unit& body);
+bool within_reach(const NavGrid& grid, const Unit& unit, const Unit& body, Fixed reach);
+
 class World {
-    friend struct WorldProbe; friend struct ScriptAccess;
+    friend struct WorldProbe; friend struct ScriptAccess; friend struct DeadFootprints; friend struct DamageTap; friend struct RuleAccess; friend struct SetDown; friend struct StateBytes;
 public:
     struct ShotView {
         std::uint32_t attacker = 0, target = 0;
@@ -49,6 +54,7 @@ public:
     std::vector<TapOrder> take_tap_orders() { return EventLog::take(events_.tap_orders); }
     std::vector<HitEvent> take_tap_hits() { return EventLog::take(events_.tap_hits); }
     std::vector<TapDeath> take_tap_deaths() { return EventLog::take(events_.tap_deaths); }
+    std::vector<TapCreated> take_tap_creations() { return EventLog::take(events_.tap_creations); }
     std::vector<TapCast> take_tap_casts() { return EventLog::take(events_.tap_casts); }
     std::vector<HitEvent> take_hit_events() { return EventLog::take(events_.hit_log); }
     using LaunchEvent = sim::LaunchEvent;
@@ -88,10 +94,10 @@ public:
         rules_.effect_fold_tags = std::move(tags);
     }
     Fixed effect_field(int32_t player, std::uint32_t tag, std::uint8_t field, std::uint8_t index, Fixed base) const {
-        if (!rules_.effect_fold || player < 0 || tag == 0 || rules_.effect_fold_tags.find(tag) == rules_.effect_fold_tags.end()) return base;
+        if (!rules_.effect_fold || player < 0 || tag == 0 || (!rules_.effect_fold_tags.count(tag) && !production_.written_tags.count(tag))) return base;
         return rules_.effect_fold(player, tag, field, index, base);
     }
-    bool revealed_by_behavior(int32_t player, const Unit& target) const;
+    bool revealed_by_behavior(int32_t player, const Unit& target, bool by_detection = false) const;
     void update_toggled_creep();
     bool validators_pass(const std::vector<ValidatorOp>& ops, std::uint16_t root, std::uint32_t source, std::uint32_t target) const;
     static Fixed behavior_armor(const Unit& u, bool shield);
@@ -180,7 +186,7 @@ public:
     }
     static bool hidden_target_old();
     bool untargetable(const Unit& u) const {
-        if (u.in_gas_structure) return true;
+        if (u.in_gas_structure || u.no_target()) return true;
         if (u.hidden && !hidden_target_old()) return true;
         for (const BehaviorInstance& b : u.behaviors)
             if (b.untargetable && !innate_switched_off(b)) return true;
@@ -202,6 +208,7 @@ public:
         return false;
     }
     bool is_invulnerable(const Unit& u) const;
+    bool out_of_weapons(const Unit& u) const;
 
     bool commandable(uint32_t id) const { return id < units_.size() && units_[id].commandable; }
     bool revealed_to(int32_t player, uint32_t id) const {
@@ -231,7 +238,7 @@ public:
     bool splash_hits(const Unit& attacker, const Unit& victim) const;
 
     bool issue(uint32_t id, const Order& o, bool queued = false, bool player_order = true, bool trigger_order = false);
-    void stop(uint32_t id);
+    void stop(uint32_t id, bool trigger_order = false);
 
     static bool glide_guard_old() {
         static const bool kOld = std::getenv("OMC_GLIDE_GUARD_OLD") != nullptr;
@@ -275,7 +282,7 @@ public:
     bool rally_disabled(uint32_t id) const {
         return id < units_.size() && abil_link_disabled(units_[id], units_[id].rally_abil_tag);
     }
-    void set_rally(uint32_t id, Fixed x, Fixed y);
+    void set_rally(uint32_t id, Fixed x, Fixed y, int32_t row = 0);
     void clear_rally(uint32_t id);
 
     Order smart_order(uint32_t actor, uint32_t target, Fixed tx, Fixed ty) const;
@@ -330,7 +337,7 @@ public:
 
     void begin_research(int32_t player, const std::string& id, Fixed delay, uint32_t producer = kNoTarget,
                         int32_t minerals = 0, int32_t gas = 0);
-    void grant_upgrade(int32_t player, const std::string& id);
+    void grant_upgrade(int32_t player, const std::string& id, std::uint32_t written_tag = 0);
     const std::vector<std::string>& researched(int32_t player) const;
     bool has_upgrade(int32_t player, const std::string& id) const;
     static constexpr int32_t kChargeCooldownSlot = -1001;
@@ -354,15 +361,18 @@ public:
     std::size_t effect_count() const { return effects_.size(); }
     void set_weapon_executor(bool on);
     bool weapon_executor() const { return rules_.weapon_executor; }
+    EffectRef ability_root(int32_t ability) const {
+        return ability >= 0 && std::size_t(ability) < abilities_.size() ? abilities_[std::size_t(ability)].root : kNoEffect;
+    }
     int32_t add_ability_with_root(AbilityDef def, EffectRef root) {
         def.root = root;
         abilities_.push_back(def);
         return int32_t(abilities_.size()) - 1;
     }
 
-    bool cast(uint32_t caster, int32_t ability, uint32_t target, bool queued = false, const CastCost* pay = nullptr);
+    bool cast(uint32_t caster, int32_t ability, uint32_t target, bool queued = false, const CastCost* pay = nullptr, bool by_script = false);
 
-    bool cast(uint32_t caster, int32_t ability, Fixed tx, Fixed ty, bool queued = false, const CastCost* pay = nullptr);
+    bool cast(uint32_t caster, int32_t ability, Fixed tx, Fixed ty, bool queued = false, const CastCost* pay = nullptr, bool by_script = false);
 
     int32_t cast_charge_spec(const std::string& link, int32_t start, int32_t max, int start_ticks, int use_ticks);
     bool cast_cost_payable(const Unit& u, const Order& o) const;
@@ -381,11 +391,7 @@ public:
         const Fixed cap = supply_max(p);
         return cap.raw() <= 0 || supply_used(p) + uses * Fixed::from_int(n) <= cap;
     }
-    void set_supply_ceiling(int32_t p, Fixed ceiling) {
-        if (p < 0) return;
-        if (supply_ceiling_.size() <= std::size_t(p)) supply_ceiling_.resize(std::size_t(p) + 1, Fixed::from_int(200));
-        supply_ceiling_[std::size_t(p)] = ceiling;
-    }
+    void set_supply_ceiling(int32_t p, Fixed ceiling);
 
     static bool is_neutral(int32_t p) { return p < 0; }
     int32_t team_of(int32_t p) const {
@@ -403,11 +409,7 @@ public:
         return ta >= 0 && ta == team_of(b);
     }
     enum class Stance : int8_t { Default = 0, Ally = 1, Passive = 2, Enemy = 3 };
-    void set_stance(int32_t a, int32_t b, Stance st) {
-        if (a < 0 || b < 0 || a >= 16 || b >= 16) return;
-        stance_[std::size_t(a) * 16 + std::size_t(b)] = st;
-        stance_any_ = true;
-    }
+    void set_stance(int32_t a, int32_t b, Stance st);
     Stance stance(int32_t a, int32_t b) const {
         if (!stance_any_ || a < 0 || b < 0 || a >= 16 || b >= 16) return Stance::Default;
         return stance_[std::size_t(a) * 16 + std::size_t(b)];
@@ -477,43 +479,46 @@ public:
     std::vector<std::pair<uint32_t, std::string>> take_deferred();
     using TrainGate = sim::TrainGate;
     void set_train_gate(TrainGate gate) { rules_.train_gate = std::move(gate); }
+    using TrainRow = sim::TrainRow;
+    void set_train_rows(TrainRowOf rows) { rules_.train_row = std::move(rows); }
+    bool has_train_rows() const { return bool(rules_.train_row); }
+    TrainRow train_row(uint32_t producer, const std::string& unit_id, bool install = false) const {
+        return rules_.train_row ? rules_.train_row(producer, unit_id, install) : TrainRow{};
+    }
+    int32_t train_row_charges(int32_t player, const TrainRow& row) const;
+    Fixed train_row_cooldown(int32_t player, const TrainRow& row) const;
+    bool train_row_ready(int32_t player, const TrainRow& row) const;
+    void set_restocks(RestockOrder f) { rules_.restock = std::move(f); }
+    bool restock(uint32_t unit, const std::string& ability) { return rules_.restock && rules_.restock(unit, ability, false); }
+    bool begin_restock(uint32_t unit, std::uint32_t ability, const TrainRow& row, Fixed time, bool automatic);
+    Fixed restock_left(uint32_t unit, std::uint32_t ability) const;
+    void add_unit_charge(UnitCharge charge) { rules_.unit_charges.push_back(std::move(charge)); }
+    const UnitCharge* unit_charge(std::uint32_t ability) const;
+    std::size_t unit_charge_kinds() const { return rules_.unit_charges.size(); }
+    static std::string unit_charge_link(const UnitCharge& charge, uint32_t unit);
+    int32_t unit_charge_count(uint32_t unit, std::uint32_t ability) const;
+    void give_unit_charge(uint32_t unit, std::uint32_t ability, int32_t n);
+    void set_death_unload(DeathUnloadOf f) { rules_.death_unload = std::move(f); }
     using RequirementGate = sim::RequirementGate;
     void set_requirement_gate(RequirementGate gate) { rules_.requirement_gate = std::move(gate); }
     bool tech_requirements_met(int32_t player, const std::string& unit_id) const;
-    void set_unit_allowed(int32_t player, const std::string& unit_id, bool allowed) {
-        const std::string key = std::to_string(player) + "|" + unit_id;
-        if (allowed) rules_.unit_disallowed.erase(key);
-        else rules_.unit_disallowed.insert(key);
-    }
-    bool unit_allowed(int32_t player, const std::string& unit_id) const {
-        if (rules_.unit_disallowed.empty() || restrictions_off(player)) return true;
-        return rules_.unit_disallowed.count(std::to_string(player) + "|" + unit_id) == 0;
-    }
-    void set_restrictions_enabled(int32_t player, bool enabled) {
-        if (player < 0 || player > 31) return;
-        if (enabled) rules_.restrictions_off_mask &= ~(1u << player);
-        else rules_.restrictions_off_mask |= (1u << player);
-    }
+    void set_unit_allowed(int32_t player, const std::string& unit_id, bool allowed);
+    bool unit_allowed(int32_t player, const std::string& unit_id) const;
+    void set_restrictions_enabled(int32_t player, bool enabled);
     bool restrictions_off(int32_t player) const { return player >= 0 && player < 32 && (rules_.restrictions_off_mask >> player & 1u); }
     bool cooldowns_paused(int32_t player) const { return player >= 0 && player < 32 && (rules_.cooldown_paused_mask >> player & 1u); }
     bool charges_paused(int32_t player) const { return player >= 0 && player < 32 && (rules_.charge_paused_mask >> player & 1u); }
-    void set_charges_paused(int32_t player, bool paused) {
-        if (player < 0 || player > 31) return;
-        if (paused) rules_.charge_paused_mask |= (1u << player);
-        else rules_.charge_paused_mask &= ~(1u << player);
-    }
-    void set_cooldowns_paused(int32_t player, bool paused) {
-        if (player < 0 || player > 31) return;
-        if (paused) rules_.cooldown_paused_mask |= (1u << player);
-        else rules_.cooldown_paused_mask &= ~(1u << player);
-    }
+    void set_charges_paused(int32_t player, bool paused);
+    void set_cooldowns_paused(int32_t player, bool paused);
 
-    static constexpr int32_t kAddonNone = 0, kAddonTechLab = 1, kAddonReactor = 2;
+    static constexpr int32_t kAddonNone = 0, kAddonTechLab = 1, kAddonReactor = 2, kAddonBoth = 3;
     using AddonBodyFactory = sim::AddonBodyFactory;
     void set_addon_body_factory(AddonBodyFactory f) { rules_.addon_body_factory = std::move(f); }
     using UnitRefold = sim::UnitRefold;
     void set_unit_refold(UnitRefold f) { rules_.unit_refold = std::move(f); }
     const UnitRefold& unit_refold() const { return rules_.unit_refold; }
+    void set_worker_research(WorkerResearchOf f) { rules_.worker_research = std::move(f); }
+    WorkerResearch worker_research(const Unit& u) const;
     void set_innate_behaviors(std::unordered_map<std::string, std::vector<EffectRef>> m) { effect_state_.innate_behaviors = std::move(m); }
     const std::unordered_map<std::string, std::vector<EffectRef>>& innate_behaviors() const { return effect_state_.innate_behaviors; }
     void apply_innate_behaviors(Unit& u);
@@ -530,6 +535,9 @@ public:
     void set_weapon_strikes(const std::unordered_map<std::string, std::vector<Fixed>>& m);
     void step_strikes(Fixed dt);
     bool innate_enabled(const Unit& u, const BehaviorInstance& b) const;
+    bool owner_need_met(const Unit& u, const ValidatorOp& need) const;
+    bool owner_needs_met(const Unit& u, const BehaviorInstance& b) const;
+    static Fixed behavior_life_regen(const Unit& u);
     void refresh_innate_disabled(Unit& u) const;
     void refresh_morph_behaviors(Unit& u) const;
     static void hold_innate_attack_speed(BehaviorInstance& b);
@@ -538,8 +546,8 @@ public:
     static Fixed held_life(const Unit& u, bool innate_only);
     static Fixed innate_attack_speed(const Unit& u);
     void set_morph_keep_behaviors(bool on) { rules_.morph_keep_behaviors = on; }
-    using AutocastFirst = sim::AutocastFirst;
     void set_autocast_first(AutocastFirst f) { rules_.autocast_first = std::move(f); }
+    void set_autocast_holds(AutocastFirst f) { rules_.autocast_holds = std::move(f); }
     using CastCooldownFold = sim::CastCooldownFold;
     void set_cast_cooldown_fold(CastCooldownFold f) { rules_.cast_cd_fold = std::move(f); }
     Fixed cast_cooldown(const Unit& caster, int32_t ability, Fixed base) const {
@@ -551,6 +559,8 @@ public:
         ay = y + host.addon_dy;
     }
     void spawn_addon_body(uint32_t building);
+    bool take_free_addon(uint32_t building);
+    void adopt_placed_addons(const std::function<int32_t(const std::string&)>& kind_of);
     int32_t queue_depth(uint32_t building) const;
     int32_t addon_of(uint32_t building) const {
         return building < units_.size() ? units_[building].addon : kAddonNone;
@@ -564,11 +574,8 @@ public:
                             Fixed arrive = Fixed::from_int(2),
                             BuildVerb verb = BuildVerb::Committed);
     bool worker_build_fits(uint32_t builder, Fixed x, Fixed y, const Unit& proto);
-    bool has_worker_build(uint32_t builder) const {
-        for (const WorkerBuild& wb : production_.worker_builds)
-            if (wb.builder == builder) return true;
-        return false;
-    }
+    bool build_site_fits(uint32_t builder, Fixed x, Fixed y, const Unit& proto, CmdError& why) const;
+    bool has_worker_build(uint32_t builder) const;
 
     template <class F>
     void for_each_pending_build(F&& f) const {
@@ -577,6 +584,8 @@ public:
     bool worker_committed(uint32_t id) const;
 
     bool assign_builder(uint32_t worker, uint32_t building);
+    int builder_places(uint32_t id) const;
+    bool wants_builder(uint32_t id) const { return builder_places(id) > 0; }
     bool is_halted(uint32_t id) const {
         return id < units_.size() && units_[id].constructing && units_[id].needs_builder &&
                units_[id].builder == kNoTarget;
@@ -734,16 +743,9 @@ public:
     void set_inject_release(Fixed period) { rules_.inject_release = period; }
     Fixed inject_release() const { return rules_.inject_release; }
     void begin_spawner(uint32_t id, int32_t proto, int32_t cap, Fixed period, int32_t hard_cap = 0);
-    void set_spawn_offsets(int32_t proto, std::vector<std::pair<Fixed, Fixed>> offsets) {
-        if (proto < 0) return;
-        if (int32_t(effect_state_.spawn_offsets.size()) <= proto) effect_state_.spawn_offsets.resize(std::size_t(proto) + 1);
-        effect_state_.spawn_offsets[std::size_t(proto)] = std::move(offsets);
-    }
+    void set_spawn_offsets(int32_t proto, std::vector<std::pair<Fixed, Fixed>> offsets);
 
-    void set_larva_egg_proto(int32_t proto) {
-        egg_proto_ = (proto >= 0 && proto < int32_t(spawn_protos_.size())) ? proto : -1;
-        rules_.larva_egg_morph = egg_proto_ >= 0;
-    }
+    void set_larva_egg_proto(int32_t proto);
     int spawner_brood(uint32_t id) const;
     void brood_counts(uint32_t id, int& natural, int& total) const;
     int larva_total(uint32_t id) const;
@@ -756,7 +758,7 @@ public:
                      int32_t mineral_cost, int32_t gas_cost);
 
     bool warp_train(uint32_t gate, const Unit& proto, Fixed tx, Fixed ty, Fixed forming_time,
-                    Fixed cooldown, int32_t mineral_cost, int32_t gas_cost);
+                    Fixed cooldown, int32_t mineral_cost, int32_t gas_cost, bool needs_field = true);
     bool warp_ready(uint32_t gate) const {
         return gate < units_.size() && units_[gate].alive && units_[gate].warp_cd.raw() <= 0;
     }
@@ -825,21 +827,19 @@ public:
     }
 
     void register_interceptor_arm(std::string catalog_id, int32_t proto_idx, int32_t count,
-                                  int32_t count_max, Fixed leash, Fixed build_time, Fixed launch_range = Fixed());
+                                  int32_t count_max, Fixed leash, Fixed build_time, Fixed launch_range = Fixed(), Fixed launch_scan = Fixed());
     void register_interceptor_launch(const std::string& catalog_id, std::vector<Fixed> periods, int32_t count,
                                      std::string up_id, std::vector<Fixed> up_periods);
-    void register_interceptor_external(const std::string& catalog_id, std::vector<Fixed> angles) {
-        auto it = production_.interceptor_arm_reg.find(catalog_id);
-        if (it != production_.interceptor_arm_reg.end()) it->second.ext_angles = std::move(angles);
-    }
+    void register_interceptor_external(const std::string& catalog_id, std::vector<Fixed> angles);
     void register_interceptor_hangar(const std::string& catalog_id, int32_t queue_size, int32_t minerals,
                                      int32_t gas, bool auto_build, bool auto_build_on, bool show_status);
     bool hangar_enqueue(uint32_t carrier);
     bool hangar_cancel_slot(uint32_t carrier, int slot);
     int32_t hangar_queued(uint32_t carrier) const;
     int32_t hangar_stock(uint32_t carrier) const;
+    void hangar_fill(uint32_t carrier, int32_t count);
     bool hangar_auto_build(uint32_t carrier) const;
-    bool set_hangar_auto_build(uint32_t carrier, bool on);
+    bool set_hangar_auto_build(uint32_t carrier, bool on, bool by_script = false);
     void hangar_view(uint32_t carrier, std::vector<QueueSlotView>& out) const;
     void step_interceptors(Fixed dt);
     bool attack_target_refused(const Unit& u, const Unit& o) const;
@@ -951,11 +951,7 @@ public:
     void set_script_revealer(int id, bool enabled) {
         if (id >= 0 && std::size_t(id) < map_.script_revealers.size()) map_.script_revealers[std::size_t(id)].enabled = enabled;
     }
-    void remove_script_revealer(int id) {
-        if (id < 0 || std::size_t(id) >= map_.script_revealers.size()) return;
-        map_.script_revealers[std::size_t(id)].removed = true;
-        map_.script_revealers[std::size_t(id)].cells.clear();
-    }
+    void remove_script_revealer(int id);
     const std::vector<ScriptRevealer>& script_revealers() const { return map_.script_revealers; }
     bool script_revealed(int32_t player, Fixed x, Fixed y) const;
     int drop_scan(Fixed x, Fixed y, Fixed radius, Fixed duration, int32_t player = -1, bool detect = false,
@@ -1007,16 +1003,9 @@ public:
     void set_arc_movement(bool on) { rules_.arc_movement = on; }
     bool arc_movement() const { return rules_.arc_movement; }
 
-    void set_leash(bool on, Fixed radius = Fixed(), Fixed reset = Fixed()) {
-        rules_.leash = on;
-        rules_.leash_radius = radius;
-        rules_.leash_reset = reset;
-    }
+    void set_leash(bool on, Fixed radius = Fixed(), Fixed reset = Fixed());
     Fixed leash_radius() const { return rules_.leash_radius; }
-    void set_call_for_help(Fixed radius, Fixed period) {
-        rules_.help_radius = radius;
-        rules_.help_period = period;
-    }
+    void set_call_for_help(Fixed radius, Fixed period);
     void set_attack_reveal(Fixed seconds) { rules_.attack_reveal_time = seconds; }
     Fixed attack_reveal_time() const { return rules_.attack_reveal_time; }
     int last_progress_tick() const { return last_progress_tick_; }
@@ -1024,13 +1013,10 @@ public:
     void set_backswing(bool on) { rules_.backswing = on; }
     bool backswing() const { return rules_.backswing; }
     void set_fire_while_moving(bool on) { rules_.fwm = on; }
-    bool visible_to(int32_t player, const Unit& target) const;
+    bool visible_to(int32_t player, const Unit& target, const Unit* first = nullptr) const;
 
     void register_watchtower(uint32_t tower_id, Fixed capture_radius, bool same_cliff = false,
-                             bool skip_uncommandable = false) {
-        map_.watchtowers.push_back(
-            Watchtower{tower_id, sq(capture_radius), -1, same_cliff, skip_uncommandable});
-    }
+                             bool skip_uncommandable = false);
     void configure_watchtowers(Fixed capture_radius, bool same_cliff, bool skip_uncommandable);
     void update_watchtowers();
 
@@ -1039,10 +1025,7 @@ public:
     bool release_nav_cell(int x, int y);
     bool wall_corner_old() const { return !rules_.wall_corner; }
     bool wall_fit_radius_old() const { return !rules_.wall_fit; }
-    void set_wall_rules(bool corner, bool fit) {
-        rules_.wall_corner = corner;
-        rules_.wall_fit = fit;
-    }
+    void set_wall_rules(bool corner, bool fit);
     void set_wall_gap_slack(bool on) { rules_.wall_gap_slack = on; }
     void set_wall_fit_tol(bool on) { rules_.wall_fit_tol = on; }
     void arm_spawner(uint32_t id) {
@@ -1095,22 +1078,24 @@ public:
 
 private:
     void tap_cast(std::uint32_t id, std::uint32_t ability, std::uint32_t target) { events_.tap_cast(id, ability, target); }
-    void tap_death(std::uint32_t victim, std::uint32_t killer) {
-        if (events_.event_tap && killer < units_.size() && events_.tap_deaths.size() < 4096) events_.tap_deaths.push_back({victim, killer});
-    }
+    void tap_death(std::uint32_t victim, std::uint32_t killer) { tap_death(victim, killer, combat_.damage_owner); }
+    void tap_death(std::uint32_t victim, std::uint32_t killer, std::int32_t player);
     using ChargePool = sim::ChargePool;
-    const ChargePool* find_charge_pool(int32_t player, const std::string& link) const {
-        for (const ChargePool& p : effect_state_.charge_pools)
-            if (p.player == player && p.link == link) return &p;
-        return nullptr;
-    }
+    static bool unit_pool_stays(const ChargePool& p);
+    int32_t charge_pool_owner(const ChargePool& p) const;
+    const ChargePool* find_charge_pool(int32_t player, const std::string& link) const;
     ChargePool* find_charge_pool_mut(int32_t player, const std::string& link) {
-        for (ChargePool& p : effect_state_.charge_pools)
-            if (p.player == player && p.link == link) return &p;
-        return nullptr;
+        return const_cast<ChargePool*>(find_charge_pool(player, link));
     }
-    static ChargePool fresh_charge_pool(int32_t player, const std::string& link, int32_t start, int32_t max,
-                                        int start_ticks, int use_ticks);
+    void step_restocks(Fixed dt);
+    void put_down_survivors();
+    void spend_train_row(int32_t player, const TrainRow& row);
+    void run_train_effect(EffectRef effect, uint32_t producer, const std::vector<uint32_t>& delivered);
+    ChargePool fresh_charge_pool(int32_t player, const std::string& link, int32_t start, int32_t max, int start_ticks,
+                                 int use_ticks) const;
+    ChargePool& open_charge_pool(int32_t player, const std::string& link, int32_t start, int32_t max, int start_ticks,
+                                 int use_ticks);
+    int charge_link_birth(const std::string& link) const;
     static void advance_charge_pool(ChargePool& p, int now);
     void emit_death_reveal(const Unit& victim, uint32_t killer);
 
@@ -1125,7 +1110,7 @@ private:
     Fixed site_half_extent(const Unit& proto) const;
     bool site_blocked(const Unit& proto, Fixed x, Fixed y, uint32_t skip) const;
     bool site_reserved(const Unit& proto, Fixed x, Fixed y, int32_t player, uint32_t skip_builder) const;
-    void evict_from_site(const Unit& structure, uint32_t builder);
+    void evict_from_site(const Unit& structure, uint32_t builder, const std::vector<std::pair<int, int>>* closed = nullptr);
     void train_exit_point(const Unit& producer, Fixed unit_radius, Fixed& ox, Fixed& oy) const;
     bool body_overlaps_blocked(Fixed cx, Fixed cy, Fixed r) const;
     bool nearest_open_spot(Fixed& x, Fixed& y, Fixed r, bool avoid_nospawn = false) const;
@@ -1148,7 +1133,7 @@ private:
     void grid_build();
     void grid_bounds(const Unit& u) {
         if (u.radius > grid_max_radius_) grid_max_radius_ = u.radius;
-        if (u.sight > grid_max_sight_) grid_max_sight_ = u.sight;
+        if (const Fixed s = unit_sight(u, u.sight); s > grid_max_sight_) grid_max_sight_ = s;
         if (u.detect_range > grid_max_detect_) grid_max_detect_ = u.detect_range;
     }
     void grid_touch(const Unit& u) {
@@ -1196,6 +1181,7 @@ private:
     }
     Fixed response_clamp(const Unit& u, Fixed eff, std::uint8_t kind) const;
     void on_unit_damaged(const Unit& u, Fixed vitals_before);
+    void answer_fatal(const Unit& u, std::uint8_t kind);
     static bool behavior_end_old();
     static void set_down(Unit& u);
     struct LiftPose {
@@ -1212,10 +1198,14 @@ private:
     void start_moved_behavior(const Unit& from, Unit& to, BehaviorInstance& b);
     static void behavior_stats_end(Unit& u, BehaviorInstance& b);
     void queue_behavior_final(const Unit& u, const BehaviorInstance& b) {
+        if (!owner_needs_met(u, b)) return;
         if (b.fx_final != kNoEffect)
             effect_state_.behavior_fx.push_back(
                 {b.fx_final, u.id, b.fx_caster, b.fx_origin, b.fx_px, b.fx_py, b.fx_has_point, b.fx_frame_tag, !u.alive, b.rv_frames[0], b.rv_frames[1]});
     }
+    int crew_size(uint32_t building) const;
+    bool work_on_site(const Unit& site, Unit& worker, Fixed dt);
+    void leave_site(const Unit& site, uint32_t worker);
     CmdError last_error_ = CmdError::None;
     int32_t last_error_player_ = -1;
     void refuse(int32_t player, CmdError e) { last_error_ = e; last_error_player_ = player; }
@@ -1243,15 +1233,20 @@ private:
     TrainSink* train_sink_ = nullptr;
     StatSink* stat_sink_ = nullptr;
     bool in_step_ = false;
+    struct OwnerNeed {
+        int32_t player;
+        std::string requirement;
+        bool met;
+    };
+    mutable std::vector<OwnerNeed> owner_needs_;
+    mutable int owner_needs_tick_ = -1;
     bool reporting() const { return order_sink_ != nullptr && !in_step_; }
     void report_command(uint32_t id, const Command& c) {
         if (reporting()) order_sink_->on_command(tick_, id, c);
     }
-    long long nav_plans_ = 0;
-    long long nav_plan_failures_ = 0;
     int last_progress_tick_ = 0;
 
-    uint32_t acquire_target(const Unit& u, Fixed max_range = Fixed()) const;
+    uint32_t acquire_target(const Unit& u, Fixed max_range = Fixed(), bool leashed = false) const;
     bool search_sees(std::uint8_t mode, int32_t player, const Unit& u) const {
         if (mode == 0 || player < 0) return true;
         bool vis = are_allied(u.player, player) ||
@@ -1260,7 +1255,7 @@ private:
     }
     bool detected_by(int32_t player, const Unit& target) const {
         if (scan_reveals(player, target.x, target.y, true)) return true;
-        if (revealed_by_behavior(player, target)) return true;
+        if (revealed_by_behavior(player, target, true)) return true;
         auto detects = [&](const Unit& d) {
             if (!d.alive || d.detect_range.raw() <= 0 || !are_allied(d.player, player) || detection_suppressed(d)) return false;
             if (power_disabled(d) || aboard_unseeing(d)) return false;
@@ -1282,7 +1277,9 @@ private:
     bool move_unit_toward(Unit& u, Fixed gx, Fixed gy, Fixed step);
     bool move_unit_toward_impl(Unit& u, Fixed gx, Fixed gy, Fixed step);
     bool move_unit_direct(Unit& u, Fixed gx, Fixed gy, Fixed step);
-    void plan_unit_path(Unit& u, Fixed gx, Fixed gy, int scx, int scy, int gcx, int gcy);
+    void plan_unit_path(Unit& u, Fixed gx, Fixed gy, int gcx, int gcy);
+    PathAsk path_ask(const Unit& u, Fixed gx, Fixed gy) const;
+    void solve_paths_ahead();
     struct WallGuard;
     void glide_idle(Unit& u, Fixed step);
     void step_builder_fidget(Fixed dt);
@@ -1337,7 +1334,7 @@ private:
     void effect_redirect_passengers(const EffectNode& n, const EffectContext& ctx, int depth);
     void effect_modify_vitals(const EffectNode& n, const EffectContext& ctx);
     void effect_apply_behavior(const EffectNode& n, const EffectContext& ctx, int depth, FxStop& fx_stop);
-    void effect_destroy_persistent(const EffectNode& n, const EffectContext& ctx, int depth);
+    void effect_destroy_persistent(const EffectNode& n, const EffectContext& ctx, int depth, bool with_waiting = false);
     void effect_cancel_order(const EffectNode& n, const EffectContext& ctx);
     void effect_modify_unit_flags(const EffectNode& n, const EffectContext& ctx);
     void effect_transfer_behavior(const EffectNode& n, const EffectContext& ctx);
@@ -1347,6 +1344,8 @@ private:
     bool root_is_point_cast(EffectRef root, int depth = 0) const;
     void step_production(Fixed dt);
     void step_worker_builds();
+    bool give_back_orders(const WorkerBuild& wb);
+    void forget_orders(uint32_t builder);
     void step_construction(Unit& u, Fixed dt);
     static constexpr std::size_t kAllPersistents = std::size_t(-1);
     struct Tick;
@@ -1355,7 +1354,8 @@ private:
     void step_healers(Fixed dt);
     void step_charge();
     void step_bunker_fire(Fixed dt);
-    void fire_from_hold(uint32_t passenger, uint32_t transport);
+    void fire_from_hold(uint32_t passenger, uint32_t transport, int only = -1);
+    void fire_free_slot(Unit& u, std::uint8_t slot);
     void step_auras();
     void step_power();
     void step_cloak_field();

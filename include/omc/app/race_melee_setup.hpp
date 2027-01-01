@@ -579,6 +579,10 @@ inline MeleeSetup mission_setup_for_map(const formats::LoadedMap& map, const dat
             n.speed = Fixed();
             if (n.resource_left <= 0) n.resource_left = gas ? 2250 : 1500;
         }
+        if (pu.resources >= 0 && (resource || n.is_gas) && !placed_resources_old()) {
+            n.resource_left = pu.resources;
+            if (n.miners_max <= 0) n.miners_max = cat.resource_ideal_harvesters(pu.unit_type).value_or(n.is_gas ? 3 : 2);
+        }
         n.x = Fixed::from_ratio(whole_or_lowest(pu.x * 64.0f), 64);
         n.y = Fixed::from_ratio(whole_or_lowest(pu.y * 64.0f), 64);
         n.player = resource ? -1 : owner;
@@ -587,6 +591,10 @@ inline MeleeSetup mission_setup_for_map(const formats::LoadedMap& map, const dat
         s.neutral_facing.push_back(placed_facing(
             known && (n.attributes & sim::kAttrStructure) != 0 && !n.flying, resource,
             pu.rotation, known ? cat.unit_facing_radians(n.catalog_id) : kPlacedStructureFacing));
+        if (!loose_facing_old()) {
+            n.facing = Fixed::from_double(std::remainder(double(s.neutral_facing.back()), 6.283185307179586));
+            n.facing_random = false;
+        }
         if (pu.variation >= 0) s.placed_variations.push_back({pu.unit_type, double(pu.x), double(pu.y), pu.variation});
         s.neutrals.push_back(std::move(n));
     }

@@ -260,7 +260,7 @@ private:
                     s.has_w = s.w > 0;
                 }
                 if (!s.has_h && !tall) {
-                    const int sh = real && styled ? opts_.style_height(style) : 0;
+                    const int sh = (real || !layout_line_old()) && styled ? opts_.style_height(style) : 0;
                     s.h = sh > 0 ? float(sh) : float(kFontH);
                     s.has_h = s.h > 0;
                 }

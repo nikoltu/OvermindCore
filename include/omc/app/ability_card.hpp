@@ -4,6 +4,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "omc/data/ability_records.hpp"
 #include "omc/app/tech_gate.hpp"
 
 namespace omc::data {
@@ -11,6 +12,11 @@ class Catalog;
 }
 
 namespace omc::app {
+
+struct CardSource {
+    std::string unit;
+    std::vector<data::CommandCardLayout> cards;
+};
 
 struct AbilityCardEntry {
     int slot = -1;
@@ -25,6 +31,7 @@ struct AbilityCardEntry {
     std::string face;
     bool requirement_met = true;
     int charges = -1;
+    bool spent = false;
 };
 
 std::vector<AbilityCardEntry> build_ability_card_entries(

@@ -1,4 +1,5 @@
 #include "match_internal.hpp"
+#include "omc/rules/command_gate.hpp"
 
 namespace omc::app {
 
@@ -100,7 +101,7 @@ MeleeCommandContext MeleeGame::command_context() {
                         take(sl, ctx.univ_unburrow);
                     else if (!liftoff_ab.empty() && sl.ability == liftoff_ab)
                         take(sl, ctx.univ_liftoff);
-                    else if (!unload_ab.empty() && sl.ability == unload_ab) take(sl, ctx.univ_unload);
+                    else if (!unload_ab.empty() && sl.ability == unload_ab && (sl.command.rfind("Load", 0) != 0 || data::unload_card_old())) take(sl, ctx.univ_unload);
                     else if (!merge_ab.empty() && sl.ability == merge_ab) take(sl, ctx.univ_merge);
                 }
             }
@@ -236,6 +237,7 @@ float MeleeGame::card_cooldown_shown(const std::string& abil_id) const {
 }
 
 std::vector<AbilityCardEntry> MeleeGame::selection_ability_entries() const {
+    const PlayerView view(ctx_, cfg_.human_player);
     if (!cat_) return {};
     const std::uint32_t lead = human_lead_caster();
     if (lead == sim::kNoTarget) return {};
@@ -243,6 +245,9 @@ std::vector<AbilityCardEntry> MeleeGame::selection_ability_entries() const {
     if (type.empty()) return {};
     std::vector<AbilityCardEntry> out =
         build_ability_card_entries(*cat_, type, human_tech_state(lead));
+    out.erase(std::remove_if(out.begin(), out.end(),
+                             [&](const AbilityCardEntry& e) { return !rules::command_allowed(world_, cfg_.human_player, e.ability, e.command); }),
+              out.end());
     if (lead < world_.units().size()) {
         const std::vector<std::uint32_t> hold = world_.passengers(lead);
         auto passenger_can_use = [&](const std::string& abil) {
@@ -325,18 +330,24 @@ std::vector<AbilityCardEntry> MeleeGame::selection_ability_entries() const {
                                      }),
                       out.end());
     }
+    if (lead < world_.units().size() && mission_view_.hooks.room.hidden_abilities.count(std::int64_t(lead) + 1) != 0)
+        out.erase(std::remove_if(out.begin(), out.end(),
+                                 [&](const AbilityCardEntry& e) { return !mission_view_.hooks.room.shows_ability(std::int64_t(lead) + 1, e.ability); }),
+                  out.end());
     static const bool no_badge = [] { const char* e = std::getenv("OMC_NO_CHARGE_BADGE"); return e && e[0] == '1'; }();
     if (!no_badge) {
         auto ticks = [](double s) { return int(s * double(sim::World::kTicksPerSecond) + 0.5); };
         const int32_t owner = lead < world_.units().size() ? world_.units()[lead].player : -1;
         for (AbilityCardEntry& e : out) {
-            const data::ChargeSpec c = data::ability_cost_charge(*cat_, e.ability);
+            const data::ChargeSpec c = data::ability_cost_charge(cast_policy_ ? cast_policy_->catalog_of(world_, owner, e.ability) : *cat_, e.ability);
             if (!c.found || c.count_max <= 1.0) continue;
-            const int32_t start = c.count_start > 0.0 ? int32_t(c.count_start) : int32_t(c.count_max);
+            const int32_t start = int32_t(c.cast_start());
             e.charges = world_.charge_pool_count(owner, c.link.empty() ? e.ability : c.link, start, int32_t(c.count_max),
                                                  ticks(c.time_start), ticks(c.time_use));
         }
+        mark_restocks(lead, out);
     }
+    mark_spent(out);
     return out;
 }
 
@@ -390,7 +401,7 @@ std::vector<AbilityCardEntry> MeleeGame::merge_selection_abilities(CommandCard& 
         btn.cooldown = e.cooldown;
         btn.autocast = e.autocast;
         btn.charges = e.charges;
-        btn.state = resolve_button_state(e.requirement_met, e.cooldown);
+        btn.state = resolve_button_state(e.requirement_met && !e.spent, e.cooldown);
         card.slots[slot] = btn;
         out.push_back(e);
     }
@@ -590,10 +601,18 @@ CommandCard MeleeGame::compose_command_card_cached(std::vector<BuildCardEntry>& 
     return c.card;
 }
 
+template <class Live, class... Rows>
+static void only_live(CommandCard& card, const Live& is_live, Rows&... rows) {
+    for (int i = 0; i < CommandCard::kSlots; ++i)
+        if (card.slots[i].state != ButtonState::Empty && !card.slots[i].is_cancel && !is_live(i)) card.slots[i].state = ButtonState::Disabled;
+    (rows.clear(), ...);
+}
+
 CommandCard MeleeGame::compose_command_card(std::vector<BuildCardEntry>& builds,
                                             std::vector<AbilityCardEntry>& abils,
                                             std::vector<TrainCardEntry>& trains,
                                             std::vector<SubmenuCardEntry>& submenus) {
+    const PlayerView view(ctx_, cfg_.human_player);
     static const bool kActiveSubgroupOld = std::getenv("OMC_CARD_ACTIVE_SUBGROUP_OLD") != nullptr;
     if (!kActiveSubgroupOld && armed_.groups.subgroups.size() > 1) {
         const std::size_t a = armed_.groups.active < armed_.groups.subgroups.size() ? armed_.groups.active : 0;
@@ -638,6 +657,21 @@ void MeleeGame::grey_abilities_off(CommandCard& card, const std::vector<AbilityC
         if (cell.state == ButtonState::Empty || cell.is_cancel || !ability_off(lead, b.ability)) continue;
         const bool other = std::any_of(abils.begin(), abils.end(), [&](const AbilityCardEntry& e) { return e.slot == slot && e.ability != b.ability; });
         if (!other) cell.state = ButtonState::Disabled;
+    }
+}
+
+static void hide_abilities(const data::Catalog& cat, const campaign::RoomState& room, std::uint32_t lead, const std::string& unit_id, int page,
+                           CommandCard& card, std::vector<MeleeGame::BuildCardEntry>& builds, const std::vector<AbilityCardEntry>& abils,
+                           std::vector<MeleeGame::TrainCardEntry>& trains) {
+    for (const data::Catalog::AbilityCardButton& b : cat.unit_ability_card_buttons(unit_id)) {
+        const int slot = b.row * CommandCard::kCols + b.col;
+        if (b.card != page || b.row < 0 || b.col < 0 || slot >= CommandCard::kSlots) continue;
+        if (room.shows_ability(std::int64_t(lead) + 1, b.ability) || card.slots[slot].is_cancel) continue;
+        const auto here = [slot](const auto& e) { return e.slot == slot; };
+        if (std::any_of(abils.begin(), abils.end(), here)) continue;
+        card.slots[slot] = CommandButton{};
+        builds.erase(std::remove_if(builds.begin(), builds.end(), here), builds.end());
+        trains.erase(std::remove_if(trains.begin(), trains.end(), here), trains.end());
     }
 }
 
@@ -734,14 +768,8 @@ CommandCard MeleeGame::compose_subgroup_card(std::vector<BuildCardEntry>& builds
                     std::find(link_off.begin(), link_off.end(), e.ability) == link_off.end())
                     live.push_back(e.slot);
             auto is_live = [&](int s) { return std::find(live.begin(), live.end(), s) != live.end(); };
-            for (int i = 0; i < CommandCard::kSlots; ++i)
-                if (card.slots[i].state != ButtonState::Empty && !card.slots[i].is_cancel && !is_live(i))
-                    card.slots[i].state = ButtonState::Disabled;
-            auto grey = [&](int s) { return !is_live(s); };
-            builds.clear();
-            trains.clear();
-            submenus.clear();
-            abils.erase(std::remove_if(abils.begin(), abils.end(), [&](const AbilityCardEntry& e) { return grey(e.slot); }),
+            only_live(card, is_live, builds, trains, submenus);
+            abils.erase(std::remove_if(abils.begin(), abils.end(), [&](const AbilityCardEntry& e) { return !is_live(e.slot); }),
                         abils.end());
             clear = false;
         }
@@ -757,12 +785,7 @@ CommandCard MeleeGame::compose_subgroup_card(std::vector<BuildCardEntry>& builds
                     live.push_back(i);
             }
             auto is_live = [&](int s) { return std::find(live.begin(), live.end(), s) != live.end(); };
-            for (int i = 0; i < CommandCard::kSlots; ++i)
-                if (card.slots[i].state != ButtonState::Empty && !card.slots[i].is_cancel && !is_live(i))
-                    card.slots[i].state = ButtonState::Disabled;
-            builds.clear();
-            trains.clear();
-            submenus.clear();
+            only_live(card, is_live, builds, trains, submenus);
             for (const AbilityCardEntry& e : abils)
                 if (!is_live(e.slot)) grey_slots.push_back(e.slot);
         }
@@ -822,8 +845,7 @@ CommandCard MeleeGame::compose_subgroup_card(std::vector<BuildCardEntry>& builds
                         if (!bi.innate && (bi.src == h || bi.present_src == h)) active = true;
                     if (!cat_->behavior_weapon_enable(beh).empty() && lu.toggle_wpn_on) active = true;
                 }
-                if (lu.has_toggle_creep && lu.creep_gen_on) active = true;
-                if (lu.cloaked && lu.cloak_drain.raw() > 0) active = true;
+                if (runs_by_itself(*cat_, lu, card_unit_id(lu), e.ability)) active = true;
                 if ((e.command == "Off") != active) drop.push_back(e.slot);
             }
         }
@@ -869,6 +891,9 @@ CommandCard MeleeGame::compose_subgroup_card(std::vector<BuildCardEntry>& builds
         }
     }
     grey_abilities_off(card, abils);
+    const std::uint32_t lead_id = human_lead_caster();
+    if (cat_ && lead_id < world_.units().size() && mission_view_.hooks.room.hidden_abilities.count(std::int64_t(lead_id) + 1) != 0)
+        hide_abilities(*cat_, mission_view_.hooks.room, lead_id, card_unit_id(world_.units()[lead_id]), armed_.card_page, card, builds, abils, trains);
     return card;
 }
 
@@ -914,6 +939,7 @@ bool MeleeGame::refuse_cost(int minerals, int gas) {
 }
 
 bool MeleeGame::refuse_ability_press(const AbilityCardEntry& e, float cell_cooldown) {
+    const PlayerView view(ctx_, cfg_.human_player);
     if (card_refusal_old() || !cat_ || cfg_.human_player < 0 || e.command == "Cancel") return false;
     const data::Catalog::Entry* ce = cat_->find("CAbil", e.ability);
     if (!ce) return false;
@@ -925,11 +951,16 @@ bool MeleeGame::refuse_ability_press(const AbilityCardEntry& e, float cell_coold
         const data::Catalog::MorphAbilityCost mc = cat_->morph_ability_cost(e.ability);
         return mc.found && refuse_cost(mc.minerals, mc.gas);
     }
-    if (cell_cooldown > 0.0f) {
-        world_.report_error(cfg_.human_player, sim::CmdError::Cooldown);
+    static const bool kReasonOld = std::getenv("OMC_CAST_REFUSAL_OLD") != nullptr;
+    if (!kReasonOld) cell_cooldown = std::max(cell_cooldown, script_orders_.cooldown_shown(ctx_, selection_, e.ability, e.command));
+    static const bool kCoolingOld = std::getenv("OMC_CAST_COOLING_PRESS_OLD") != nullptr;
+    if (!kCoolingOld) cell_cooldown = std::max(cell_cooldown, card_cooldown_shown(e.ability));
+    if (cell_cooldown > 0.0f || e.spent) {
+        static const bool kChargeOld = std::getenv("OMC_CHARGE_REFUSAL_OLD") != nullptr;
+        world_.report_error(cfg_.human_player, e.spent && !kChargeOld ? sim::CmdError::NotEnoughCharges : sim::CmdError::Cooldown);
         return true;
     }
-    const sim::Fixed cost = ability_energy_cost(*cat_, e.ability);
+    const sim::Fixed cost = order_rules_.player_energy_cost(ctx_, cfg_.human_player, e.ability);
     if (cost.raw() <= 0) return false;
     bool carrier = false;
     for (std::uint32_t id : selection_) {
@@ -938,7 +969,7 @@ bool MeleeGame::refuse_ability_press(const AbilityCardEntry& e, float cell_coold
         if (!u.alive || u.player != cfg_.human_player || u.energy_max.raw() <= 0) continue;
         if (!cat_->unit_carries_ability(u.catalog_id, e.ability)) continue;
         carrier = true;
-        if (u.energy >= cost) return false;
+        if (u.energy >= sim::behavior_scaled(u, &sim::BehaviorExtras::energy_cost, cost)) return false;
     }
     if (!carrier) return false;
     world_.report_error(cfg_.human_player, sim::CmdError::NotEnoughEnergy);
@@ -973,7 +1004,7 @@ std::vector<MeleeGame::TrainCardEntry> MeleeGame::selection_train_entries() cons
     const data::TechState st = human_tech_state(producer);
     const sim::Player& hp = world_.player(cfg_.human_player);
     for (const data::Catalog::TrainProduct& tp : products) {
-        if (data::requirement_hidden(*cat_, tp.requirement, st)) continue;
+        if (data::requirement_hidden(*cat_, tp.requirement, st) || !rules::command_allowed(world_, cfg_.human_player, tp.ability, tp.command)) continue;
         static const bool kUnpoweredHideOld = std::getenv("OMC_UNPOWERED_HIDE_OLD") != nullptr;
         const bool unpowered = unpowered_offer_blocked(producer, tp.ability);
         if (unpowered && kUnpoweredHideOld) continue;
@@ -991,9 +1022,15 @@ std::vector<MeleeGame::TrainCardEntry> MeleeGame::selection_train_entries() cons
             if (const auto row = cat_->ability_info_row(tp.ability, tp.command); row && row->unit_count > 1) {
                 c.minerals *= row->unit_count;
                 c.gas *= row->unit_count;
+                e.count = row->unit_count;
             }
+        const sim::TrainRow row = world_.train_row(producer, tp.unit);
+        c.minerals = std::max(0, c.minerals + row.minerals);
+        c.gas = std::max(0, c.gas + row.gas);
         e.minerals = c.minerals;
         e.gas = c.gas;
+        e.charges = world_.train_row_charges(cfg_.human_player, row);
+        e.cooldown = float(world_.train_row_cooldown(cfg_.human_player, row).to_double());
         const double t = folded_train_time(tp.ability, tp.command, tp.time);
         e.time = t > 0 ? sim::Fixed::from_double(t) : sim::Fixed();
         const bool affordable = hp.minerals >= c.minerals && hp.gas >= c.gas;
@@ -1006,6 +1043,7 @@ std::vector<MeleeGame::TrainCardEntry> MeleeGame::selection_train_entries() cons
                 e.tech_met = true;
                 e.requirement_met = affordable || !card_refusal_old();
             }
+        if (e.charges >= 0 && e.charges < row.charge_use) e.requirement_met = false;
         out.push_back(std::move(e));
     }
     for (const data::Catalog::TrainProduct& wp : warp_products) {
@@ -1044,27 +1082,31 @@ std::vector<MeleeGame::TrainCardEntry> MeleeGame::selection_train_entries() cons
     return out;
 }
 
+static bool cell_taken(const CommandCard& card, int s) {
+    static const bool kPassiveOverOld = std::getenv("OMC_CARD_PASSIVE_OVER_OLD") != nullptr;
+    if (s < 0 || s >= CommandCard::kSlots) return true;
+    const CommandButton& b = card.slots[s];
+    if (b.state == ButtonState::Empty || (s == CommandCard::kCancelSlot && b.is_cancel)) return false;
+    return kPassiveOverOld || !b.is_passive;
+}
+
 std::vector<MeleeGame::TrainCardEntry> MeleeGame::merge_selection_train(CommandCard& card) const {
     std::vector<TrainCardEntry> out;
     std::vector<TrainCardEntry> entries = selection_train_entries();
     if (entries.empty()) return out;
-    auto occupied = [&](int s) {
-        if (s < 0 || s >= CommandCard::kSlots) return true;
-        if (s == CommandCard::kCancelSlot)
-            return card.slots[s].state != ButtonState::Empty && !card.slots[s].is_cancel;
-        return card.slots[s].state != ButtonState::Empty;
-    };
     for (TrainCardEntry& e : entries) {
         if (e.card != armed_.card_page) continue;
         int slot = e.slot;
-        if (slot < 0 || occupied(slot)) continue;
+        if (slot < 0 || cell_taken(card, slot)) continue;
         e.slot = slot;
         CommandButton btn;
         btn.icon = e.icon;
         btn.name = e.name;
         btn.hotkey = e.hotkey;
         btn.ability = 0;
-        btn.state = resolve_button_state(e.requirement_met, 0.0f);
+        btn.cooldown = e.cooldown;
+        btn.charges = e.charges;
+        btn.state = resolve_button_state(e.requirement_met, e.cooldown);
         card.slots[slot] = btn;
         out.push_back(e);
     }
@@ -1076,6 +1118,7 @@ std::vector<MeleeGame::TrainCardEntry> MeleeGame::selection_train_card() {
 }
 
 std::vector<MeleeGame::BuildCardEntry> MeleeGame::selection_build_entries() const {
+    const PlayerView view(ctx_, cfg_.human_player);
     std::vector<BuildCardEntry> out;
     if (!cat_ || cfg_.human_player < 0) return out;
     std::uint32_t worker = sim::kNoTarget;
@@ -1095,8 +1138,12 @@ std::vector<MeleeGame::BuildCardEntry> MeleeGame::selection_build_entries() cons
     if (worker == sim::kNoTarget) return out;
     const data::TechState st = human_tech_state(worker);
     const sim::Player& hp = world_.player(cfg_.human_player);
+    static const bool kAddonCardOld = std::getenv("OMC_ADDON_CARD_OLD") != nullptr;
+    const sim::Unit& host = world_.units()[worker];
+    const bool addon_taken = !kAddonCardOld && (host.addon != sim::World::kAddonNone || host.addon_building != sim::World::kAddonNone);
     for (const data::Catalog::BuildProduct& bp : products) {
-        if (data::requirement_hidden(*cat_, bp.requirement, st)) continue;
+        if (addon_taken && bp.instant_placement && OrderRules::addon_kind_of(*cat_, bp.unit) != sim::World::kAddonNone) continue;
+        if (data::requirement_hidden(*cat_, bp.requirement, st) || !rules::command_allowed(world_, cfg_.human_player, bp.ability, bp.command)) continue;
         const bool off = ability_off(worker, bp.ability);
         if (!off && unpowered_offer_blocked(worker, bp.ability)) continue;
         BuildCardEntry e;
@@ -1128,16 +1175,10 @@ std::vector<MeleeGame::BuildCardEntry> MeleeGame::merge_selection_build(CommandC
     std::vector<BuildCardEntry> out;
     std::vector<BuildCardEntry> entries = selection_build_entries();
     if (entries.empty()) return out;
-    auto occupied = [&](int s) {
-        if (s < 0 || s >= CommandCard::kSlots) return true;
-        if (s == CommandCard::kCancelSlot)
-            return card.slots[s].state != ButtonState::Empty && !card.slots[s].is_cancel;
-        return card.slots[s].state != ButtonState::Empty;
-    };
     for (BuildCardEntry& e : entries) {
         if (e.card != armed_.card_page) continue;
         int slot = e.slot;
-        if (slot < 0 || occupied(slot)) continue;
+        if (slot < 0 || cell_taken(card, slot)) continue;
         e.slot = slot;
         CommandButton btn;
         btn.icon = e.icon;

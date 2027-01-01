@@ -3,7 +3,9 @@
 #include <cstdlib>
 
 #include "omc/casc/storage.hpp"
+#include "omc/core/env_once.hpp"
 #include "omc/core/xml.hpp"
+#include "omc/data/catalog.hpp"
 #include "omc/data/melee_mods.hpp"
 
 namespace omc::data {
@@ -36,6 +38,7 @@ double UpgradeEffect::delta() const {
         case Op::Subtract:
             return -numeric_value();
         case Op::Multiply:
+        case Op::Divide:
             return 0.0;
         case Op::Set:
             return 0.0;
@@ -50,6 +53,7 @@ double UpgradeEffect::apply(double cur) const {
         case Op::Add:      return cur + numeric_value();
         case Op::Subtract: return cur - numeric_value();
         case Op::Multiply: return cur * numeric_value();
+        case Op::Divide:   return numeric_value() != 0.0 ? cur / numeric_value() : cur;
         case Op::Set:      return numeric_value();
     }
     return cur;
@@ -60,6 +64,7 @@ static UpgradeEffect::Op parse_op(const std::string* s) {
     if (*s == "Set") return UpgradeEffect::Op::Set;
     if (*s == "Subtract") return UpgradeEffect::Op::Subtract;
     if (*s == "Multiply") return UpgradeEffect::Op::Multiply;
+    if (*s == "Divide" && !OMC_ENV_ONCE("OMC_UPGRADE_DIVIDE_OLD")) return UpgradeEffect::Op::Divide;
     return UpgradeEffect::Op::Add;
 }
 
@@ -85,6 +90,22 @@ static void parse_reference(const std::string& ref, UpgradeEffect& e) {
     } else {
         e.field = fld;
     }
+}
+
+std::string script_write_id(std::size_t order, const std::string& reference, const std::string& value) {
+    return "=" + std::to_string(order) + "=" + reference + "=" + value;
+}
+
+bool is_script_write(const std::string& id) { return !id.empty() && id[0] == '='; }
+
+std::string script_write_reference(const std::string& id) {
+    const std::size_t from = id.find('=', 1);
+    return from == std::string::npos ? std::string() : id.substr(from + 1, id.find('=', from + 1) - from - 1);
+}
+
+std::string script_write_value(const std::string& id) {
+    const std::size_t from = id.find('=', 1), at = from == std::string::npos ? from : id.find('=', from + 1);
+    return at == std::string::npos ? std::string() : id.substr(at + 1);
 }
 
 UpgradeCatalog::Upgrade& UpgradeCatalog::upgrade(const std::string& id) {
@@ -152,18 +173,40 @@ std::vector<UpgradeCatalog::RSlot> UpgradeCatalog::resolve_slots(const std::stri
 }
 
 bool UpgradeCatalog::contains(const std::string& id) const {
-    return upgrades_.find(id) != upgrades_.end();
+    return is_script_write(id) || upgrades_.find(id) != upgrades_.end();
 }
 
 std::vector<std::string> UpgradeCatalog::ids() const {
     return order_;
 }
 
+std::shared_ptr<const Catalog>& UpgradeCatalog::layer(const Catalog& cat, const std::string& key) const {
+    if (layers_stamp_ != cat.data_stamp()) layers_.clear();
+    layers_stamp_ = cat.data_stamp();
+    return layers_[key];
+}
+
 const std::vector<UpgradeEffect>& UpgradeCatalog::resolve(const std::string& id) const {
     auto cit = resolved_cache_.find(id);
     if (cit != resolved_cache_.end()) return cit->second;
 
+    constexpr std::size_t kWritesKept = 4096;
+    if (is_script_write(id)) {
+        if (writes_kept_.size() >= kWritesKept) {
+            resolved_cache_.erase(writes_kept_.front());
+            writes_kept_.pop_front();
+        }
+        writes_kept_.push_back(id);
+    }
     auto& out = resolved_cache_[id];
+    if (is_script_write(id)) {
+        UpgradeEffect e;
+        parse_reference(script_write_reference(id), e);
+        e.value = script_write_value(id);
+        e.op = UpgradeEffect::Op::Set;
+        out.push_back(std::move(e));
+        return out;
+    }
 
     auto uit = upgrades_.find(id);
     if (uit == upgrades_.end()) return out;
@@ -189,6 +232,19 @@ void UpgradeCatalog::load_files(const casc::Storage& store,
             } catch (const std::exception&) {
                 load_skips_.push_back(name);
             }
+        }
+    }
+}
+
+void UpgradeCatalog::load_roots(const casc::Storage& store, const std::vector<std::string>& roots) {
+    load_skips_.clear();
+    roots_ = roots;
+    for (const std::string& root : roots) {
+        const std::string name = root + "/GameData/UpgradeData.xml";
+        try {
+            ingest(store.read_by_name(name));
+        } catch (const std::exception&) {
+            load_skips_.push_back(name);
         }
     }
 }

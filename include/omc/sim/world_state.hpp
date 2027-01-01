@@ -6,16 +6,20 @@
 #include <deque>
 #include <functional>
 #include <map>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
 
+#include "omc/sim/damage_tap.hpp"
 #include "omc/sim/death_reveal.hpp"
 #include "omc/core/fixed.hpp"
+#include "omc/sim/path_ahead.hpp"
 #include "omc/sim/scan_sweep.hpp"
 #include "omc/sim/spatial_grid.hpp"
+#include "omc/sim/dead_footprint.hpp"
 #include "omc/sim/types.hpp"
 
 namespace omc::sim {
@@ -25,6 +29,9 @@ struct MoveScratch {
     SpatialGrid sep_grid;
     std::vector<uint32_t> sep_all;
     std::vector<uint32_t> sep_cands, sep_ids;
+    PathFinder::Kept path;
+    PathsAhead ahead;
+    long long nav_plans = 0, nav_plan_failures = 0;
     std::vector<Fixed> sep_ax, sep_ay;
     std::vector<Fixed> sep_in_x, sep_in_y;
     std::vector<std::uint8_t> sep_held;
@@ -52,10 +59,28 @@ struct TapOrder {
 
 struct TapDeath {
     std::uint32_t victim = 0, killer = 0;
+    std::int32_t player = -1;
+};
+
+struct TapCreated {
+    enum class By : std::uint8_t { Unknown, Spawner, Effect, Train };
+    std::uint32_t creator = 0, unit = 0;
+    By by = By::Unknown;
+    EffectRef node = kNoEffect;
+};
+
+struct TapShot {
+    std::uint32_t shooter = 0, holder = 0, target = 0;
 };
 
 struct TapCast {
     std::uint32_t id = 0, ability = 0, target = 0;
+};
+
+struct TapStage {
+    std::uint32_t id = 0, ability = kNoAbility, target = kNoTarget;
+    std::int32_t command = -1, stage = 0;
+    std::string from = {}, to = {}, name = {};
 };
 
 struct LaunchEvent {
@@ -73,6 +98,7 @@ struct ResourceEmptyEvent {
 struct SelectionHandoff {
     uint32_t from, to;
     bool groups;
+    std::int32_t lost_by = -1;
 };
 
 struct DelayedPresentation {
@@ -86,8 +112,13 @@ public:
     bool event_tap = false;
     std::vector<TapOrder> tap_orders;
     std::vector<HitEvent> tap_hits;
+    std::vector<TapDamage> tap_damages;
     std::vector<TapCast> tap_casts;
     std::vector<TapDeath> tap_deaths;
+    std::vector<TapStage> tap_stages;
+    bool shot_tap = false;
+    std::vector<TapShot> tap_shots;
+    std::vector<TapCreated> tap_creations;
     std::vector<ResourceEmptyEvent> resource_empty_log;
     std::vector<LaunchEvent> launch_log;
     bool presentation_log = false;
@@ -112,13 +143,74 @@ public:
     void tap_cast(uint32_t id, uint32_t ability, uint32_t target) {
         if (event_tap && tap_casts.size() < 4096) tap_casts.push_back({id, ability, target});
     }
+    void tap_death(uint32_t victim, uint32_t killer, int32_t player) {
+        if (!event_tap || tap_deaths.size() >= 4096) return;
+        tap_deaths.push_back({victim, killer, player});
+    }
+    void tap_created(uint32_t creator, uint32_t unit, TapCreated::By by, EffectRef node = kNoEffect) {
+        if (event_tap && creator != kNoTarget && tap_creations.size() < 4096) tap_creations.push_back({creator, unit, by, node});
+    }
 };
+
+enum UpgradeField : std::uint8_t {
+    kFieldAreaRadius = 0,
+    kFieldPeriodCount = 1,
+    kFieldHealDrain = 2,
+    kFieldHealRate = 3,
+    kFieldOffsetX = 4,
+    kFieldOffsetY = 5,
+    kFieldOffsetCount = 6,
+    kFieldAutocastRange = 7,
+    kFieldDamage = 8,
+    kFieldDamageBonus = 9,
+    kFieldIncome = 10,
+};
+
+using UpgradeChange = std::function<void(const std::vector<std::string>& had, const std::vector<std::string>& left, Unit& u)>;
+using CastVariantOf = std::function<int32_t(const Unit& caster, int32_t ability)>;
 
 using EffectFieldFold = std::function<Fixed(int32_t, std::uint32_t, std::uint8_t, std::uint8_t, Fixed)>;
 
 using OrderMorph = std::function<bool(uint32_t unit, const std::string& morph_abil)>;
 
 using OrderAutocast = std::function<void(uint32_t unit, const std::string& abil, bool on)>;
+
+struct TrainRow {
+    std::string charge, cooldown;
+    int32_t charge_start = 0, charge_max = 0, charge_use = 0;
+    int charge_start_ticks = 0, charge_ticks = 0;
+    int cooldown_start_ticks = 0, cooldown_ticks = 0;
+    int32_t minerals = 0, gas = 0;
+    EffectRef effect = kNoEffect;
+    bool at_rally = false;
+};
+
+using TrainRowOf = std::function<TrainRow(uint32_t producer, const std::string& unit_id, bool install)>;
+
+struct UnitCharge {
+    std::uint32_t ability = 0;
+    CastChargeSpec spec;
+    bool per_unit = true;
+};
+
+struct Restock {
+    uint32_t unit = kNoTarget;
+    std::uint32_t ability = 0;
+    Fixed timer, total;
+    EffectRef effect = kNoEffect;
+    int32_t minerals = 0, gas = 0;
+    std::string charge{};
+    int32_t charge_use = 0;
+};
+
+using RestockOrder = std::function<bool(uint32_t unit, const std::string& ability, bool automatic)>;
+
+struct DeathUnload {
+    bool authored = false;
+    EffectRef effect = kNoEffect;
+};
+
+using DeathUnloadOf = std::function<DeathUnload(const std::string& transport_type)>;
 
 using TrainGate = std::function<bool(uint32_t producer, const std::string& unit_id, bool at_site)>;
 
@@ -127,6 +219,16 @@ using RequirementGate = std::function<bool(int32_t player, const std::string& re
 using AddonBodyFactory = std::function<bool(const Unit& host, int32_t kind, Unit& body)>;
 
 using UnitRefold = std::function<void(Unit& u)>;
+using WeaponFit = std::function<bool(const std::vector<std::string>& applied, Unit& u, std::uint32_t active)>;
+
+struct WorkerResearch {
+    int32_t crew = 1;
+    Fixed crew_rate{};
+    Fixed repair_time{Fixed::from_int(1)};
+    int32_t gas_bonus = 0;
+};
+
+using WorkerResearchOf = std::function<WorkerResearch(const Unit& u)>;
 
 using AutocastFirst = std::function<bool(uint32_t unit)>;
 
@@ -163,9 +265,16 @@ struct WorldRules {
     bool gather_even = false;
     bool builder_orphan_cancel = false;
     AddonBodyFactory addon_body_factory;
+    std::function<int32_t(const std::string&)> addon_kind_of;
     UnitRefold unit_refold;
-    CastCooldownFold cast_cd_fold;
+    WeaponFit weapon_fit;
+    std::unordered_map<std::string, std::vector<std::uint32_t>> weapon_switches;
+    WorkerResearchOf worker_research;
+    CastCooldownFold cast_cd_fold, cast_energy_fold;
+    CastVariantOf cast_variant;
+    UpgradeChange upgrade_change;
     AutocastFirst autocast_first;
+    AutocastFirst autocast_holds;
     bool morph_keep_behaviors = false;
     bool weapon_executor = false;
     bool turret_aim = false;
@@ -209,9 +318,17 @@ struct WorldRules {
     bool turn_limit = false;
     bool acceleration = false;
     TrainGate train_gate;
+    TrainRowOf train_row;
+    RestockOrder restock;
+    std::vector<UnitCharge> unit_charges;
+    DeathUnloadOf death_unload;
+    BehaviorSwitches behavior_switches;
+    CargoBehaviorOf cargo_behavior;
     RequirementGate requirement_gate;
     std::unordered_set<std::string> unit_disallowed;
     uint32_t cooldown_paused_mask = 0;
+    uint32_t unharmed_mask = 0;
+    uint32_t workers_last_mask = 0;
     uint32_t charge_paused_mask = 0;
     uint32_t restrictions_off_mask = 0;
     bool leash = false;
@@ -260,6 +377,9 @@ struct TurretAim {
 struct CombatState {
     std::uint8_t hit_kind = kDamageKindSpell;
     std::uint8_t firing_death = 0;
+    std::int32_t damage_owner = -1;
+    std::uint32_t reaches_shielded = kNoTarget;
+    DamageSource damage_source;
     std::unordered_map<std::string, EffectRef> weapon_side_fx;
     std::vector<EffectRef> whole_weapon_trees;
     std::vector<std::vector<Fixed>> strike_tables;
@@ -286,7 +406,9 @@ struct ChargePool {
     std::string link;
     int32_t count = 0, max = 0;
     int next_tick = -1;
+    bool cooldown = false;
     int use_ticks = 0;
+    uint32_t unit = kNoTarget;
 };
 
 struct SpawnerType { int32_t proto; int32_t cap; Fixed period; int32_t hard_cap; };
@@ -299,7 +421,8 @@ struct PendingSpawn { int32_t proto; int32_t count; Fixed x, y; int32_t owner;
                       bool exact_point = false; EffectRef fx = kNoEffect; uint32_t fx_source = kNoTarget;
                       Fixed cast_x{}, cast_y{}; bool has_cast_point = false; EffectFrame frame0{}, frame1{};
                       Fixed delay{}; bool face_source = false; Fixed facing{};
-                      uint32_t select_from = kNoTarget; bool select_groups = false; };
+                      uint32_t select_from = kNoTarget; bool select_groups = false;
+                      uint32_t creator = kNoTarget; EffectRef node = kNoEffect; };
 
 struct BehaviorFx {
     EffectRef ref;
@@ -310,6 +433,7 @@ struct BehaviorFx {
     std::uint32_t frame_tag = 0;
     bool holder_dead = false;
     EffectFrame f0{}, f1{};
+    std::uint32_t marker = 0;
 };
 
 struct EffectState {
@@ -321,11 +445,13 @@ struct EffectState {
     std::vector<StatModInstance> stat_mods;
     std::vector<BehaviorFx> behavior_fx;
     std::unordered_map<std::string, std::vector<EffectRef>> innate_behaviors;
+    std::map<std::uint32_t, EffectRef> carry_behaviors;
     std::map<std::pair<int32_t, std::uint32_t>, BehaviorUpgradeMod> behavior_upgrade_mods;
     std::uint32_t marker_seq = 0;
     std::vector<uint32_t> power_sources;
     std::vector<ChargePool> charge_pools;
     std::vector<CastChargeSpec> cast_charges;
+    std::unordered_map<std::string, std::vector<uint32_t>> charge_index, cast_charge_index;
     std::vector<PendingSpawn> pending_spawns;
     std::vector<PendingSpawn> delayed_spawns;
     std::vector<std::vector<std::pair<Fixed, Fixed>>> spawn_offsets;
@@ -353,10 +479,13 @@ struct InterceptorArm {
     bool auto_build_on = false;
     bool show_status = false;
     Fixed launch_range{};
+    Fixed launch_scan{};
     std::vector<Fixed> launch_periods{};
     std::vector<Fixed> launch_periods_up{};
     std::string launch_up;
     int32_t launch_count = 0;
+    std::vector<std::string> limit_ups{};
+    std::vector<int32_t> limit_counts{};
 };
 
 struct Carrier {
@@ -374,6 +503,10 @@ struct Carrier {
     int32_t gas = 0;
     bool auto_build = false;
     bool show_status = false;
+    bool refill_only = false;
+    bool switched_from = false;
+    int32_t switched_tick = -1;
+    int32_t count_start = 0;
     std::vector<Fixed> ext_angles{};
     std::vector<Fixed> launch_periods{};
     std::vector<Fixed> launch_periods_up{};
@@ -409,6 +542,10 @@ struct Pending {
     uint32_t consumed_larva = kNoTarget;
     uint32_t rally_from = kNoTarget;
     uint32_t egg = kNoTarget;
+    EffectRef effect = kNoEffect;
+    bool at_rally = false;
+    std::string charge{};
+    int32_t charge_use = 0;
 };
 
 struct WorkerBuild {
@@ -419,6 +556,8 @@ struct WorkerBuild {
     Fixed arrive;
     BuildVerb verb = BuildVerb::Committed;
     int32_t mineral_cost = 0, gas_cost = 0;
+    std::vector<Order> before;
+    bool forgotten = false;
 };
 
 struct PendingResearch {
@@ -432,12 +571,17 @@ struct PendingResearch {
 
 struct ProductionState {
     std::vector<Pending> pending;
+    std::vector<Restock> restocks;
+    std::vector<std::pair<uint32_t, uint32_t>> wreck_survivors;
+    std::map<uint32_t, std::pair<uint32_t, int32_t>> carrier_killers;
     std::vector<WorkerBuild> worker_builds;
     std::vector<uint32_t> pending_addon_bodies;
     std::vector<int32_t> prod_rank, prod_done;
     std::unordered_map<uint32_t, Unit> morph_founder;
     std::unordered_map<uint32_t, Unit> morph_origin;
     std::unordered_map<int32_t, std::vector<std::string>> researched;
+    std::set<std::uint32_t> written_tags;
+    std::unordered_map<int32_t, std::vector<std::uint32_t>> researched_place;
     std::vector<PendingResearch> research_pending;
     std::vector<std::pair<int32_t, std::string>> research_done;
     std::vector<LostResearch> research_lost;
@@ -476,6 +620,8 @@ struct Conjoined {
 };
 
 struct MapObjects {
+    std::unordered_map<std::string, DeadFootprint> dead_footprints;
+    std::vector<DeadPrint> dead_prints;
     std::vector<Watchtower> watchtowers;
     std::vector<Destructible> destructibles;
     std::vector<std::uint16_t> nav_claims;

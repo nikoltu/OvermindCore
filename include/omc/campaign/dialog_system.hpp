@@ -18,9 +18,11 @@ namespace omc::campaign {
 
 enum class DialogAnchor : std::uint8_t { TopLeft, Top, TopRight, Left, Center, Right, BottomLeft, Bottom, BottomRight };
 enum class DialogItemType : std::uint8_t { Button, Label, Image, CheckBox, Slider, List, PullDown, Progress, Edit, Film };
-enum class DialogImageShape : std::uint8_t { Stretch, NineSlice, EndCap, Border };
+enum class DialogImageShape : std::uint8_t { Stretch, NineSlice, EndCap, Border, Across };
 enum class DialogEventType : std::uint8_t { Clicked, Checked, SelectionChanged, ValueChanged, TextChanged, MouseEntered, MouseLeft };
 inline constexpr int kDialogEventTypes = 7;
+
+DialogItemType dialog_item_type(std::int64_t kind);
 
 struct DialogColor {
     std::uint8_t r = 255, g = 255, b = 255;
@@ -58,6 +60,12 @@ struct DialogFilm {
     std::int64_t position(std::int64_t tick) const { return played_ticks + (playing && tick > start_tick ? tick - start_tick : 0); }
 };
 
+struct DialogFade {
+    std::int32_t from = 0;
+    std::int64_t start_tick = 0;
+    std::int64_t end_tick = 0;
+};
+
 struct Dialog {
     std::int32_t id = 0;
     PerPlayer<DialogSize> size;
@@ -90,6 +98,12 @@ struct DialogItem {
     PerPlayer<sim::Fixed> value;
     PerPlayer<std::int32_t> text_limit{255};
     PerPlayer<DialogFilm> film;
+    PerPlayer<DialogFade> fade;
+    std::string look, part;
+    std::int32_t part_of = 0;
+    bool visible_set = false;
+    PerPlayer<bool> full{false};
+    std::int32_t transparency_at(int player, std::int64_t tick) const;
 };
 
 struct DialogInput {
@@ -115,7 +129,8 @@ bool decode_dialog_input(std::int32_t item, std::int32_t value, const std::strin
 class DialogSystem {
 public:
     std::int32_t create_dialog(std::int32_t w, std::int32_t h, DialogAnchor anchor, std::int32_t x, std::int32_t y);
-    std::int32_t create_item(std::int32_t dialog, DialogItemType type);
+    std::int32_t create_item(std::int32_t dialog, DialogItemType type, const std::string& look = {});
+    std::int32_t create_part(std::int32_t item, DialogItemType type, const std::string& part);
     bool destroy_dialog(std::int32_t dialog);
     bool destroy_item(std::int32_t item);
     void destroy_all();
@@ -141,6 +156,7 @@ public:
     bool set_dialog_order(std::int32_t d, std::int32_t order);
 
     bool set_size(std::int32_t i, PlayerMask p, std::int32_t w, std::int32_t h);
+    bool set_full(std::int32_t i, PlayerMask p, bool on);
     bool set_place(std::int32_t i, PlayerMask p, DialogAnchor anchor, std::int32_t x, std::int32_t y);
     bool set_place_beside(std::int32_t i, PlayerMask p, DialogAnchor anchor, std::int32_t other, DialogAnchor other_anchor, std::int32_t x,
                           std::int32_t y);
@@ -151,6 +167,7 @@ public:
     bool set_image(std::int32_t i, PlayerMask p, const DialogImage& image);
     bool set_hover_image(std::int32_t i, PlayerMask p, const DialogImage& image);
     bool set_transparency(std::int32_t i, PlayerMask p, std::int32_t percent);
+    bool fade_transparency(std::int32_t i, PlayerMask p, std::int32_t percent, std::int64_t tick, std::int64_t ticks);
     bool set_enabled(std::int32_t i, PlayerMask p, bool on);
     bool set_visible(std::int32_t i, PlayerMask p, bool on);
     bool set_desaturated(std::int32_t i, PlayerMask p, bool on);

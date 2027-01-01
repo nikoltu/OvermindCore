@@ -11,6 +11,11 @@ inline std::mutex& queue_mutex() {
     return m;
 }
 
+inline std::mutex& offscreen_mutex() {
+    static std::mutex m;
+    return m;
+}
+
 inline VkResult queue_submit(VkQueue queue, uint32_t count, const VkSubmitInfo* info, VkFence fence) {
     const std::lock_guard<std::mutex> hold(queue_mutex());
     return vkQueueSubmit(queue, count, info, fence);

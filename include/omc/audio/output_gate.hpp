@@ -15,7 +15,7 @@ public:
     explicit OutputGate(std::uint32_t edge_frames = 0) : edge_(edge_frames) { reset(); }
 
     void reset() { level_ = Ramp{0.0, 0.0, 0, 0}; }
-    void pull(const FillFn& fill, std::int16_t* stereo, std::size_t frames, bool open);
+    bool pull(const FillFn& fill, std::int16_t* stereo, std::size_t frames, bool open);
 
 private:
     std::uint32_t edge_;

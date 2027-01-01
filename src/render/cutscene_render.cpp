@@ -7,6 +7,7 @@
 #include "omc/casc/storage.hpp"
 #include "omc/data/environment.hpp"
 #include "omc/formats/m3.hpp"
+#include "omc/render/clip_clock.hpp"
 #include "omc/render/scene_kept.hpp"
 
 namespace omc::app {
@@ -32,9 +33,13 @@ std::vector<std::uint8_t> render_cutscene(casc::Storage& store, const std::vecto
                 break;
             }
         inst.time_ms = a.time_ms;
+        inst.fx_clock_ms = a.run_ms >= 0.0 ? a.run_ms : double(a.time_ms);
+        static const bool turns_old = std::getenv("OMC_SCENE_TURNS_OLD") != nullptr;
         if (inst.seq >= 0 && inst.time_ms > 0.0f) {
             const float len = float(a.model->sequences[std::size_t(inst.seq)].length_ms());
             inst.time_ms = len > 1.0f ? std::fmod(inst.time_ms, len) : 0.0f;
+            inst.looped = inst.fx_clock_ms > double(inst.time_ms) + 1.0 ? 1 : 0;
+            if (!turns_old && len > 1.0f) inst.looped = render::clip_turns(render::clip_clock(a.time_ms, double(len)).turns);
         }
         for (const CutsceneActorPose::Overlay& o : a.overlays)
             for (std::size_t q = 0; q < a.model->sequences.size(); ++q)

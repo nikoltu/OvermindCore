@@ -49,7 +49,9 @@ std::optional<PlacedObstacleSpec> Catalog::placed_obstacle_spec(const std::strin
     PlacedObstacleSpec sp;
     sp.unit = placed;
     sp.radius = scalar_num("CUnit", placed, "Radius").value_or(0.0);
-    if (auto cu = effect_create_unit(abil_id)) {
+    static const bool kNameOld = std::getenv("OMC_OBSTACLE_LIFE_OLD") != nullptr;
+    const std::string made_by = kNameOld ? std::string() : cabil_effect_link(abil_id);
+    if (auto cu = effect_create_unit(made_by.empty() ? abil_id : made_by)) {
         if (!cu->spawn_effect.empty())
             if (auto beh = scalar("CEffect", cu->spawn_effect, "Behavior"))
                 sp.duration = scalar_num("CBehavior", *beh, "Duration").value_or(0.0);
@@ -273,6 +275,15 @@ std::vector<std::vector<std::pair<double, double>>> Catalog::footprint_shape_rin
     return rings;
 }
 
+std::vector<std::pair<double, double>> Catalog::unit_board_ring(const std::string& unit_id) const {
+    static const bool kBoardRingOld = std::getenv("OMC_BOARD_RING_OLD") != nullptr;
+    const std::optional<std::string> fp = scalar("CUnit", unit_id, "Footprint");
+    if (kBoardRingOld || !fp || fp->empty() || transport_ability(unit_id).empty()) return {};
+    auto rings = footprint_shape_rings(*fp);
+    if (rings.size() != 1) return {};
+    return std::move(rings[0]);
+}
+
 double Catalog::footprint_shape_radius(const std::string& fp_id) const {
     double r = 0;
     footprint_shape_rings(fp_id, nullptr, &r);
@@ -320,6 +331,24 @@ double Catalog::footprint_corner_cut(const std::string& fp_id) const {
             cut = cx;
         }
     return cut > 0 ? cut : 0;
+}
+
+double Catalog::footprint_inset(const std::string& fp_id) const {
+    const auto rings = footprint_shape_rings(fp_id);
+    const std::vector<std::pair<int, int>> cells = pathing_footprint_offsets(fp_id);
+    if (rings.size() != 1 || rings[0].size() < 3 || cells.empty()) return 0;
+    int x0 = cells[0].first, x1 = x0, y0 = cells[0].second, y1 = y0;
+    for (const auto& [x, y] : cells) {
+        x0 = std::min(x0, x);
+        x1 = std::max(x1, x);
+        y0 = std::min(y0, y);
+        y1 = std::max(y1, y);
+    }
+    const double hx = 0.5 * double(x1 - x0 + 1), hy = 0.5 * double(y1 - y0 + 1);
+    if (cells.size() != std::size_t((x1 - x0 + 1) * (y1 - y0 + 1))) return 0;
+    double room = 0.9375;
+    for (const auto& v : rings[0]) room = std::min({room, hx - std::fabs(v.first), hy - std::fabs(v.second)});
+    return std::max(room, 0.0);
 }
 
 std::vector<std::uint32_t> Catalog::footprint_corner_cuts4(const std::string& fp_id) const {
@@ -749,6 +778,16 @@ bool Catalog::requires_off_creep(const std::string& req) const {
     for (const core::XmlNode& c : resolved("CRequirement", ops[0]))
         if (c.name == "Count" && c.attr_or("Link", "") == "OnCreep") return true;
     return false;
+}
+
+int Catalog::requirement_ceiling(const std::string& req) const {
+    std::string node;
+    for (const core::XmlNode& n : resolved("CRequirement", req))
+        if (n.name == "NodeArray" && n.attr_or("index", "") == "Use") node = n.attr_or("Link", "");
+    const Entry* e = node.empty() ? nullptr : find("CRequirement", node);
+    if (!e || e->tag != "CRequirementLT") return 0;
+    const std::vector<std::string> ops = array_links("CRequirement", node, "OperandArray");
+    return ops.size() == 2 ? std::max(0, std::atoi(ops[1].c_str())) : 0;
 }
 
 }

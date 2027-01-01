@@ -68,6 +68,8 @@ void RetailGlue::prepare(std::uint32_t view_w, std::uint32_t view_h, const Tick&
 }
 
 void FrontEnd::prepare_menu(std::uint32_t view_w, std::uint32_t view_h, StartProgress& progress) {
+    static const bool sound_old = std::getenv("OMC_MENU_SOUND_START_OLD") != nullptr;
+    if (!sound_old) host_.menu_sound.open(cat_, store_);
     if (RetailGlue::switched_off()) return;
     try {
         if (!retail_) retail_ = std::make_unique<RetailGlue>(store_);

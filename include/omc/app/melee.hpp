@@ -129,6 +129,7 @@ inline std::vector<std::pair<int, int>> low_tier_wave_ladder(int race_index, int
 struct MeleeSetup {
     std::vector<MeleePlayerSetup> players;
     bool no_melee_end = false;
+    std::vector<std::pair<int, int>> body_cells;
     std::vector<sim::Unit> neutrals;
     std::vector<float> neutral_facing;
     struct PlacedVariation {

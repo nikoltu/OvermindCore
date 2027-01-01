@@ -6,6 +6,7 @@
 #include "omc/app/shell_glue_skin.hpp"
 #include "omc/app/ui_repaint.hpp"
 #include "omc/core/frame_prof.hpp"
+#include "omc/ui/blur_sheet.hpp"
 
 #include "front_end_internal.hpp"
 
@@ -136,12 +137,20 @@ bool FrontEnd::run_shell_page(shell::Pass pass, std::uint32_t view_w, std::uint3
             default: lobby_.custom_lobby_open = false;
         }
     }
+    if (const bool page = router_.top() == ScreenId::Campaign; page != campaign_.page_open) {
+        campaign_.page_open = page;
+        if (page) campaign_.take_saved_difficulty();
+    }
     const shell::ScreenFn fn = shell::screen_fn(router_.top());
     if (!fn) return false;
     const shell::Faces faces = shell_faces();
     shell::ShellCtx ctx{*this, settings_, fx_, router_};
     shell::Ui ui(pass, view_w, view_h, in, out, fx_, host_.ui, faces, dt_ms, double_click_ms_ > 0.0 ? double_click_ms_ : 500.0);
     if (window) ui.set_window(*window);
+    if (pass == shell::Pass::Paint) {
+        const shell::Rect seen = window ? *window : shell::Rect{0, 0, int(view_w), int(view_h)};
+        ui::blur_sheet().open(int(view_w), int(view_h), {float(seen.x0), float(seen.y0), float(seen.w()), float(seen.h())});
+    }
     ui.set_zoom(shell_text_zoom());
     ui.set_touch_row(shell_touch_row(window ? std::uint32_t(window->h()) : view_h));
     ui.paste = clipboard_cb_;
@@ -189,6 +198,11 @@ bool FrontEnd::run_shell_page(shell::Pass pass, std::uint32_t view_w, std::uint3
         render::FrameProfScope sc(painting ? "ui.chrome" : "ui.chrome_other");
         shell::chrome_front(ui, ctx);
         shell::menu_panel(ui, ctx);
+        if (shell::load_failed_window(ui, recordings_.load_failure, recordings_.start_log || !recordings_.start_save.empty())) {
+            recordings_.load_pending_path = recordings_.start_save;
+            recordings_.start_log_wanted = recordings_.start_log.has_value();
+        }
+        if (shell::load_question_window(ui, recordings_.load_question)) recordings_.load_anyway = true;
     }
     {
         render::FrameProfScope sc(painting ? "ui.finish" : "ui.finish_other");

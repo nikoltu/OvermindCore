@@ -1,3 +1,4 @@
+#include <string>
 #include <android/keycodes.h>
 #include <android/native_window.h>
 #include <time.h>
@@ -30,44 +31,54 @@ void apply_host_key(WindowInput& in, const HostKey& k) {
     in.alt = k.alt;
     const bool down = k.down;
     const int c = k.code;
-    if (down && !k.repeat) {
-        const char* tok = nullptr;
-        char fbuf[4] = {};
-        if (c >= AKEYCODE_F1 && c <= AKEYCODE_F12) {
-            const int n = c - AKEYCODE_F1 + 1;
-            fbuf[0] = 'F';
-            if (n >= 10) { fbuf[1] = '1'; fbuf[2] = char('0' + n - 10); }
-            else fbuf[1] = char('0' + n);
-            tok = fbuf;
-        } else switch (c) {
-            case AKEYCODE_TAB: tok = "Tab"; break;
-            case AKEYCODE_DEL: tok = "Backspace"; break;
-            case AKEYCODE_SPACE: tok = "Space"; break;
-            case AKEYCODE_INSERT: tok = "Insert"; break;
-            case AKEYCODE_FORWARD_DEL: tok = "Delete"; break;
-            case AKEYCODE_MOVE_HOME: tok = "Home"; break;
-            case AKEYCODE_MOVE_END: tok = "End"; break;
-            case AKEYCODE_PAGE_UP: tok = "PageUp"; break;
-            case AKEYCODE_PAGE_DOWN: tok = "PageDown"; break;
-            case AKEYCODE_NUMPAD_ADD: tok = "NumPadPlus"; break;
-            case AKEYCODE_NUMPAD_SUBTRACT: tok = "NumPadMinus"; break;
-            case AKEYCODE_BREAK: tok = "Pause"; break;
-            case AKEYCODE_ENTER: tok = "Enter"; break;
-            case AKEYCODE_SLASH: tok = "Slash"; break;
-            case AKEYCODE_BACKSLASH: tok = "BackSlash"; break;
-            case AKEYCODE_LEFT_BRACKET: tok = "BracketOpen"; break;
-            case AKEYCODE_RIGHT_BRACKET: tok = "BracketClose"; break;
-            case AKEYCODE_APOSTROPHE: tok = "Apostrophe"; break;
-            default: break;
-        }
-        if (tok) in.key_tokens.emplace_back(tok);
+    const char* tok = nullptr;
+    char fbuf[4] = {};
+    if (c >= AKEYCODE_F1 && c <= AKEYCODE_F12) {
+        const int n = c - AKEYCODE_F1 + 1;
+        fbuf[0] = 'F';
+        if (n >= 10) { fbuf[1] = '1'; fbuf[2] = char('0' + n - 10); }
+        else fbuf[1] = char('0' + n);
+        tok = fbuf;
+    } else switch (c) {
+        case AKEYCODE_TAB: tok = "Tab"; break;
+        case AKEYCODE_DEL: tok = "Backspace"; break;
+        case AKEYCODE_SPACE: tok = "Space"; break;
+        case AKEYCODE_INSERT: tok = "Insert"; break;
+        case AKEYCODE_FORWARD_DEL: tok = "Delete"; break;
+        case AKEYCODE_MOVE_HOME: tok = "Home"; break;
+        case AKEYCODE_MOVE_END: tok = "End"; break;
+        case AKEYCODE_PAGE_UP: tok = "PageUp"; break;
+        case AKEYCODE_PAGE_DOWN: tok = "PageDown"; break;
+        case AKEYCODE_NUMPAD_ADD: tok = "NumPadPlus"; break;
+        case AKEYCODE_NUMPAD_SUBTRACT: tok = "NumPadMinus"; break;
+        case AKEYCODE_BREAK: tok = "Pause"; break;
+        case AKEYCODE_ENTER: tok = "Enter"; break;
+        case AKEYCODE_SLASH: tok = "Slash"; break;
+        case AKEYCODE_BACKSLASH: tok = "BackSlash"; break;
+        case AKEYCODE_LEFT_BRACKET: tok = "BracketOpen"; break;
+        case AKEYCODE_RIGHT_BRACKET: tok = "BracketClose"; break;
+        case AKEYCODE_APOSTROPHE: tok = "Apostrophe"; break;
+        default: break;
     }
+    std::string name = tok ? std::string(tok) : std::string();
+    if (c >= AKEYCODE_A && c <= AKEYCODE_Z) name = std::string(1, char('A' + (c - AKEYCODE_A)));
+    else if (c >= AKEYCODE_0 && c <= AKEYCODE_9) name = std::string(1, char('0' + (c - AKEYCODE_0)));
+    else if (c >= AKEYCODE_NUMPAD_0 && c <= AKEYCODE_NUMPAD_9) name = "NumPad" + std::to_string(c - AKEYCODE_NUMPAD_0);
+    else switch (c) {
+        case AKEYCODE_DPAD_UP: name = "Up"; break;
+        case AKEYCODE_DPAD_DOWN: name = "Down"; break;
+        case AKEYCODE_DPAD_LEFT: name = "Left"; break;
+        case AKEYCODE_DPAD_RIGHT: name = "Right"; break;
+        case AKEYCODE_CTRL_LEFT: case AKEYCODE_CTRL_RIGHT: name = "Control"; break;
+        case AKEYCODE_SHIFT_LEFT: case AKEYCODE_SHIFT_RIGHT: name = "Shift"; break;
+        case AKEYCODE_ALT_LEFT: case AKEYCODE_ALT_RIGHT: name = "Alt"; break;
+        default: break;
+    }
+    const char letter = c >= AKEYCODE_A && c <= AKEYCODE_Z ? char('A' + (c - AKEYCODE_A)) : char(0);
+    take_key(in, {tok ? tok : "", std::move(name), letter, c == AKEYCODE_ESCAPE, down, k.repeat});
     if (c >= AKEYCODE_A && c <= AKEYCODE_Z) {
         const char up = char('A' + (c - AKEYCODE_A));
-        if (down) {
-            in.key_char = up;
-            in.text += k.shift ? up : char(up - 'A' + 'a');
-        }
+        if (down) in.text += k.shift ? up : char(up - 'A' + 'a');
         switch (up) {
             case 'T': in.train = down; break;
             case 'B': in.build = down; break;
@@ -90,8 +101,7 @@ void apply_host_key(WindowInput& in, const HostKey& k) {
         case AKEYCODE_INSERT: in.orbit_left = down; break;
         case AKEYCODE_FORWARD_DEL: in.orbit_right = down; break;
         case AKEYCODE_F4: in.debug = down; break;
-        case AKEYCODE_ESCAPE:
-        case AKEYCODE_BACK: if (down) in.esc = true; break;
+        case AKEYCODE_BACK: if (down && !k.repeat) in.esc = true; break;
         default: break;
     }
 }

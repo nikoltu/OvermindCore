@@ -1,4 +1,10 @@
 #include "match_internal.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <sstream>
+#include "omc/app/view_note.hpp"
+#include "omc/campaign/mission_natives_state.hpp"
 #include "omc/render/actor_support.hpp"
 
 namespace omc::app {
@@ -69,9 +75,9 @@ bool ReplaySession::proto_at_level(const MatchContext& ctx, sim::Unit& proto) {
     const data::UpgradeCatalog* up = ctx.research ? ctx.research->upgrades() : nullptr;
     const std::vector<std::string>& done = ctx.world.researched(proto.player);
     const std::size_t level = proto.upgrades_folded;
-    if (!ctx.cat || !up || level > done.size()) return false;
+    if (!ctx.cat || !up || level > sim::RuleAccess::upgrade_level(ctx.world, proto.player)) return false;
     proto = make_unit_upgraded(*ctx.cat, *up, proto.catalog_id, proto.player,
-                               std::vector<std::string>(done.begin(), done.begin() + std::ptrdiff_t(level)));
+                               std::vector<std::string>(done.begin(), done.begin() + std::ptrdiff_t(sim::RuleAccess::upgrades_below(ctx.world, proto.player, std::uint32_t(level)))));
     proto.upgrades_folded = std::uint32_t(level);
     return true;
 }
@@ -79,6 +85,7 @@ bool ReplaySession::proto_at_level(const MatchContext& ctx, sim::Unit& proto) {
 void ReplaySession::rebuild_proto(const MatchContext& ctx, const OrderRules::HumanBuildConfig& build,
                                    std::int32_t player, sim::Unit& proto) {
     const sim::Unit recorded = proto;
+    const PlayerView view(ctx, player);
     auto dressed = [&](sim::Unit base) {
         base.id = recorded.id;
         base.player = recorded.player;
@@ -108,7 +115,7 @@ void ReplaySession::rebuild_proto(const MatchContext& ctx, const OrderRules::Hum
         if (!up || recorded.upgrades_folded == 0)
             return matches(make_unit(*ctx.cat, recorded.catalog_id, recorded.player));
         const std::vector<std::string>& done = ctx.world.researched(player);
-        const std::size_t n = std::min(done.size(), std::size_t(recorded.upgrades_folded));
+        const std::size_t n = sim::RuleAccess::upgrades_below(ctx.world, player, recorded.upgrades_folded);
         sim::Unit u = make_unit_upgraded(*ctx.cat, *up, recorded.catalog_id, recorded.player,
                                          std::vector<std::string>(done.begin(), done.begin() + std::ptrdiff_t(n)));
         u.upgrades_folded = recorded.upgrades_folded;
@@ -214,6 +221,7 @@ bool ReplaySession::apply_note(const MatchContext& ctx, const OrderRules::HumanB
         case NoteKind::BookAutocast:
             if (ctx.casts) ctx.casts->book_autocast(ctx.world, n.unit_type);
             return true;
+        case NoteKind::View: return true;
         case NoteKind::MissionInput: return false;
     }
     return true;
@@ -221,6 +229,208 @@ bool ReplaySession::apply_note(const MatchContext& ctx, const OrderRules::HumanB
 
 std::string MeleeGame::ability_name(std::uint32_t effect) const {
     return cast_policy_ ? cast_policy_->abil_of_effect(std::int32_t(effect)) : std::string();
+}
+
+void MeleeGame::resume_live() {
+    if (!replay_drive_) return;
+    restore_view(replay_.source);
+    for (auto t = replay_.source.orders.rbegin(); t != replay_.source.orders.rend() && t->tick >= world_.tick(); ++t)
+        if (t->note.minerals == std::int32_t(MissionInputKind::HandOrder) && t->note.abil.rfind("!hand ", 0) == 0) mission_view_.hooks.hand_kept = t->note.abil;
+    if (const int p = cfg_.human_player; !OMC_ENV_ONCE("OMC_SAVE_VIEW_OLD") && p >= 0 && std::size_t(p) < replay_.seen.size()) {
+        replay_look_at(p);
+        fog_view_.vision = replay_.seen[std::size_t(p)];
+        show_replay_fog(p);
+    }
+    replay_.continue_from_source(world_.tick());
+    replay_drive_ = false;
+    world_.set_order_sink(replay_.recorder.get());
+    finish_mission_feed();
+}
+
+std::string ViewNote::text() const {
+    std::ostringstream out;
+    out << x << ' ' << y;
+    const auto put = [&out](const std::vector<std::uint32_t>& ids) {
+        out << ' ' << ids.size();
+        for (const std::uint32_t id : ids) out << ' ' << id;
+    };
+    put(selection);
+    for (const std::vector<std::uint32_t>& g : groups) put(g);
+    if (distance > 0.0f) out << ' ' << distance;
+    if (distance > 0.0f && !camera.empty()) out << " camera " << camera;
+    if (!armed.empty()) out << "\narmed " << armed;
+    return out.str();
+}
+
+bool ViewNote::read(const std::string& from, std::size_t units) {
+    *this = ViewNote{};
+    std::istringstream in(from);
+    if (!(in >> x >> y)) return false;
+    const auto take = [&](std::vector<std::uint32_t>& ids) {
+        std::size_t n = 0;
+        if (!(in >> n) || n > units) return false;
+        for (std::uint32_t id = 0; n > 0 && in >> id; --n)
+            if (id < units) ids.push_back(id);
+        return bool(in);
+    };
+    selection_read = take(selection);
+    while (selection_read && groups_read < ControlGroups::kSlotCount && take(groups[std::size_t(groups_read)])) ++groups_read;
+    if (groups_read < ControlGroups::kSlotCount) return true;
+    if (float d = 0.0f; in >> d && std::isfinite(d) && d > 0.0f) distance = d;
+    std::string word;
+    if (distance > 0.0f && in >> word && word == "camera") {
+        std::getline(in, camera);
+        word.clear();
+        in >> word;
+    }
+    if (word == "armed") std::getline(in >> std::ws, armed);
+    return true;
+}
+
+OrderLog MeleeGame::current_replay_log() const {
+    OrderLog snap = replay_.log;
+    snap.total_ticks = world_.tick();
+    note_speed(snap);
+    if (replay_drive_) return snap;
+    snap.has_state_hash = true;
+    snap.state_hash = ctx_.match.state_hash();
+    if (!mission_view_.hooks.hand_state) return snap;
+    TimedOrder t;
+    t.tick = snap.total_ticks;
+    t.player = cfg_.human_player;
+    t.note.kind = NoteKind::MissionInput;
+    t.note.minerals = std::int32_t(MissionInputKind::HandOrder);
+    t.note.abil = mission_view_.hooks.hand_state();
+    if (!t.note.abil.empty()) snap.orders.push_back(std::move(t));
+    return snap;
+}
+
+OrderLog MeleeGame::replay_log_head(const std::vector<TimedOrder>*& live) {
+    std::vector<TimedOrder> held = std::exchange(replay_.log.orders, {});
+    OrderLog head = current_replay_log();
+    replay_.log.orders = std::move(held);
+    live = &replay_.log.orders;
+    return head;
+}
+
+static std::string armed_text(const ArmedCommand& a) {
+    std::ostringstream out;
+    const bool places = !campaign::native_switch("OMC_SAVE_PLACE_OLD");
+    if (places && a.card_page > 0) out << "page " << a.card_page << ' ';
+    if (a.attack) out << "attack";
+    else if (a.move) out << "move";
+    else if (a.patrol) out << "patrol";
+    else if (a.casting()) out << "cast " << int(a.cast_mode) << ' ' << a.cast_abil << ' ' << a.cast_cmd;
+    else if (!places) return {};
+    else if (a.build || a.refinery) out << (a.build ? "build " : "gas ") << a.build_caster << ' ' << a.build_transfers_selection << ' ' << a.cost << ' ' << a.gas_cost << ' ' << a.time.raw() << ' ' << a.proto.catalog_id;
+    else if (a.warp) out << "warp " << a.warp_gate << ' ' << a.warp_unit;
+    else if (a.land) out << "land " << a.land_unit << ' ' << a.land_addon;
+    else if (a.root) out << "root " << a.root_abil;
+    else if (a.unload) out << "unload " << a.unload_unit;
+    else if (a.defender) out << "defender " << a.liberator;
+    return out.str();
+}
+
+static void arm_place(const std::string& kind, std::istream& in, const MatchContext& ctx, ArmedCommand& a) {
+    if (kind == "root") {
+        a.root = bool(in >> a.root_abil);
+        return;
+    }
+    std::uint32_t who = sim::kNoTarget;
+    std::string what;
+    const std::vector<sim::Unit>& units = ctx.world.units();
+    const auto own = [&] { return who < units.size() && units[who].alive && units[who].player == ctx.cfg.human_player; };
+    if (!(in >> who)) return;
+    if (kind == "build" || kind == "gas") {
+        std::int32_t time = 0;
+        bool transfers = false;
+        int cost = 0, gas = 0;
+        if (!(in >> transfers >> cost >> gas >> time >> what) || !ctx.cat || (who != sim::kNoTarget && !own())) return;
+        a.build = kind == "build";
+        a.refinery = !a.build;
+        a.build_caster = who;
+        a.build_transfers_selection = transfers;
+        a.cost = cost;
+        a.gas_cost = gas;
+        a.time = sim::Fixed::from_raw(time);
+        a.proto = make_unit(*ctx.cat, what, ctx.cfg.human_player);
+        a.proto.speed = sim::Fixed();
+        return;
+    }
+    if (!own()) return;
+    in >> what;
+    if (kind == "warp" && !what.empty()) {
+        a.warp = true;
+        a.warp_gate = who;
+        a.warp_unit = what;
+    } else if (kind == "land") {
+        a.land = true;
+        a.land_unit = who;
+        a.land_addon = what;
+    } else if (kind == "unload") {
+        a.unload = true;
+        a.unload_unit = who;
+    } else if (kind == "defender") {
+        a.defender = true;
+        a.liberator = who;
+    }
+}
+
+static void arm_again(const std::string& from, const MatchContext& ctx, ArmedCommand& a) {
+    std::istringstream in(from);
+    std::string kind, abil, cmd;
+    int mode = 0, page = 0;
+    in >> kind;
+    if (kind == "page" && in >> page) {
+        a.card_page = std::max(0, page);
+        kind.clear();
+        in >> kind;
+    }
+    a.attack = kind == "attack";
+    a.move = kind == "move";
+    a.patrol = kind == "patrol";
+    if (kind != "cast") return arm_place(kind, in, ctx, a);
+    if (!(in >> mode >> abil) || mode < 0 || mode > int(AbilTargetMode::UnitOrPoint)) return;
+    in >> cmd;
+    a.cast_mode = AbilTargetMode(mode);
+    a.cast_abil = abil;
+    a.cast_cmd = cmd;
+}
+
+void MeleeGame::note_view(OrderLog& log) const {
+    if (OMC_ENV_ONCE("OMC_SAVE_VIEW_OLD")) return;
+    ViewNote note;
+    note.x = camera_.control.focus.x;
+    note.y = camera_.control.focus.y;
+    if (!OMC_ENV_ONCE("OMC_SAVE_DISTANCE_OLD")) note.distance = camera_.control.distance;
+    if (cfg_.mission && !story_view() && !campaign::native_switch("OMC_SAVE_CAMERA_OLD")) note.camera = mission_view_.script_camera.text(camera_.control);
+    note.selection = selection_;
+    if (!campaign::native_switch("OMC_SAVE_ARMED_OLD")) note.armed = armed_text(armed_);
+    for (int slot = 0; slot < ControlGroups::kSlotCount; ++slot) note.groups[std::size_t(slot)] = groups_.recall(slot);
+    TimedOrder t;
+    t.tick = log.total_ticks;
+    t.player = cfg_.human_player;
+    t.note.kind = NoteKind::View;
+    t.note.abil = note.text();
+    log.orders.push_back(std::move(t));
+}
+
+void MeleeGame::restore_view(const OrderLog& log) {
+    if (log.orders.empty() || log.orders.back().note.kind != NoteKind::View || log.orders.back().tick != world_.tick()) return;
+    ViewNote note;
+    if (!note.read(log.orders.back().note.abil, world_.units().size()) || !note.selection_read) return;
+    const auto living = [&](std::vector<std::uint32_t> ids) {
+        ids.erase(std::remove_if(ids.begin(), ids.end(), [&](std::uint32_t id) { return !world_.units()[id].alive; }), ids.end());
+        return ids;
+    };
+    set_selection(living(note.selection));
+    if (!note.armed.empty() && !selection_.empty() && !campaign::native_switch("OMC_SAVE_ARMED_OLD")) arm_again(note.armed, ctx_, armed_);
+    for (int slot = 0; slot < note.groups_read; ++slot) groups_.set(slot, living(note.groups[std::size_t(slot)]));
+    if (note.groups_read < ControlGroups::kSlotCount || story_view()) return;
+    camera_.control.focus = {note.x, note.y, ground_z_at(note.x, note.y)};
+    if (note.distance > 0.0f && !OMC_ENV_ONCE("OMC_SAVE_DISTANCE_OLD"))
+        camera_.control.distance = std::clamp(note.distance, camera_.control.min_distance, camera_.control.max_distance);
+    if (cfg_.mission && !note.camera.empty() && !campaign::native_switch("OMC_SAVE_CAMERA_OLD")) mission_view_.script_camera.restore(note.camera, camera_.control);
 }
 
 void MeleeGame::begin_replay(const OrderLog& log) {
@@ -292,8 +502,10 @@ bool MeleeGame::begin_fast_replay() {
 bool MeleeGame::fast_replay(int max_ticks, ReplayTrace* trace) {
     for (; max_ticks > 0 && world_.tick() < replay_.total; --max_ticks) {
         replay_tick();
+        if (!OMC_ENV_ONCE("OMC_SAVE_VIEW_OLD") && world_.tick() % sim::World::kTicksPerSecond == 0) replay_look_at(cfg_.human_player);
         if (trace) trace->hashes.push_back(ctx_.match.state_hash());
         message_log_forward();
+        if (score_by_frame() && !OMC_ENV_ONCE("OMC_LOAD_SCORE_OLD")) observe_score();
     }
     order_rules_.train_events.clear();
     world_.take_hit_events();

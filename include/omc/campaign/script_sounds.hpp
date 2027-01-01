@@ -2,11 +2,13 @@
 
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <map>
 #include <string>
 #include <vector>
 
 #include "omc/campaign/per_player.hpp"
+#include "omc/campaign/sound_curve.hpp"
 #include "omc/core/fixed.hpp"
 #include "omc/sim/rng.hpp"
 
@@ -68,6 +70,18 @@ struct ScriptSound {
     bool loop = false;
     bool stopping = false;
     bool fresh = true;
+    bool waited = false;
+};
+
+struct SoundNoise {
+    std::string actor;
+    bool muted = false, paused = false, placed = false;
+    sim::Fixed x, y;
+    std::int64_t host = 0;
+    std::vector<SoundStep> volume_steps, pitch_steps;
+    SoundLevel pitch;
+    bool bends() const { return !volume_steps.empty() || !pitch_steps.empty() || pitch.left() > 0; }
+    bool silent() const { return muted || paused; }
 };
 
 struct SoundEvent {
@@ -86,9 +100,18 @@ public:
     bool stop(std::int32_t id, std::int64_t fade = 0);
     void stop_channel(const std::string& channel, std::int64_t fade = 0);
     void stop_all(std::int64_t fade = 0);
+    std::int32_t start_noise(const std::string& sound, SoundNoise noise);
+    bool tell_noise(std::int64_t host, const std::string& actor, const std::string& message);
+    bool has_noise(std::int64_t host, const std::string& actor) const;
+    bool place_noise(std::int64_t host, sim::Fixed x, sim::Fixed y);
+    bool adopt_noise(const SoundNoise& like);
+    void end_noises(const std::function<bool(const SoundNoise&)>& ended);
+    const SoundNoise* noise(std::int32_t id) const;
+    const std::map<std::int32_t, SoundNoise>& noises() const { return noises_; }
     bool set_volume(std::int32_t id, sim::Fixed volume, std::int64_t over = 0);
     bool set_pitch(std::int32_t id, sim::Fixed pitch);
     bool set_position(std::int32_t id, std::int64_t position);
+    void note_waited(std::int32_t id);
 
     void set_channel_volume(PlayerMask players, const std::string& channel, sim::Fixed volume, std::int64_t over = 0);
     void set_channel_muted(PlayerMask players, const std::string& channel, bool muted);
@@ -113,6 +136,8 @@ public:
     bool restore(const std::vector<std::uint8_t>& bytes, std::string& error);
 
 private:
+    bool bend(std::int32_t id, SoundNoise& n, bool pitch, const std::string& value);
+    void follow_curves(ScriptSound& s, SoundNoise& n, std::int64_t dt);
     template <typename F>
     void change(PlayerMask players, const std::string& channel, const F& f);
 
@@ -121,6 +146,7 @@ private:
     std::map<std::int32_t, ScriptSound> sounds_;
     Channels channels_;
     std::deque<SoundEvent> events_;
+    std::map<std::int32_t, SoundNoise> noises_;
     std::int32_t next_id_ = 1;
     std::int32_t last_ = 0;
 };

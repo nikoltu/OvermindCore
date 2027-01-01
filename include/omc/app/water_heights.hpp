@@ -1,14 +1,37 @@
 #pragma once
 
+#include <array>
 #include <cstdlib>
+#include <map>
 #include <string>
 #include <cstdint>
 #include <unordered_map>
 #include <vector>
 
+#include "omc/campaign/ground_state.hpp"
 #include "omc/casc/storage.hpp"
+#include "omc/formats/terrain.hpp"
 
 namespace omc::app {
+
+struct WaterState {
+    std::string name;
+    float height = 0.0f;
+    std::array<float, 4> color{};
+    bool has_height = false, has_color = false;
+};
+
+struct WaterLevel {
+    float height = 0.0f;
+    std::array<float, 4> color{};
+};
+
+using WaterStates = std::map<std::string, std::vector<WaterState>>;
+
+WaterStates read_water_states(const std::vector<std::string>& layers);
+WaterStates water_type_states(casc::Storage& store, const std::vector<std::uint8_t>* map_xml = nullptr);
+WaterLevel water_level_at(const std::vector<WaterState>& states, WaterLevel start, const std::vector<campaign::WaterMorph>& run, double tick);
+std::vector<std::string> water_region_types(const formats::WaterMap& water);
 
 inline std::unordered_map<std::string, float> water_type_heights(casc::Storage& store,
                                                                  const std::vector<std::uint8_t>* map_xml = nullptr) {

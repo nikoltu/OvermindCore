@@ -95,6 +95,7 @@ struct MinimapBackdrop {
     int viewer_player = -1;
     MinimapExtent extent;
     MinimapExtent terrain_extent;
+    float light = 1.0f;
 };
 
 std::vector<std::uint8_t> hud_bake_minimap_terrain(const std::vector<std::uint8_t>& level,

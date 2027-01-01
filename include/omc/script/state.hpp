@@ -6,6 +6,7 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "omc/script/program.hpp"
@@ -14,12 +15,13 @@ namespace omc::script {
 
 struct Value;
 
-enum class StateKind : std::uint8_t { Machine = 1, Runtime = 2, Mission = 3, Dialogs = 4, Conversations = 5, TextTags = 6, Portraits = 7, SceneAnimation = 8, Natives = 9, ConversationNodes = 10, MissionPanel = 11, NextDifficulty = 12, SavedBanks = 13, Sounds = 14, StoryView = 15, TypeAnims = 16, StoryPanels = 17, HubView = 18, MissionData = 19, Rooms = 20 };
+enum class StateKind : std::uint8_t { Machine = 1, Runtime = 2, Mission = 3, Dialogs = 4, Conversations = 5, TextTags = 6, Portraits = 7, SceneAnimation = 8, Natives = 9, ConversationNodes = 10, MissionPanel = 11, NextDifficulty = 12, SavedBanks = 13, Sounds = 14, StoryView = 15, TypeAnims = 16, StoryPanels = 17, HubView = 18, MissionData = 19, Rooms = 20, Waves = 21, Ground = 22, Rebuild = 23, Town = 24, Ending = 25, Screen = 26, AiSettings = 27, AwardCounts = 28, Rest = 29, Posts = 30 };
 
 constexpr std::uint32_t kFirstRunVersion = 3;
 constexpr std::uint32_t kNativesRunVersion = 4;
 constexpr std::uint32_t kTriggerRunVersion = 5;
-constexpr std::uint32_t kRunVersion = kTriggerRunVersion;
+constexpr std::uint32_t kCatalogRunVersion = 6;
+constexpr std::uint32_t kRunVersion = kCatalogRunVersion;
 
 using ProgramHash = std::array<std::uint8_t, 32>;
 
@@ -55,6 +57,8 @@ class StateWriter {
 
 class StateReader {
   public:
+    void enter(StateKind part) { part_ = ok() ? part : part_; }
+    StateKind part() const { return part_; }
     bool open(const std::vector<std::uint8_t>& buffer, StateKind kind, const ProgramHash& program, std::string& error);
 
     std::uint8_t u8();
@@ -73,6 +77,7 @@ class StateReader {
     void reject() { ok_ = false; }
     std::size_t position() const { return pos_; }
     bool at_end() const { return ok_ && pos_ == end_; }
+    std::size_t limit(std::size_t end) { return std::exchange(end_, end); }
 
   private:
     bool need(std::size_t n);
@@ -83,6 +88,7 @@ class StateReader {
     bool ok_ = false;
     std::uint32_t version_ = 0;
     std::vector<std::shared_ptr<const std::string>> texts_;
+    StateKind part_ = StateKind::Mission;
 };
 
 }

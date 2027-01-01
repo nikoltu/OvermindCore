@@ -72,13 +72,17 @@ inline float rolloff_gain(const Sound& s, float distance) {
 struct Soundtrack {
     std::string id;
     std::string master_sound;
+    int cues = 0;
+    std::vector<std::string> cue_sounds;
     float delay_min = 0.0f, delay_max = 0.0f;
     std::optional<std::string> select;
     std::string next;
     bool continuous = true;
     bool found = false;
 };
-Soundtrack resolve_soundtrack(const Catalog& cat, const std::string& id);
+inline constexpr int kSoundtrackCut = -2;
+Soundtrack resolve_soundtrack(const Catalog& cat, const std::string& id, int cue = -1);
+std::string terrain_ambience(const Catalog& cat, const std::string& terrain);
 
 class AudioCatalog {
 public:

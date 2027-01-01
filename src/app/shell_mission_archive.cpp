@@ -8,6 +8,7 @@
 
 #include "omc/app/front_end.hpp"
 #include "omc/core/install_ids.hpp"
+#include "omc/app/panel_label.hpp"
 #include "omc/app/profile_data.hpp"
 #include "omc/app/shell_mission_panel.hpp"
 #include "omc/app/shell_retail.hpp"
@@ -139,9 +140,9 @@ struct Window {
     }
 
     int line(const std::string& style_name) const {
-        const ui::FontStyle st = campaign_style(rg, style_name);
-        const int em = std::max(8, int(std::lround(float(st.height > 0 ? st.height : 18) * float(ui.view_h()) / RetailGlue::kRefH)));
-        return int(std::lround(float(em) * 1.25f));
+        ui::FontStyle st = campaign_style(rg, style_name);
+        st.height = std::max(8, int(std::lround(float(st.height > 0 ? st.height : 18) * RetailGlue::tall(ui.view_w(), ui.view_h()) / RetailGlue::kRefH)));
+        return int(std::lround(font_line(rg, st, 1.25f)));
     }
 
     void art(Rect r, const std::string& texture, ui::SliceKind kind, int state, int states, theme::Rgb tint, bool additive, float alpha = 1.0f) const {
@@ -318,6 +319,17 @@ void draw_summary(const Window& w, const campaign::MissionInfo& m) {
     ui.publish_region("archive/name", heading, m.title);
 }
 
+void drain_colour(Ui& ui, const Rect& r) {
+    std::vector<std::uint8_t>* out = ui.canvas();
+    if (!out) return;
+    const int x0 = std::max(0, r.x0), x1 = std::min(int(ui.view_w()), r.x1), y1 = std::min(int(ui.view_h()), r.y1);
+    for (int y = std::max(0, r.y0); y < y1; ++y)
+        for (int x = x0; x < x1; ++x) {
+            std::uint8_t* p = out->data() + (std::size_t(y) * std::size_t(ui.view_w()) + std::size_t(x)) * 4;
+            p[0] = p[1] = p[2] = std::uint8_t((p[0] * 77 + p[1] * 150 + p[2] * 29) >> 8);
+        }
+}
+
 void draw_achievements(const Window& w, const std::vector<std::string>& ids) {
     Ui& ui = w.ui;
     ShellCtx& ctx = w.ctx;
@@ -326,18 +338,23 @@ void draw_achievements(const Window& w, const std::vector<std::string>& ids) {
         for (const AchievementDef& d : ctx.achievements().all())
             if (d.id == id) defs.push_back(&d);
     for (std::size_t a = 0; a < defs.size() && a < 3; ++a) {
-        const AchievementDef& d = *defs[a];
+        AchievementDef d = *defs[a];
         const std::string owner = "AchievementFrame" + std::to_string(a);
         const Rect box = w.rect(owner);
         const bool earned = ctx.settings.achievement_earned(d.id);
+        const std::string progress = award_progress(ctx.settings, d);
+        if (award_hidden(d, earned)) {
+            d.name = kHiddenAward;
+            d.description = kHiddenAwardText;
+            d.icon = "ui_achievement";
+        } else if (!progress.empty()) d.description += " (" + progress + ")";
         const bool plain = earned && !labels_old();
         const theme::Rgb tint = plain ? theme::Rgb{255, 255, 255} : earned ? theme::Rgb{90, 235, 130} : theme::Rgb{150, 155, 160};
         const int pad = int(std::lround(24.0f * w.k));
         ui.fill(box.inset(pad), plain ? theme::Rgb{8, 62, 46} : earned ? theme::Rgb{8, 58, 30} : theme::Rgb{30, 34, 38}, 190);
         w.art(box, "@@UI/AchievementFrameBorder", ui::SliceKind::EndCap, 0, 1, tint, false);
         const Rect icon = w.rect("IconImage", owner);
-        const IconAtlas::Icon* img = d.icon.empty() ? nullptr : ctx.glue_image("@UI/" + d.icon);
-        if (!img || !img->ok()) img = d.icon.empty() ? nullptr : ctx.data_image("Assets/Textures/" + d.icon + ".dds");
+        const IconAtlas::Icon* img = ctx.achievement_image(d.icon);
         if (img && img->ok()) ui.stretch(icon, img, earned ? 255 : 110);
         const theme::Rgb ink = earned ? theme::Rgb{235, 255, 240} : theme::Rgb{170, 180, 185};
         const Rect name_r = w.rect("NameLabel", owner);
@@ -349,6 +366,8 @@ void draw_achievements(const Window& w, const std::vector<std::string>& ids) {
         w.text(body, plain_text(d.description), w.style("DescriptionLabel", owner), own, nullptr, true);
         const Align centre = Align::Centre;
         w.text(w.rect("PointsLabel", owner), std::to_string(d.points), w.style("PointsLabel", owner), own, &centre);
+        if (!earned && !mission_award_old()) drain_colour(ui, box);
+        ui.publish_region("archive/icon_of_achievement" + std::to_string(a), icon, d.icon + (img && img->ok() ? "" : "|missing"));
         ui.publish_region("archive/achievement" + std::to_string(a), box,
                           std::string(earned ? "done|" : "open|") + d.name + "|" + std::to_string(d.points));
     }
@@ -485,6 +504,16 @@ std::vector<MissionArchiveRow> mission_archive_rows(const campaign::CampaignFlow
             if (records[i - 1].mission == id) return int(i);
         return 0;
     };
+    static const bool order_old = std::getenv("OMC_ARCHIVE_ORDER_OLD") != nullptr;
+    if (!order_old && !won.empty()) {
+        const auto first = [&records](const campaign::MissionId& id) {
+            std::size_t i = 0;
+            while (i < records.size() && !(records[i].mission == id)) ++i;
+            return i;
+        };
+        std::stable_sort(won.begin(), won.end(), [&first](const MissionArchiveRow& a, const MissionArchiveRow& b) { return first(a.id) < first(b.id); });
+        return won;
+    }
     std::reverse(won.begin(), won.end());
     std::stable_sort(won.begin(), won.end(), [&when](const MissionArchiveRow& a, const MissionArchiveRow& b) { return when(a.id) > when(b.id); });
     open.insert(open.end(), won.begin(), won.end());
@@ -520,6 +549,49 @@ void achievement_frames(Ui& ui, ShellCtx& ctx, RetailGlue& rg, const RetailGlue:
 bool mission_award_old() {
     static const bool old = std::getenv("OMC_MISSION_AWARD_OLD") != nullptr;
     return old;
+}
+
+void keep_awards(ShellSettings& settings, const std::vector<std::string>& awarded, long long when) {
+    static const bool old = mission_award_old() || std::getenv("OMC_AWARD_AT_ONCE_OLD") != nullptr;
+    if (!old)
+        for (const std::string& id : awarded) settings.earn_achievement(id, when);
+}
+
+static void add_kept(const ShellSettings& settings, const AchievementTerm& t, bool all, std::map<std::string, std::int64_t>& counts) {
+    for (const AchievementTerm& part : t.parts) add_kept(settings, part, all, counts);
+    if (!all && !t.persist) return;
+    const std::int64_t n = settings.award_count(t.id);
+    if (n == 0) return;
+    std::int64_t& have = counts[t.id];
+    have = std::max(have, n);
+}
+
+void keep_award_counts(ShellSettings& settings, const AchievementCatalog& catalog, const std::map<std::string, std::int64_t>& counts, long long when) {
+    static const bool old = std::getenv("OMC_AWARD_TERMS_OLD") != nullptr;
+    if (old) return;
+    for (const auto& [term, n] : counts) settings.keep_award_count(term, n);
+    const auto earned = [&settings](const std::string& id) { return settings.achievement_earned(id); };
+    std::map<std::string, std::int64_t> have = counts;
+    for (const AchievementDef& d : catalog.all())
+        for (const AchievementTerm& t : d.terms) add_kept(settings, t, false, have);
+    for (bool more = true; more;) {
+        more = false;
+        for (const AchievementDef& d : catalog.all())
+            if (!earned(d.id) && achievement_count(d, have, earned).done && settings.earn_achievement(d.id, when)) more = true;
+    }
+}
+
+bool award_frames_old() { return campaign::native_switch("OMC_AWARD_FRAMES_OLD"); }
+
+bool award_hidden(const AchievementDef& d, bool earned) { return d.cloaked && !earned && !award_frames_old(); }
+
+std::string award_progress(const ShellSettings& settings, const AchievementDef& d) {
+    static const bool old = std::getenv("OMC_AWARD_TERMS_OLD") != nullptr;
+    if (old || !d.progress || d.terms.empty() || settings.achievement_earned(d.id)) return {};
+    std::map<std::string, std::int64_t> counts;
+    for (const AchievementTerm& t : d.terms) add_kept(settings, t, true, counts);
+    const AchievementCount c = achievement_count(d, counts, [&settings](const std::string& id) { return settings.achievement_earned(id); });
+    return std::to_string(c.have) + " / " + std::to_string(c.need);
 }
 
 bool mission_archive_old() {

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdlib>
 #include <string>
 #include <vector>
 
@@ -43,6 +44,11 @@ bool apply_wander_behavior(const data::Catalog& cat, sim::Unit& u, const std::st
 inline constexpr float kPlacedStructureFacing = 3.9253f;
 inline constexpr float kUnauthoredFacing = 4.712389f;
 
+inline bool loose_facing_old() {
+    static const bool v = std::getenv("OMC_SCRIPT_CREATE_FACING_OLD") != nullptr;
+    return v;
+}
+
 inline float placed_facing(bool structure, bool resource, float rotation,
                            float structure_facing = kPlacedStructureFacing) {
     if (structure || resource) return structure_facing;
@@ -52,5 +58,9 @@ inline float placed_facing(bool structure, bool resource, float rotation,
     while (f >= kTwoPi) f -= kTwoPi;
     return f;
 }
+
+bool stowed_area_old();
+void widen_weapon_area(const data::Catalog& cat, const data::UpgradeCatalog& up, const std::string& weapon,
+                       const std::vector<std::string>& held, sim::Unit::WeaponArea& area);
 
 }

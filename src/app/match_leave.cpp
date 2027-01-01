@@ -18,10 +18,51 @@ bool undecided_result_old() { return std::getenv("OMC_UNDECIDED_RESULT_OLD") != 
 
 bool leave_watch_old() { return leave_result_old() || std::getenv("OMC_LEAVE_WATCH_OLD") != nullptr; }
 
+bool menu_under_old() {
+    static const bool old = std::getenv("OMC_MENU_UNDER_WINDOWS_OLD") != nullptr || std::getenv("OMC_MENU_OVER_WINDOW_OLD") != nullptr;
+    return old;
+}
+
+bool menu_close_old() {
+    static const bool old = std::getenv("OMC_MENU_CLOSE_THROUGH_OLD") != nullptr;
+    return old;
+}
+
+bool menu_time_old() {
+    static const bool old = std::getenv("OMC_MENU_TIME_OLD") != nullptr;
+    return old;
+}
+
 LeaveRoad leave_road(bool replay, MatchResult::Outcome outcome) {
     if (leave_result_old()) return LeaveRoad::Menu;
     if (replay) return LeaveRoad::ScorePage;
     return outcome == MatchResult::Outcome::Ongoing ? LeaveRoad::Menu : LeaveRoad::Result;
+}
+
+bool defeat_retry_old() {
+    static const bool old = std::getenv("OMC_DEFEAT_RETRY_OLD") != nullptr;
+    return old;
+}
+
+bool result_bar_old() {
+    static const bool old = std::getenv("OMC_RESULT_BAR_OLD") != nullptr;
+    return old;
+}
+
+bool side_map_leads_back(bool campaign_active, bool campaign_mission, bool replay, bool room) {
+    return campaign_active && !campaign_mission && !replay && !room && std::getenv("OMC_SIDE_MAP_LEAVE_OLD") == nullptr;
+}
+
+bool offers_end_game(bool campaign_mission, bool replay, bool room) { return campaign_mission && !replay && !room && !defeat_retry_old(); }
+
+std::vector<LostRow> lost_mission_rows(MatchResult::Outcome outcome, bool campaign_mission) {
+    const bool lost = outcome == MatchResult::Outcome::Defeat || outcome == MatchResult::Outcome::Draw;
+    if (!lost || !campaign_mission || defeat_retry_old()) return {};
+    return {LostRow::Options, LostRow::Load, LostRow::Restart, LostRow::Abort, LostRow::QuitCampaign};
+}
+
+void MeleeGame::show_save_result(bool saved) {
+    messages_.emit(save_result_zone(saved), saved ? "Game saved" : "Game could not be saved", 5.0f);
 }
 
 void MeleeGame::leave_match() {
@@ -79,12 +120,28 @@ std::string FrontEnd::replay_complete_text() const {
 
 void FrontEnd::finish_returned_match() {
     if (router_.top() == ScreenId::PauseMenu) router_.follow("Resume");
-    if (!recordings_.last_recorded_replay.empty()) skirmish_->write_replay(recordings_.last_recorded_replay);
+    if (!recordings_.last_recorded_replay.empty()) write_match_log(recordings_.last_recorded_replay, {});
     ShellSettings::LastMatch m = settings_.last_match();
     m.ticks = static_cast<long long>(skirmish_->world().tick());
     settings_.set_last_match(m);
     release_match();
     router_.replace(ScreenId::GameResult);
+}
+
+void FrontEnd::end_mission(EndGameChoice choice) {
+    if (router_.top() == ScreenId::PauseMenu) router_.follow("Resume");
+    record_match_replay();
+    if (campaign_.mission_match) campaign_.keep_script_pages(campaign_.mission_match->script());
+    if (choice == EndGameChoice::Restart) forget_lost_try();
+    if (choice == EndGameChoice::Restart && skirmish_ && skirmish_->end_items().levels) campaign_.camp_difficulty = std::clamp(skirmish_->end_page().level, 1, 4);
+    release_match();
+    if (choice == EndGameChoice::Restart && restart_last_mission("story map leads on")) return;
+    leave_mission();
+    router_.follow("story map closed");
+}
+
+bool FrontEnd::lost_mission_window() const {
+    return result_over_match() && campaign_.camp_active && !lost_mission_rows(host_.last_outcome, campaign_.picked() != nullptr).empty();
 }
 
 bool FrontEnd::leave_result_dialog() {

@@ -1,4 +1,5 @@
 #include "match_internal.hpp"
+#include "omc/app/match_bytes.hpp"
 
 namespace omc::app {
 
@@ -12,7 +13,7 @@ void MeleeGame::snapshot_positions(std::vector<render::Vec3>& out) const {
 void MeleeGame::ClientRules::on_start_grants() {
     static const bool kStartGrantFlashOld = std::getenv("OMC_START_GRANT_FLASH_OLD") != nullptr;
     if (!kStartGrantFlashOld)
-        for (std::size_t p = 0; p < g.scene_.upg_seen.size(); ++p) g.scene_.upg_seen[p] = g.world_.researched(int32_t(p)).size();
+        for (std::size_t p = 0; p < g.scene_.upg_seen.size(); ++p) g.scene_.upg_seen[p] = sim::RuleAccess::upgrade_level(g.world_, int32_t(p));
 }
 
 void MeleeGame::ClientRules::before_world() {
@@ -39,6 +40,12 @@ void MeleeGame::ClientRules::after_world() {
         --g.rules_depth_;
     }
     for (const sim::World::SelectionHandoff& h : g.world_.take_selection_handoffs()) {
+        if (h.to == sim::kNoTarget) {
+            if (h.lost_by != g.cfg_.human_player || g.world_.unit(h.from).player == h.lost_by) continue;
+            g.selection_.erase(std::remove(g.selection_.begin(), g.selection_.end(), h.from), g.selection_.end());
+            g.groups_.drop(h.from);
+            continue;
+        }
         auto it = std::find(g.selection_.begin(), g.selection_.end(), h.from);
         if (it != g.selection_.end()) {
             if (std::find(g.selection_.begin(), g.selection_.end(), h.to) == g.selection_.end()) *it = h.to;
@@ -84,10 +91,20 @@ void MeleeGame::ClientRules::end_of_tick() {
     --g.rules_depth_;
 }
 
+bool MeleeGame::time_stopped() const {
+    return ctx_.clock.paused() || (!net_ && !replay_drive_ && mission_view_.hooks.time_held && mission_view_.hooks.time_held());
+}
+
+bool MeleeGame::menu_stops_clock() const {
+    return !net_ && !menu_time_old() && (pause_menu_open_ || (hud_ui_.menu.message_log_open && ctx_.clock.paused()));
+}
+
 bool MeleeGame::run_ticks(float dt_ms, bool sought) {
     const float tick_ms =
         (1000.0f / float(sim::World::kTicksPerSecond)) / float(ctx_.clock.multiplier(ctx_.clock.speed()));
-    accum_ms_ += ctx_.clock.paused() || net_ ? 0.0f : dt_ms;
+    if (mission_view_.hooks.hold.on) return sought;
+    if (!net_ && !replay_drive_ && !ctx_.clock.paused() && mission_view_.hooks.hand && time_stopped()) mission_view_.hooks.hand();
+    accum_ms_ += time_stopped() || net_ ? 0.0f : dt_ms;
     if (accum_ms_ > tick_ms * 8.0f) accum_ms_ = tick_ms * 8.0f;
     if (scene_.curr_pos.empty()) snapshot_positions(scene_.curr_pos);
     bool ticked = (net_ && net_step(dt_ms)) || sought;
@@ -101,11 +118,14 @@ bool MeleeGame::run_ticks(float dt_ms, bool sought) {
         } else {
             note_speed(replay_.log);
             scene_.prev_pos = scene_.curr_pos;
+            if (mission_view_.hooks.hand) mission_view_.hooks.hand();
             ctx_.match.tick(rules_);
+            if (mission_view_.is_mission && MatchBytes::on() && world_.tick() % sim::World::kTicksPerSecond == 0) replay_look_at(cfg_.human_player);
         }
         if (replay_drive_ && world_.tick() >= replay_.total) finish_replay();
         accum_ms_ -= tick_ms;
         ticked = true;
+        if (time_stopped() || mission_view_.hooks.hold.on) accum_ms_ = 0.0f;
     }
     mission_view_.hooks.room_part = double(tick_fraction(accum_ms_, tick_ms));
     return ticked;
@@ -150,7 +170,11 @@ void MeleeGame::report_command_error() {
     if (world_.last_error() == sim::CmdError::None) return;
     if (cat_ && world_.last_error_player() == cfg_.human_player) {
         const char* key = sim::cmd_error_key(world_.last_error());
-        if (const std::string* text = cat_->strings().find(key); text && !text->empty()) {
+        static const bool shared_words_old = std::getenv("OMC_ERROR_WORDS_OLD") != nullptr;
+        const int race = human_race();
+        const std::string* text = shared_words_old ? nullptr : cat_->strings().find(std::string(key) + (race == 1 ? "_Prot" : race == 2 ? "_Zerg" : "_Terr"));
+        if (!text || text->empty()) text = cat_->strings().find(key);
+        if (text && !text->empty()) {
             float ttl = 5.0f;
             if (hud_authored_ && hud_authored_->error_timing.ok())
                 ttl = hud_authored_->error_timing.duration_ms / 1000.0f;
@@ -183,11 +207,14 @@ void MeleeGame::judge_match() {
 
 bool MeleeGame::step(const render::InputState& in_host, float dt_ms,
                      std::vector<render::SceneInstance>& scene, render::Camera& cam) {
+    if (held_by_models()) return true;
     render::InputState touch_in;
-    const render::InputState& in_arg = touch_input(in_host, touch_in);
-    render::InputState locked_in;
+    render::InputState locked_in, let_go;
     const bool input_locked = mission_view_.presentation.input_locked && !pause_menu_open_;
+    const render::InputState& in_arg = drop_held_keys(touch_input(in_host, touch_in), input_locked, let_go);
     if (input_locked) keep_pointer_only(in_arg, locked_in);
+    if (input_locked && !net_) keep_menu_key(cat_, in_arg, locked_in);
+    if (input_locked && room_view() && mission_view_.presentation.room_bar_shown()) keep_bar_clicks(hud_ui_.menu, hud_buttons_, in_arg, locked_in);
     const render::InputState& in_unchatted = input_locked ? locked_in : in_arg;
     render::InputState chat_in;
     const render::InputState& in = chat_input(in_arg, in_unchatted, input_locked, chat_in);
@@ -195,7 +222,7 @@ bool MeleeGame::step(const render::InputState& in_host, float dt_ms,
     publish_alliance_tint();
     const float dt_s = dt_ms / 1000.0f;
     fog_view_.dt_s = dt_s;
-    clock_ms_ += double(dt_ms);
+    if (!menu_stops_clock()) clock_ms_ += double(dt_ms);
     scene_.advance_upgrade_flash(ctx_, layout_.players.size(), dt_s);
     camera_.user_scrolled = false;
     drop_hidden_from_selection();
@@ -207,6 +234,7 @@ bool MeleeGame::step(const render::InputState& in_host, float dt_ms,
     hud_ui_tick(dt_s);
     hud_chat_tick(dt_s);
     menu_keys(in, input_locked);
+    if (pause_menu_open_ || input_locked || hud_ui_.chat.open) mission_view_.keep_let_go(in_arg);
     if (pause_menu_open_) return pause_menu_frame(in, dt_ms, scene, cam);
 
     if (!mem_step_marked_ && render::mem_mark_fn()) {
@@ -215,18 +243,25 @@ bool MeleeGame::step(const render::InputState& in_host, float dt_ms,
     }
     render::FrameProfLap step_lap;
     update_camera(in, dt_s);
-    apply_story_camera();
+    apply_story_camera(aspect);
     step_lap.lap("st.camera");
     if (!framed_ && in.view_w && in.view_h) frame_first_view(aspect);
     if (!replay_drive_) handle_commands(in, aspect);
-    if (!replay_drive_) mission_pointer_frame(in, aspect);
+    if (!replay_drive_ && !net_ && cfg_.human_player >= 0)
+        for (const MissionInput& click : mission_mouse(mission_view_, in_arg, hud_ui_.chat.open)) mission_input(click);
+    if (!replay_drive_) mission_pointer_frame(in, in_arg.left_pressed);
     if (!replay_drive_ && !net_ && cfg_.human_player >= 0 && !hud_ui_.chat.open)
         for (const MissionInput& key : mission_keys(mission_view_, in)) mission_input(key);
+    if (!replay_drive_ && !net_ && !input_locked && !mission_view_.story_view && framed_ && cfg_.human_player >= 0 && mission_view_.hooks.wants_look) {
+        const render::Vec3 eye = camera_.control.target();
+        if (mission_view_.hooks.wants_look(double(eye.x), double(eye.y)))
+            mission_input({MissionInputKind::Look, std::uint32_t(std::int32_t(std::lround(eye.x * 16.0f))), std::int32_t(std::lround(eye.y * 16.0f))});
+    }
     step_lap.lap("st.commands");
     if (!replay_drive_ && cfg_.human_player >= 0 && size_t(cfg_.human_player) < layout_.players.size()) {
         const MeleePlayerLayout& pl = layout_.players[size_t(cfg_.human_player)];
         order_rules_.find_producer(ctx_, pl.base.depot);
-        production_keys(in, pl);
+        if (!mission_view_.hooks.menu_items.off(campaign::CommandKind::Hotkeys)) production_keys(in, pl);
         start_queued_builds();
     }
     pointer_.prev_keys.train = in.key_train;
@@ -242,7 +277,12 @@ bool MeleeGame::step(const render::InputState& in_host, float dt_ms,
         cam = camera_.control.camera();
         return true;
     }
-    const bool ticked = run_ticks(dt_ms, sought);
+    const bool ticked = run_ticks(dt_ms, sought) || std::exchange(mission_view_.hooks.hold.ticked, false);
+    if (mission_view_.hooks.hold.on && !ModelHold::units_old()) {
+        mission_view_.hooks.hold.ticked = ticked;
+        return true;
+    }
+    aim_script_camera();
     step_lap.lap("st.sim");
 
     scene_.bind_new_units(ctx_);
@@ -250,7 +290,7 @@ bool MeleeGame::step(const render::InputState& in_host, float dt_ms,
     step_lap.lap("st.bind");
 
     const float actor_dt = !scene_.actor_game_clock ? dt_ms
-                                              : (ctx_.clock.paused()
+                                              : (time_stopped()
                                                   ? 0.0f : dt_ms * float(ctx_.clock.multiplier(ctx_.clock.speed())));
     scene_.driver.observe(world_, actor_dt, ticked);
     if (!script_actors_.pending.empty()) script_actors_.flush_messages(ctx_, scene_);
@@ -259,7 +299,9 @@ bool MeleeGame::step(const render::InputState& in_host, float dt_ms,
     scene_.cloak_clock_ms += double(actor_dt);
     step_lap.lap("st.driver");
     drain_train_events();
-    sound_.play_unit_events(ctx_, camera_, ticked);
+    if (mission_view_.story_view && OMC_ENV_ONCE("OMC_STORY_CLIP_TRACE")) sound_.clip_trace.note(scene_, world_, scene_.cloak_clock_ms);
+    tell_noises(scene_, mission_view_.hooks.tell_noise);
+    sound_.play_unit_events(ctx_, camera_, ticked, mission_view_.story_view);
     if (ticked) {
         report_alerts(dt_s);
         report_empty_nodes();
@@ -269,7 +311,7 @@ bool MeleeGame::step(const render::InputState& in_host, float dt_ms,
     messages_.advance(dt_s);
 
     if (ticked) {
-        observe_score();
+        if (score_by_frame()) observe_score();
         scene_.see_deaths(ctx_, camera_, layout_, sound_, fog_view_);
         if (models_ && ui_store_) {
             scene_.show_hits(ctx_, camera_);
@@ -284,6 +326,7 @@ bool MeleeGame::step(const render::InputState& in_host, float dt_ms,
     bind_effect_host();
     if (!script_actors_.points.empty() ||
         !script_actors_.doodad_pending.empty()) script_actors_.flush_points(ctx_, scene_);
+    scene_.clear_loose_effects(mission_view_.hooks.effects_cleared);
     scene_.fx_host.take_unit_looks(world_, scene_.driver.actors);
     scene_.fx_host.observe(world_, fx_dt_ms, ticked);
     script_actors_.advance_doodads(fx_dt_ms);

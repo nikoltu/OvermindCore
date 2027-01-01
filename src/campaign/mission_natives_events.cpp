@@ -2,8 +2,12 @@
 #include <cctype>
 #include <cmath>
 #include <set>
+#include <utility>
 
 #include "omc/campaign/mission_script.hpp"
+#include "omc/data/catalog.hpp"
+#include "omc/sim/custom_resource.hpp"
+#include "omc/sim/script_access.hpp"
 #include "omc/sim/world.hpp"
 
 namespace omc::campaign {
@@ -38,7 +42,8 @@ void MissionScript::bind_event_natives() {
         auto a = std::make_unique<script::AbilCmdObj>();
         if (o) {
             a->ability = o->ability;
-            a->index = o->cmd;
+            static const bool unnamed_old = native_switch("OMC_SCRIPT_CAST_COMMAND_OLD");
+            a->index = unnamed_old ? o->cmd : std::max(o->cmd, 0);
         }
         return Value::of_handle(rt_.vm().add_object(std::move(a)));
     });
@@ -46,6 +51,7 @@ void MissionScript::bind_event_natives() {
     vm.bind_since(script::kRunVersion, "EventPlayerPropertyChangeInt",
             [](NativeCall& c) { return Value::of_int(std::int64_t(std::floor(c.th.ev.amount))); });
     bind_room("EventKeyPressed", [](NativeCall& c) { return Value::of_int(c.th.ev.property >> 3); });
+    bind_room("EventMouseClickedButton", [](NativeCall& c) { return Value::of_int(c.th.ev.property); });
     bind_room("EventKeyShift", [](NativeCall& c) { return Value::of_bool((c.th.ev.property & kKeyShift) != 0); });
     bind_room("EventKeyControl", [](NativeCall& c) { return Value::of_bool((c.th.ev.property & kKeyControl) != 0); });
     bind_room("EventKeyAlt", [](NativeCall& c) { return Value::of_bool((c.th.ev.property & kKeyAlt) != 0); });
@@ -67,6 +73,10 @@ void MissionScript::fire_ability_event(std::int64_t handle, const std::string& a
     ev.property = stage;
     ev.order = rt_.vm().add_object(std::move(o));
     const std::string want = lowered(abil);
+    if (const auto it = std::find_if(step_casts_.said.begin(), step_casts_.said.end(), [&](const auto& x) { return x.unit == handle && x.ability == want && x.stage == stage; }); it != step_casts_.said.end()) {
+        step_casts_.said.erase(it);
+        return;
+    }
     unit_event_fires_["UnitAbility"] += rt_.fire(
         "UnitAbility",
         [this, handle, &want, cmd, stage](const script::EventReg& r) {
@@ -102,7 +112,12 @@ void MissionScript::script_hit(std::uint32_t attacker, std::uint32_t target) {
 }
 
 void MissionScript::scan_script_events() {
-    std::vector<sim::World::TapCast> casts = world_.take_tap_casts();
+    scan_unit_creations();
+    scan_unit_targets();
+    std::vector<sim::World::TapCast> casts = std::exchange(step_casts_.casts, {});
+    std::vector<sim::TapStage> stages = std::exchange(step_casts_.stages, {});
+    for (const sim::TapCast& c : world_.take_tap_casts()) casts.push_back(c);
+    for (sim::TapStage& s : sim::ScriptAccess::take_stages(world_)) stages.push_back(std::move(s));
     if (rt_.vm().first_run_version() || native_switch("OMC_SCRIPT_EVENTS_OLD")) return;
     bool units = false, props = false;
     for (const script::EventReg& r : rt_.registrations()) {
@@ -112,7 +127,46 @@ void MissionScript::scan_script_events() {
             units = true;
     }
     if (props) scan_player_props();
-    if (units) scan_unit_states(std::move(casts));
+    if (!units) return;
+    const bool watching = natives_.watching;
+    scan_unit_states(std::move(casts));
+    raise_morph_stages(stages, watching);
+    scan_ability_stages(std::move(stages), watching);
+    step_casts_.said.clear();
+}
+
+void MissionScript::raise_casts_before_hits(const std::vector<sim::TapDamage>& damages) {
+    static const bool old = native_switch("OMC_SCRIPT_CAST_ORDER_OLD");
+    if (old || damages.empty() || rt_.vm().first_run_version() || !natives_.watching || !ability_namer_) return;
+    const auto& regs = rt_.registrations();
+    if (std::none_of(regs.begin(), regs.end(), [](const script::EventReg& r) { return r.event == "UnitAbility"; })) return;
+    step_casts_.casts = world_.take_tap_casts();
+    step_casts_.stages = sim::ScriptAccess::take_stages(world_);
+    std::set<std::uint32_t> hitters;
+    for (const sim::TapDamage& d : damages) hitters.insert(d.attacker);
+    std::vector<SaidStage> said;
+    const auto raise = [&](std::uint32_t id, std::uint32_t ability, int stage, std::uint32_t target) {
+        const std::string name = ability_namer_(ability);
+        const std::int64_t at = target < world_.units().size() ? unit_handle(target) : 0;
+        fire_ability_event(unit_handle(id), name, -1, stage, at);
+        said.push_back({unit_handle(id), lowered(name), stage});
+    };
+    for (const sim::TapCast& c : step_casts_.casts) {
+        if (!hitters.count(c.id) || c.id >= world_.units().size()) continue;
+        const bool fresh = c.id >= natives_.watch.size() || natives_.watch[c.id].cast_ability != int(c.ability) || natives_.watch[c.id].cast_done;
+        if (fresh) raise(c.id, c.ability, kAbilQueue, c.target);
+        raise(c.id, c.ability, kAbilExecute, c.target);
+        if (sim::harvest_stages_old()) continue;
+        const auto known = natives_.stages.find(c.id);
+        bool walked = known != natives_.stages.end() && known->second.waiting == int(c.ability) && known->second.walked;
+        for (const sim::TapStage& s : step_casts_.stages) {
+            if (s.id != c.id || s.ability != c.ability || s.command >= 0) continue;
+            if (s.stage == sim::kStageCast || (s.stage == sim::kStageApproach && !walked)) raise(s.id, s.ability, s.stage, s.target);
+            walked = walked || s.stage == sim::kStageApproach;
+            if (s.stage == sim::kStageCast) break;
+        }
+    }
+    step_casts_.said = std::move(said);
 }
 
 void MissionScript::scan_player_props() {
@@ -163,12 +217,49 @@ void MissionScript::fire_progress(const char* event, std::int64_t handle, std::i
         ev);
 }
 
+bool unload_command_old() {
+    static const bool old = native_switch("OMC_SCRIPT_UNLOAD_COMMAND_OLD") || native_switch("OMC_SCRIPT_TRANSPORT_EVENT_OLD");
+    return old;
+}
+
+void MissionScript::note_unload(std::uint32_t id, int command) {
+    if (unload_command_old() || rt_.vm().first_run_version() || id >= natives_.watch.size()) return;
+    natives_.watch[id].unloading = std::uint8_t(command);
+}
+
+int MissionScript::unload_command(const sim::Unit& u, const sim::Order& o) const {
+    if (o.target == u.id || (u.attributes & sim::kAttrStructure) != 0) return 1;
+    if (unload_command_old() || rt_.vm().first_run_version()) return o.tx == u.x && o.ty == u.y ? 1 : 2;
+    if (u.id < natives_.watch.size() && natives_.watch[u.id].unloading == 2) return 2;
+    const sim::Fixed dx = o.tx - u.x, dy = o.ty - u.y, reach = u.speed * sim::World::dt();
+    return dx * dx + dy * dy <= reach * reach ? 1 : 2;
+}
+
+void MissionScript::watch_transport(const sim::Unit& u, std::int64_t handle, UnitWatch& w, bool fire) {
+    const bool aloft = u.alive && (u.attributes & sim::kAttrStructure) != 0 && (u.flying || u.land_pending);
+    const sim::Order* front = u.alive && !u.orders.empty() && u.orders.front().type == sim::OrderType::Unload ? &u.orders.front() : nullptr;
+    if (fire && u.alive && cat_ && aloft != w.aloft) {
+        const std::string air = cat_->liftoff_target(u.catalog_id);
+        fire_ability_event(handle, aloft ? cat_->liftoff_ability(u.catalog_id) : cat_->land_ability(air.empty() ? u.catalog_id : air), 0, kAbilComplete, 0);
+    }
+    const bool just_landed = w.aloft && !aloft;
+    if (fire && u.alive && w.unloading != 0 && !front && !just_landed) {
+        sim::Order done;
+        done.type = sim::OrderType::Unload;
+        fire_ability_event(handle, order_ability(u, done), w.unloading, world_.cargo_used(u.id) > 0 ? kAbilCancel : kAbilComplete, 0);
+    }
+    w.aloft = aloft;
+    if (!front && !just_landed) w.unloading = 0;
+    else if (front && w.unloading == 0) w.unloading = std::uint8_t(unload_command(u, *front));
+}
+
 void MissionScript::scan_unit_states(std::vector<sim::World::TapCast> casts) {
     const std::size_t n = world_.units().size();
     std::stable_sort(casts.begin(), casts.end(), [](const auto& a, const auto& b) { return a.id < b.id; });
     auto carried = casts.cbegin();
     const bool baseline = !natives_.watching;
     natives_.watching = true;
+    static const bool transport_old = native_switch("OMC_SCRIPT_TRANSPORT_EVENT_OLD");
 
     std::map<std::pair<std::uint32_t, std::string>, int> queued;
     world_.each_pending([&](std::uint32_t producer, const std::string& type, int count) {
@@ -194,6 +285,9 @@ void MissionScript::scan_unit_states(std::vector<sim::World::TapCast> casts) {
             else if (!building && w.constructing)
                 fire_progress("UnitConstructProgress", builder, handle, u.alive ? kProgressComplete : kProgressCancel,
                               u.catalog_id);
+            if (const auto warp = natives_.warps.find(id); warp != natives_.warps.end() && building != w.constructing)
+                fire_progress("UnitTrainProgress", unit_handle(warp->second), handle,
+                              building ? kProgressStart : u.alive ? kProgressComplete : kProgressCancel, u.catalog_id);
         }
 
         if (!baseline && !fresh && u.alive && idle != w.idle)
@@ -233,12 +327,16 @@ void MissionScript::scan_unit_states(std::vector<sim::World::TapCast> casts) {
                 if (now_ability >= 0) fire(now_ability, kAbilQueue, target);
             }
         }
+        if (!transport_old) watch_transport(u, handle, w, !baseline && !fresh);
         w.cast_ability = now_ability;
         if (now_ability < 0) w.cast_done = false;
         w.idle = idle;
         w.constructing = building;
         w.alive = u.alive;
     }
+
+    for (auto it = natives_.warps.begin(); it != natives_.warps.end();)
+        it = world_.units()[it->first].alive && world_.units()[it->first].constructing ? std::next(it) : natives_.warps.erase(it);
 
     if (!baseline && queued != natives_.queued) {
         std::set<std::pair<std::uint32_t, std::string>> keys;
@@ -294,7 +392,7 @@ std::int64_t MissionScript::key_code(const std::string& key) {
 
 bool MissionScript::wants_key(const std::string& key, int modifiers, int script_player) {
     const std::int64_t code = key_code(key);
-    if (code < 0 || rt_.vm().first_run_version() || native_switch("OMC_SCRIPT_CLIENT_EVENTS_OLD")) return false;
+    if ((code < 0 && native_switch("OMC_NAMELESS_KEY_OLD")) || rt_.vm().first_run_version() || native_switch("OMC_SCRIPT_CLIENT_EVENTS_OLD")) return false;
     for (const script::EventReg& r : rt_.registrations())
         if (!r.done && r.event == "KeyPressed" && key_matches(r, code, modifiers, script_player)) return true;
     return false;
@@ -303,8 +401,9 @@ bool MissionScript::wants_key(const std::string& key, int modifiers, int script_
 bool MissionScript::key_matches(const script::EventReg& r, std::int64_t code, int modifiers, int script_player) const {
     const auto arg = [&r](std::size_t k, std::int64_t other) { return k < r.args.size() ? r.args[k].i : other; };
     if (const std::int64_t p = arg(1, -1); p >= 0 && p != kAnyPlayer && p != script_player) return false;
-    if (const std::int64_t k = arg(2, -1); k >= 0 && k != code) return false;
-    if (arg(3, 1) == 0) return false;
+    if (const std::int64_t k = arg(2, -1); k >= 0 && (k != code || (modifiers & kKeySpent) != 0)) return false;
+    const bool up = (modifiers & kKeyUp) != 0;
+    if ((arg(3, 1) == 0) != up || (up && native_switch("OMC_SCRIPT_KEY_UP_OLD"))) return false;
     const std::pair<std::size_t, int> held[] = {{4, kKeyShift}, {5, kKeyControl}, {6, kKeyAlt}};
     for (const auto& [at, bit] : held) {
         const std::int64_t want = arg(at, kModifierIgnore);
@@ -315,10 +414,10 @@ bool MissionScript::key_matches(const script::EventReg& r, std::int64_t code, in
 
 void MissionScript::raise_key(const std::string& key, int modifiers, int script_player) {
     const std::int64_t code = key_code(key);
-    if (code < 0 || rt_.vm().first_run_version()) return;
+    if ((code < 0 && native_switch("OMC_NAMELESS_KEY_OLD")) || rt_.vm().first_run_version()) return;
     script::EventContext ev;
     ev.player = script_player;
-    ev.property = int(code * 8) + modifiers;
+    ev.property = int(code * 8) + (modifiers & ~(kKeyUp | kKeySpent));
     rt_.fire("KeyPressed", [&](const script::EventReg& r) { return key_matches(r, code, modifiers, script_player); }, ev);
 }
 
@@ -338,7 +437,20 @@ void MissionScript::raise_abort_mission(int script_player) {
 
 void MissionScript::raise_load_done() {
     if (rt_.vm().first_run_version() || native_switch("OMC_SCRIPT_CLIENT_EVENTS_OLD")) return;
+    if (hub_.screens.save_banks.open && !native_switch("OMC_SAVE_BANKS_KEPT_OLD")) {
+        const StepGuard guard(in_step_);
+        rt_.vm().run_ready();
+    }
+    drop_save_banks();
     rt_.fire("LoadGameDone", [](const script::EventReg&) { return true; }, script::EventContext{});
+}
+
+void MissionScript::raise_save(bool done) {
+    if (rt_.vm().first_run_version() || native_switch("OMC_SCRIPT_CLIENT_EVENTS_OLD")) return;
+    script::EventContext ev;
+    ev.player = 1;
+    hub_.screens.save_banks = {!done, {}};
+    rt_.fire(done ? "SaveGameDone" : "SaveGame", [](const script::EventReg&) { return true; }, ev);
 }
 
 void MissionScript::raise_movie_marker(int script_player, const std::string& name) {

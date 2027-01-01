@@ -63,6 +63,8 @@ struct ShadowStill {
     Unique<VkDescriptorPool> pool;
     VkDescriptorSet set = VK_NULL_HANDLE;
     StillPlan plan;
+    std::uint64_t standing = 0, laid = 0;
+    VkRect2D moved{};
     std::vector<std::uint64_t> before, seen;
     std::unordered_map<const ClipTracks*, std::pair<std::shared_ptr<const ClipTracks>, bool>> clips;
 

@@ -12,7 +12,8 @@ using script::NativeCall;
 using script::Value;
 
 bool MissionScript::tell_film(std::int64_t handle, const std::string& msg) {
-    if (msg.rfind("Texture", 0) != 0 || !room_rules_ || native_switch("OMC_UNIT_FILMS_OLD") || !unit(handle)) return false;
+    if (msg.rfind("Texture", 0) != 0 || !room_rules_ || native_switch("OMC_UNIT_FILMS_OLD")) return false;
+    if (handle < 0 ? !portraits_->portrait(std::int32_t(-handle)) : !unit(handle)) return false;
     const bool screens = !native_switch("OMC_SURFACE_FILMS_OLD");
     std::istringstream words(msg);
     std::string verb;
@@ -75,11 +76,15 @@ void MissionScript::bind_room_natives() {
     bind("GameSetBackground", [this](NativeCall& c) {
         if (!room_rules_ || c.argc < 2) return Value{};
         rt_.log("background", c.s(1));
-        room_.background = c.s(1);
+        room_.set_background(c.i(0), c.s(1), c.argc > 2 ? c.f(2) : 100.0, rt_.vm().now());
         return Value{};
     });
     vm.bind_since(script::kRunVersion, "TextureGetSlotName", [this](NativeCall& c) { return Value::of_string(textures_ ? textures_->find(c.s(0)).slot : std::string()); });
     vm.bind_since(script::kRunVersion, "TextureGetSlotComponent", [this](NativeCall& c) { return Value::of_int(textures_ ? textures_->find(c.s(0)).component : 0); });
+    bind("CameraSetVerticalFieldOfView", [this](NativeCall& c) {
+        if (room_rules_ && c.argc > 1 && !native_switch("OMC_ROOM_FOV_OLD")) room_.fov_upright[std::int32_t(c.i(0))] = c.b(1);
+        return Value{};
+    });
     bind("CameraUseHeightSmoothing", [this](NativeCall& c) {
         if (room_rules_ && c.argc > 1 && !native_switch("OMC_ROOM_SMOOTHING_OLD")) room_.smoothing[std::int32_t(c.i(0))] = c.b(1);
         return Value{};

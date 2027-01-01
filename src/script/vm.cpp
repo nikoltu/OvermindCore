@@ -80,6 +80,7 @@ Vm::Vm(std::shared_ptr<const Program> program) : prog_(std::move(program)) {
     natives_.resize(prog_->natives.size());
     native_since_.resize(prog_->natives.size(), kFirstRunVersion);
     guards_.resize(prog_->natives.size());
+    unbound_seen_.resize(prog_->natives.size(), 0);
     globals_.resize(std::size_t(prog_->global_slots));
     for (const std::string& s : prog_->strings) strings_.push_back(std::make_shared<const std::string>(s));
 }
@@ -247,6 +248,25 @@ bool Vm::unwind(std::uint32_t id, std::size_t depth) {
     return true;
 }
 
+std::vector<std::string> Vm::waiting() const {
+    std::vector<std::string> out;
+    for (const auto& t : threads_) {
+        if (!t->live() || t->frames.empty()) continue;
+        const FunctionInfo& first = prog_->functions[std::size_t(t->frames.front().fn)];
+        const FunctionInfo& last = prog_->functions[std::size_t(t->frames.back().fn)];
+        std::string said = first.name, native;
+        if (&first != &last) said += " in " + last.name;
+        const std::size_t pc = std::size_t(std::max(0, t->frames.back().pc));
+        if (pc > 0 && pc <= last.code.size() && last.code[pc - 1].op == Op::CallNative) native = prog_->natives[std::size_t(last.code[pc - 1].a)].name;
+        if (pc > 0 && pc <= last.lines.size()) said += " line " + std::to_string(last.lines[pc - 1]);
+        if (t->waits_for != 0) said += ", waits for thread " + std::to_string(t->waits_for);
+        else if (!native.empty()) said += ", waits in " + native;
+        if (t->state == ThreadState::Waiting) said += ", " + std::to_string(double(t->wake_tick - now_) / kTicksPerSecond) + " s left";
+        out.push_back(said);
+    }
+    return out;
+}
+
 std::size_t Vm::live_threads() const {
     std::size_t n = 0;
     for (const auto& t : threads_)
@@ -341,6 +361,10 @@ void Vm::run_native(Thread& t, const Ins& in) {
     Value r;
     ++stats_.native_calls;
     const NativeFn* fn = native(std::size_t(in.a), run_version_);
+    if (call_hook_) {
+        NativeCall seen{*this, t, argv.data(), int(argc), in.a};
+        call_hook_(ni, seen, fn != nullptr);
+    }
     if (fn) {
         ++stats_.implemented[ni.name];
         NativeCall nc{*this, t, argv.data(), int(argc), in.a};
@@ -348,6 +372,10 @@ void Vm::run_native(Thread& t, const Ins& in) {
         if (!skip || !skip(nc)) r = (*fn)(nc);
     } else {
         ++stats_.unimplemented[ni.name];
+        if (char& seen = unbound_seen_[std::size_t(in.a)]; !seen) {
+            seen = 1;
+            unbound_calls_.push_back(ni.name);
+        }
     }
     if (t.state == ThreadState::Failed) return;
     if (ni.ret != 0) t.stack.push_back(std::move(r));

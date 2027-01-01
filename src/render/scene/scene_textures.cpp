@@ -9,6 +9,7 @@
 #include "omc/core/env_once.hpp"
 #include "omc/formats/dds.hpp"
 #include "omc/render/block_texture.hpp"
+#include "omc/render/gpu_ledger.hpp"
 #include "omc/core/frame_prof.hpp"
 #include "omc/render/queue_lock.hpp"
 #include "omc/render/surface_pictures.hpp"
@@ -104,13 +105,26 @@ int TextureCache::upload(const GpuContext& gpu, UploadQueue& uploads, uint32_t w
     return keep(gpu, uploads, std::move(img), std::move(stg), rgba.size(), std::size_t(w) * h * 4 * 4 / 3, fill);
 }
 
-int TextureCache::upload_decoded(const GpuContext& gpu, UploadQueue& uploads, const DecodedTexture& d, bool srgb) {
+static bool one_channel_view(const GpuContext& gpu, const DecodedTexture& d, int channel, bool occlusion, bool srgb, VkComponentMapping& view) {
+    static const bool kOld = std::getenv("OMC_ONE_CHANNEL_BLOCKS_OLD") != nullptr;
+    if (kOld || !block_textures_on() || d.file.empty() || d.channels != NormalChannels::Stored || d.w > gpu.image_limit || d.h > gpu.image_limit) return false;
+    if (block_format(d.blocks.form, srgb) == VK_FORMAT_UNDEFINED || (srgb && (channel == 3 || occlusion))) return false;
+    static const VkComponentSwizzle from[] = {VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_G, VK_COMPONENT_SWIZZLE_B, VK_COMPONENT_SWIZZLE_A};
+    const VkComponentSwizzle c = from[channel];
+    view = {c, c, c, occlusion ? c : VK_COMPONENT_SWIZZLE_A};
+    return true;
+}
+
+int TextureCache::upload_decoded(const GpuContext& gpu, UploadQueue& uploads, const DecodedTexture& d, bool srgb, const VkComponentMapping* view) {
+    const GpuHowScope how(d.file.empty() ? "stored without blocks" : "blocks unpacked");
     if (d.file.empty()) return upload(gpu, uploads, d.w, d.h, d.rgba, srgb);
     BlockUpload up;
     if (block_textures_on() && d.w <= gpu.image_limit && d.h <= gpu.image_limit) up = block_upload(d.file, d.blocks, d.first, srgb);
     if (up.format == VK_FORMAT_UNDEFINED) return upload(gpu, uploads, d.w, d.h, unpack_decoded(d), srgb);
+    const GpuHowScope kept(nullptr);
     const GpuUseScope use(GpuUse::Textures);
-    Image img = make_image(gpu.pd, gpu.dev, up.format, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_ASPECT_COLOR_BIT, up.w, up.h, up.mips, normal_view(d.channels));
+    Image img = make_image(gpu.pd, gpu.dev, up.format, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_ASPECT_COLOR_BIT, up.w, up.h, up.mips,
+                           view ? *view : normal_view(d.channels));
     Buffer stg = make_mapped_buffer(gpu.pd, gpu.dev, up.bytes.size(), VK_BUFFER_USAGE_TRANSFER_SRC_BIT, up.bytes.data());
     const VkImage image = img.img.get();
     const VkBuffer from = stg.buf.get();
@@ -137,6 +151,8 @@ int TextureCache::keep(const GpuContext& gpu, UploadQueue& uploads, Image&& img,
         rec(batch_cb);
     };
     submit(fill);
+    frame_prof_note("pictures.uploaded", 1.0);
+    frame_prof_note("pictures.bytes", double(staged));
     int idx = int(pictures.size());
     if (free_slots.empty()) {
         pictures.push_back(std::move(img));
@@ -217,7 +233,7 @@ static bool layer_triplanar(const formats::Model& m, int material, const char* u
     return false;
 }
 
-std::vector<ModelTexReq> model_texture_reqs(const formats::Model& m, uint32_t max_dim, bool top_off) {
+std::vector<ModelTexReq> model_texture_reqs(const formats::Model& m, uint32_t max_dim, int top_off) {
     std::vector<ModelTexReq> out;
     static const char* const kUsages[] = {"Diffuse", "Normal", "Emissive", "Specular", "AlphaMask", "EnvironmentVIOMask",
                                           "Decal", "AmbientOcclusion", "AlphaMask2", "Emissive2"};
@@ -230,7 +246,7 @@ std::vector<ModelTexReq> model_texture_reqs(const formats::Model& m, uint32_t ma
             if (r.path.empty()) continue;
             r.normal = std::string(usage) == "Normal";
             r.tri = layer_triplanar(m, mat, usage);
-            r.key = texture_key_2d(r.path, r.normal, r.tri, max_dim) + (top_off ? "#low" : "");
+            r.key = texture_key_2d(r.path, r.normal, r.tri, max_dim) + level_cut_tag(top_off);
             out.push_back(std::move(r));
         }
         ModelTexReq e;
@@ -243,7 +259,7 @@ std::vector<ModelTexReq> model_texture_reqs(const formats::Model& m, uint32_t ma
     return out;
 }
 
-std::vector<std::string> model_texture_keys(const formats::Model& m, uint32_t max_dim, bool top_off) {
+std::vector<std::string> model_texture_keys(const formats::Model& m, uint32_t max_dim, int top_off) {
     std::vector<std::string> keys;
     for (ModelTexReq& r : model_texture_reqs(m, max_dim, top_off)) keys.push_back(std::move(r.key));
     return keys;
@@ -254,7 +270,7 @@ bool SceneRenderer::request_model_textures(const formats::Model& m, const casc::
     if (!storage) return true;
     TextureDecodePool& pool = TextureDecodePool::instance();
     bool ready = true;
-    const bool top_off = max_dim == 0 && world_top_level_off();
+    const int top_off = max_dim == 0 ? world_top_level_off().load() : 0;
     for (const ModelTexReq& r : model_texture_reqs(m, max_dim, top_off)) {
         if (pool.ready(r.key)) continue;
         ready = false;
@@ -265,7 +281,7 @@ bool SceneRenderer::request_model_textures(const formats::Model& m, const casc::
         else
             pool.request(r.key, [storage, root, path, normal, tri, max_dim, top_off] {
                 DecodedTexture d = decode_texture_2d(*storage, root, path, normal, tri, max_dim);
-                if (top_off) drop_top_level(d);
+                if (top_off) drop_top_level(d, top_off);
                 return d;
             });
     }
@@ -276,8 +292,19 @@ bool request_model_textures(const formats::Model& m, const casc::Storage* storag
     return SceneRenderer::request_model_textures(m, storage, texture_root, max_dim);
 }
 
-int TextureCache::resolve(const GpuContext& gpu, UploadQueue& uploads, const formats::Model& m, int material, const char* usage,
-                                   int def) {
+int TextureCache::resolve(const GpuContext& gpu, UploadQueue& uploads, const formats::Model& m, int material, const char* usage, int def) {
+    const int idx = find(gpu, uploads, m, material, usage, def);
+    touch(idx);
+    return idx;
+}
+
+int TextureCache::resolve_env(const GpuContext& gpu, UploadQueue& uploads, const formats::Model& m, int material) {
+    const int idx = find_env(gpu, uploads, m, material);
+    touch(idx);
+    return idx;
+}
+
+int TextureCache::find(const GpuContext& gpu, UploadQueue& uploads, const formats::Model& m, int material, const char* usage, int def) {
     const std::string u = usage ? usage : "";
     static const bool kSpecSrgb = std::getenv("OMC_SPEC_SRGB") != nullptr;
     const bool srgb = u == "Diffuse" || u == "Emissive" || u == "Decal" || u == "LightMap" || (kSpecSrgb && u == "Specular");
@@ -288,7 +315,11 @@ int TextureCache::resolve(const GpuContext& gpu, UploadQueue& uploads, const for
             const std::pair<std::uint64_t, const void*> inline_key{SceneRenderer::model_key_old() ? 0 : SceneRenderer::model_key(m), layer};
             auto it = inline_index.find(inline_key);
             if (it != inline_index.end()) return it->second;
-            int idx = upload(gpu, uploads, layer->inline_w, layer->inline_h, layer->inline_rgba, srgb);
+            std::vector<std::uint8_t> own;
+            if (decal_changes(*layer)) decal_bake(*layer, own = layer->inline_rgba);
+            const GpuNameScope name(layer->image_path);
+            const GpuHowScope how("picture inside the model");
+            int idx = upload(gpu, uploads, layer->inline_w, layer->inline_h, own.empty() ? layer->inline_rgba : own, srgb);
             inline_index[inline_key] = idx;
             return idx;
         }
@@ -314,32 +345,46 @@ int TextureCache::resolve(const GpuContext& gpu, UploadQueue& uploads, const for
         if (const formats::M3Layer* cl = layer_ptr_of(m, material, usage); cl && !cl->raw_record.empty() && cl->word44 >= 3 && cl->word44 <= 5) one_channel = int(cl->word44) - 3;
     static const bool kOcclusionChannelOld = std::getenv("OMC_AO_CHANNEL_OLD") != nullptr;
     const bool occlusion = !kOcclusionChannelOld && u == "AmbientOcclusion";
-    if (occlusion)
-        if (const formats::M3Layer* cl = layer_ptr_of(m, material, usage); cl && !cl->raw_record.empty() && cl->word44 >= 3 && cl->word44 <= 5) one_channel = int(cl->word44) - 3;
+    if (const formats::M3Layer* cl = occlusion ? layer_ptr_of(m, material, usage) : nullptr; cl && !cl->raw_record.empty() && cl->word44 >= 3 && cl->word44 <= 5) one_channel = int(cl->word44) - 3;
     static const bool kNormalShareOld = std::getenv("OMC_NORMAL_SHARE_OLD") != nullptr;
-    const std::string cache_key = (srgb ? path + "#srgb" : path) + (u == "Normal" && !kNormalShareOld ? "#normal" : "") + (triplanar ? "#tri" : "") + (alpha_only ? "#aonly" : one_channel >= 0 ? (occlusion ? "#occ" : "#ch") + std::to_string(one_channel) : "");
-    auto it = index.find(cache_key);
-    if (it != index.end()) return it->second;
+    const formats::M3Layer* decal = u == "Decal" ? layer_ptr_of(m, material, usage) : nullptr;
+    if (decal && !decal_changes(*decal)) decal = nullptr;
+    const std::string cache_key = (srgb ? path + "#srgb" : path) + (u == "Normal" && !kNormalShareOld ? "#normal" : "") + (triplanar ? "#tri" : "") + (alpha_only ? "#aonly" : one_channel >= 0 ? (occlusion ? "#occ" : "#ch") + std::to_string(one_channel) : "") +
+                                  (decal ? "#decal" + std::to_string(decal->word44) + (decal->word36 & 0x10u ? "i" : "") + std::to_string(decal->anim.bright_mult) + "," +
+                                               std::to_string(decal->anim.midtone_offset) + "," + std::to_string(decal->anim.brightness)
+                                         : std::string());
+    if (const auto it = index.find(cache_key); it != index.end()) return it->second;
     int idx = def;
     static const bool kDecodeOld = std::getenv("OMC_TEX_DECODE_OLD") != nullptr;
     if (!kDecodeOld) {
         const bool normal = u == "Normal";
-        const std::string pool_key = texture_key_2d(path, normal, triplanar, max_dim) + (halve ? "#half" : "") + (top_off ? "#low" : "");
+        const std::string pool_key = texture_key_2d(path, normal, triplanar, max_dim) + (halve ? "#half" : "") + level_cut_tag(top_off);
         std::shared_ptr<DecodedTexture> taken = take_decoded(pool_key);
+        if (!taken && left_for_later()) return def;
         if (!taken) {
             OMC_PROF_SCOPE("sr.sync_decode");
             frame_prof_count("sr.sync_decodes", 1.0);
             if (OMC_ENV_ONCE("OMC_TEX_TRACE")) std::fprintf(stderr, "texsync %s %s\n", usage ? usage : "", pool_key.c_str());
             taken = std::make_shared<DecodedTexture>(decode_texture_2d(*storage, texture_root, path, normal, triplanar, max_dim));
             if (halve) halve_decoded(*taken);
-            if (top_off) drop_top_level(*taken);
+            if (top_off) drop_top_level(*taken, top_off);
             keep_decoded(pool_key, taken);
         }
         const DecodedTexture& d = *taken;
         if (d.ok) {
             OMC_PROF_SCOPE("sr.tex_upload");
+            const GpuNameScope name(path);
+            VkComponentMapping view{};
+            const bool by_view = !decal && one_channel >= 0 && one_channel_view(gpu, d, one_channel, occlusion, srgb, view);
+            const GpuHowScope how(decal ? "decal with its own changes" : one_channel >= 0 && !by_view ? "one channel taken" : nullptr);
             try {
-                if (one_channel >= 0) {
+                if (decal) {
+                    std::vector<uint8_t> own = unpack_decoded(d);
+                    decal_bake(*decal, own);
+                    idx = upload(gpu, uploads, d.w, d.h, own, srgb);
+                } else if (by_view) {
+                    idx = upload_decoded(gpu, uploads, d, srgb, &view);
+                } else if (one_channel >= 0) {
                     std::vector<uint8_t> mono = unpack_decoded(d);
                     for (std::size_t px = 0; px + 3 < mono.size(); px += 4) {
                         const std::uint8_t value = mono[px + std::size_t(one_channel)];
@@ -412,7 +457,7 @@ int TextureCache::resolve(const GpuContext& gpu, UploadQueue& uploads, const for
     return idx;
 }
 
-int TextureCache::resolve_env(const GpuContext& gpu, UploadQueue& uploads, const formats::Model& m, int material) {
+int TextureCache::find_env(const GpuContext& gpu, UploadQueue& uploads, const formats::Model& m, int material) {
     const std::string path = layer_of(m, material, "EnvironmentVIO");
     if (path.empty() || !storage) return emissive_none;
     const std::string key = path + "#envll";
@@ -422,6 +467,7 @@ int TextureCache::resolve_env(const GpuContext& gpu, UploadQueue& uploads, const
     if (!kDecodeOld) {
         const std::string pool_key = texture_key_env(path);
         std::shared_ptr<DecodedTexture> taken = take_decoded(pool_key);
+        if (!taken && left_for_later()) return emissive_none;
         if (!taken) {
             OMC_PROF_SCOPE("sr.sync_decode");
             frame_prof_count("sr.sync_decodes", 1.0);
@@ -432,6 +478,7 @@ int TextureCache::resolve_env(const GpuContext& gpu, UploadQueue& uploads, const
         const DecodedTexture& d = *taken;
         if (d.ok) {
             OMC_PROF_SCOPE("sr.tex_upload");
+            const GpuNameScope name(path);
             try {
                 idx = upload_decoded(gpu, uploads, d, true);
                 if (d.sphere) env_spheres.insert(idx);
@@ -506,24 +553,34 @@ int TextureCache::resolve_env(const GpuContext& gpu, UploadQueue& uploads, const
     return idx;
 }
 
-bool TextureCache::preload(const GpuContext& gpu, UploadQueue& uploads, const formats::Model& m, std::size_t byte_budget) {
+bool TextureCache::preload(const GpuContext& gpu, UploadQueue& uploads, const formats::Model& m, std::size_t byte_budget, PictureSlice* part) {
     const std::size_t start = total_bytes;
     struct BatchEnd {
         TextureCache& textures;
         const GpuContext& gpu;
         UploadQueue& uploads;
         ~BatchEnd() {
+            if (textures.slice) {
+                for (const auto& [key, d] : textures.batch_taken) textures.slice->taken[key] = d;
+                textures.slice = nullptr;
+            }
             try { textures.end_batch(gpu, uploads); } catch (...) {}
         }
     };
     begin_batch();
+    if (part) {
+        slice = part;
+        for (const auto& [key, d] : part->taken) batch_taken[key] = d;
+        std::set<std::string> once;
+        for (const ModelTexReq& q : model_texture_reqs(m, max_dim, top_off))
+            if (!once.insert(q.key).second) batch_shared_keys.insert(q.key);
+    }
     BatchEnd batch_end{*this, gpu, uploads};
     bool done = true;
-    auto over = [&] { return byte_budget > 0 && total_bytes - start >= byte_budget; };
+    auto over = [&] { return total_bytes > start && ((byte_budget > 0 && total_bytes - start >= byte_budget) || (part && part->spent())); };
     for (int mat = 0; mat < int(m.materials.size()); ++mat) {
-        const bool adds = formats::material_is_additive(m.materials[std::size_t(mat)]);
         const std::function<void()> steps[] = {
-            [&] { resolve(gpu, uploads, m, mat, "Diffuse", adds ? emissive_none : white); },
+            [&] { resolve(gpu, uploads, m, mat, "Diffuse", black_base(m, mat) ? emissive_none : white); },
             [&] { resolve(gpu, uploads, m, mat, "Normal", normal_flat); },
             [&] { resolve(gpu, uploads, m, mat, "Emissive", emissive_none); },
             [&] { resolve(gpu, uploads, m, mat, "Specular", specular_none); },
@@ -538,6 +595,7 @@ bool TextureCache::preload(const GpuContext& gpu, UploadQueue& uploads, const fo
         for (const auto& s : steps) {
             if (over()) { done = false; break; }
             s();
+            if (part && part->missing) { done = false; break; }
         }
         if (!done) break;
     }
@@ -573,10 +631,25 @@ void TextureCache::bind_cloak_tile(const GpuContext& gpu, FrameSlot& slot, int i
     w.pImageInfo = &ii;
     vkUpdateDescriptorSets(gpu.dev, 1, &w, 0, nullptr);
     slot.cloak_tile = idx;
+    ++slot.touched;
 }
 
 bool SceneRenderer::preload_model_textures(const formats::Model& m, std::size_t byte_budget) {
     return has_mesh(&m) || textures_.preload(gpu_, uploads_, m, byte_budget);
+}
+
+bool SceneRenderer::upload_pictures(const formats::Model& m, std::size_t& bytes, PictureSlice& slice) {
+    const std::size_t before = textures_.total_bytes;
+    const bool done = textures_.preload(gpu_, uploads_, m, std::max<std::size_t>(bytes, 1), &slice);
+    bytes -= std::min(bytes, textures_.total_bytes - before);
+    return done;
+}
+
+std::size_t SceneRenderer::upload_mesh(const formats::Model& m, std::uint64_t version) {
+    const SceneMesh& mesh = ensure_mesh(m, version);
+    std::size_t indices = 0;
+    for (const Draw& d : mesh.draws) indices += d.index_count;
+    return std::size_t(m.vertex_count) * sizeof(Vertex) + indices * sizeof(std::uint32_t);
 }
 
 }

@@ -1,6 +1,7 @@
 #include "omc/render/project.hpp"
 #include "omc/render/unit_overlay.hpp"
 #include "omc/core/fixed.hpp"
+#include "omc/sim/transport.hpp"
 #include "omc/sim/world.hpp"
 
 #include <algorithm>
@@ -278,6 +279,7 @@ Color team_colour(const sim::World& w, const Options& o, int player) {
 
 bool vitals_shown(const Options& o, uint32_t id, bool hurt) {
     using Mode = Options::Mode;
+    if (o.forced && o.forced->count(id)) return true;
     switch (o.mode) {
         case Mode::Always: return true;
         case Mode::Damaged: return o.reveal_all || hurt;
@@ -358,7 +360,9 @@ void StatusPass<Buf>::stacked(const sim::Unit& u, float bar_off) const {
     static const bool kSalvageBarOld = std::getenv("OMC_SALVAGE_BAR_OLD") != nullptr;
     const bool salvaging = !kSalvageBarOld && u.salvage_timer.raw() > 0 && u.salvage_total.raw() > 0 &&
                            o.viewer_player >= 0 && (u.player == o.viewer_player || w.are_allied(u.player, o.viewer_player));
-    if (!vitals && !cargo && !training && !salvaging) return;
+    const auto lasting = o.durations ? o.durations->find(u.id) : std::map<uint32_t, float>::const_iterator{};
+    const bool duration = o.durations && lasting != o.durations->end();
+    if (!vitals && !cargo && !training && !salvaging && !duration) return;
     const float ox = float(u.x.to_double()), oy = float(u.y.to_double());
     const float oz = value_of(o.anchor_z, u.id, 0.0f);
     float spx, spy;
@@ -374,9 +378,12 @@ void StatusPass<Buf>::stacked(const sim::Unit& u, float bar_off) const {
     const int last_top = cy - int(std::lround(double(bar_off + float(UnitOverlay::kStatusBarDistance - UnitOverlay::kStatusBarHeight)) * ps * 0.75)) - RH;
     StatusStack s;
     if (vitals) vital_rows(s, w, o, c, u, off, segs);
-    if (cargo)
-        s.rows[s.n++] = StatusRow{double(w.cargo_used(u.id)) / double(u.cargo_space), screen(c.seat), Color{53, 49, 46, 255},
-                        int(u.cargo_space), -1.0};
+    if (cargo) {
+        const sim::CargoRow row = sim::cargo_row(w, u.id);
+        s.rows[s.n++] = StatusRow{double(row.used) / double(row.most), screen(c.seat), Color{53, 49, 46, 255}, row.most, -1.0};
+    }
+    if (duration && s.n < 8)
+        s.rows[s.n++] = StatusRow{double(std::clamp(lasting->second, 0.0f, 1.0f)), screen(c.duration), screen(c.duration_empty), 1, -1.0};
     const int pitch = RH + 2;
     int row_top[8];
     for (int i = s.n - 1, t = last_top; i >= 0; --i) {
@@ -414,8 +421,9 @@ void StatusPass<Buf>::own_rows(const sim::Unit& u) const {
     const int row_h = UnitOverlay::kStatusBarHeight, pitch = 9;
     constexpr Color kFrame{16, 17, 25, 255};
     if (u.cargo_space > 0) {
-        const double cf = double(w.cargo_used(u.id)) / double(u.cargo_space);
-        draw_status_row(rgba, view_w, view_h, left, life_top - pitch, cf, Color{22, 229, 0, 255}, int(u.cargo_space), -1.0, bw,
+        const sim::CargoRow row = sim::cargo_row(w, u.id);
+        const double cf = double(row.used) / double(row.most);
+        draw_status_row(rgba, view_w, view_h, left, life_top - pitch, cf, Color{22, 229, 0, 255}, row.most, -1.0, bw,
                         Color{53, 49, 46, 255}, kFrame, row_h);
     }
     if (training) {
@@ -486,7 +494,7 @@ template <class Buf>
 void UnitOverlay::draw_status(Buf& rgba, const sim::World& w, const Mat4& mvp, uint32_t view_w, uint32_t view_h, const StatusBarOptions& o) const {
     const StatusPass<Buf> pass{rgba, w, mvp, view_w, view_h, o};
     for (const sim::Unit& u : w.units()) {
-        if (!u.alive || u.player < 0 || u.loaded || u.in_gas_structure || u.hp_max.raw() <= 0) continue;
+        if (!u.alive || u.player < 0 || u.loaded || u.in_gas_structure || u.hp_max.raw() <= 0 || u.script_state(sim::kScriptNoStatusBar)) continue;
         if (sim::World::not_drawn(u)) continue;
         const float bar_off = value_of(o.bar_offset, u.id, 0.0f);
         if (bar_off > 0.0f) {

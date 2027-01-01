@@ -1,4 +1,5 @@
 #include "melee_models_internal.hpp"
+#include "model_parts.hpp"
 
 #include <unordered_map>
 #include <algorithm>
@@ -18,6 +19,7 @@
 #include "omc/campaign/texture_defs.hpp"
 #include "omc/casc/storage.hpp"
 #include "omc/core/env_once.hpp"
+#include "omc/core/frame_prof.hpp"
 #include "omc/core/par_rows.hpp"
 #include "omc/data/actor_model.hpp"
 #include "omc/data/catalog.hpp"
@@ -31,12 +33,6 @@
 namespace omc::app {
 
 namespace {
-
-const char* const kStoryDataRoots[] = {
-    "campaigns/liberty.sc2campaign/base.sc2data",
-    "campaigns/swarm.sc2campaign/base.sc2data",
-    "campaigns/void.sc2campaign/base.sc2data",
-};
 
 struct Fallback {
     const char* token;
@@ -72,13 +68,9 @@ const Fallback kFallbacks[] = {
 }
 
 bool try_decode(casc::Storage& store, const std::string& name, formats::Model& out) {
-    try {
-        std::vector<uint8_t> bytes = store.read_by_name(name);
-        out = formats::M3::parse(std::move(bytes)).decode_model();
-        return out.vertex_count > 0 && !out.indices.empty();
-    } catch (const std::exception&) {
-        return false;
-    }
+    if (!read_model(store, name, out)) return false;
+    out.file_key = formats::model_file_key(name);
+    return out.vertex_count > 0 && !out.indices.empty();
 }
 
 void apply_texture_declares(casc::Storage& store, const data::Catalog& cat, const std::string& model_id,
@@ -170,7 +162,8 @@ static std::string shipped_picture(const casc::Storage& store, const std::string
     return {};
 }
 
-const formats::Model* MeleeModels::textured_model(casc::Storage& store, const formats::Model& body, const std::vector<TexturePick>& picks) {
+const formats::Model* MeleeModels::textured_model(casc::Storage& store, const formats::Model& body, const std::vector<TexturePick>& picks,
+                                                   const std::string& token) {
     std::string key;
     for (const TexturePick& p : picks) key += p.id + '\n' + p.slot + '\n' + p.file + '\n';
     TexturedSlot& kept = textured_[{&body, key}];
@@ -190,6 +183,8 @@ const formats::Model* MeleeModels::textured_model(casc::Storage& store, const fo
     formats::Model own = body;
     kept.body_id = body.identity.value();
     kept.changed = false;
+    static const bool places_old = std::getenv("OMC_TEXTURE_PLACE_OLD") != nullptr;
+    const std::vector<campaign::TextureDeclare> declares = token.empty() || places_old ? std::vector<campaign::TextureDeclare>{} : wardrobe(store, token).declares;
     for (const TexturePick& p : picks) {
         campaign::TextureDef def;
         if (p.id.empty()) {
@@ -198,7 +193,7 @@ const formats::Model* MeleeModels::textured_model(casc::Storage& store, const fo
         } else {
             def = texture_defs_->find(p.id);
         }
-        if (campaign::put_texture(body, own, def, shipped_picture(store, def.file))) kept.changed = true;
+        if (campaign::put_texture(body, own, def, shipped_picture(store, def.file), declares)) kept.changed = true;
     }
     if (!kept.changed) return &body;
     if (!kept.model) kept.model = std::make_unique<formats::Model>();
@@ -243,10 +238,12 @@ void append_anims(formats::Model& model, formats::Model&& anims, bool replace_sa
     for (formats::M3STC& c : anims.stc) model.stc.push_back(std::move(c));
 }
 
-void graft_required_anims(casc::Storage& store, const data::Catalog& cat, const std::string& model_id, formats::Model& model, bool story, bool add_missing) {
-    static const bool kOverride = std::getenv("OMC_REQUIRED_ANIMS_OVERRIDE") != nullptr;
-    const bool had_own = !model.sequences.empty();
-    if ((had_own && !kOverride && !add_missing) || std::getenv("OMC_NO_REQUIRED_ANIMS") || !cat.find("CModel", model_id)) return;
+bool required_anims_wanted() { return std::getenv("OMC_NO_REQUIRED_ANIMS") == nullptr; }
+
+std::vector<std::vector<std::string>> required_anim_files(const data::Catalog& cat, const std::string& model_id, bool story) {
+    static const bool kStoryOnlyOld = std::getenv("OMC_STORY_ANIMS_OLD") != nullptr;
+    std::vector<std::vector<std::string>> out;
+    if (!cat.find("CModel", model_id)) return out;
     for (const core::XmlNode& n : cat.resolved("CModel", model_id)) {
         if (n.name != "RequiredAnims") continue;
         const std::string* v = n.attr("value");
@@ -254,23 +251,29 @@ void graft_required_anims(casc::Storage& store, const data::Catalog& cat, const 
         std::string rel = *v;
         for (char& c : rel)
             if (c == '\\') c = '/';
+        std::vector<std::string>& names = out.emplace_back();
+        for (const char* root : kAssetRoots) names.push_back(std::string(root) + rel);
+        if (story || !kStoryOnlyOld)
+            for (const char* root : kStoryAssetRoots) names.push_back(std::string(root) + rel);
+    }
+    return out;
+}
+
+void graft_required_anims(casc::Storage& store, const data::Catalog& cat, const std::string& model_id, formats::Model& model, bool story, bool add_missing) {
+    static const bool kOverride = std::getenv("OMC_REQUIRED_ANIMS_OVERRIDE") != nullptr;
+    static const bool kStandlessOld = std::getenv("OMC_ANIMS_STANDLESS_OLD") != nullptr;
+    const bool had_own = !model.sequences.empty();
+    if (had_own && !kStandlessOld && std::none_of(model.sequences.begin(), model.sequences.end(), [](const auto& q) { return q.name.rfind("Stand", 0) == 0; }))
+        add_missing = true;
+    if ((had_own && !kOverride && !add_missing) || !required_anims_wanted()) return;
+    for (const std::vector<std::string>& names : required_anim_files(cat, model_id, story)) {
         formats::Model anims;
         bool got = false;
-        const auto try_root = [&](const char* root) {
-            if (got) return;
-            try {
-                anims = formats::M3::parse(store.read_by_name(std::string(root) + rel)).decode_model();
-                got = !anims.sequences.empty();
-            } catch (const std::exception&) {
-            }
-        };
-        for (const char* root : kAssetRoots) try_root(root);
-        static const bool kStoryOnlyOld = std::getenv("OMC_STORY_ANIMS_OLD") != nullptr;
-        if (story || !kStoryOnlyOld)
-            for (const char* root : kStoryAssetRoots) try_root(root);
+        for (const std::string& name : names)
+            if (!got) got = read_model(store, name, anims) && !anims.sequences.empty();
         if (!got) continue;
         if (std::getenv("OMC_REQUIRED_ANIMS_TRACE"))
-            std::fprintf(stderr, "[reqanims] %s: %zu clips from %s (model had %s)\n", model_id.c_str(), anims.sequences.size(), rel.c_str(), had_own ? "its own" : "none");
+            std::fprintf(stderr, "[reqanims] %s: %zu clips from %s (model had %s)\n", model_id.c_str(), anims.sequences.size(), names.front().c_str(), had_own ? "its own" : "none");
         append_anims(model, std::move(anims), had_own && (!add_missing || kOverride), had_own && add_missing && !kOverride);
     }
 }
@@ -334,9 +337,6 @@ const std::vector<std::string>& MeleeModels::type_tokens() {
     return kTokens;
 }
 
-MeleeModels::MeleeModels() = default;
-MeleeModels::~MeleeModels() = default;
-
 data::Catalog& MeleeModels::catalog(casc::Storage& store) {
     if (shared_catalog_) return *shared_catalog_;
     if (!catalog_ready_) {
@@ -356,17 +356,13 @@ data::Catalog& MeleeModels::unit_catalog(casc::Storage& store, const std::string
     if (token.empty() || OMC_ENV_ONCE("OMC_NO_STORY_MODELS") || cat.find("CActorUnit", data::unit_actor_id(cat, token))) return cat;
     if (!story_ready_) {
         const std::vector<std::string> roots(std::begin(kStoryDataRoots), std::end(kStoryDataRoots));
-        if (!story_ids_ready_ && !std::getenv("OMC_STORY_SCAN_OLD")) {
+        if (!story_ids_ready_ && !std::getenv("OMC_STORY_SCAN_OLD") && !story_ids_apart(store, roots)) {
+            OMC_PROF_SCOPE("models.story_ids");
             story_ids_ready_ = true;
             story_ids_ = data::Catalog::ids_in_roots(store, roots);
         }
         if (story_ids_ && !story_ids_->count(token)) return cat;
-        story_ready_ = true;
-        story_catalog_ = std::make_unique<data::Catalog>();
-        try {
-            story_catalog_->load_campaign(store, roots);
-        } catch (const std::exception&) {
-        }
+        open_story_catalog(store);
     }
     const bool found = story_catalog_->find("CActorUnit", token) != nullptr;
     if (std::getenv("OMC_PLACED_DROP_TRACE"))
@@ -385,11 +381,13 @@ bool story_portrait_old() {
 }
 
 void MeleeModels::open_story_catalog(casc::Storage& store) {
-    if (story_ready_) return;
+    const std::vector<std::string> roots(std::begin(kStoryDataRoots), std::end(kStoryDataRoots));
+    if (story_ready_ || story_catalog_apart(store, roots)) return;
+    OMC_PROF_SCOPE("models.story_catalog");
     story_ready_ = true;
     story_catalog_ = std::make_unique<data::Catalog>();
     try {
-        story_catalog_->load_campaign(store, std::vector<std::string>(std::begin(kStoryDataRoots), std::end(kStoryDataRoots)));
+        story_catalog_->load_campaign(store, roots);
     } catch (const std::exception&) {
     }
 }
@@ -694,9 +692,16 @@ void MeleeModels::clear_type_anims() {
 }
 
 bool MeleeModels::apply_type_anims(casc::Storage& store, const std::string& token) {
-    const auto model = models_.find(token);
+    static const bool plain_only = std::getenv("OMC_TYPE_ANIMS_TEXTURED_OLD") != nullptr;
+    const bool applied = apply_type_anims(store, token, token);
+    if (!texture_prop_.empty() && !plain_only) apply_type_anims(store, token, token + "@" + texture_prop_);
+    return applied;
+}
+
+bool MeleeModels::apply_type_anims(casc::Storage& store, const std::string& token, const std::string& key) {
+    const auto model = models_.find(key);
     if (model == models_.end() || !model->second.vertex_count) return false;
-    const auto base = anim_base_.try_emplace(token, model->second).first;
+    const auto base = anim_base_.try_emplace(key, model->second).first;
     formats::Model made = base->second;
     for (const TypeAnim& f : type_anims_[token]) {
         formats::Model anims;

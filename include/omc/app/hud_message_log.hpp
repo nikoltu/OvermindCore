@@ -25,6 +25,7 @@ struct MatchLogLine {
 };
 
 class MatchLog {
+    friend struct MatchBytes;
 public:
     static constexpr std::size_t kMaxLines = 100;
 

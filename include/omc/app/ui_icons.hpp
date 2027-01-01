@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "omc/casc/storage.hpp"
+#include "omc/core/frame_prof.hpp"
 #include "omc/formats/dds.hpp"
 
 namespace omc::app {
@@ -203,6 +204,7 @@ private:
         void fill(Entry& e, Icon icon) {
             e.icon = std::move(icon);
             e.fresh = false;
+            render::frame_prof_note("pictures.ready", e.icon.ok() ? 1.0 : 0.0);
             bytes += e.icon.rgba.capacity();
             peak = std::max(peak, bytes);
         }

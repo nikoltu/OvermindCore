@@ -38,7 +38,9 @@ struct PickVolume {
 struct PickVolumes {
     virtual ~PickVolumes() = default;
     virtual bool volumes(std::uint32_t id, std::vector<PickVolume>& out) const = 0;
+    virtual bool bounds(std::uint32_t  , std::vector<PickVolume>&  ) const { return false; }
     virtual bool may_hit(std::uint32_t  , const float*  , const float*  ) const { return true; }
+    virtual std::uint32_t drawn_at(const float*  , const float*  , const std::function<bool(std::uint32_t)>&  , float*  ) const { return sim::kNoTarget; }
 };
 
 bool invert_mat4(const render::Mat4& m, render::Mat4& out);
@@ -58,6 +60,8 @@ struct Command {
     sim::Fixed x, y;
     uint32_t target = sim::kNoTarget;
 };
+
+bool near_foot_counts(const PickVolumes& shaped, std::uint32_t id, std::uint32_t body = sim::kNoTarget);
 
 struct FormationTarget {
     uint32_t id = sim::kNoTarget;
@@ -121,10 +125,20 @@ public:
     std::vector<RayHit> ray_hits(const sim::World& world, const ScreenPoint& p) const;
     enum class ClickRule { Nearest, TightFirst, OwnFirst, TightOnly, FuzzyOnly };
     std::uint32_t click_pick(const sim::World& world, const ScreenPoint& p, ClickRule rule = ClickRule::TightFirst) const;
+    std::uint32_t volume_pick(const sim::World& world, const ScreenPoint& p, ClickRule rule, const std::function<bool(const sim::Unit&)>& seen,
+                              float* at = nullptr) const;
+    static bool order_pick_old();
+    bool reached_by_foot(std::uint32_t id) const { return order_pick_old() || !body_has_volumes(id); }
+    std::uint32_t body_under(const sim::World& world, const ScreenPoint& p) const { return front_body(world, p); }
+    std::uint32_t drawn_pick(const sim::World& world, const ScreenPoint& p) const;
     bool body_has_volumes(std::uint32_t id) const {
         std::vector<PickVolume> v;
         return volumes_ && volumes_->volumes(id, v);
     }
+
+    bool body_bounds(std::uint32_t id, std::vector<PickVolume>& out) const { return volumes_ && volumes_->bounds(id, out); }
+
+    std::uint32_t drawn_body(const sim::World& world, const float o[3], const float d[3], const std::function<bool(std::uint32_t)>& wanted, float& t) const;
 
     bool view_ray(const ScreenPoint& p, float o[3], float d[3]) const;
     void set_pick_volumes(const PickVolumes* v) { volumes_ = v; }
@@ -141,6 +155,7 @@ public:
     bool volume_screen_rect(std::uint32_t id, ScreenRect& r, int which = 1) const;
 
 private:
+    uint32_t front_body(const sim::World& world, const ScreenPoint& p, float* t = nullptr) const;
     std::vector<uint32_t> box_select_672(const sim::World& world, const ScreenRect& rect) const;
     BoxRules box_rules_;
     render::Mat4 mvp_;

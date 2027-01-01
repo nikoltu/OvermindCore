@@ -99,6 +99,7 @@ public:
     }
 
 private:
+    friend struct StateBytes;
     int w_ = 0, h_ = 0;
     Fixed cell_ = Fixed::from_int(1);
     Fixed ox_, oy_;
@@ -229,26 +230,18 @@ public:
     }
 
     void tick() {
-        for (CreepSource& s : sources_) {
-            if (s.cellwise) {
-                tick_cellwise(s);
-                continue;
-            }
-            if (!s.alive) {
-                if (s.radius > 0 && --s.timer <= 0) {
-                    s.timer = s.period_ticks;
-                    stamp(s, s.radius, -1);
-                    stamp(s, --s.radius, +1);
-                    if (s.radius == 0) stamp(s, 0, -1);
-                }
-                continue;
-            }
-            if (s.radius >= s.max_radius) continue;
-            if (--s.timer > 0) continue;
-            s.timer = s.period_ticks;
-            stamp(s, s.radius, -1);
-            stamp(s, ++s.radius, +1);
-        }
+        growth_left_ += growth_percent_;
+        decay_left_ += decay_percent_;
+        const int growth = growth_left_ / 100, decay = decay_left_ / 100;
+        growth_left_ %= 100;
+        decay_left_ %= 100;
+        for (CreepSource& s : sources_)
+            for (int k = s.alive ? growth : decay; k > 0; --k) step(s);
+    }
+
+    void set_speed(bool growth, int percent) {
+        percent = percent < 0 ? 0 : percent > 10000 ? 10000 : percent;
+        (growth ? growth_percent_ : decay_percent_) = percent;
     }
 
     void kill_source(int i) {
@@ -274,6 +267,25 @@ public:
     uint64_t checksum() const { return grid_.checksum(); }
 
 private:
+    friend struct StateBytes;
+    void step(CreepSource& s) {
+        if (s.cellwise) return tick_cellwise(s);
+        if (!s.alive) {
+            if (s.radius > 0 && --s.timer <= 0) {
+                s.timer = s.period_ticks;
+                stamp(s, s.radius, -1);
+                stamp(s, --s.radius, +1);
+                if (s.radius == 0) stamp(s, 0, -1);
+            }
+            return;
+        }
+        if (s.radius >= s.max_radius) return;
+        if (--s.timer > 0) return;
+        s.timer = s.period_ticks;
+        stamp(s, s.radius, -1);
+        stamp(s, ++s.radius, +1);
+    }
+
     void stamp_cell(const CreepSource& s, const std::pair<int, int>& o, int delta) {
         const int x = s.cx + o.first, y = s.cy + o.second;
         if (!grid_.in_bounds(x, y)) return;
@@ -339,6 +351,8 @@ private:
     CreepGrid grid_;
     CreepGrowthFit fit_;
     std::vector<CreepSource> sources_;
+    int growth_percent_ = 100, decay_percent_ = 100;
+    int growth_left_ = 0, decay_left_ = 0;
 };
 
 }

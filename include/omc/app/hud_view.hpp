@@ -16,6 +16,7 @@
 #include "omc/app/hud_frame.hpp"
 #include "omc/app/hud_layout.hpp"
 #include "omc/app/hud_render.hpp"
+#include "omc/app/touch_hud.hpp"
 #include "omc/app/label_look.hpp"
 #include "omc/app/match_result.hpp"
 #include "omc/app/melee_models.hpp"
@@ -72,6 +73,8 @@ struct HudAlertItem {
     std::string text;
     std::string icon;
     float ttl = 0.0f;
+    bool has_target = false;
+    float tx = 0.0f, ty = 0.0f;
     HudGroupButton::Rect rect;
 };
 
@@ -118,6 +121,7 @@ struct HudQueueSlot {
 struct HudCardMark {
     bool autocast = false;
     float cooldown = 0.0f;
+    bool lit = false;
 };
 
 struct HudPortraitCache {
@@ -183,6 +187,7 @@ struct HudPass {
     bool info_off = false, alerts_off = false;
     bool alert_panel = false;
     std::uint32_t single = 0xFFFFFFFFu, own_single = 0xFFFFFFFFu;
+    bool foreign = false;
     HudContent content = {};
     std::vector<HudQueueSlot> queue = {};
     std::vector<std::string> attributes = {};
@@ -215,6 +220,8 @@ struct HudView {
 
     std::vector<HudGroupButton> group_buttons;
     HudRect empty_group_tab{0, 0, 0, 0};
+    int empty_group_slot = 1;
+    HudEdges edges;
     std::vector<HudAlertItem> alert_items;
     HudUnitPane unit_pane;
     std::vector<HudHarvestLabel> harvest_labels;
@@ -247,11 +254,16 @@ struct HudView {
 
     const render::OverlayFont* style_face(const MatchContext& ctx, const std::string& font_path);
     void ensure_overlay_font(const MatchContext& ctx);
+    void load_overlay_font(const MatchContext& ctx);
+    void make_ahead(const MatchContext& ctx, int race);
     const ui::StyleSet* style_set(const MatchContext& ctx);
     LabelLook look(const MatchContext& ctx, const std::string& authored_id, int race);
     void ensure_console(const MatchContext& ctx, int race, bool race_open, std::uint32_t view_w, std::uint32_t view_h);
     void refresh_console() { console_tried_ = false; }
     void refresh_layout(const MatchContext& ctx, std::uint32_t view_w, std::uint32_t view_h);
+    void refresh_edges(const MatchContext& ctx, std::uint32_t view_w, std::uint32_t view_h);
+    double edge_left() const { return double(edges.left) * double(ref_height()) / double(std::max(1u, edges_h_)); }
+    double edge_right() const { return double(edges.right) * double(ref_height()) / double(std::max(1u, edges_h_)); }
     ConsolePanel console_view(int race) const;
     void clear_model_caches();
 
@@ -287,7 +299,8 @@ struct HudView {
     void draw_progress(const MatchContext& ctx, HudPass& pass);
     void draw_resource_icons(const MatchContext& ctx, HudPass& pass);
     void draw_harvest_labels(const MatchContext& ctx, HudPass& pass, const std::vector<HarvestSpot>& spots);
-    void draw_menu_bar(const MatchContext& ctx, HudPass& pass, double bottom = 1200.0 - 267.0);
+    void draw_menu_bar(const MatchContext& ctx, HudPass& pass, double bottom = 1200.0 - 267.0, double inset = 0.0);
+    void draw_touch_plus(const MatchContext& ctx, HudPass& pass);
     void draw_console_widgets(const MatchContext& ctx, HudPass& pass);
     void draw_control_groups(const MatchContext& ctx, HudPass& pass);
     void draw_alerts(const MatchContext& ctx, HudPass& pass);
@@ -426,6 +439,11 @@ private:
     bool console_tried_ = false;
     int console_race_ = -1;
     std::uint32_t console_view_w_ = 0, console_view_h_ = 0;
+    int console_left_ = 0, console_right_ = 0;
+    std::uint32_t edges_h_ = 0, moved_h_ = 0;
+    HudEdges moved_edges_;
+    HudAuthoredRects moved_;
+    const HudAuthoredRects* moved_from_ = nullptr;
 
     IconResampleCache resample_;
     std::map<std::string, IconAtlas::Icon> alliance_halves_;

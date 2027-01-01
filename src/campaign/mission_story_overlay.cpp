@@ -17,7 +17,6 @@ using script::Value;
 namespace {
 
 constexpr int kColorBackground = -2;
-constexpr int kAreaAll = 0, kAreaSubtitle = 5, kAreaCinematic = 6;
 constexpr int kTimeDuration = 0, kTimeFadeOut = 1, kTimeFadeDuration = 2;
 
 DialogColor color_of(std::int64_t v) {
@@ -30,6 +29,7 @@ DialogAnchor anchor_at(std::int64_t v) {
 }
 
 DialogItemType hookup_type(std::int64_t v) {
+    if (!native_switch("OMC_DIALOG_HOOKUP_KIND_OLD")) return dialog_item_type(v);
     return v == 2 ? DialogItemType::Image : v == 3 ? DialogItemType::Button : v == 4 ? DialogItemType::CheckBox : DialogItemType::Label;
 }
 
@@ -70,11 +70,53 @@ bool unit_of(const sim::World& world, const NativeCall& c, int i, std::uint32_t&
 
 }
 
+bool MissionScript::film_in_portrait(std::int32_t portrait) {
+    const Portrait* p = portraits_->portrait(portrait);
+    if (!p || p->full_screen || !(p->visible & people()) || ending_.left || native_switch("OMC_PORTRAIT_FILM_OLD") || native_switch("OMC_LINE_FACE_OLD")) return false;
+    portraits_->set_film(portrait, ending_.film, false, rt_.vm().now());
+    ending_.film.clear();
+    return true;
+}
+
+void MissionScript::seat_lines() {
+    for (auto it = marks_.lines.begin(); it != marks_.lines.end();) {
+        auto& [index, seat] = *it;
+        if (index < 0 || index >= std::int64_t(transmissions_.size()) || transmissions_[std::size_t(index)].end_tick <= rt_.vm().now()) {
+            const std::int32_t portrait = seat.portrait;
+            it = marks_.lines.erase(it);
+            const Portrait* p = portraits_->portrait(portrait);
+            const bool more = std::any_of(marks_.lines.begin(), marks_.lines.end(), [&](const auto& l) {
+                return l.second.portrait == portrait && l.first < std::int64_t(transmissions_.size()) && transmissions_[std::size_t(l.first)].end_tick > rt_.vm().now();
+            });
+            if (p && !more && p->source == PortraitSource::Film) portraits_->set_model(portrait, std::string(p->model), rt_.vm().now());
+            continue;
+        }
+        transmissions_[std::size_t(index)].portrait.placed = true;
+        const Portrait* p = portraits_->portrait(seat.portrait);
+        seat.seen = seat.seen || (p && (p->visible & people()) && (p->source == PortraitSource::Film || !p->model.empty()));
+        ++it;
+    }
+}
+
+SpeakerRef MissionScript::window_face(std::size_t line) const {
+    SpeakerRef face = transmissions_[line].portrait;
+    if (!face.placed) return face;
+    const auto seat = marks_.lines.find(std::int64_t(line));
+    if (seat == marks_.lines.end() || seat->second.seen || !console_shown(*this, rt_.vm().now())) return {};
+    const Portrait* p = portraits_->portrait(seat->second.portrait);
+    if (p && !face.found()) face.model = p->model;
+    return face;
+}
+
 void MissionScript::step_story_overlay() {
     const std::int64_t tick = rt_.vm().now();
     tags_.advance(tick);
+    seat_lines();
+    if (!marks_.scene.portrait_waits.open.empty()) step_portrait_waits();
     if (portraits_->portraits().empty()) return;
-    portraits_->advance(tick, talks_of(*this));
+    std::vector<PortraitTalk> talks = talks_of(*this);
+    if (const std::optional<PortraitTalk> line = spoken_line(); line && speaker_seated(line->speaker)) talks.push_back({line->speaker, {}, {}, line->start_tick, line->sound});
+    portraits_->advance(tick, talks);
     PortraitEvent done;
     while (portraits_->next_event(done)) {
     }
@@ -91,8 +133,11 @@ bool MissionScript::tell_portrait(const std::string& actor, const std::string& m
     for (std::string w; in >> w;) words.push_back(w);
     const std::string verb = words.empty() ? std::string() : words[0];
     const std::int64_t tick = rt_.vm().now();
-    bool taken = false;
-    if (verb == "AnimPlay" && words.size() > 2) {
+    bool taken = !native_switch("OMC_PORTRAIT_CLIPS_OLD") && portraits_->clip_message(id, msg, tick);
+    if (taken) return true;
+    if (verb.rfind("Texture", 0) == 0) {
+        taken = !native_switch("OMC_PORTRAIT_SCREEN_OLD") && tell_film(-std::int64_t(id), msg);
+    } else if (verb == "AnimPlay" && words.size() > 2) {
         std::string props;
         bool forever = false;
         for (std::size_t k = 2; k < words.size(); ++k) {
@@ -199,6 +244,14 @@ void MissionScript::bind_story_tags() {
         else tags_.set_color(t->id, color_of(c.i(2)));
         return Value{};
     });
+    bind("TextTagPause", [this](NativeCall& c) {
+        if (!native_switch("OMC_TAG_PAUSE_OLD")) tags_.pause(id_of(c, 0), c.b(1), rt_.vm().now());
+        return Value{};
+    });
+    bind("TextTagSetBackgroundBorderSize", [this](NativeCall& c) {
+        if (!native_switch("OMC_TAG_BORDER_OLD")) tags_.set_border(id_of(c, 0), std::int32_t(c.i(1)), std::int32_t(c.i(2)));
+        return Value{};
+    });
     bind("TextTagSetTime", [this](NativeCall& c) {
         const std::int64_t tick = rt_.vm().now(), ticks = ticks_of(c.f(2));
         if (c.i(1) == kTimeDuration) tags_.set_life(id_of(c, 0), ticks, tick);
@@ -221,19 +274,21 @@ void MissionScript::bind_story_portraits() {
     });
     bind("PortraitLastCreated", [this](NativeCall&) { return Value::of_int(portraits_->last()); });
     bind("PortraitDestroy", [this](NativeCall& c) {
-        portraits_->destroy(id_of(c, 0));
+        if (portraits_->destroy(id_of(c, 0))) room_.forget_films(-std::int64_t(id_of(c, 0)));
         return Value{};
     });
     bind("PortraitDestroyAll", [this](NativeCall&) {
+        for (const auto& entry : portraits_->portraits()) room_.forget_films(-std::int64_t(entry.first));
         portraits_->destroy_all();
         return Value{};
     });
     bind("PortraitSetModel", [this](NativeCall& c) {
-        portraits_->set_model(id_of(c, 0), c.s(1), rt_.vm().now());
+        if (!panel_portrait_model(c.i(0), c.s(1))) portraits_->set_model(id_of(c, 0), c.s(1), rt_.vm().now());
         return Value{};
     });
     bind("PortraitSetModelAnim", [this](NativeCall& c) {
         const std::int64_t tick = rt_.vm().now();
+        if (panel_portrait_model(c.i(0), c.s(1))) return Value{};
         portraits_->set_model(id_of(c, 0), c.s(1), tick);
         portraits_->play(id_of(c, 0), c.s(2), true, tick);
         return Value{};
@@ -259,7 +314,7 @@ void MissionScript::bind_story_portraits() {
         return Value{};
     });
     bind("PortraitSetVisible", [this](NativeCall& c) {
-        portraits_->set_visible(id_of(c, 0), mask_of(rt_.vm(), c, 1), c.b(2));
+        portraits_->appear(id_of(c, 0), mask_of(rt_.vm(), c, 1), c.b(2), rt_.vm().now());
         return Value{};
     });
     bind("PortraitVisible", [this](NativeCall& c) {
@@ -289,9 +344,17 @@ void MissionScript::bind_story_portraits() {
         return Value{};
     });
     bind("PortraitSetTintColor", [this](NativeCall& c) {
-        portraits_->set_tint(id_of(c, 0), color_of(c.i(1)));
+        if (!panel_portrait_tint(c.i(0), color_of(c.i(1)))) portraits_->set_tint(id_of(c, 0), color_of(c.i(1)));
         return Value{};
     });
+    if (!native_switch("OMC_PORTRAIT_LIGHT_OLD"))
+        bind("PortraitSetLight", [this](NativeCall& c) {
+            const bool panels = !native_switch("OMC_PANEL_LIGHT_OLD");
+            if (panels && c.i(0) == kGamePortrait) marks_.scene.game_light = c.s(1);
+            else if (panels && c.i(0) == kPlanetPortrait) marks_.scene.planet_light = c.s(1);
+            else portraits_->set_light(id_of(c, 0), c.s(1));
+            return Value{};
+        });
     bind("PortraitSetMuted", [this](NativeCall& c) {
         portraits_->set_muted(id_of(c, 0), c.b(1));
         return Value{};
@@ -300,9 +363,23 @@ void MissionScript::bind_story_portraits() {
 
 void MissionScript::bind_story_controls() {
     const Binder bind{rt_.vm()};
-    for (const char* quiet : {"TextTagPause", "TextTagSetBackgroundBorderSize", "PortraitWaitForLoad","PortraitSetPaused", "PortraitUseTransition", "PortraitForceTransition"})
-        bind(quiet, [](NativeCall&) { return Value{}; });
+    bind("PortraitWaitForLoad", [this](NativeCall& c) {
+        if (!native_switch("OMC_PORTRAIT_LOAD_WAIT_OLD")) wait_for_portrait(c);
+        return Value{};
+    });
 
+    bind("PortraitUseTransition", [this](NativeCall& c) {
+        if (!native_switch("OMC_PORTRAIT_TURN_OLD")) portraits_->set_turns(id_of(c, 0), c.b(1));
+        return Value{};
+    });
+    bind("PortraitForceTransition", [this](NativeCall& c) {
+        if (!native_switch("OMC_PORTRAIT_TURN_OLD") && c.b(1)) portraits_->turn(id_of(c, 0), rt_.vm().now());
+        return Value{};
+    });
+    bind("PortraitSetPaused", [this](NativeCall& c) {
+        if (!native_switch("OMC_PORTRAIT_PAUSE_OLD")) portraits_->set_paused(id_of(c, 0), c.b(1), rt_.vm().now());
+        return Value{};
+    });
     bind("UnitSetCursor", [this](NativeCall& c) {
         std::uint32_t u = 0;
         if (unit_of(world_, c, 0, u)) unit_cursors_[u] = c.s(1);
@@ -310,16 +387,24 @@ void MissionScript::bind_story_controls() {
     });
     bind("UIClearMessages", [this](NativeCall& c) {
         const std::int64_t area = c.i(1);
+        if (!native_switch("OMC_MESSAGE_AREAS_OLD")) {
+            const PlayerMask players = mask_of(rt_.vm(), c, 0);
+            for (ScriptAlert& a : natives_.alerts)
+                if (const MessageArea* m = marks_.message(a.seq); m && (players & player_bit(a.player)) && (area == kAreaAll || area == m->area)) a.cleared = true;
+            if (!(players & people())) return Value{};
+        }
         if (area == kAreaAll || area == kAreaSubtitle || area == kAreaCinematic)
             for (Transmission& t : transmissions_) t.text.clear();
         return Value{};
     });
-    bind("DialogControlHookup", [this](NativeCall& c) {
-        const std::int32_t id = dialogs_.create_item(std::int32_t(c.i(0)), hookup_type(c.i(1)));
+    bind("DialogControlHookup", traced_dialog_call("DialogControlHookup", [this](NativeCall& c) {
+        const std::int32_t under = std::int32_t(c.i(0));
+        const bool part = dialogs_.item(under) && !native_switch("OMC_DIALOG_TEMPLATE_OLD");
+        const std::int32_t id = part ? dialogs_.create_part(under, hookup_type(c.i(1)), c.s(2)) : dialogs_.create_item(under, hookup_type(c.i(1)));
         hookups_[c.s(2)] = id;
         return Value::of_int(id);
-    });
-    bind("DialogControlHookupStandard", [this](NativeCall& c) {
+    }));
+    bind("DialogControlHookupStandard", traced_dialog_call("DialogControlHookupStandard", [this](NativeCall& c) {
         const std::string name = c.s(1);
         const auto it = hookups_.find(name);
         if (it != hookups_.end() && dialogs_.item(it->second)) return Value::of_int(it->second);
@@ -327,7 +412,7 @@ void MissionScript::bind_story_controls() {
         const std::int32_t id = dialogs_.create_item(hookup_dialog_, hookup_type(c.i(0)));
         hookups_[name] = id;
         return Value::of_int(id);
-    });
+    }));
 }
 
 }

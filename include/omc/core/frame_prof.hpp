@@ -16,6 +16,7 @@ struct FrameProfSink {
     void (*stage)(const char*, double) = nullptr;
     void (*count)(const char*, double) = nullptr;
     void (*tick)() = nullptr;
+    void (*part)(const std::string&) = nullptr;
     bool only = false;
 };
 
@@ -223,6 +224,14 @@ inline void frame_prof_count(const char* name, double v) {
         if (s.cur.size() <= c) s.cur.resize(c + 1, 0.0);
         s.cur[c] += v;
     }
+}
+
+inline void frame_prof_note(const char* name, double v) {
+    if (void (*const to)(const char*, double) = frame_prof().sink.count) to(name, v);
+}
+
+inline void frame_prof_part(const std::string& name) {
+    if (void (*const to)(const std::string&) = frame_prof().sink.part) to(name);
 }
 
 inline void frame_prof_add(const char* name, double ms) {

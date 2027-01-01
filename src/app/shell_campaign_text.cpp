@@ -6,6 +6,8 @@
 #include <cstdio>
 #include <cstdlib>
 
+#include "omc/app/label_room.hpp"
+#include "omc/app/panel_label.hpp"
 #include "omc/app/shell_retail.hpp"
 
 namespace omc::app::shell {
@@ -44,43 +46,59 @@ int retail_text(Ui& ui, RetailGlue& rg, Rect r, const std::string& s, const std:
     if (s.empty() || r.w() <= 0) return 0;
     const ui::FontStyle st = campaign_style(rg, style);
     const render::OverlayFont* face = rg.font(st);
-    const float k = float(ui.view_h()) / RetailGlue::kRefH;
-    const int em = std::max(8, int(std::lround(float(st.height > 0 ? st.height : 18) * k)));
-    const int line = int(std::lround(float(em) * 1.25f));
+    const float k = RetailGlue::tall(ui.view_w(), ui.view_h()) / RetailGlue::kRefH;
+    int em = std::max(8, int(std::lround(float(st.height > 0 ? st.height : 18) * k)));
+    ui::FontStyle sized = st;
+    sized.height = em;
+    int line = int(std::lround(font_line(rg, sized, 1.25f)));
     const Align a = align ? *align : h_align(st.hjustify);
     const theme::Rgb color = ink ? *ink : (st.has_color ? theme::Rgb{st.r, st.g, st.b} : theme::Rgb{255, 255, 255});
     std::string body = plain_text(s);
     if (st.uppercase)
         for (char& c : body) c = char(std::toupper(static_cast<unsigned char>(c)));
     std::vector<std::string> lines;
-    std::size_t p = 0;
-    while (p <= body.size()) {
-        std::size_t nl = body.find('\n', p);
-        if (nl == std::string::npos) nl = body.size();
-        const std::string para = body.substr(p, nl - p);
-        if (!wrap) {
-            lines.push_back(para);
-        } else {
-            std::string cur;
-            std::size_t w = 0;
-            while (w < para.size()) {
-                while (w < para.size() && para[w] == ' ') ++w;
-                std::size_t e = para.find(' ', w);
-                if (e == std::string::npos) e = para.size();
-                const std::string word = para.substr(w, e - w);
-                w = e;
-                if (word.empty()) continue;
-                const std::string next = cur.empty() ? word : cur + " " + word;
-                if (!cur.empty() && ui.face_text_width(next, face, em) > r.w()) {
-                    lines.push_back(cur);
-                    cur = word;
-                } else {
-                    cur = next;
+    const auto split = [&] {
+        lines.clear();
+        std::size_t p = 0;
+        while (p <= body.size()) {
+            std::size_t nl = body.find('\n', p);
+            if (nl == std::string::npos) nl = body.size();
+            const std::string para = body.substr(p, nl - p);
+            if (!wrap) {
+                lines.push_back(para);
+            } else {
+                std::string cur;
+                std::size_t w = 0;
+                while (w < para.size()) {
+                    while (w < para.size() && para[w] == ' ') ++w;
+                    std::size_t e = para.find(' ', w);
+                    if (e == std::string::npos) e = para.size();
+                    const std::string word = para.substr(w, e - w);
+                    w = e;
+                    if (word.empty()) continue;
+                    const std::string next = cur.empty() ? word : cur + " " + word;
+                    if (!cur.empty() && ui.face_text_width(next, face, em) > r.w()) {
+                        lines.push_back(cur);
+                        cur = word;
+                    } else {
+                        cur = next;
+                    }
                 }
+                lines.push_back(cur);
             }
-            lines.push_back(cur);
+            p = nl + 1;
         }
-        p = nl + 1;
+    };
+    split();
+    const int least = std::max(8, int(std::ceil(float(em) * kLeastLabelFit)));
+    const auto spills = [&] {
+        if (wrap && lines.size() > 1 && line * int(lines.size()) > r.h() + line / 4) return true;
+        return std::any_of(lines.begin(), lines.end(), [&](const std::string& l) { return float(ui.face_text_width(l, face, em)) > float(r.w()) * 1.02f + 2.0f; });
+    };
+    while (!label_fit_old() && em > least && spills()) {
+        sized.height = --em;
+        line = int(std::lround(font_line(rg, sized, 1.25f)));
+        split();
     }
     const int total = line * int(lines.size());
     int y = r.y0;
@@ -110,14 +128,14 @@ int retail_text(Ui& ui, RetailGlue& rg, Rect r, const std::string& s, const std:
 void placed_text(Ui& ui, RetailGlue& rg, Rect r, const std::string& text) {
     constexpr int kPlainHeight = 20;
     constexpr float kLine = 1.2f;
-    const float k = float(ui.view_h()) / RetailGlue::kRefH;
+    const float k = RetailGlue::tall(ui.view_w(), ui.view_h()) / RetailGlue::kRefH;
     std::string style, line;
     float y = float(r.y0);
     const auto flush = [&](bool blank_ends) {
         if (line.empty() && !blank_ends) return;
         const ui::FontStyle st = style.empty() ? ui::FontStyle{} : campaign_style(rg, style);
         const bool plain = line.empty() && style.empty();
-        const float tall = float(!plain && st.height > 0 ? st.height : kPlainHeight) * kLine * k;
+        const float tall = (!plain && st.height > 0 ? font_line(rg, st, kLine) : float(kPlainHeight) * kLine) * k;
         if (!line.empty()) retail_text(ui, rg, Rect{r.x0, int(std::lround(y)), r.x1, int(std::lround(y + tall))}, line, style, false);
         y += tall;
         line.clear();

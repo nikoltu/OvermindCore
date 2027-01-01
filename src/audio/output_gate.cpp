@@ -5,11 +5,11 @@
 
 namespace omc::audio {
 
-void OutputGate::pull(const FillFn& fill, std::int16_t* stereo, std::size_t frames, bool open) {
+bool OutputGate::pull(const FillFn& fill, std::int16_t* stereo, std::size_t frames, bool open) {
     std::fill(stereo, stereo + frames * 2, std::int16_t(0));
     const double target = open ? 1.0 : 0.0;
     if (level_.to != target) level_.go(target, edge_);
-    if (!open && level_.settled()) return;
+    if (!open && level_.settled()) return false;
     if (fill) fill(stereo, frames);
     if (!level_.settled())
         for (std::size_t f = 0; f < frames; ++f) {
@@ -18,6 +18,7 @@ void OutputGate::pull(const FillFn& fill, std::int16_t* stereo, std::size_t fram
                 stereo[f * 2 + c] = static_cast<std::int16_t>(std::lround(static_cast<double>(stereo[f * 2 + c]) * g));
         }
     level_.advance(frames);
+    return true;
 }
 
 }

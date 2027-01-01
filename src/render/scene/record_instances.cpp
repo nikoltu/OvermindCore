@@ -1,10 +1,14 @@
 #include "omc/core/env_once.hpp"
+#include "omc/core/par_rows.hpp"
 #include "frame_record.hpp"
+#include "draw_boxes.hpp"
 #include "material_trace.hpp"
 #include "mesh_materials.hpp"
+#include "clip_blend.hpp"
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdlib>
 #include <cstring>
 
@@ -53,6 +57,10 @@ static bool box_outside_view(const Mat4& vp, const std::array<Vec3, 2>& box) {
 
 void SceneRenderer::cull_instances(FrameRecord& fr) {
     const std::vector<const SceneInstance*>& live = fr.live;
+    static const bool kFarRateOld = std::getenv("OMC_FAR_HALF_RATE_OLD") != nullptr;
+    const int level = tun_.live_quality && !kFarRateOld && !frame_pose_old() ? render_quality().model_level : 2;
+    scratch_.half_eye = fr.cam.eye;
+    scratch_.half_share = level >= 2 ? 0.0f : 2.0f * std::tan(fr.cam.fovy * 0.5f) * (level == 1 ? 0.06f : 0.12f);
     const auto outside_light_box = [&](size_t li) -> bool {
         if (record_switches().shadow_cull_old || li >= scratch_.inst_aabb.size()) return false;
         const Vec3 mn = scratch_.inst_aabb[li][0], mx = scratch_.inst_aabb[li][1];
@@ -62,8 +70,13 @@ void SceneRenderer::cull_instances(FrameRecord& fr) {
     const auto outside_frustum = [&](size_t li) -> bool { return li < scratch_.inst_aabb.size() && box_outside_view(fr.view_proj, scratch_.inst_aabb[li]); };
     std::vector<std::size_t>& close = scratch_.box_list;
     close.clear();
+    static const bool kLampBoxesOld = std::getenv("OMC_LAMP_BOXES_OLD") != nullptr;
+    const auto outside_lamps = [&](std::size_t i) {
+        if (kLampBoxesOld) return fr.lamp_vp.empty();
+        return std::all_of(fr.lamp_vp.begin(), fr.lamp_vp.end(), [&](const Mat4& vp) { return box_outside_light(vp, scratch_.inst_aabb[i]); });
+    };
     for (std::size_t i = 0; i < live.size() && i < scratch_.rough_box.size(); ++i)
-        if (scratch_.rough_box[i] && !(outside_frustum(i) && outside_light_box(i) && fr.lamp_vp.empty())) close.push_back(i);
+        if (scratch_.rough_box[i] && !(outside_frustum(i) && outside_light_box(i) && outside_lamps(i))) close.push_back(i);
     settle_boxes(live, close);
     frame_prof_count("boxes_without_pose", double(std::count(scratch_.rough_box.begin(), scratch_.rough_box.end(), 1)));
     scratch_.in_view.resize(live.size());
@@ -94,6 +107,8 @@ void SceneRenderer::cull_instances(FrameRecord& fr) {
         }
         frame_prof_count("boxes_widened", double(scratch_.box_list.size()));
     }
+    for (std::size_t i = 0; i < live.size(); ++i)
+        if (live[i]->backdrop) scratch_.in_light[i] = scratch_.in_lamp[i] = 0;
 }
 
 bool SceneRenderer::instance_shows(const FrameRecord& fr, std::size_t i, bool displacing) {
@@ -124,22 +139,28 @@ struct DrawExtras {
     float euva = 0.0f;
     float glow_add = 0.0f;
     float plane[2] = {0.0f, 0.0f};
+    float soft = 0.0f;
     std::uint32_t rules = 0;
     std::uint16_t uvsrc = 0;
     std::uint8_t axc = 0;
     bool has_uvx = false, has_lv = false, has_sm = false, has_env = false, has_mx = false, has_fr = false, has_fb = false, has_e2 = false, has_eu = false;
 
-    bool any() const { return has_uvx || has_lv || has_sm || has_env || uvsrc || has_mx || has_fr || has_fb || has_e2 || has_eu || axc || rules; }
+    bool any() const { return has_uvx || has_lv || has_sm || has_env || uvsrc || has_mx || has_fr || has_fb || has_e2 || has_eu || axc || rules || soft > 0.0f; }
 };
 
 }
 
-static std::uint32_t push_fx(FrameRecord& fr, std::vector<float>& rows, const InstanceFX& f) {
+static std::uint32_t push_fx(std::uint32_t& count, std::vector<float>& rows, const InstanceFX& f) {
     const FxRecord rec = fx_record_of(f);
     const std::size_t at = rows.size();
     rows.resize(at + sizeof(FxRecord) / sizeof(float));
     std::memcpy(&rows[at], &rec, sizeof(FxRecord));
-    return fr.fx_count++;
+    return count++;
+}
+
+static bool fx_rows_old() {
+    static const bool old = std::getenv("OMC_FX_ROWS_OLD") != nullptr;
+    return old;
 }
 
 static void cloak_row(InstanceFX& f) {
@@ -156,10 +177,8 @@ static void mask_levels_now(DrawExtras& x, const FrameRecord& fr, const SceneIns
         if (const formats::M3Layer* L = formats::material_alpha_mask(inst.model->materials[std::size_t(lmi)])) {
             const formats::M3Layer::AnimRefs& a = L->anim;
             float mul = a.bright_mult, add = a.midtone_offset;
-            animated_layer_field(*inst.model, std::uint32_t(inst.seq), a.bright_mult_interp, a.bright_mult_flags, a.bright_mult_id, inst.time_ms, 1, &a.bright_mult, &mul,
-                                 &inst.global_layers);
-            animated_layer_field(*inst.model, std::uint32_t(inst.seq), a.midtone_interp, a.midtone_flags, a.midtone_id, inst.time_ms, 1, &a.midtone_offset, &add,
-                                 &inst.global_layers);
+            layer_field_now(inst, a.bright_mult_interp, a.bright_mult_flags, a.bright_mult_id, 1, &a.bright_mult, &mul);
+            layer_field_now(inst, a.midtone_interp, a.midtone_flags, a.midtone_id, 1, &a.midtone_offset, &add);
             if (!fr.env.alpha_mask_no_invert && (L->word36 & 0x10u) != 0) {
                 add = mul + add;
                 mul = -mul;
@@ -192,9 +211,8 @@ static void first_emissive_now(DrawExtras& x, const SceneInstance& inst, const f
         if (glow_on_surface(mat)) {
             float add = a.midtone_offset, br = a.brightness;
             if (inst.seq >= 0) {
-                const std::uint32_t s = std::uint32_t(inst.seq);
-                animated_layer_field(*inst.model, s, a.midtone_interp, a.midtone_flags, a.midtone_id, inst.time_ms, 1, &a.midtone_offset, &add, &inst.global_layers);
-                animated_layer_field(*inst.model, s, a.brightness_interp, a.brightness_flags, a.brightness_id, inst.time_ms, 1, &a.brightness, &br, &inst.global_layers);
+                layer_field_now(inst, a.midtone_interp, a.midtone_flags, a.midtone_id, 1, &a.midtone_offset, &add);
+                layer_field_now(inst, a.brightness_interp, a.brightness_flags, a.brightness_id, 1, &a.brightness, &br);
             }
             x.glow_add = add * br;
             x.rules |= 2u | (mat.emis_op << 4) | (L.word44 == 1 ? 64u : 0u) | ((L.word36 & 0x10u) ? 128u : 0u) | ((L.word36 & 0x20u) ? 256u : 0u);
@@ -223,10 +241,9 @@ static void second_emissive_now(DrawExtras& x, const FrameRecord& fr, const Scen
             const formats::M3Layer::AnimRefs& a = L.anim;
             float mul = a.bright_mult, add = a.midtone_offset, br = a.brightness;
             if (inst.seq >= 0) {
-                const std::uint32_t s = std::uint32_t(inst.seq);
-                animated_layer_field(*inst.model, s, a.bright_mult_interp, a.bright_mult_flags, a.bright_mult_id, inst.time_ms, 1, &a.bright_mult, &mul, &inst.global_layers);
-                animated_layer_field(*inst.model, s, a.midtone_interp, a.midtone_flags, a.midtone_id, inst.time_ms, 1, &a.midtone_offset, &add, &inst.global_layers);
-                animated_layer_field(*inst.model, s, a.brightness_interp, a.brightness_flags, a.brightness_id, inst.time_ms, 1, &a.brightness, &br, &inst.global_layers);
+                layer_field_now(inst, a.bright_mult_interp, a.bright_mult_flags, a.bright_mult_id, 1, &a.bright_mult, &mul);
+                layer_field_now(inst, a.midtone_interp, a.midtone_flags, a.midtone_id, 1, &a.midtone_offset, &add);
+                layer_field_now(inst, a.brightness_interp, a.brightness_flags, a.brightness_id, 1, &a.brightness, &br);
             }
             const std::uint32_t sel = (L.word44 >= 2 && L.word44 <= 5) ? L.word44 - 1 : (L.word44 == 1 ? 5u : 0u);
             x.e2[0] = mul;
@@ -263,14 +280,14 @@ static void second_emissive_now(DrawExtras& x, const FrameRecord& fr, const Scen
 
 static void emissive_shift_now(DrawExtras& x, const SceneInstance& inst, const SceneMesh& mesh, std::size_t d) {
     static const bool kEmisUvAnim = std::getenv("OMC_NO_EMIS_UV_ANIM") == nullptr;
-    if (kEmisUvAnim && inst.seq >= 0) {
+    static const bool kStillOld = std::getenv("OMC_EMIS_UV_STILL_OLD") != nullptr;
+    if (kEmisUvAnim && (inst.seq >= 0 || !kStillOld)) {
         const int emi = mesh.draws[d].material;
         if (emi >= 0 && std::size_t(emi) < inst.model->materials.size())
             for (const formats::M3Layer& L : inst.model->materials[std::size_t(emi)].layers) {
                 if (L.usage != "Emissive") continue;
-                animated_layer_field(*inst.model, std::uint32_t(inst.seq), L.anim.uv_offset_interp, L.anim.uv_offset_flags, L.anim.uv_offset_id, inst.time_ms, 2,
-                                     L.anim.uv_offset, x.euvo, &inst.global_layers);
-                x.euva = emissive_uv_spin(*inst.model, emi, inst.seq, inst.time_ms, &inst.global_layers);
+                layer_field_now(inst, L.anim.uv_offset_interp, L.anim.uv_offset_flags, L.anim.uv_offset_id, 2, L.anim.uv_offset, x.euvo, kOffsetTurns);
+                x.euva = emissive_spin_now(inst, emi);
                 if (layer_uv_centred() && mesh.any_maskx && d < mesh.draw_maskx.size() && mesh.draw_maskx[d][10] > 0.0f && mesh.draw_maskx[d][10] < 16.0f) {
                     const float one[2] = {1.0f, 1.0f}, none[2] = {0.0f, 0.0f}, off[2] = {x.euvo[0], x.euvo[1]};
                     float middle[2];
@@ -320,6 +337,10 @@ static void draw_flags(DrawExtras& x, const FrameRecord& fr, const SceneInstance
     x.has_env = ext_free && mesh.any_env && d < mesh.draw_env.size() && mesh.draw_env[d][0] > 0.0f &&
                          !fr.env.no_envio;
     x.uvsrc = mesh.any_uvsrc && d < mesh.draw_uvsrc.size() ? mesh.draw_uvsrc[d] : std::uint16_t(0);
+    if (inst.backdrop) {
+        x.uvsrc |= 4096;
+        x.rules |= 131072u;
+    }
     x.has_mx = mesh.any_maskx && d < mesh.draw_maskx.size() && (mesh.draw_maskx[d][3] > 0.5f || mesh.draw_maskx[d][7] > 0.5f || mesh.draw_maskx[d][10] > 0.0f);
     x.has_fr = mesh.any_fres && d < mesh.draw_fres.size() &&
                         (mesh.draw_fres[d][3] > 0.5f || mesh.draw_fres[d][7] > 0.5f || mesh.draw_fres[d][11] > 0.5f ||
@@ -446,8 +467,7 @@ static void fill_specular(InstanceFX& f, const DrawExtras& x, const SceneInstanc
             for (const formats::M3Layer& L : inst.model->materials[std::size_t(smi)].layers) {
                 if (L.usage != "Specular" || L.raw_record.empty()) continue;
                 float sb = L.anim.bright_mult;
-                animated_layer_field(*inst.model, std::uint32_t(inst.seq), L.anim.bright_mult_interp, L.anim.bright_mult_flags, L.anim.bright_mult_id, inst.time_ms, 1,
-                                     &L.anim.bright_mult, &sb, &inst.global_layers);
+                layer_field_now(inst, L.anim.bright_mult_interp, L.anim.bright_mult_flags, L.anim.bright_mult_id, 1, &L.anim.bright_mult, &sb);
                 f.aux = mesh.draw_spec_anim[d] * std::max(sb, 0.0f) - 1.0f;
                 break;
             }
@@ -469,14 +489,18 @@ static void fill_specular(InstanceFX& f, const DrawExtras& x, const SceneInstanc
         for (int k = 0; k < 4; ++k) f.p1[k] = mesh.draw_env[d][std::size_t(k)];
 }
 
-void SceneRenderer::fill_draw_fx(FrameRecord& fr, std::size_t i, std::size_t d, const SceneMesh& mesh, bool ext_free) {
-    const std::vector<const SceneInstance*>& live = fr.live;
-    const SceneInstance& inst = *live[i];
+void SceneRenderer::fill_draw_fx(const FrameRecord& fr, FxAsk& ask, FxPart& part, std::size_t d) const {
+    const std::size_t i = ask.inst;
+    const SceneMesh& mesh = *ask.mesh;
+    const SceneInstance& inst = *fr.live[i];
+    const bool ext_free = inst.fx.kind != FxKind::Water && inst.fx.kind != FxKind::Creep;
+    if (!fx_rows_old() && !material_trace() && !region_visible(*inst.model, inst.seq, inst.time_ms, d, glayers(inst))) return;
     DrawExtras x;
     x.has_uvx = mesh.any_uvx && mesh.draw_uvx[d] &&
-                         material_uv_xform(*inst.model, mesh.draws[d].material, inst.seq, inst.time_ms, x.uvx, &inst.global_layers);
+                         material_uv_now(inst, mesh.draws[d].material, x.uvx);
     mask_levels_now(x, fr, inst, mesh, d);
     draw_flags(x, fr, inst, mesh, d, ext_free);
+    if (tun_.live_quality && !render_quality().reflections) x.has_env = false;
     flipbook_now(x, inst, mesh, d);
     const bool first_bound = d < mesh.draw_tex.size() && mesh.draw_tex[d][2] != textures_.emissive_none;
     if (d < mesh.draw_tex.size() && mesh.draw_tex[d][10] != textures_.emissive_none) second_emissive_now(x, fr, inst, mesh, d, first_bound);
@@ -486,20 +510,87 @@ void SceneRenderer::fill_draw_fx(FrameRecord& fr, std::size_t i, std::size_t d, 
         if (d < mesh.draw_tex.size() && mesh.draw_tex[d][9] != textures_.white && occlusion_layer(*inst.model, mi)) x.rules |= 512u;
     }
     emissive_shift_now(x, inst, mesh, d);
+    if (ext_free && d < mesh.draw_tex.size() && mesh.draw_tex[d][7] != textures_.clear) x.rules |= decal_rules(*inst.model, mesh.draws[d].material);
     if ((x.uvsrc & 0x8000u) != 0 && ext_free && first_bound) planar_glow_now(x, tun_, inst.model->materials[std::size_t(mesh.draws[d].material)]);
     x.axc = ext_free && mesh.any_axis_clamp && d < mesh.draw_axis_clamp.size() ? mesh.draw_axis_clamp[d] : std::uint8_t(0);
-    if (!x.any()) return;
-    if (scratch_.draw_fx_at[i] == UINT32_MAX) {
-        scratch_.draw_fx_at[i] = uint32_t(scratch_.draw_fx.size());
-        scratch_.draw_fx.resize(scratch_.draw_fx.size() + mesh.draws.size(), scratch_.fx_index[i]);
+    if (const int smi = mesh.draws[d].material; mesh.any_soft && (!tun_.live_quality || graphics_rows_old() || render_quality().soft_edges()) && !inst.backdrop && !fr.cam.orthographic && smi >= 0 && std::size_t(smi) < inst.model->materials.size()) {
+        const formats::M3Material& mat = inst.model->materials[std::size_t(smi)];
+        x.soft = soft_edge_reach(mat);
+        if (x.soft > 0.0f)
+            part.soft = part.soft || (scratch_.in_view[i] && inst.emit_end_ms < 0.0f && !mesh_draw_outside(mesh, fr.view_proj * inst.world, d) &&
+                                      region_visible(*inst.model, inst.seq, inst.time_ms, d, glayers(inst)));
     }
+    if (!x.any()) return;
+    ask.any = true;
     InstanceFX f = inst.fx;
     cloak_row(f);
     fill_masks(f, x, inst, mesh, d);
     fill_emissive(f, x, inst, mesh, d, ext_free);
     fill_sources(f, x, tun_, i, mesh, d);
     fill_specular(f, x, inst, mesh, d);
-    scratch_.draw_fx[scratch_.draw_fx_at[i] + d] = push_fx(fr, scratch_.fx_floats, f);
+    f.mask2_o[2] = x.soft;
+    part.row_of[ask.first + d] = std::int32_t(push_fx(part.count, part.rows, f));
+}
+
+void SceneRenderer::take_fx_parts(FrameRecord& fr) {
+    std::size_t floats = scratch_.fx_floats.size();
+    for (const FxPart& part : scratch_.fx_parts) floats += part.rows.size();
+    scratch_.fx_floats.reserve(floats);
+    std::uint32_t from = fr.fx_count;
+    std::size_t part = 0;
+    for (const FxAsk& ask : scratch_.fx_asks) {
+        if (ask.same != SIZE_MAX) {
+            scratch_.draw_fx_at[ask.inst] = scratch_.draw_fx_at[scratch_.fx_asks[ask.same].inst];
+            continue;
+        }
+        for (; part < ask.part; ++part) from += scratch_.fx_parts[part].count;
+        if (!ask.any) continue;
+        scratch_.draw_fx_at[ask.inst] = std::uint32_t(scratch_.draw_fx.size());
+        for (std::size_t d = 0; d < ask.mesh->draws.size(); ++d) {
+            const std::int32_t row = scratch_.fx_parts[part].row_of[ask.first + d];
+            scratch_.draw_fx.push_back(row < 0 ? scratch_.fx_index[ask.inst] : from + std::uint32_t(row));
+        }
+    }
+    for (const FxPart& p : scratch_.fx_parts) {
+        scratch_.fx_floats.insert(scratch_.fx_floats.end(), p.rows.begin(), p.rows.end());
+        fr.fx_count += p.count;
+        fr.soft_mesh.depth = fr.soft_mesh.depth || p.soft;
+    }
+}
+
+bool material_rows_stand(const formats::Model& m) {
+    for (const formats::M3Material& mat : m.materials)
+        for (const formats::M3Layer& l : mat.layers) {
+            const formats::M3Layer::AnimRefs& a = l.anim;
+            if (a.color_flags || a.bright_mult_flags || a.midtone_flags || a.uv_offset_flags || a.uv_angle_flags || a.uv_tiling_flags || a.brightness_flags || a.flipbook_frame_flags) return false;
+        }
+    return std::all_of(m.region_bone.begin(), m.region_bone.end(), [&](int b) { return b < 0 || std::size_t(b) >= m.bones.size() || m.bones[std::size_t(b)].visibility.anim_flags == 0; });
+}
+
+void SceneRenderer::share_fx_rows(const std::vector<const SceneInstance*>& live) {
+    static const bool kOld = std::getenv("OMC_ROW_SHARE_OLD") != nullptr;
+    for (auto& [mesh, leaders] : scratch_.fx_leaders) leaders.clear();
+    if (kOld || fx_rows_old() || material_trace()) return;
+    double shared = 0.0;
+    for (std::size_t k = 0; k < scratch_.fx_asks.size(); ++k) {
+        FxAsk& ask = scratch_.fx_asks[k];
+        const SceneInstance& inst = *live[ask.inst];
+        SceneMesh& mesh = ensure_mesh(*inst.model, inst.mesh_version);
+        if (!rows_stand(inst, mesh)) continue;
+        std::vector<std::size_t>& leaders = scratch_.fx_leaders[&mesh];
+        const auto same = std::find_if(leaders.begin(), leaders.end(), [&](std::size_t at) {
+            const SceneInstance& o = *live[scratch_.fx_asks[at].inst];
+            return o.model == inst.model && o.seq == inst.seq && o.backdrop == inst.backdrop && o.team == inst.team && o.team_emissive == inst.team_emissive &&
+                   std::memcmp(&o.fx, &inst.fx, sizeof(InstanceFX)) == 0;
+        });
+        if (same != leaders.end()) {
+            ask.same = *same;
+            shared += 1.0;
+        } else if (leaders.size() < 8) {
+            leaders.push_back(k);
+        }
+    }
+    frame_prof_count("fx.rows_shared", shared);
 }
 
 void SceneRenderer::fill_fx_records(FrameRecord& fr) {
@@ -518,7 +609,7 @@ void SceneRenderer::fill_fx_records(FrameRecord& fr) {
             fr.need_copy = fr.displace_live = true;
         if (f.is_default()) continue;
         cloak_row(f);
-        if (scratch_.in_view[i] || record_switches().fx_records_old) scratch_.fx_index[i] = push_fx(fr, scratch_.fx_floats, f);
+        if (scratch_.in_view[i] || record_switches().fx_records_old) scratch_.fx_index[i] = push_fx(fr.fx_count, scratch_.fx_floats, f);
         if ((f.kind == FxKind::Cloak || f.kind == FxKind::Water) && (record_switches().pass_cut_old || instance_shows(fr, i, false))) {
             fr.need_copy = fr.refracts = true;
             if (f.kind == FxKind::Water && kWaterDepthTint) fr.water_depth = true;
@@ -526,15 +617,46 @@ void SceneRenderer::fill_fx_records(FrameRecord& fr) {
     }
     scratch_.draw_fx.clear();
     scratch_.draw_fx_at.assign(live.size(), UINT32_MAX);
+    scratch_.fx_asks.clear();
     for (size_t i = 0; i < live.size(); ++i) {
         const SceneInstance& inst = *live[i];
         if (!inst.model || (inst.model->vertex_count == 0)) continue;
         const SceneMesh& mesh = ensure_mesh(*inst.model, inst.mesh_version);
         if (!scratch_.in_view[i] && !record_switches().fx_records_old) continue;
-        if (!mesh.any_uvx && !(mesh.any_maskx && layer_uv_centred()) && !mesh.any_masklv && !mesh.any_specm && !mesh.any_env && !mesh.any_uvsrc && !mesh.any_axis_clamp) continue;
-        const bool ext_free = inst.fx.kind != FxKind::Water && inst.fx.kind != FxKind::Creep;
-        for (size_t d = 0; d < mesh.draws.size(); ++d) fill_draw_fx(fr, i, d, mesh, ext_free);
+        if (!inst.backdrop && !mesh.any_uvx && !mesh.any_glow_moved && !(mesh.any_maskx && layer_uv_centred()) && !mesh.any_masklv && !mesh.any_specm && !mesh.any_env && !mesh.any_uvsrc && !mesh.any_axis_clamp && !mesh.any_soft) continue;
+        scratch_.fx_asks.push_back({i, &mesh});
     }
+    static const bool kKeptOld = std::getenv("OMC_KEPT_DRAWS_OLD") != nullptr;
+    if (!kKeptOld)
+        std::stable_partition(scratch_.fx_asks.begin(), scratch_.fx_asks.end(), [&](const FxAsk& ask) {
+            const SceneInstance& inst = *live[ask.inst];
+            return rows_stand(inst, ensure_mesh(*inst.model, inst.mesh_version));
+        });
+    share_fx_rows(live);
+    constexpr std::size_t kChunk = 16;
+    const std::size_t count = scratch_.fx_asks.size();
+    scratch_.fx_parts.resize(count / kChunk + 1);
+    for (FxPart& part : scratch_.fx_parts) {
+        part.rows.clear();
+        part.row_of.clear();
+        part.count = 0;
+        part.soft = false;
+    }
+    const auto fill = [&](int a, int b) {
+        const std::size_t at = std::size_t(a) / kChunk;
+        FxPart& part = scratch_.fx_parts[at];
+        for (std::size_t k = std::size_t(a); k < std::size_t(b); ++k) {
+            FxAsk& ask = scratch_.fx_asks[k];
+            if (ask.same != SIZE_MAX) continue;
+            ask.part = at;
+            ask.first = part.row_of.size();
+            part.row_of.resize(ask.first + ask.mesh->draws.size(), -1);
+            for (std::size_t d = 0; d < ask.mesh->draws.size(); ++d) fill_draw_fx(fr, ask, part, d);
+        }
+    };
+    if (count <= kChunk * 2 || fx_rows_old() || fr.env.specm_trace || fr.env.draw_trace) fill(0, int(count));
+    else core::RowPool::instance().run(0, int(count), int(kChunk), fill);
+    take_fx_parts(fr);
     if (!material_trace()) return;
     for (size_t i = 0; i < live.size(); ++i) {
         if (!live[i]->model || live[i]->model->vertex_count == 0 || !scratch_.in_view[i]) continue;
@@ -548,9 +670,107 @@ void SceneRenderer::fill_fx_records(FrameRecord& fr) {
     }
 }
 
+namespace {
+
+struct LightReach {
+    LightReach(const GlobalsUBO& globals, std::size_t n) : g(globals) {
+        for (std::size_t l = 0; l < n; ++l) {
+            const float reach = std::max(std::max(g.lightPos[l][3], g.lightCol[l][3] + 1e-3f), 1e-3f) * 1.001f + 0.01f;
+            far2[l] = reach * reach;
+        }
+    }
+
+    std::uint64_t on(std::uint64_t among, const std::array<Vec3, 2>& box) const {
+        std::uint64_t out = 0;
+        for (std::uint64_t left = among; left != 0; left &= left - 1) {
+            const std::size_t l = std::size_t(__builtin_ctzll(left));
+            float d2 = 0.0f;
+            for (int a = 0; a < 3; ++a) {
+                const float p = g.lightPos[l][a], off = std::max(std::max(axis(box[0], a) - p, p - axis(box[1], a)), 0.0f);
+                d2 += off * off;
+            }
+            if (!(d2 > far2[l])) out |= std::uint64_t(1) << l;
+        }
+        return out;
+    }
+
+    const GlobalsUBO& g;
+    std::array<float, kMaxFrameLights> far2{};
+};
+
+}
+
+void SceneRenderer::fill_light_lists(FrameRecord& fr) {
+    static const bool kOld = std::getenv("OMC_LIGHT_LISTS_OLD") != nullptr;
+    fr.lists_at = fr.fx_count;
+    scratch_.light_list.clear();
+    scratch_.light_list_at.assign(fr.live.size(), UINT32_MAX);
+    const std::size_t n = std::min(std::size_t(std::max(fr.globals.lightMeta[0], 0.0f) + 0.5f), kMaxFrameLights);
+    if (kOld || n == 0) return;
+    constexpr std::size_t kMost = kMostLightLists;
+    const std::uint64_t all = n >= 64 ? ~std::uint64_t(0) : (std::uint64_t(1) << n) - 1;
+    static const bool kKeptOld = std::getenv("OMC_KEPT_DRAWS_OLD") != nullptr;
+    std::vector<std::uint64_t>& lists = scratch_.light_lists;
+    std::array<std::uint8_t, 512>& list_of = scratch_.light_list_of;
+    if (kKeptOld || lists.size() == kMost) {
+        lists.clear();
+        list_of.fill(0);
+    }
+    const auto place = [&](std::uint64_t on) {
+        std::size_t at = std::size_t((on * 0x9e3779b97f4a7c15ull) >> 55);
+        while (list_of[at] != 0 && lists[list_of[at] - 1u] != on) at = (at + 1) % list_of.size();
+        return at;
+    };
+    const LightReach reach(fr.globals, n);
+    double asked = 0.0, listed = 0.0;
+    for (std::size_t i = 0; i < fr.live.size(); ++i) {
+        const SceneInstance& inst = *fr.live[i];
+        if (!scratch_.in_view[i] || inst.model->vertex_count == 0 || inst.model->has_splat_payload()) continue;
+        const SceneMesh& mesh = ensure_mesh(*inst.model, inst.mesh_version);
+        const bool whole = i < scratch_.inst_aabb.size() && !moves_past_box(inst);
+        const std::uint64_t near = whole ? reach.on(all, scratch_.inst_aabb[i]) : all;
+        scratch_.light_list_at[i] = std::uint32_t(scratch_.light_list.size());
+        for (std::size_t d = 0; d < mesh.draws.size(); ++d) {
+            std::uint64_t on = near;
+            if (mesh.draws.size() > 1 && near != 0)
+                if (const std::array<Vec3, 2>* box = draw_box_now(scratch_, mesh, i, d); box && (*box)[0].x <= (*box)[1].x) on = reach.on(near, turned_box(inst.world, *box));
+            asked += double(n);
+            std::uint32_t at = 0;
+            if (on != all) {
+                std::uint8_t& to = list_of[place(on)];
+                if (to == 0 && lists.size() < kMost) {
+                    lists.push_back(on);
+                    to = std::uint8_t(lists.size());
+                }
+                at = to;
+            }
+            if (frame_prof().on)
+                for (std::uint64_t left = at == 0 ? all : on; left != 0; left &= left - 1) listed += 1.0;
+            scratch_.light_list.push_back(at);
+        }
+    }
+    frame_prof_count("lights.per_draw_old", asked);
+    frame_prof_count("lights.per_draw", listed);
+    if (lists.empty()) return;
+    constexpr std::size_t kRow = sizeof(FxRecord) / sizeof(float);
+    std::vector<float>& rows = scratch_.fx_floats;
+    const std::size_t from = std::size_t(fr.fx_count) * kRow;
+    fr.fx_count += std::uint32_t(((lists.size() + 1) * 4 + kRow - 1) / kRow);
+    rows.resize(std::size_t(fr.fx_count) * kRow, 0.0f);
+    for (std::size_t k = 0; k < lists.size(); ++k)
+        for (std::size_t p = 0; p < 4; ++p) rows[from + (k + 1) * 4 + p] = float(lists[k] >> (16 * p) & 0xffffu);
+}
+
 void SceneRenderer::upload_records(FrameRecord& fr) {
     GlobalsUBO& globals = fr.globals;
-    fr.frame.fit_fx(gpu_, fr.fx_count);
+    static_assert(sizeof(FxRecord) == 32 * 4 * sizeof(float) && (kMostLightLists + 1) % 32 == 0);
+    scratch_.fx_floats[offsetof(FxRecord, mask2_o) / sizeof(float) + 3] = float(fr.lists_at);
+    std::size_t draws = 0;
+    for (std::size_t i = 0; i < fr.live.size(); ++i)
+        if (const SceneInstance& inst = *fr.live[i]; scratch_.in_view[i] && inst.model->vertex_count != 0 && !inst.model->has_splat_payload()) draws += ensure_mesh(*inst.model, inst.mesh_version).draws.size();
+    fr.draw_rows = fr.frame.kept.rows_top + std::uint32_t(draws);
+    constexpr std::uint32_t kRowsEach = std::uint32_t(sizeof(FxRecord) / (kDrawRowFloats * sizeof(float)));
+    fr.frame.fit_fx(gpu_, fr.lists_at + std::uint32_t((kMostLightLists + 1) / 32) + fr.draw_rows / kRowsEach + 1);
     {
         void* fp = nullptr;
         const VkDeviceSize fbytes = VkDeviceSize(fr.fx_count) * sizeof(FxRecord);

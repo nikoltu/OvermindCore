@@ -116,7 +116,7 @@ void MatchLoad::load_dependencies(casc::Storage& store, data::Catalog& cat, cons
         try {
             const std::vector<std::string> deps =
                 formats::parse_document_dependencies(document_header(store, mission));
-            const std::size_t added = cat.load_dependencies(store, deps);
+            const std::size_t added = cat.load_dependencies(store, deps, !mission.empty(), mission);
             if (std::getenv("OMC_PLACED_DROP_TRACE"))
                 std::fprintf(stderr, "[map-dependency] %zu declared, %zu data root(s) added (missing ids only)\n",
                              deps.size(), added);
@@ -189,6 +189,7 @@ void MatchLoad::build_cliffs(casc::Storage& store) {
 }
 
 void MatchLoad::build_ground(casc::Storage& store, MeleeModels& models) {
+    ground_cuts.forget();
     if (real_map->heightmap_raw.empty()) {
         real_ground = formats::Model{};
         real_water = formats::Model{};

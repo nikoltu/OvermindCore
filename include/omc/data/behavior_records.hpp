@@ -22,7 +22,7 @@ struct BehaviorBuff {
     bool invulnerable = false;
     bool uncommandable = false;
     bool untargetable = false;
-    bool suppress_cloak = false, benign = false, passive = false, summoned = false;
+    bool suppress_cloak = false, benign = false, passive = false, summoned = false, stasis = false;
     bool cloak = false;
     bool disable_abils = false;
     bool disable_production = false, disable_spawner = false;
@@ -59,7 +59,7 @@ struct DamageResponse {
     double cooldown = 0.0;
     double clamp_min = 0.0;
     double minimum = 0.0;
-    double modify_amount = 0.0;
+    double modify_amount = 0.0, chance = 1.0;
     bool modify_minimum_damage = false;
     bool excludes_spell = false;
     std::uint8_t kinds = 15;

@@ -85,6 +85,11 @@ enum MeleeCardAbility : std::uint32_t {
     kMeleeAbilMove = 31,
 };
 
+inline std::string written_key(const std::string& authored, const char* fallback) {
+    static const bool old = std::getenv("OMC_VERB_KEY_OLD") != nullptr;
+    return old || authored.empty() ? std::string(fallback) : authored;
+}
+
 inline CommandCard build_melee_command_card(const MeleeCommandContext& ctx) {
     CommandCard card;
     std::vector<CardEntry> entries;
@@ -151,7 +156,7 @@ inline CommandCard build_melee_command_card(const MeleeCommandContext& ctx) {
         e.slot = ctx.univ_liftoff.slot >= 0 ? ctx.univ_liftoff.slot : 2;
         e.icon = ctx.univ_liftoff.icon.empty() ? std::string("btn-ability-terran-liftoff") : ctx.univ_liftoff.icon;
         e.name = "Lift Off";
-        e.hotkey = "L";
+        e.hotkey = written_key(ctx.univ_liftoff.hotkey, "L");
         e.ability = kMeleeAbilLiftOff;
         e.requirement_met = !ctx.liftoff_busy;
         entries.push_back(e);
@@ -161,7 +166,7 @@ inline CommandCard build_melee_command_card(const MeleeCommandContext& ctx) {
         e.slot = ctx.univ_liftoff.slot >= 0 ? ctx.univ_liftoff.slot : 2;
         e.icon = ctx.univ_liftoff.icon.empty() ? std::string("btn-ability-terran-land") : ctx.univ_liftoff.icon;
         e.name = "Land";
-        e.hotkey = "L";
+        e.hotkey = written_key(ctx.univ_liftoff.hotkey, "L");
         e.ability = kMeleeAbilLand;
         e.requirement_met = true;
         entries.push_back(e);
@@ -193,7 +198,7 @@ inline CommandCard build_melee_command_card(const MeleeCommandContext& ctx) {
         e.slot = ctx.univ_unload.slot >= 0 ? ctx.univ_unload.slot : 0;
         e.icon = ctx.univ_unload.icon.empty() ? std::string("btn-command-unloadall") : ctx.univ_unload.icon;
         e.name = !ctx.literal_names_old && !ctx.univ_unload.name.empty() ? ctx.univ_unload.name : std::string("Unload All");
-        e.hotkey = "D";
+        e.hotkey = written_key(ctx.univ_unload.hotkey, "D");
         e.ability = kMeleeAbilUnloadAll;
         e.requirement_met = true;
         entries.push_back(e);

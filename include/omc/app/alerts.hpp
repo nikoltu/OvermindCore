@@ -19,7 +19,10 @@ struct AlertFired {
     float x = 0.0f, y = 0.0f;
 };
 
+struct MatchBytes;
+
 class AlertWatcher {
+    friend struct MatchBytes;
 public:
     explicit AlertWatcher(int player = 0) : player_(player) {}
     const std::vector<AlertFired>& fired() const { return fired_; }

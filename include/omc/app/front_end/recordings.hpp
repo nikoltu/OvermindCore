@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "omc/app/background_list.hpp"
+#include "omc/app/front_end/save_writer.hpp"
 #include "omc/app/recording_list.hpp"
 #include "omc/session/replay.hpp"
 #include "omc/app/replay_bar.hpp"
@@ -47,8 +48,12 @@ struct ReplaySaves {
     static std::string new_file(const std::string& dir);
     std::string autosave_dir() const;
     std::string new_autosave(const char* moment) const;
-    void trim_autosaves();
+    bool of_other_campaign(const std::string& path, const std::string& campaign) const;
+    void trim_autosaves(const std::string& left);
+    void make_room(std::uintmax_t available, const std::string& left) const;
+    void drop_parts() const;
     std::string newest_save() const;
+    std::string start_save_of(const std::string& map_id, const std::string& failed) const;
 
     void ask_replays();
     void ask_saves();
@@ -57,6 +62,8 @@ struct ReplaySaves {
     void drop(const std::string& path);
 
     void queue(OrderLog log, bool resume);
+    std::optional<OrderLog> start_log;
+    bool start_log_wanted = false;
     void drop_pending();
 
     ReplayBar replay_bar;
@@ -73,6 +80,8 @@ struct ReplaySaves {
     bool replays_scanned = false;
     bool replay_pending = false;
     OrderLog replay_log_pending;
+    std::string load_failure, loading_path, start_save, left_to_load, own_left, load_question, load_asked_for;
+    bool load_anyway = false;
     bool resume_pending = false;
     std::string load_pending_path;
     std::string saves_dir;
@@ -80,6 +89,7 @@ struct ReplaySaves {
     std::string replay_path;
     std::optional<ShellSettings::LastMatch> watched_match;
     std::string last_recorded_replay;
+    SaveWriter writer;
 };
 
 }

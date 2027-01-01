@@ -30,7 +30,9 @@ template <typename S>
 static auto state_fields(S& o) {
     using T = std::remove_const_t<S>;
     if constexpr (std::is_same_v<T, SoundLevel>) return std::tie(o.from, o.to, o.done, o.total);
+    else if constexpr (std::is_same_v<T, SoundStep>) return std::tie(o.to, o.over);
     else if constexpr (std::is_same_v<T, SoundChannel>) return std::tie(o.volume, o.muted, o.paused);
+    else if constexpr (std::is_same_v<T, SoundNoise>) return std::tie(o.actor, o.muted, o.paused, o.placed, o.x, o.y);
     else if constexpr (std::is_same_v<T, SoundEvent>) return std::tie(o.id, o.sound, o.stopped);
     else
         return std::tie(o.id, o.sound, o.variation, o.channel, o.players, o.length, o.position, o.moves, o.volume_changes, o.volume, o.pitch, o.loop,
@@ -91,7 +93,7 @@ bool ScriptSounds::stop(std::int32_t id, std::int64_t fade) {
 void ScriptSounds::stop_channel(const std::string& channel, std::int64_t fade) {
     for (auto it = sounds_.begin(); it != sounds_.end();) {
         const auto next = std::next(it);
-        if (it->second.channel == channel) stop(it->first, fade);
+        if (it->second.channel == channel && !noises_.count(it->first)) stop(it->first, fade);
         it = next;
     }
 }
@@ -99,9 +101,119 @@ void ScriptSounds::stop_channel(const std::string& channel, std::int64_t fade) {
 void ScriptSounds::stop_all(std::int64_t fade) {
     for (auto it = sounds_.begin(); it != sounds_.end();) {
         const auto next = std::next(it);
-        stop(it->first, fade);
+        if (!noises_.count(it->first)) stop(it->first, fade);
         it = next;
     }
+}
+
+std::int32_t ScriptSounds::start_noise(const std::string& sound, SoundNoise noise) {
+    const std::int32_t before = last_;
+    SoundPlay how;
+    how.sound = sound;
+    how.variation = 0;
+    const std::int32_t id = play(how);
+    last_ = before;
+    if (!id) return 0;
+    noises_.emplace(id, std::move(noise));
+    return id;
+}
+
+const SoundNoise* ScriptSounds::noise(std::int32_t id) const {
+    const auto it = noises_.find(id);
+    return it == noises_.end() ? nullptr : &it->second;
+}
+
+bool ScriptSounds::has_noise(std::int64_t host, const std::string& actor) const {
+    return std::any_of(noises_.begin(), noises_.end(), [&](const auto& n) { return n.second.host == host && n.second.actor == actor; });
+}
+
+bool ScriptSounds::place_noise(std::int64_t host, sim::Fixed x, sim::Fixed y) {
+    bool any = false;
+    for (auto& [id, n] : noises_)
+        if (n.host == host) {
+            n.x = x;
+            n.y = y;
+            n.placed = any = true;
+        }
+    return any;
+}
+
+bool ScriptSounds::adopt_noise(const SoundNoise& like) {
+    for (auto& [id, n] : noises_)
+        if ((!n.host || n.host == like.host) && n.placed && n.actor == like.actor && (like.host > 0 || (n.x == like.x && n.y == like.y))) {
+            n.host = like.host;
+            return true;
+        }
+    return false;
+}
+
+void ScriptSounds::end_noises(const std::function<bool(const SoundNoise&)>& ended) {
+    for (auto it = noises_.begin(); it != noises_.end();) {
+        const bool over = ended(it->second);
+        if (over) sounds_.erase(it->first);
+        it = over ? noises_.erase(it) : std::next(it);
+    }
+}
+
+bool ScriptSounds::tell_noise(std::int64_t host, const std::string& actor, const std::string& message) {
+    const std::size_t cut = message.find(' ');
+    const std::string verb = message.substr(0, cut), value = cut == std::string::npos ? std::string() : message.substr(message.find_first_not_of(' ', cut) == std::string::npos ? cut : message.find_first_not_of(' ', cut));
+    const bool curve = (verb == "SoundSetVolume" || verb == "SoundSetPitch") && !noise_curve_old();
+    const bool on = !value.empty() && value[0] != ' ' && value[0] != '0' && value != "false" && value != "False";
+    if (verb != "SoundSetMuted" && verb != "SoundSetPaused" && verb != "Destroy" && !curve) return false;
+    bool told = false;
+    for (auto it = noises_.begin(); it != noises_.end();) {
+        if (it->second.host != host || it->second.actor != actor) {
+            ++it;
+            continue;
+        }
+        told = true;
+        if (curve) {
+            if (!bend(it->first, it->second, verb == "SoundSetPitch", value)) return false;
+            ++it;
+            continue;
+        }
+        if (verb == "Destroy") {
+            sounds_.erase(it->first);
+            it = noises_.erase(it);
+            continue;
+        }
+        (verb == "SoundSetMuted" ? it->second.muted : it->second.paused) = on;
+        ++it;
+    }
+    return told;
+}
+
+bool ScriptSounds::bend(std::int32_t id, SoundNoise& n, bool pitch, const std::string& value) {
+    std::vector<SoundStep> steps;
+    const auto s = sounds_.find(id);
+    if (s == sounds_.end() || !read_sound_curve(value, pitch ? SoundUnit::Semitone : SoundUnit::Decibel, steps)) return false;
+    if (steps.empty()) steps.push_back({sim::Fixed::from_int(1), 0});
+    (pitch ? n.pitch_steps : n.volume_steps) = std::move(steps);
+    follow_curves(s->second, n, 0);
+    return true;
+}
+
+void ScriptSounds::follow_curves(ScriptSound& s, SoundNoise& n, std::int64_t dt) {
+    const auto follow = [dt](SoundLevel& level, std::vector<SoundStep>& steps, bool fresh) {
+        std::int64_t spare = dt;
+        std::uint32_t turns = 0;
+        std::size_t k = 0;
+        for (;;) {
+            const std::int64_t take = std::min(spare, level.left());
+            level.advance(take);
+            spare -= take;
+            if (k == steps.size() || (level.left() > 0 && !(fresh && k == 0))) break;
+            level.go(steps[k].to, steps[k].over);
+            ++k;
+            ++turns;
+        }
+        steps.erase(steps.begin(), steps.begin() + std::ptrdiff_t(k));
+        return turns;
+    };
+    s.volume_changes += follow(s.volume, n.volume_steps, dt == 0);
+    follow(n.pitch, n.pitch_steps, dt == 0);
+    s.pitch = fair(n.pitch.now(), kLeastPitch, kMostPitch);
 }
 
 bool ScriptSounds::set_volume(std::int32_t id, sim::Fixed volume, std::int64_t over) {
@@ -126,6 +238,11 @@ bool ScriptSounds::set_position(std::int32_t id, std::int64_t position) {
     s.position = s.loop ? position % s.length : std::min(position, s.length);
     ++s.moves;
     return true;
+}
+
+void ScriptSounds::note_waited(std::int32_t id) {
+    const auto it = sounds_.find(id);
+    if (it != sounds_.end()) it->second.waited = true;
 }
 
 template <typename F>
@@ -173,6 +290,7 @@ SoundChannel ScriptSounds::channel(int player, const std::string& name) const {
 }
 
 bool ScriptSounds::held(const ScriptSound& s) const {
+    if (const SoundNoise* n = noise(s.id); n && n->paused) return true;
     const auto it = channels_.find(s.channel);
     if (it == channels_.end() || s.players == 0) return false;
     for (int p = 0; p < kPlayers; ++p)
@@ -197,7 +315,9 @@ void ScriptSounds::advance(std::int64_t real_time) {
             ++it;
             continue;
         }
-        s.volume.advance(dt);
+        const auto noise = noises_.find(s.id);
+        if (noise != noises_.end() && noise->second.bends()) follow_curves(s, noise->second, dt);
+        else s.volume.advance(dt);
         if (!held(s)) s.position += dt * s.pitch.raw() / kFull;
         const bool stopped = s.stopping && s.volume.left() == 0;
         if (s.loop) s.position %= s.length;
@@ -205,7 +325,7 @@ void ScriptSounds::advance(std::int64_t real_time) {
             ++it;
             continue;
         }
-        events_.push_back({s.id, s.sound, stopped});
+        if (!noises_.erase(s.id)) events_.push_back({s.id, s.sound, stopped});
         it = sounds_.erase(it);
     }
 }
@@ -226,6 +346,15 @@ void ScriptSounds::write(script::StateWriter& w) const {
     for (const auto& [id, s] : sounds_) StateIo::put(w, s);
     StateIo::put(w, channels_);
     StateIo::put(w, std::vector<SoundEvent>(events_.begin(), events_.end()));
+    if (noises_.empty()) return;
+    StateIo::put(w, noises_);
+    for (const auto& [id, n] : noises_) w.i64(n.host);
+    if (std::none_of(noises_.begin(), noises_.end(), [](const auto& n) { return n.second.bends(); })) return;
+    for (const auto& [id, n] : noises_) {
+        StateIo::put(w, n.volume_steps);
+        StateIo::put(w, n.pitch_steps);
+        StateIo::put(w, n.pitch);
+    }
 }
 
 bool ScriptSounds::read(script::StateReader& r) {
@@ -243,6 +372,7 @@ bool ScriptSounds::read(script::StateReader& r) {
         if (s.id < 1 || s.id >= next || s.length < 0 || s.length > kLongest || s.position < 0 || s.position > s.length || (s.loop && s.length == 0) ||
             !sane(s.volume) || s.pitch.raw() < kLeastPitch || s.pitch.raw() > kMostPitch)
             r.reject();
+        s.waited = true;
         const std::int32_t id = s.id;
         if (!all.emplace(id, std::move(s)).second) r.reject();
     }
@@ -251,6 +381,25 @@ bool ScriptSounds::read(script::StateReader& r) {
         for (const auto& [player, own] : c.own())
             if (!sane(own.volume)) r.reject();
     }
+    std::map<std::int32_t, SoundNoise> noises;
+    if (r.ok() && !r.at_end()) StateIo::get(r, noises);
+    if (r.ok() && !r.at_end())
+        for (auto& [id, n] : noises) n.host = r.i64();
+    const bool bends = r.ok() && !r.at_end();
+    for (auto& [id, n] : noises) {
+        const auto of = all.find(id);
+        if (bends) {
+            StateIo::get(r, n.volume_steps);
+            StateIo::get(r, n.pitch_steps);
+            StateIo::get(r, n.pitch);
+        } else if (of != all.end()) {
+            n.pitch.from = n.pitch.to = of->second.pitch;
+        }
+        const auto wrong = [](const SoundStep& s) { return s.to.raw() < 0 || s.over < 0 || s.over > kLongest; };
+        if (!sane(n.pitch) || std::any_of(n.volume_steps.begin(), n.volume_steps.end(), wrong) || std::any_of(n.pitch_steps.begin(), n.pitch_steps.end(), wrong)) r.reject();
+        if (of == all.end() || n.actor.empty()) r.reject();
+        else of->second.waited = false;
+    }
     if (next < 1 || last < 0 || last >= next || state == 0) r.reject();
     if (!r.ok()) return false;
     next_id_ = next;
@@ -258,6 +407,7 @@ bool ScriptSounds::read(script::StateReader& r) {
     rng_ = sim::Rng(state);
     sounds_ = std::move(all);
     channels_ = std::move(channels);
+    noises_ = std::move(noises);
     events_.assign(events.begin(), events.end());
     return true;
 }

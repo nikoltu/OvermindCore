@@ -1,7 +1,7 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
 #include "layer_uv.glsl"
-layout(push_constant) uniform PC { mat4 world; vec4 team; vec4 mat; vec4 anim; vec4 tint; } pc;
+layout(push_constant) uniform PC { mat4 world; vec4 team; vec4 mat; int row; } pc;
 layout(set = 0, binding = 0) uniform sampler2D diffuse;
 layout(set = 0, binding = 1) uniform sampler2D normalMap;
 layout(set = 0, binding = 2) uniform sampler2D emissive;
@@ -45,6 +45,8 @@ layout(set = 2, binding = 0) uniform Globals {
     mat4 lampVP[4];
     vec4 lampLight;
     vec4 lampMeta;
+    uvec4 lampKinds;
+    uvec4 lampShade;
 } g;
 layout(set = 2, binding = 8) uniform sampler2DShadow lampMap;
 
@@ -68,6 +70,10 @@ float lamp_shadow(int light, vec3 p, vec3 toLight) {
     return 1.0;
 }
 
+float basis_turn(vec3 dp1, vec3 dp2, vec3 N) {
+    return fract(g.shadowExtra.y) < 0.1 && dot(cross(dp1, dp2), N) < 0.0 ? -1.0 : 1.0;
+}
+
 vec4 normal_of(vec4 s) {
     if (s.z == 0.0) {
         const vec2 xy = s.xy * 2.0 - 1.0;
@@ -82,11 +88,16 @@ vec3 to_gamma(vec3 c) {
     return mix(hi, lo, vec3(lessThanEqual(c, vec3(0.0031308))));
 }
 
-vec3 point_lights(vec3 p, vec3 n) {
+uvec2 gLights = uvec2(0u);
+vec3 gLampShaded = vec3(0.0);
+vec3 gLampAll = vec3(0.0);
+
+vec3 point_lights(vec3 p, vec3 n, float ao) {
     vec3 c = vec3(0.0);
-    const int cnt = int(g.lightMeta.x + 0.5);
-    for (int i = 0; i < 64; ++i) {
-        if (i >= cnt) break;
+    uvec2 left = gLights;
+    while ((left.x | left.y) != 0u) {
+        const int i = left.x != 0u ? findLSB(left.x) : 32 + findLSB(left.y);
+        if (left.x != 0u) left.x &= left.x - 1u; else left.y &= left.y - 1u;
         vec3 d = g.lightPos[i].xyz - p;
         const float reach = max(max(g.lightPos[i].w, g.lightCol[i].w + 1e-3), 1e-3) * 1.0001;
         if (dot(d, d) > reach * reach) continue;
@@ -104,16 +115,23 @@ vec3 point_lights(vec3 p, vec3 n) {
         }
         if (att <= 0.0) continue;
         if (g.lampMeta.x > 0.5) att *= lamp_shadow(i, p, d / max(dist, 1e-4));
-        c += g.lightCol[i].rgb * att * max(dot(n, d / max(dist, 1e-4)), 0.0);
+        vec3 here = g.lightCol[i].rgb * att * max(dot(n, d / max(dist, 1e-4)), 0.0);
+        if (((i < 32 ? g.lampShade.x : g.lampShade.y) >> (i & 31) & 1u) != 0u) {
+            here *= ao;
+            gLampShaded += here;
+        }
+        c += here;
+        gLampAll += here;
     }
     return c;
 }
 
 vec3 point_spec(vec3 p, vec3 n, vec3 v, float gloss) {
     vec3 c = vec3(0.0);
-    const int cnt = int(g.lightMeta.x + 0.5);
-    for (int i = 0; i < 64; ++i) {
-        if (i >= cnt) break;
+    uvec2 left = gLights;
+    while ((left.x | left.y) != 0u) {
+        const int i = left.x != 0u ? findLSB(left.x) : 32 + findLSB(left.y);
+        if (left.x != 0u) left.x &= left.x - 1u; else left.y &= left.y - 1u;
         vec3 d = g.lightPos[i].xyz - p;
         const float far = max(g.lightPos[i].w, 1e-3);
         const float reach = far * 1.0001;
@@ -140,6 +158,7 @@ vec3 point_spec(vec3 p, vec3 n, vec3 v, float gloss) {
 
 bool gDblLambert = false;
 bool gGroundBake = false;
+float heeds(int i, float ao) { return g.rigColor[i].w > 1.5 ? 1.0 : (g.rigColor[i].w > 0.5 || i > 0) ? ao : 1.0; }
 vec3 rig_shade(vec3 n, float shF, float ao) {
     if (g.keySpec.w > 0.5) {
         vec3 s = g.rigAmbient.rgb * g.rigParams.y * ao;
@@ -148,7 +167,7 @@ vec3 rig_shade(vec3 n, float shF, float ao) {
             const float nl = dot(n, -g.rigDir[i].xyz);
             const bool bakeLit = gGroundBake && g.lightDir.w > 0.5 && (int(fract(g.lightDir.w) * 8.0 + 0.5) & 4) == 0;
             s += g.rigColor[i].rgb * (bakeLit ? g.terrainColorize.x : gGroundBake ? 1.0 : g.rigParams.z) *
-                 clamp((floor(g.lightDir.w) > 1.5 || gDblLambert || bakeLit) ? 2.0 * nl - 1.0 : nl, 0.0, 1.0) * (i == 0 ? shF : ao);
+                 clamp((floor(g.lightDir.w) > 1.5 || gDblLambert || bakeLit) ? 2.0 * nl - 1.0 : nl, 0.0, 1.0) * (i == 0 ? shF * heeds(0, ao) : heeds(i, ao));
         }
         return s;
     }
@@ -163,6 +182,16 @@ layout(set = 2, binding = 1) uniform sampler2DShadow shadowMap;
 layout(set = 2, binding = 2) uniform sampler2D fogMap;
 struct FxRec { vec4 head; vec4 p0; vec4 p1; vec4 uv; vec4 teamEmissive; vec4 maskX; vec4 mask2X; vec4 mask2Lv; vec4 fresD; vec4 fresM; vec4 fresM2; vec4 fresS; vec4 fresE; vec4 fresEM; vec4 maskO; vec4 emis2; vec4 emis2T; vec4 emisUV; vec4 cloak; vec4 fresE2; vec4 cloakE; vec4 cloakM; vec4 cloakUV; vec4 cloakB; vec4 cloakBUV; vec4 cloakA; vec4 cloakAUV; vec4 cloakEnv; vec4 cloakEnvF; vec4 uvClamp; vec4 cloakEF; vec4 mask2O; };
 layout(std430, set = 2, binding = 3) readonly buffer InstFx { FxRec fx[]; };
+layout(std430, set = 2, binding = 3) readonly buffer InstRows { vec4 rows[]; };
+vec4 gAnim, gTint;
+int rows_from() { return int(fx[0].mask2O.w + 0.5) * 32; }
+uvec2 light_list(int at) {
+    const int cnt = int(g.lightMeta.x + 0.5);
+    const uvec2 all = uvec2(cnt >= 32 ? 0xffffffffu : (1u << cnt) - 1u, cnt >= 64 ? 0xffffffffu : cnt > 32 ? (1u << (cnt - 32)) - 1u : 0u);
+    if (at == 0) return all;
+    const uvec4 r = uvec4(rows[rows_from() + at]);
+    return all & uvec2(r.x | (r.y << 16), r.z | (r.w << 16));
+}
 layout(constant_id = 1) const bool kNoFx = false;
 layout(constant_id = 2) const bool kPlain = false;
 layout(constant_id = 3) const bool kOneSided = false;
@@ -291,7 +320,7 @@ vec3 glow_light(vec4 e4, int emisSel, int uvBits, vec3 n, vec4 te, inout float e
     const bool gammaModel = g.keySpec.w > 0.5;
     vec3 emis = emisSel == 1 ? vec3(e4.a) : emisSel == 2 ? vec3(e4.r) : emisSel == 3 ? vec3(e4.g) : emisSel == 4 ? vec3(e4.b) : e4.rgb;
     if (gammaModel && g.lightMeta.z > 0.5 && emisSel != 1) emis = to_gamma(emis);
-    const float emisK = floor(pc.anim.z / 1000.0);
+    const float emisK = floor(gAnim.z / 1000.0);
     float emisLess = emisK * 0.01;
     if (te.a > 2.5) {
         float ft = pow(max(1.0 - abs(dot(normalize(n), normalize(g.eyePos.xyz - vWorldPos))), 0.0001), te.x);
@@ -310,7 +339,7 @@ vec3 glow_light(vec4 e4, int emisSel, int uvBits, vec3 n, vec4 te, inout float e
     }
     emis = max(emis - emisLess, vec3(0.0));
     if (gammaModel) emis *= g.rigParams.w;
-    emis *= (pc.anim.z - emisK * 1000.0) * pc.tint.rgb;
+    emis *= (gAnim.z - emisK * 1000.0) * gTint.rgb;
     if ((uvBits & 64) != 0 && g.shadowExtra.z > 0.0) emis = pow(clamp(emis, vec3(0.0), vec3(1.0)), vec3(g.shadowExtra.z));
     if ((uvBits & 64) != 0)
         emis = te.a > 1.5 ? min(emis, vec3(1.0)) * te.rgb
@@ -332,7 +361,7 @@ void surface_layer(int op, vec4 c, inout vec3 lit, inout vec3 spec, inout vec3 b
     const vec3 rgb = max(c.rgb, vec3(0.0));
     if (op == 3) {
         const float a = clamp(c.a, 0.0, 1.0);
-        lit = mix(lit, rgb * pc.tint.rgb, a);
+        lit = mix(lit, rgb * gTint.rgb, a);
         spec *= 1.0 - a;
         body *= 1.0 - a;
     } else {
@@ -344,7 +373,12 @@ void surface_layer(int op, vec4 c, inout vec3 lit, inout vec3 spec, inout vec3 b
 }
 
 void main() {
-    const FxRec F = fx[int(pc.tint.w + 0.5)];
+    const int drawRow = rows_from() + 128 + pc.row * 2;
+    gAnim = rows[drawRow];
+    gTint = rows[drawRow + 1];
+    const int fxSlot = int(gTint.w + 0.5);
+    const FxRec F = fx[fxSlot & 0xffff];
+    gLights = light_list(fxSlot >> 16) & (pc.mat.y > 0.5 ? g.lampKinds.zw : g.lampKinds.xy);
     const int fxKind = kNoFx ? 0 : int(floor(F.head.x + 0.00002));
     vUV = (fxKind == FX_CREEP && F.cloak.x > 0.5 && F.cloak.w > 0.5) ? mat2(F.maskX.xy, F.maskX.zw) * vWorldPos.xy : vUVIn;
     const int uvBits = int((F.head.x - float(fxKind)) * 16384.0 + 0.5);
@@ -440,7 +474,9 @@ void main() {
         triX = vec2((gn.x >= 0.0 ? calc.y : rev.w) + 0.5, rev.z);
     }
     vec3 n;
-    if (triDiffuse && fract(F.head.z) > 0.45) {
+    if (g.rigSpec[1].w > 0.5 && fxKind != FX_CREEP) {
+        n = N;
+    } else if (triDiffuse && fract(F.head.z) > 0.45) {
         const vec3 ns = (normal_of(textureLod(normalMap, triZ, 0.0)) * triW.z + normal_of(textureLod(normalMap, triY, 0.0)) * triW.y + normal_of(textureLod(normalMap, triX, 0.0)) * triW.x).xyz * 2.0 - 1.0;
         const vec3 tz = cross(vec3(0.0, 1.0, 0.0), N), tv = cross(vec3(0.0, 0.0, 1.0), N);
         vec3 Tt = tz * triW.z + tv * (triW.y + triW.x);
@@ -453,7 +489,7 @@ void main() {
         vec3 nt = ntS.xyz * 2.0 - 1.0;
         vec3 dp1 = dFdx(vWorldPos), dp2 = dFdy(vWorldPos);
         vec2 du1 = dFdx(nuv), du2 = dFdy(nuv);
-        vec3 dp2perp = cross(dp2, N), dp1perp = cross(N, dp1);
+        vec3 dp2perp = cross(dp2, N) * basis_turn(dp1, dp2, N), dp1perp = cross(N, dp1) * basis_turn(dp1, dp2, N);
         vec3 T = dp2perp * du1.x + dp1perp * du2.x;
         vec3 B = dp2perp * du1.y + dp1perp * du2.y;
         float tb = max(dot(T, T), dot(B, B));
@@ -483,7 +519,8 @@ void main() {
     float dl = abs(dot(n, l));
     const bool unshaded = matSpec < -0.5;
     const bool takesLight = !unshaded || fxKind == FX_CREEP;
-    float shF = takesLight ? mix(1.0, shadow_factor(), g.shadowParams.z) : 1.0;
+    const bool noShadow = (int(F.emis2T.w + 0.5) & 131072) != 0;
+    float shF = takesLight && !noShadow ? mix(1.0, shadow_factor(), g.shadowParams.z) : 1.0;
     float shade = 0.35 + 0.65 * dl * shF;
     const float aoSel = fract(pc.mat.z);
     const vec2 aoUV = aoSel > 0.7 ? vec2(vUV.x, 1.0 - vUV.y) : aoSel > 0.4 ? vec2(vUV1.x, 1.0 - vUV1.y) : aoSel > 0.2 ? vUV1 : vUV;
@@ -494,6 +531,7 @@ void main() {
     const float aoRead = texture(aoMap, aoUV).g;
 #endif
     const float aoLayer = aoRead * clamp(vVAO, 0.0, 1.0) * (shadeAO ? vVShade : 1.0);
+    float aoUsed = aoLayer;
     vec3 shadeRGB = takesLight && g.rigAmbient.w > 0.5 ? rig_shade(n, shF, aoLayer) : vec3(shade);
     vec2 duv = vUV;
     if (F.head.z != 0.0 || (F.uv.xy != vec2(0.0) && F.uv.xy != vec2(1.0))) {
@@ -505,7 +543,7 @@ void main() {
     if (triDiffuse) {
         t = textureLod(diffuse, triZ, 0.0) * triW.z + textureLod(diffuse, triY, 0.0) * triW.y + textureLod(diffuse, triX, 0.0) * triW.x;
     } else {
-        vec2 suv = duv + pc.anim.xy;
+        vec2 suv = duv + gAnim.xy;
         const int dClamp = int(F.uvClamp.x + 0.5);
         if (dClamp != 0 && !planarDiffuse) {
             const vec2 h = 0.5 / vec2(textureSize(diffuse, 0));
@@ -554,17 +592,21 @@ void main() {
     const bool blendedTeam = blended && abs(pc.team.a - 1.25) < 0.1;
     vec3 base = (blendedTeam || (!blended && pc.team.a >= 0.0 && pc.mat.w > -0.5)) ? mix(pc.team.rgb, t.rgb, teamMix) : t.rgb;
     {
-        vec4 dc = texture(decalTex, vUV1);
+        const int decalRule = int(F.emis2T.w + 0.5) >> 18;
+        vec4 dc = texture(decalTex, (decalRule & 1) != 0 ? vUV : vUV1);
         if (gammaModel) dc.rgb = to_gamma(dc.rgb);
-        base = mix(base, dc.rgb, dc.a);
+        const int decalOp = (decalRule >> 1) & 7;
+        if (decalOp == 0) base = mix(base, dc.rgb, dc.a);
+        else if (decalOp < 3) base *= dc.rgb * float(decalOp);
+        else base += dc.rgb * (decalOp == 3 ? dc.a : 1.0);
     }
-    base *= pc.tint.rgb;
+    base *= gTint.rgb;
     if (!shadeAO) base *= vVShade;
     if (fxKind == FX_FLASH) base = mix(base, F.p0.rgb, clamp(F.p0.w, 0.0, 1.0));
-    const float difK = floor(pc.anim.w / 1000.0);
-    const float difM = pc.anim.w - difK * 1000.0;
+    const float difK = floor(gAnim.w / 1000.0);
+    const float difM = gAnim.w - difK * 1000.0;
     vec3 difBase = difK > 0.5 ? clamp(base * difM + vec3(difK * 0.01), 0.0, 1.0) : base * difM;
-    vec3 lit = unshaded ? difBase : difBase * (shadeRGB + (noLocalLights ? vec3(0.0) : point_lights(vWorldPos, n)));
+    vec3 lit = unshaded ? difBase : difBase * (shadeRGB + (noLocalLights ? vec3(0.0) : point_lights(vWorldPos, n, aoLayer)));
     if (fxKind == FX_HIGHLIGHT) lit *= F.p0.x;
     const int emisSel = (uvBits >> 7) & 7;
     vec2 euv = (uvBits & 32) != 0 ? vUV1 : vUV;
@@ -631,7 +673,12 @@ void main() {
     if (F.emis2T.w > 0.5) {
         const int rules = int(F.emis2T.w + 0.5);
         if ((rules & 512) != 0 && !unshaded && g.rigAmbient.w > 0.5) {
-            const vec3 shaded = rig_shade(n, shF, aoLayer * texture(alphaMask2, aoUV).a);
+            const float aoOwn = g.rigSpec[2].w > 0.5 ? 1.0 : texture(alphaMask2, aoUV).a;
+            aoUsed = aoLayer * aoOwn;
+            const vec3 shaded = rig_shade(n, shF, aoUsed);
+            lit += difBase * gLampShaded * (aoOwn - 1.0) * (fxKind == FX_HIGHLIGHT ? F.p0.x : 1.0);
+            gLampAll += gLampShaded * (aoOwn - 1.0);
+            gLampShaded *= aoOwn;
             lit += difBase * (shaded - shadeRGB) * (fxKind == FX_HIGHLIGHT ? F.p0.x : 1.0);
             shadeRGB = shaded;
         }
@@ -645,11 +692,11 @@ void main() {
             e1 = texture(emissive, puv);
             emis = glow_light(e1, emisSel, uvBits, n, F.teamEmissive, emisFresnel);
         }
-        if ((rules & 1024) != 0) emis *= max(glow_texel(e1, (rules & 64) != 0 ? 5 : emisSel, gammaModel).a - floor(pc.anim.z / 1000.0) * 0.01, 0.0);
+        if ((rules & 1024) != 0) emis *= max(glow_texel(e1, (rules & 64) != 0 ? 5 : emisSel, gammaModel).a - floor(gAnim.z / 1000.0) * 0.01, 0.0);
         if ((rules & 2) != 0) {
             vec4 c1 = glow_texel(e1, (rules & 64) != 0 ? 5 : emisSel, gammaModel);
             if ((rules & 128) != 0) c1 = vec4(1.0) - c1;
-            c1 = c1 * (pc.anim.z - floor(pc.anim.z / 1000.0) * 1000.0) + F.emisUV.z;
+            c1 = c1 * (gAnim.z - floor(gAnim.z / 1000.0) * 1000.0) + F.emisUV.z;
             if ((rules & 256) != 0) c1 = clamp(c1, 0.0, 1.0);
             surface_layer((rules >> 4) & 3, c1 * emisFresnel, lit, spec, difBase);
             emis = vec3(0.0);
@@ -677,11 +724,11 @@ void main() {
                 if ((rules & 65536) != 0) c2 = clamp(c2, 0.0, 1.0);
                 c2 *= f2;
                 if ((rules & 4) != 0) surface_layer(op2, c2, lit, spec, difBase);
-                else if (op2 == 3) emis = mix(emis, max(c2.rgb, vec3(0.0)) * F.emis2.z * pc.tint.rgb * (gammaModel ? g.rigParams.w : 1.0), clamp(c2.a, 0.0, 1.0));
+                else if (op2 == 3) emis = mix(emis, max(c2.rgb, vec3(0.0)) * F.emis2.z * gTint.rgb * (gammaModel ? g.rigParams.w : 1.0), clamp(c2.a, 0.0, 1.0));
                 else emis *= (op2 == 1 ? 2.0 : 1.0) * max(c2.rgb, vec3(0.0));
             } else {
                 c2 = c2 * F.emis2.x + F.emis2.y;
-                vec3 k2 = vec3(F.emis2.z) * pc.tint.rgb * f2;
+                vec3 k2 = vec3(F.emis2.z) * gTint.rgb * f2;
                 if (gammaModel) k2 *= g.rigParams.w;
                 if (op2 == 2) emis += max(c2.rgb * c2.a, vec3(0.0)) * k2 * (fres2Alpha ? f2 : 1.0);
                 else if (op2 == 6) emis += max(c2.rgb, vec3(0.0)) * k2;
@@ -759,15 +806,18 @@ void main() {
             const vec3 nt = normal_of(texture(normalMap, duv)).xyz * 2.0 - 1.0;
             const vec3 dp1 = dFdx(vWorldPos), dp2 = dFdy(vWorldPos);
             const vec2 du1 = dFdx(duv), du2 = dFdy(duv);
-            const vec3 dp2perp = cross(dp2, N), dp1perp = cross(N, dp1);
+            const vec3 dp2perp = cross(dp2, N) * basis_turn(dp1, dp2, N), dp1perp = cross(N, dp1) * basis_turn(dp1, dp2, N);
             const vec3 T = dp2perp * du1.x + dp1perp * du2.x, B = dp2perp * du1.y + dp1perp * du2.y;
             const float tb = max(dot(T, T), dot(B, B));
             nd = tb > 1e-12 ? normalize(mat3(T * inversesqrt(tb), B * inversesqrt(tb), N) * nt) : N;
         }
-        const float k = (pc.mat.y - 100.0) * pc.mat.z * texture(alphaMask, duv).a;
+        const vec4 sm = texture(alphaMask, duv);
+        const int schan = (dbits >> 4) & 3;
+        const float k = (pc.mat.y - 100.0) * pc.mat.z * ((dbits & 64) != 0 ? 1.0 : layer_fresnel(F.fresM, N)) * (schan == 1 ? sm.r : schan == 2 ? sm.g : schan == 3 ? sm.b : sm.a);
         const vec4 c0 = g.viewProj * vec4(vWorldPos, 1.0);
         const vec4 c1 = g.viewProj * vec4(vWorldPos + nd * k, 1.0);
-        const vec2 off = (c1.xy / c1.w - c0.xy / c0.w) * (vflip ? vec2(0.5, -0.5) : vec2(0.5));
+        const vec2 shift = (dbits & 8) != 0 ? c1.xy / c1.w - c0.xy / c0.w : (g.viewProj * vec4(nd * k, 0.0)).xy / c0.w;
+        const vec2 off = shift * (vflip ? vec2(0.5, -0.5) : vec2(0.5));
         vec2 ruv = clamp(suv + off, vec2(0.0), vec2(1.0));
         if (dfix && g.creepParams.z > 0.0) {
             const float zn = g.creepParams.z, zf = g.creepParams.w;
@@ -806,12 +856,29 @@ void main() {
         vec3 mask = mc == 0 ? vec3(1.0) : mc == 1 ? vec3(mk.a) : mc == 2 ? vec3(mk.r) : mc == 3 ? vec3(mk.g)
                   : mc == 4 ? vec3(mk.b) : mc == 5 ? mk.rgb : mk.rgb * mk.a;
         if (mInvert && mc != 0) mask = vec3(1.0) - mask;
-        mask *= ec4.a * layer_fresnel(F.fresEM, n);
+        float ownAlpha = ec4.a;
+        if ((ecode & 512) != 0) {
+            ownAlpha *= F.p1.x * float(ecode >> 11) / 64.0;
+            if ((ecode & 1024) != 0) ownAlpha = clamp(ownAlpha, 0.0, 1.0);
+        }
+        mask *= ownAlpha * layer_fresnel(F.fresEM, n);
         vec3 mlev = max(mask * F.p1.z + F.p1.w, vec3(0.0));
         if (mClamp) mlev = min(mlev, vec3(1.0));
         env = ec * F.p1.x * mlev;
     }
     if (int(pc.mat.z + 0.5) == 7 && abs(pc.mat.y - 1.0) < 0.5) env /= max(cover, 0.02);
+    if (g.screen.z > 9.5) {
+        const int part = int(g.screen.z - 9.5);
+        const vec3 keyPart = max(rig_shade(n, shF, aoUsed) - rig_shade(n, 0.0, aoUsed), vec3(0.0));
+        const vec3 roomPart = rig_shade(n, 0.0, 1.0) - g.rigAmbient.rgb * g.rigParams.y;
+        const vec3 soft = max(shadeRGB - keyPart, vec3(0.0));
+        const vec3 whole = max(roomPart + g.rigAmbient.rgb * g.rigParams.y, vec3(1e-5));
+        const vec3 flatPart = soft * clamp(g.rigAmbient.rgb * g.rigParams.y / whole, 0.0, 1.0);
+        const vec3 only = part == 1 ? difBase * flatPart : part == 2 ? difBase * keyPart : part == 3 ? difBase * (soft - flatPart)
+                        : part == 4 ? difBase * gLampAll : part == 5 ? spec : part == 6 ? emis : env;
+        outColor = vec4(only * vVColor, cover);
+        return;
+    }
     vec3 outRGB = (lit + spec + emis + env) * vVColor * ((abs(pc.mat.y - 2.0) < 0.5 && pc.mat.w > 0.0) ? pc.mat.w : 1.0);
     if (F.uvClamp.z > 0.0 && F.cloakEF.x > 0.0) {
         const float zm = max(outRGB.r, max(outRGB.g, outRGB.b));
@@ -831,6 +898,14 @@ void main() {
         return;
     }
     outColor = vec4(fog_veil((uvBits & 2048) != 0 ? outRGB : fogged), cover);
+    if (!kPlain && F.mask2O.z > 0.0 && pc.mat.y > 0.5 && pc.mat.y < 3.5 && g.creepParams.z > 0.0) {
+        const float zn = g.creepParams.z, zf = g.creepParams.w;
+        const float behind = zn * zf / (zf - texelFetch(sceneDepth, ivec2(gl_FragCoord.xy), 0).r * (zf - zn));
+        const float here = zn * zf / (zf - gl_FragCoord.z * (zf - zn));
+        const float fade = clamp((behind - here) / F.mask2O.z, 0.0, 1.0);
+        if (abs(pc.mat.y - 2.0) < 0.5) outColor.rgb *= fade;
+        else outColor.a *= fade;
+    }
     if (g.screen.z > 4.5 && g.screen.z < 5.5 && pc.mat.y > 0.5) {
         outColor = vec4(cover > 0.8 ? vec3(1, 0, 0) : cover > 0.6 ? vec3(0, 1, 0) : cover > 0.4 ? vec3(0, 0, 1) : vec3(0.0), 1.0);
         return;
@@ -842,7 +917,7 @@ void main() {
     }
     if (abs(floor(pc.mat.y + 0.01) - 2.0) < 0.5) outColor.a = clamp(max(outColor.r, max(outColor.g, outColor.b)), 0.0, 1.0);
     if (g.screen.w > 0.5 && pc.mat.y < 0.6 && !unshaded && g.rigAmbient.w > 0.5) {
-        const vec3 occl = difBase * max(shadeRGB - rig_shade(n, shF, 0.0), vec3(0.0));
+        const vec3 occl = difBase * (max(shadeRGB - rig_shade(n, shF, 0.0), vec3(0.0)) + gLampShaded);
         const vec3 tot = lit + spec + emis + env;
         outColor.a = 1.0 - clamp(max(occl.r, max(occl.g, occl.b)) / max(max(tot.r, max(tot.g, tot.b)), 1e-4), 0.0, 1.0);
     }
@@ -853,3 +928,6 @@ void main() {
         outColor.a = cover * (1.0 - clamp(le / max(lt, 1e-4), 0.0, 1.0));
     }
 }
+#ifdef PIXEL_IDS
+#include "pixel_ids.glsl"
+#endif

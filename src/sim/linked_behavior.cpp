@@ -20,6 +20,7 @@ int World::remove_linked_behavior(uint32_t id, std::uint32_t tag, int32_t count)
             u.atk_speed_mult = u.atk_speed_mult / it->atk_speed_mult;
         it = u.behaviors.erase(it);
     }
+    sync_shields_max(u);
     return removed;
 }
 

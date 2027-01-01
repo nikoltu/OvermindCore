@@ -12,6 +12,7 @@
 #include "omc/app/match_rules.hpp"
 #include "omc/app/melee.hpp"
 #include "omc/app/melee_research.hpp"
+#include "omc/rules/player_catalog.hpp"
 #include "omc/session/replay.hpp"
 
 namespace omc::data {
@@ -49,6 +50,7 @@ public:
 };
 
 class Match {
+    friend struct MatchBytes;
 public:
     explicit Match(const MatchConfig& cfg) : cfg_(cfg), world_(cfg.seed) {}
     Match(const Match&) = delete;
@@ -78,6 +80,7 @@ public:
     std::unique_ptr<CastPolicy>& cast_policy() { return cast_policy_; }
     std::vector<AiResearchPlan>& ai_research() { return ai_research_; }
     const data::Catalog*& catalog() { return cat_; }
+    PlayerCatalogs& player_catalogs() { return player_catalogs_; }
     bool& replay_drive() { return replay_drive_; }
     bool& upgrade_fold_new() { return upgrade_fold_new_; }
     bool& ai_paused() { return ai_paused_; }
@@ -115,6 +118,7 @@ public:
         return recorded == state_hash() || recorded == world_.state_hash();
     }
     bool is_human(std::int32_t player) const;
+    bool autocasts(std::int32_t player) const;
     std::vector<int> humans() const;
     bool executing() const { return nested_ > 0; }
     std::uint64_t commands_executed() const { return executed_; }
@@ -152,7 +156,9 @@ private:
     std::unique_ptr<CastPolicy> cast_policy_;
     std::size_t autocast_primed_ = 0;
     std::vector<std::size_t> slot_primed_;
+    std::vector<std::size_t> others_primed_;
     const data::Catalog* cat_ = nullptr;
+    PlayerCatalogs player_catalogs_;
     std::size_t players_ = 0;
     bool replay_drive_ = false;
     bool upgrade_fold_new_ = false;

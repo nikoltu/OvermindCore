@@ -7,6 +7,7 @@
 #include <map>
 #include <set>
 
+#include "omc/app/setting_trouble.hpp"
 #include "omc/app/shell_retail.hpp"
 #include "omc/app/shell_screens.hpp"
 #include "omc/app/shell_scene_lease.hpp"
@@ -99,7 +100,7 @@ void show_frame(RetailGlue::Scene& s, std::size_t i) {
         }
 }
 
-float ppu_of(const Ui& ui) { return float(ui.view_h()) / RetailGlue::kRefH; }
+float ppu_of(const Ui& ui) { return RetailGlue::tall(ui.view_w(), ui.view_h()) / RetailGlue::kRefH; }
 
 // One line of text in a layout style, in a box.
 void label(Ui& ui, ShellCtx& ctx, const Rect& r, const std::string& text, const char* style, float scale = 1.0f) {
@@ -844,10 +845,10 @@ int global_category_of(const std::string& id) {
 
 const std::vector<GlobalKey>& global_keys(ShellCtx& ctx) {
     static std::vector<GlobalKey> keys;
-    static const data::Catalog* built = nullptr;
+    static std::uint64_t built = 0;
     const data::Catalog& cat = ctx.catalog();
-    if (built == &cat) return keys;
-    built = &cat;
+    if (built == cat.data_stamp()) return keys;
+    built = cat.data_stamp();
     keys.clear();
     for (const std::string& k : cat.strings().keys_with_prefix("UI/Hotkey/Name/")) {
         const std::size_t slash = k.rfind('/');
@@ -1152,7 +1153,7 @@ bool screen_help(Ui& ui, ShellCtx& ctx) {
     int& page = st.num["help/page"];
     page = std::clamp(page, 0, int(kPageCount) - 1);
     if (page == kFaq && faq_old()) page = kWelcome;
-    const float f = float(ui.view_h()) / 864.0f;
+    const float f = RetailGlue::tall(ui.view_w(), ui.view_h()) / 864.0f;
 
     const int dark = rg->find(s, "DarkenBehindDialog"), bg = rg->find(s, "BackgroundFrame"), glabel = rg->find(s, "GeneralLabel"), tlabel = rg->find(s, "TechLabel"),
               panel = rg->find(s, "PanelFrame"), close = rg->find(s, "CloseButton"), general = rg->find(s, "GeneralButtonListBox"), tech = rg->find(s, "TechButtonListBox");
@@ -1252,7 +1253,7 @@ bool screen_tutorial(Ui& ui, ShellCtx& ctx) {
     }
     const SceneLease lease(base);
     RetailGlue::Scene& s = lease.scene();
-    const float f = float(ui.view_h()) / 864.0f;
+    const float f = RetailGlue::tall(ui.view_w(), ui.view_h()) / 864.0f;
     const int cx = int(ui.view_w()) / 2;
     const auto P = [f](float v) { return int(std::lround(v * f)); };
 
@@ -1398,7 +1399,7 @@ bool screen_hotkeys(Ui& ui, ShellCtx& ctx) {
         initial = settings_cancel_old() ? ctx.settings.get(ShellSettings::kHotkeyProfileKey) : ctx.settings.stored(ShellSettings::kHotkeyProfileKey);
         if (initial.empty()) initial = "-";
     }
-    const float f = float(ui.view_h()) / 864.0f;
+    const float f = RetailGlue::tall(ui.view_w(), ui.view_h()) / 864.0f;
 
     const int bg = rg->find(s, "BackgroundFrame"), profile = rg->find(s, "ProfileFrame"), list = rg->find(s, "ButtonListBox"), panel = rg->find(s, "PanelFrame"),
               ok = rg->find(s, "OkButton"), cancel = rg->find(s, "CancelButton");
@@ -1491,7 +1492,7 @@ bool screen_hotkeys(Ui& ui, ShellCtx& ctx) {
                         names, cur, po) &&
             cur >= 0 && std::size_t(cur) < profiles.size())
             {
-            if (!ctx.settings.set(ShellSettings::kHotkeyProfileKey, profiles[std::size_t(cur)].id)) ctx.fx.toast("Hotkey profile could not be saved", true);
+            if (!ctx.settings.set(ShellSettings::kHotkeyProfileKey, profiles[std::size_t(cur)].id)) ctx.fx.toast(setting_trouble("Hotkey profile could not be saved"), true);
             ctx.apply_settings();
         }
         ui.set_pulldown_template(prev_tpl);

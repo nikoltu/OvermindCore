@@ -1,11 +1,24 @@
 #include "match_internal.hpp"
 
+#include "omc/campaign/mission_natives_state.hpp"
+#include "omc/core/install_ids.hpp"
+
 namespace omc::app {
 
 namespace {
 
 constexpr float kPanHalfWidth = 12.0f;
 constexpr int kPissedClicks = 4;
+
+bool speech_old() {
+    static const bool old = std::getenv("OMC_SPEECH_MIX_OLD") != nullptr;
+    return old;
+}
+
+bool music_join_old() {
+    static const bool old = std::getenv("OMC_MUSIC_JOIN_OLD") != nullptr;
+    return old;
+}
 
 std::optional<data::UnitEvent> classify_actor_cue(const std::string& name) {
     std::string s;
@@ -34,21 +47,21 @@ float listener_pan(const CameraRig& camera, const sim::Unit& u) {
 
 }
 
-void MeleeGame::script_alert(const std::string& alert, const std::string& text, bool has_point, float x, float y) {
-    float ttl = 5.0f;
+void MeleeGame::script_alert(const std::string& alert, const std::string& text, bool has_point, float x, float y, MsgZone zone) {
+    float ttl = kScriptMessageSeconds;
     std::string sound;
     if (cat_) {
         if (const auto v = cat_->scalar_num("CAlert", alert, "Life"); v && *v > 0) ttl = float(*v);
         if (const auto v = cat_->scalar("CAlert", alert, "Sound")) sound = *v;
     }
-    messages_.emit(MsgZone::Alert, text, ttl, has_point, x, y);
+    messages_.emit(zone, text, ttl, has_point, x, y);
     if (!sound.empty()) sound_.play(sound);
 }
 
-void MeleeGame::script_alert_clear(const std::string& text) {
+void MeleeGame::script_alert_clear(const std::string& text, MsgZone zone) {
     auto& all = messages_.mutable_all();
     for (auto it = all.begin(); it != all.end();)
-        it = it->zone == MsgZone::Alert && it->text == text ? all.erase(it) : std::next(it);
+        it = it->zone == zone && it->text == text ? all.erase(it) : std::next(it);
 }
 
 bool MeleeGame::jump_to_last_alert() {
@@ -63,6 +76,7 @@ bool MeleeGame::jump_to_last_alert() {
 }
 
 void MeleeGame::start_race_music() {
+    if (!cfg_.mission && !mission_view_.hooks.terrain_ambience.empty()) set_script_music({mission_view_.hooks.terrain_ambience, false, false, -1, 0, true});
     if (!cat_ || cfg_.mission || cfg_.human_player < 0 || sound_.script_music || !sound_.music.soundtrack_id.empty()) return;
     start_music(race_music_id(human_race()));
 }
@@ -72,8 +86,15 @@ void MeleeGame::ensure_audio() {
     sound_.speaker.reset(new MeleeAudio());
     if (!scene_.actors) build_actor_catalog(*cat_);
     sound_.speaker->bind_catalog(*cat_, *scene_.actors, ui_store_);
+    for (const auto& [category, gain] : sound_.levels) sound_.speaker->set_category_gain(category, gain);
     sound_.speaker->start_device();
     scene_.driver.audio = &sound_.cues;
+}
+
+void MeleeGame::set_sound_level(const std::string& category, float gain) {
+    static const bool old = std::getenv("OMC_MENU_SOUND_OLD") != nullptr;
+    if (!old) sound_.levels[category] = gain;
+    if (sound_.speaker) sound_.speaker->set_category_gain(category, gain);
 }
 
 bool MatchSound::audible(const MatchContext& ctx, const sim::Unit& u) {
@@ -88,7 +109,9 @@ void MatchSound::play(const std::string& sound_id) {
 
 void MatchSound::play_alert(const std::string& sound_id) {
     last_alert = sound_id;
+    if (speaker) speaker->last_voice_id_ = -1;
     play(sound_id);
+    if (speaker && speaker->last_voice_id() >= 0) alert_voice = speaker->last_voice_id();
 }
 
 void MatchSound::play_effect(const std::string& sound_id) {
@@ -98,26 +121,35 @@ void MatchSound::play_effect(const std::string& sound_id) {
 
 void MatchSound::play_error(const std::string& sound_id) {
     last_error = sound_id;
-    if (!sound_id.empty()) play(sound_id);
+    if (!sound_id.empty() && player_options().errors) play(sound_id);
 }
 
 int MatchSound::play_voice(const std::string& key, const std::vector<std::uint8_t>& ogg) {
     if (!speaker || ogg.empty()) return -1;
-    try {
-        audio::VorbisPcm p = audio::decode_ogg_vorbis(ogg);
-        audio::PcmClip clip;
-        clip.samples = std::move(p.interleaved);
-        clip.rate = p.rate;
-        clip.channels = p.channels;
-        if (!speaker->play_clip(key, clip, 1.0f, 1.0, "Voice")) return -1;
-    } catch (const std::exception&) {
-        return -1;
-    }
-    return speaker->last_voice_id();
+    if (speech_old()) return speaker->play_bytes(key, ogg, 1.0f, "Voice") ? speaker->last_voice_id() : -1;
+    speech = speaker->play_bytes(key, ogg, 1.0f, "Dialogue") ? speaker->last_voice_id() : -1;
+    return speech;
+}
+
+int MatchSound::play_line(const std::string& sound, const std::vector<MeleeAudio::SoundRead>& reads) {
+    if (!speaker || reads.empty()) return -1;
+    const int voice = speaker->play_line(sound, reads, 1.0f, speech_old() ? "Voice" : "Dialogue") ? speaker->last_voice_id() : -1;
+    if (!speech_old()) speech = voice;
+    return voice;
 }
 
 void MatchSound::stop_voice(int voice) {
     if (speaker && voice >= 0) speaker->stop_voice(voice);
+}
+
+double MatchSound::played_seconds(int voice) const {
+    double seconds = -1.0;
+    if (speaker && voice >= 0)
+        speaker->with_mixer([&](audio::Mixer& mixer) {
+            const audio::Voice* v = mixer.is_active(voice) ? mixer.voice(voice) : nullptr;
+            if (v && v->src_rate) seconds = v->cursor / double(v->src_rate);
+        });
+    return seconds;
 }
 
 std::string MatchSound::race_music_id(const MatchContext& ctx, int race) {
@@ -131,82 +163,203 @@ std::string MatchSound::race_music_id(const MatchContext& ctx, int race) {
     return id;
 }
 
-void MatchSound::start_music(const MatchContext& ctx, const std::string& soundtrack_id) {
-    music = MusicState{};
-    if (!ctx.cat || soundtrack_id.empty()) return;
-    const data::Soundtrack st = data::resolve_soundtrack(*ctx.cat, soundtrack_id);
-    if (!st.found || st.master_sound.empty()) return;
-    music.soundtrack_id = soundtrack_id;
-    music.sound_id = st.master_sound;
-    music.next = st.next;
-    music.delay_min = st.delay_min;
-    music.delay_max = st.delay_max;
-    music.continuous = st.continuous;
-    music.wait_s = 0.0f;
+void MatchSound::drop_track(MusicState& m) {
+    if (!speaker) return;
+    free_track(m, false, false);
+    for (const int voice : {m.voice, m.queued, m.leaving}) speaker->stop_voice(voice);
+    m.voice = m.queued = m.leaving = -1;
+}
+
+void MatchSound::hold_track(MusicState& m, bool fade) {
+    if (!speaker) return;
+    for (const int voice : {m.queued, m.leaving}) speaker->stop_voice(voice, fade ? MeleeAudio::kMusicFadeMs : 0, true);
+    m.queued = m.leaving = -1;
+    m.ahead_known = false;
+    m.held = m.playing && speaker->voice_active(m.voice);
+    if (!m.held) return;
+    speaker->with_mixer([&](audio::Mixer& mixer) {
+        mixer.keep(m.voice);
+        mixer.stop(m.voice, fade ? MeleeAudio::kMusicFadeMs : 0, true);
+    });
+}
+
+bool MatchSound::free_track(MusicState& m, bool go_on, bool fade) {
+    if (!m.held || !speaker) return false;
+    m.held = false;
+    speaker->with_mixer([&](audio::Mixer& mixer) {
+        if (go_on) mixer.start(m.voice, fade ? MeleeAudio::kMusicFadeMs : 0);
+        mixer.release(m.voice);
+    });
+    return true;
+}
+
+void MatchSound::start_track(const MatchContext& ctx, MusicState& m, const std::string& soundtrack_id, int cue) {
+    int from = -1;
+    free_track(m, false, false);
+    MusicState started;
+    started.paused = m.paused;
+    started.plays = m.plays;
+    started.bed = m.bed;
+    started.unbroken = m.unbroken;
+    if (speaker && !music_join_old()) {
+        speaker->stop_voice(m.queued);
+        from = m.leaving;
+        if (speaker->voice_heard(m.voice)) from = m.voice;
+        else speaker->stop_voice(m.voice);
+    }
+    m = started;
+    const data::Soundtrack st = ctx.cat && !soundtrack_id.empty() ? data::resolve_soundtrack(*ctx.cat, soundtrack_id, cue) : data::Soundtrack{};
+    if (!st.found || st.master_sound.empty()) {
+        if (from >= 0) speaker->stop_voice(from, MeleeAudio::kMusicFadeMs, true);
+        return;
+    }
+    m.leaving = from;
+    m.soundtrack_id = soundtrack_id;
+    m.cue = cue;
+    m.sound_id = st.master_sound;
+    m.next = st.next;
+    m.delay_min = st.delay_min;
+    m.delay_max = st.delay_max;
+    m.continuous = st.continuous;
+    m.wait_s = 0.0f;
 }
 
 void MatchSound::start_victory_music(const MatchContext& ctx, int race) {
     if (ctx.cfg.human_player < 0 || !ctx.cat || script_music) return;
-    const std::string victory = std::string("MusicVictory_") + (race == 1 ? "Prot" : race == 2 ? "Zerg" : "Terr");
-    if (music.soundtrack_id != victory && (music.next.empty() || music.soundtrack_id.rfind("MusicVictory_", 0) != 0))
+    const std::string victory = std::string(install_ids::kTrackVictoryHead) + (race == 1 ? "Prot" : race == 2 ? "Zerg" : "Terr");
+    if (music.soundtrack_id != victory && (music.next.empty() || music.soundtrack_id.rfind(install_ids::kTrackVictoryHead, 0) != 0))
         start_music(ctx, victory);
 }
 
-bool MatchSound::set_script_music(const MatchContext& ctx, const std::string& soundtrack_id, bool paused) {
+bool MatchSound::set_script_music(const MatchContext& ctx, const ScriptTrack& asked) {
     if (!ctx.cat) return false;
-    script_music = true;
-    const bool same = soundtrack_id == music.soundtrack_id && !music.soundtrack_id.empty();
-    if (same && paused == music_paused) return true;
-    if (speaker && music.voice >= 0) speaker->stop_voice(music.voice);
-    music_paused = paused;
-    if (same) {
-        music.voice = -1;
-        music.playing = false;
-        music.wait_s = 0.0f;
+    MusicState& m = asked.bed ? ambience : music;
+    m.bed = asked.bed;
+    m.unbroken = asked.unbroken;
+    if (!asked.bed) script_music = true;
+    const bool restart = campaign::native_switch("OMC_MUSIC_PAUSE_RESTART_OLD");
+    const bool anew = std::exchange(m.plays, asked.plays) != asked.plays && m.paused && !restart;
+    const bool same = asked.soundtrack == m.soundtrack_id && asked.cue == m.cue && !m.soundtrack_id.empty() && !anew;
+    if (same && asked.paused == m.paused) return true;
+    if (same && !restart) {
+        m.paused = asked.paused;
+        if (m.paused) hold_track(m, asked.fade);
+        else if (!free_track(m, true, asked.fade) && !m.playing) m.wait_s = 0.0f;
         return true;
     }
-    start_music(ctx, soundtrack_id);
+    const bool cut = asked.soundtrack.empty() && (asked.cue == data::kSoundtrackCut || campaign::native_switch("OMC_MUSIC_STOP_FADE_OLD"));
+    if (same || (asked.paused && restart) || cut || music_join_old()) drop_track(m);
+    m.paused = asked.paused;
+    if (same) {
+        m.voice = -1;
+        m.playing = false;
+        m.wait_s = 0.0f;
+        return true;
+    }
+    start_track(ctx, m, asked.soundtrack, asked.cue);
     return true;
 }
 
-void MatchSound::tick_music(const MatchContext& ctx, float dt_s) {
-    if (music.sound_id.empty() || music_paused) return;
-    if (music.playing) {
-        if (!speaker || speaker->voice_active(music.voice)) return;
-        music.playing = false;
-        music.voice = -1;
-        if (!music.next.empty() && !music.continuous) {
-            const std::string nxt = music.next;
-            const int req = music.requests;
-            const std::string last = music.last_request;
-            start_music(ctx, nxt);
-            music.requests = req;
-            music.last_request = last;
-            if (music.sound_id.empty()) return;
+float MatchSound::pause_after_piece(const MusicState& m) const {
+    if (m.unbroken || (player_options().music_continuous && !m.bed)) return 0.0f;
+    const std::uint64_t h = MeleeAudio::play_hash(m.sound_id, std::uint64_t(m.requests));
+    const float u = float(h % 10000ull) / 10000.0f;
+    return m.delay_min + (m.delay_max - m.delay_min) * u;
+}
+
+void MatchSound::look_ahead(const MatchContext& ctx, MusicState& m) {
+    if (m.queued != -1 || music_join_old()) return;
+    const std::optional<double> left = speaker->voice_left(m.voice);
+    if (!left || *left > MeleeAudio::kMusicAheadSeconds) return;
+    if (!m.ahead_known) {
+        m.ahead_known = true;
+        if (!m.next.empty() && !m.continuous) {
+            if (ctx.cat) m.ahead = data::resolve_soundtrack(*ctx.cat, m.next).master_sound;
         } else {
-            const std::uint64_t h = MeleeAudio::play_hash(music.sound_id, std::uint64_t(music.requests));
-            const float u = float(h % 10000ull) / 10000.0f;
-            music.wait_s = music.delay_min + (music.delay_max - music.delay_min) * u;
+            m.ahead = m.sound_id;
+            m.ahead_wait = pause_after_piece(m);
         }
     }
-    if (music.wait_s > 0.0f) {
-        music.wait_s -= dt_s;
+    if (m.ahead.empty() || m.ahead_wait > 0.0f || !speaker->prepare(m.ahead)) return;
+    MeleeAudio::Join join;
+    join.after = m.voice;
+    m.queued = speaker->play_music(m.ahead, join);
+    if (m.queued < 0) m.queued = -2;
+}
+
+void MatchSound::tick_music(const MatchContext& ctx, float dt_s) {
+    tick_track(ctx, music, dt_s);
+    tick_track(ctx, ambience, dt_s);
+}
+
+void MatchSound::tick_track(const MatchContext& ctx, MusicState& m, float dt_s) {
+    if (!m.bed && (m.sound_id.empty() || m.paused || (!m.playing && m.wait_s > 0.0f))) MeleeAudio::hand_over_music();
+    if (m.sound_id.empty() || m.paused) return;
+    if (m.playing) {
+        if (!speaker) return;
+        if (speaker->voice_active(m.voice)) return look_ahead(ctx, m);
+        const int queued = m.queued;
+        m.playing = m.ahead_known = false;
+        m.voice = m.queued = m.leaving = -1;
+        m.ahead.clear();
+        m.ahead_wait = 0.0f;
+        if (!m.next.empty() && !m.continuous) {
+            const std::string nxt = m.next;
+            const int req = m.requests;
+            const std::string last = m.last_request;
+            start_track(ctx, m, nxt, -1);
+            m.requests = req;
+            m.last_request = last;
+            if (m.sound_id.empty()) return;
+        } else {
+            m.wait_s = pause_after_piece(m);
+        }
+        if (queued >= 0 && speaker->voice_active(queued)) {
+            ++m.requests;
+            m.last_request = m.sound_id;
+            m.voice = queued;
+            m.playing = true;
+            return;
+        }
+    }
+    if (m.wait_s > 0.0f) {
+        m.wait_s -= dt_s;
         return;
     }
-    ++music.requests;
-    music.last_request = music.sound_id;
-    music.playing = true;
+    if (!m.asked) {
+        m.asked = true;
+        ++m.requests;
+        m.last_request = m.sound_id;
+    }
+    if (speaker && !speaker->prepare(m.sound_id)) return;
+    m.asked = false;
+    m.playing = true;
     if (speaker) {
-        speaker->play_sound(music.sound_id, 1.0f);
-        music.voice = speaker->last_voice_id();
-        if (music.voice < 0) music.playing = false;
+        MeleeAudio::Join join;
+        if (speaker->voice_active(m.leaving)) {
+            join.over = m.leaving;
+            join.over_ms = join.fade_in_ms = MeleeAudio::kMusicFadeMs;
+        }
+        if (!m.bed) join.fade_in_ms = std::max(join.fade_in_ms, MeleeAudio::hand_over_music());
+        m.voice = speaker->play_music(m.sound_id, join);
+        if (m.voice < 0) {
+            speaker->stop_voice(m.leaving, MeleeAudio::kMusicFadeMs, true);
+            m.leaving = -1;
+            m.playing = false;
+            m.wait_s = 60.0f;
+        }
     }
 }
 
 void MatchSound::mix(bool victory) {
     if (!speaker) return;
-    const MeleeAudio::MixState want = victory ? MeleeAudio::MixState::Victory : MeleeAudio::MixState::Game;
-    if (speaker->mix_state() != want) speaker->apply_mix_state(want);
+    using State = MeleeAudio::MixState;
+    const State want = victory ? (script_music && !campaign::native_switch("OMC_WON_MIX_OLD") ? State::Won : State::Victory) : speaker->voice_active(speech) ? State::Speech : State::Game;
+    if (speaker->mix_state() != want) speaker->apply_mix_state(want, speech_old() || want == State::Won ? 0 : MeleeAudio::kMixFadeMs);
+    speaker->set_most_voices(player_options().channels);
+    if (alert_voice >= 0 && !speaker->voice_active(alert_voice)) alert_voice = -1;
+    if (alert_voice >= 0) speaker->hold_down_others(speaker->category_of(last_alert), player_options().alert_fade, MeleeAudio::kMixFadeMs);
+    else speaker->hold_down_others({}, 1.0f, MeleeAudio::kMixFadeMs);
 }
 
 std::string MatchSound::error_sound_id(const MatchContext& ctx, int race, sim::CmdError e) {
@@ -227,10 +380,11 @@ std::string MatchSound::error_sound_id(const MatchContext& ctx, int race, sim::C
         case sim::CmdError::MustBuildRefineryFirst:
         case sim::CmdError::TargetIsTooClose:
         case sim::CmdError::Cooldown:
-        case sim::CmdError::None: break;
+        case sim::CmdError::None:
+        default: break;
     }
     if (!base) return {};
-    const std::string id = std::string("Alert_") + (race == 1 ? "Protoss" : race == 2 ? "Zerg" : "Terran") + base;
+    const std::string id = std::string(install_ids::kSoundAlertHead) + (race == 1 ? "Protoss" : race == 2 ? "Zerg" : "Terran") + base;
     return ctx.cat->find("CSound", id) ? id : std::string();
 }
 
@@ -289,23 +443,29 @@ void MatchSound::observe_units(const MatchContext& ctx, const CameraRig& camera,
     units_seeded = true;
 }
 
-void MatchSound::play_unit_events(const MatchContext& ctx, const CameraRig& camera, bool ticked) {
+void MatchSound::play_unit_events(const MatchContext& ctx, const CameraRig& camera, bool ticked, bool in_room) {
     if (!speaker) return;
     std::vector<std::uint32_t> played;
     if (ticked) observe_units(ctx, camera, played);
     for (const render::AudioSink::Cue& cue : cues.drain()) {
+        if (cue.unit < ctx.world.units().size() && ctx.cat) {
+            const Unit& at = ctx.world.units()[cue.unit];
+            if (play_event_data(*ctx.cat, at.catalog_id, cue.name, cue.data, in_room ? -1.0f : listener_distance(camera, at),
+                                in_room ? 0.0f : listener_pan(camera, at)))
+                continue;
+        }
         std::optional<data::UnitEvent> ev = classify_actor_cue(cue.name);
         if (!ev || cue.unit >= ctx.world.units().size()) continue;
         const Unit& cu = ctx.world.units()[cue.unit];
         if (cu.catalog_id.empty()) continue;
         const std::uint32_t key = (cue.unit << 2) | std::uint32_t(*ev);
         if (std::find(played.begin(), played.end(), key) != played.end()) continue;
-        speaker->play_event(cu.catalog_id, *ev, kCombatCueTrim, listener_distance(camera, cu));
+        keep_event_voice(speaker->play_event(cu.catalog_id, *ev, kCombatCueTrim, listener_distance(camera, cu)) > 0);
     }
 }
 
 void MatchSound::play_order(const MatchContext& ctx, const CameraRig& camera, std::uint32_t unit_id, data::UnitEvent ev, float gain) {
-    if (!speaker || unit_id == sim::kNoTarget || unit_id >= ctx.world.units().size()) return;
+    if (!speaker || !player_options().responses || unit_id == sim::kNoTarget || unit_id >= ctx.world.units().size()) return;
     const Unit& u = ctx.world.units()[unit_id];
     if (!u.alive || u.player != ctx.cfg.human_player || u.catalog_id.empty()) return;
     speaker->play_event(u.catalog_id, ev, gain, listener_distance(camera, u), listener_pan(camera, u));

@@ -47,6 +47,7 @@ struct Object {
 
 bool script_lifetime_old();
 bool trigger_rules_old();
+bool catalog_writes_old();
 
 class ObjectTypes {
   public:
@@ -118,6 +119,9 @@ struct Thread {
     std::uint32_t waited_by = 0;
     bool ai_time = false;
     bool begun = false;
+    bool by_event = false;
+    bool listed = true;
+    std::uint32_t event_batch = 0;
 
     bool live() const { return state != ThreadState::Done && state != ThreadState::Failed; }
 };
@@ -170,6 +174,7 @@ class Vm {
     bool first_run_version() const { return run_version_ == kFirstRunVersion; }
     void set_run_version(std::uint32_t v) { run_version_ = v; }
     bool trigger_rules() const { return run_version_ >= kTriggerRunVersion; }
+    bool catalog_writes() const { return run_version_ >= kCatalogRunVersion; }
     Value call_native(const std::string& native, std::vector<Value> args);
     bool bound(const std::string& native) const;
 
@@ -192,6 +197,7 @@ class Vm {
     Thread* thread(std::uint32_t id);
     void wake(std::uint32_t id);
     std::size_t live_threads() const;
+    std::vector<std::string> waiting() const;
     std::size_t begun_threads() const { return begun_; }
 
     Value& global_slot(int offset) { return globals_[std::size_t(offset)]; }
@@ -208,9 +214,12 @@ class Vm {
     std::size_t release_unreachable(const std::vector<std::int64_t>& extra_roots);
 
     void set_op_budget(std::uint64_t ops) { op_budget_ = ops; }
+    const std::vector<std::string>& unbound_calls() const { return unbound_calls_; }
     VmStats& stats() { return stats_; }
     const VmStats& stats() const { return stats_; }
     void note_error(const std::string& e);
+    void set_call_hook(std::function<void(const NativeInfo&, NativeCall&, bool)> h) { call_hook_ = std::move(h); }
+    const Value& global_at(std::size_t offset) const { return globals_[offset]; }
     void set_done_hook(std::function<void(Thread&)> h) { done_hook_ = std::move(h); }
     void set_begin_hook(std::function<bool(Thread&)> h) { begin_hook_ = std::move(h); }
     void set_end_hook(std::function<void(Thread&)> h) { end_hook_ = std::move(h); }
@@ -254,7 +263,7 @@ class Vm {
     std::vector<std::uint32_t> native_since_;
     std::vector<std::function<bool(NativeCall&)>> guards_;
     std::map<std::size_t, NativeFn> older_natives_;
-    std::uint32_t run_version_ = script_lifetime_old() ? kFirstRunVersion : trigger_rules_old() ? kNativesRunVersion : kRunVersion;
+    std::uint32_t run_version_ = script_lifetime_old() ? kFirstRunVersion : trigger_rules_old() ? kNativesRunVersion : catalog_writes_old() ? kTriggerRunVersion : kRunVersion;
     std::vector<Value> globals_;
     std::vector<std::shared_ptr<const std::string>> strings_;
     std::vector<Held> objects_;
@@ -267,6 +276,9 @@ class Vm {
     std::uint64_t op_budget_ = 2000000;
     Thread* current_ = nullptr;
     VmStats stats_;
+    std::vector<std::string> unbound_calls_;
+    std::vector<char> unbound_seen_;
+    std::function<void(const NativeInfo&, NativeCall&, bool)> call_hook_;
     std::function<void(Thread&)> done_hook_;
     std::function<bool(Thread&)> begin_hook_;
     std::function<void(Thread&)> end_hook_;

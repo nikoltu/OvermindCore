@@ -3,9 +3,11 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <utility>
 
 #include "omc/app/match_leave.hpp"
 #include "omc/app/menu_ahead.hpp"
+#include "omc/render/face_pose.hpp"
 
 #include "front_end_internal.hpp"
 #include "page_kit.hpp"
@@ -22,21 +24,32 @@ void FrontEnd::note_input(const render::InputState& in) {
     for (bool k : in.key_num) sig += k ? '1' : '0';
     const bool held = in.left_down || in.right_down || in.middle_down || in.key_pan_left || in.key_pan_right || in.key_pan_up || in.key_pan_down ||
                       in.key_orbit_left || in.key_orbit_right;
-    if (sig != host_.ui_input_sig || held || in.wheel != 0.0f || in.mouse_dx != 0.0f || in.mouse_dy != 0.0f || !in.text.empty() || !in.key_tokens.empty() ||
+    if (sig != host_.ui_input_sig || held || in.wheel != 0.0f || in.mouse_dx != 0.0f || in.mouse_dy != 0.0f || !in.text.empty() || !in.key_tokens.empty() || !in.key_again.empty() ||
         in.key_char)
         host_.ui_input_ms = glue_clock_ms_;
     host_.ui_input_sig = std::move(sig);
     std::snprintf(buf, sizeof buf, "%u %u %d%d%d%d%d %d", in.view_w, in.view_h, in.left_down, in.right_down, in.middle_down, in.left_pressed || in.left_released,
                   in.right_pressed || in.right_released, int(router_.top()));
-    if (held || in.wheel != 0.0f || !in.text.empty() || !in.key_tokens.empty() || in.key_char || in.quit || host_.ui_act_sig != buf) host_.ui_act_ms = glue_clock_ms_;
+    if (held || in.wheel != 0.0f || !in.text.empty() || !in.key_tokens.empty() || !in.key_again.empty() || in.key_char || in.quit || host_.ui_act_sig != buf) host_.ui_act_ms = glue_clock_ms_;
     host_.ui_act_sig = buf;
 }
 
 void FrontEnd::step_requests() {
+    if (const std::string mended = take_bank_mend(); !mended.empty()) fx_.toast(mended, true);
     if (!boot_screen_request().empty()) {
         std::string name;
         name.swap(boot_screen_request());
         if (!enter_screen(name)) std::fprintf(stderr, "overmindcore: --screen %s: not a screen the client can open on\n", name.c_str());
+    }
+    if (recordings_.start_log_wanted) {
+        recordings_.start_log_wanted = false;
+        std::string why;
+        if (recordings_.start_log && !resume_log(OrderLog(*recordings_.start_log), recordings_.loading_path, &why)) fx_.toast(why, true);
+    }
+    if (recordings_.load_anyway) {
+        recordings_.load_anyway = false;
+        std::string why;
+        if (!load_save(std::string(recordings_.load_asked_for), &why, true)) fx_.toast(why, true);
     }
     if (!recordings_.load_pending_path.empty()) {
         const std::string path = recordings_.load_pending_path;
@@ -67,6 +80,10 @@ void FrontEnd::step_requests() {
 bool FrontEnd::step_replay(const render::InputState& in, float dt_ms, std::vector<render::SceneInstance>& scene, render::Camera& cam) {
     const bool leave_old = leave_result_old();
     const bool panel = !leave_old && skirmish_->escape_closes_panel();
+    if (!in.quit && skirmish_->held_by_models()) {
+        prev_left_ = in.left_pressed;
+        return true;
+    }
     if (in.quit && !panel && (leave_old || !touch_back_opens_menu(0))) {
         if (leave_old) {
             release_match();
@@ -94,7 +111,15 @@ bool FrontEnd::step_replay(const render::InputState& in, float dt_ms, std::vecto
         if (hit == 3 && speed < static_cast<int>(GameClock::Speed::Faster)) skirmish_->request_speed(static_cast<GameClock::Speed>(speed + 1));
         if (hit) passed.left_pressed = passed.left_down = false;
     }
+    std::swap(scene, campaign_.scene_before);
+    const render::Camera cam_before = cam;
     const bool stays = skirmish_->step(passed, dt_ms, scene, cam) || leave_old;
+    if (stays && skirmish_->mission_hooks().hold.on) {
+        std::swap(scene, campaign_.scene_before);
+        cam = cam_before;
+        prev_left_ = in.left_pressed;
+        return true;
+    }
     if (panel && in.quit) quit_held_ = true;
     if (skirmish_ && (!stays || (leave_dialog_old() && (replay_complete() || skirmish_->outcome() != MatchResult::Outcome::Ongoing)))) {
         finish_watched_match();
@@ -120,8 +145,9 @@ float FrontEnd::hold_for_countdown(render::InputState& match_in, float dt_ms) {
 void FrontEnd::match_decided(bool stays, const render::InputState& in, std::vector<render::SceneInstance>& scene, render::Camera& cam) {
     host_.last_outcome = skirmish_->outcome();
     recordings_.watched_match.reset();
-    campaign_.keep_result(host_.last_outcome == MatchResult::Outcome::Victory, &skirmish_->statistics(), score_seat(0));
+    campaign_.keep_result(host_.last_outcome == MatchResult::Outcome::Victory, &skirmish_->statistics(), score_seat(0), &skirmish_->score());
     record_mission_win();
+    note_open_victory();
     if (campaign_.resumed_decided) recordings_.last_recorded_replay.clear();
     else {
         if (campaign_.mission_match && host_.last_outcome == MatchResult::Outcome::Victory) autosave("victory");
@@ -152,7 +178,37 @@ void FrontEnd::match_decided(bool stays, const render::InputState& in, std::vect
 }
 
 bool FrontEnd::step_match(const render::InputState& in, float dt_ms, std::vector<render::SceneInstance>& scene, render::Camera& cam) {
+    ModelHold& hold = skirmish_->mission_hooks().hold;
+    if (!hold.films && campaign_.mission_match) {
+        campaign_.films_asked.clear();
+        campaign_.held_picture.clear();
+        campaign_.held_quit = false;
+        if (campaign_.painted == CampaignFlow::Painted::Room) campaign_.painted = CampaignFlow::Painted::Other;
+        hold.films = [this] { return ModelHold::films_old() || portrait_films_begun(); };
+        if (!hold.on) hold.since = std::chrono::steady_clock::now();
+        hold.on = !hold.films() || hold.on;
+    }
     render::InputState match_in = in;
+    bool left = false;
+    if (skirmish_->held_by_models()) {
+        left = !step_held(in, dt_ms);
+        if (!left && campaign_.end_choice == EndGameChoice::None) {
+            open_from_menu(in);
+            return true;
+        }
+        match_in = render::InputState{};
+        match_in.view_w = in.view_w;
+        match_in.view_h = in.view_h;
+        dt_ms = 0.0f;
+        hold.on = false;
+        campaign_.held_quit = false;
+    }
+    match_in.quit = std::exchange(campaign_.held_quit, false) || match_in.quit;
+    if (campaign_.mission_match) campaign_.mission_match->look_ahead(models_, store_);
+    load_.effects_ahead.step(models_, store_);
+    const bool menu_before = skirmish_->pause_menu_open();
+    if (campaign_.mission_match) campaign_.mission_match->hold_sounds(skirmish_->paused());
+    walk_room(match_in);
     if (overlay_quit_held_) {
         if (in.quit) match_in.quit = false;
         else overlay_quit_held_ = false;
@@ -165,15 +221,53 @@ bool FrontEnd::step_match(const render::InputState& in, float dt_ms, std::vector
     if (escape && (layers.menu.help_open || layers.menu.social_open || layers.menu.chat_panel_open || layers.chat.open)) overlay_quit_held_ = true;
     const bool net_leave = net_window_input(match_in, dt_ms);
     const float match_dt = hold_for_countdown(match_in, dt_ms);
+    touch_guard(match_in);
     story_planet_input(match_in, dt_ms);
     story_dialog_input(match_in);
+    ending_input(match_in, dt_ms);
+    touch_cover();
     if (escape && !match_in.quit) overlay_quit_held_ = true;
-    const bool stays = !net_leave && skirmish_->step(match_in, match_dt, scene, cam);
+    if (campaign_.mission_match) campaign_.mission_match->step_faces();
+    else render::scene_faces().clear();
+    std::swap(scene, campaign_.scene_before);
+    const render::Camera cam_before = cam;
+    const bool stays = !left && !net_leave && skirmish_->step(match_in, match_dt, scene, cam);
+    if (stays && skirmish_->mission_hooks().hold.on) {
+        std::swap(scene, campaign_.scene_before);
+        cam = cam_before;
+        prev_left_ = in.left_pressed;
+        return true;
+    }
+    if (stays && menu_before && !skirmish_->pause_menu_open() && !menu_close_old()) {
+        overlay_quit_held_ = overlay_quit_held_ || in.quit;
+        touch_shut_ = touch_shut_ || in.left_down;
+    }
     report_bank_failure();
-    story_light();
-    story_camera(stays, cam);
-    story_screens(stays);
-    if (stays && skirmish_->story_scene_shown()) skirmish_->story_scene_frame(match_dt, scene, cam);
+    keep_purchase(dt_ms);
+    if (stays) keep_scene();
+    keep_awards();
+    const EndGameChoice choice = std::exchange(campaign_.end_choice, EndGameChoice::None);
+    if (campaign_.mission_match && (!stays || choice != EndGameChoice::None)) campaign_.mission_match->drop_held_voice();
+    if (campaign_.ending && (!stays || choice == EndGameChoice::Abort || skirmish_->outcome() != MatchResult::Outcome::Ongoing)) {
+        ending_finish();
+        prev_left_ = in.left_pressed; scene.clear(); cam = menu_ctl_.camera();
+        return true;
+    }
+    if (stays && (choice == EndGameChoice::Restart || choice == EndGameChoice::QuitCampaign)) {
+        end_mission(choice);
+        prev_left_ = in.left_pressed; scene.clear(); cam = menu_ctl_.camera();
+        return true;
+    }
+    if (stays && campaign_.story_cam && !room_models_ready(*skirmish_)) {
+        cam = *campaign_.story_cam;
+    } else {
+        story_light();
+        story_camera(stays, in.view_h ? float(in.view_w) / float(in.view_h) : 0.0f, cam);
+    }
+    story_screens(stays, in.view_w, in.view_h);
+    if (stays && skirmish_->story_scene_shown()) skirmish_->story_scene_frame(skirmish_->paused() && !campaign::native_switch("OMC_SCENE_MENU_CLOCK_OLD") ? 0.0f : match_dt, in.view_h ? float(in.view_w) / float(in.view_h) : 0.0f, scene, cam);
+    cam.story = stays && (skirmish_->story_view() || skirmish_->story_scene_shown());
+    story_sky(stays, scene, cam);
     if (host_.result_returned && !stays) {
         finish_returned_match();
         prev_left_ = in.left_pressed; scene.clear(); cam = menu_ctl_.camera();
@@ -208,26 +302,61 @@ bool FrontEnd::step_match(const render::InputState& in, float dt_ms, std::vector
         prev_left_ = in.left_pressed; scene.clear(); cam = menu_ctl_.camera();
         return true;
     }
+    if (router_.top() == ScreenId::InGame && side_map_over()) {
+        side_map_finish();
+        prev_left_ = in.left_pressed; scene.clear(); cam = menu_ctl_.camera();
+        return true;
+    }
     if (router_.top() == ScreenId::InGame && campaign_.mission_match && campaign_.mission_match->take_save_request()) autosave("script");
     if (router_.top() == ScreenId::InGame && !host_.result_returned && skirmish_->outcome() != MatchResult::Outcome::Ongoing) match_decided(stays, in, scene, cam);
+    if (choice == EndGameChoice::Abort && lost_mission_window()) {
+        shell::ShellCtx ctx{*this, settings_, fx_, router_};
+        ctx.leave_mission("Return to campaign");
+        release_match();
+        scene.clear(); cam = menu_ctl_.camera();
+        return true;
+    }
+    open_from_menu(in);
+    return true;
+}
+
+void FrontEnd::open_from_menu(const render::InputState& in) {
     if (settings_from_match_ && skirmish_ && router_.top() == ScreenId::PauseMenu && router_.follow("Options")) prev_left_ = in.left_pressed;
     if (recordings_.save_window != SaveWindow::None && skirmish_) open_saves_over_match(), prev_left_ = in.left_pressed;
     recordings_.save_window = SaveWindow::None;
     if (achievements_from_match_ && skirmish_ && router_.top() == ScreenId::PauseMenu && router_.follow("AchievementsButton")) prev_left_ = in.left_pressed;
     settings_from_match_ = achievements_from_match_ = false;
-    return true;
+}
+
+bool FrontEnd::step_held(const render::InputState& in, float dt_ms) {
+    const bool menu = skirmish_->pause_menu_open();
+    if (!in.quit) overlay_quit_held_ = false;
+    if (!menu && !overlay_quit_held_) campaign_.held_quit = campaign_.held_quit || in.quit;
+    settings_from_match_ = false;
+    prev_left_ = in.left_pressed;
+    const bool stays = skirmish_->held_frame(in, dt_ms);
+    if (menu && !skirmish_->pause_menu_open()) overlay_quit_held_ = in.quit;
+    if (campaign_.mission_match && (skirmish_->pause_menu_open() || !ModelHold::sounds_old())) campaign_.mission_match->hold_sounds(true);
+    return stays;
 }
 
 bool FrontEnd::step_loading(const render::InputState& in, float dt_ms, std::vector<render::SceneInstance>& scene, render::Camera& cam) {
     load_.loading_ms = load_.loading_frames < 1 && !load_.load_plan.planned ? 0.0f : load_.loading_ms + dt_ms;
+    if (load_.loading_ms <= 0.0f) load_.bar = 0.0f;
+    load_.step_ms += dt_ms;
     if (last_drawn_ != ScreenId::Loading) {
         fx_.on_screen_change();
         host_.ui.reset_screen();
         last_drawn_ = ScreenId::Loading;
     }
-    if (campaign_.rerun.running()) {
+    static const bool escape_old = std::getenv("OMC_LOAD_ESCAPE_OLD") != nullptr;
+    load_.quit_asked = load_.quit_asked || in.quit;
+    if (load_.worker.busy()) {
+        step_load(in.view_w, in.view_h);
+    } else if (campaign_.rerun.running()) {
+        load_.quit_asked = false;
         step_rerun(in);
-    } else if (in.quit) {
+    } else if (load_.quit_asked && (escape_old || !campaign_.camp_active)) {
         router_.cancel();
         if (router_.top() == ScreenId::Lobby) router_.replace(lobby_.setup_screen);
         leave_mission();
@@ -244,8 +373,18 @@ bool FrontEnd::step_loading(const render::InputState& in, float dt_ms, std::vect
             }
         }
     }
+    if (!campaign_.rerun.running()) load_.bar = load_bar(load_.bar, load_.load_plan.done, load_.load_plan.steps.size(), load_.step_ms, dt_ms);
+    if (router_.top() != ScreenId::Loading) load_.quit_asked = false;
     if (router_.top() != ScreenId::Loading && !skirmish_) drop_pending_replay();
     prev_left_ = in.left_pressed;
+    if (router_.top() == ScreenId::InGame && skirmish_ && !campaign::native_switch("OMC_FIRST_FRAME_OLD")) {
+        render::InputState quiet;
+        quiet.view_w = in.view_w;
+        quiet.view_h = in.view_h;
+        quiet.mouse_x = in.mouse_x;
+        quiet.mouse_y = in.mouse_y;
+        return step_match(quiet, 0.0f, scene, cam);
+    }
     scene.clear();
     cam = menu_ctl_.camera();
     return true;
@@ -294,7 +433,7 @@ std::optional<bool> FrontEnd::step_shell(const render::InputState& in, float dt_
         idle.view_h = in.view_h;
         std::vector<render::SceneInstance> dropped;
         render::Camera held = cam;
-        skirmish_->step(idle, dt_ms, dropped, held);
+        skirmish_->step(idle, lost_mission_window() ? 0.0f : dt_ms, dropped, held);
     }
     if (!shell_input(in, dt_ms, esc)) return std::nullopt;
     if (host_.result_kept && !router_.contains(ScreenId::GameResult)) {
@@ -379,7 +518,7 @@ bool FrontEnd::step_screen(const render::InputState& in, float dt_ms,
     if (escape_quiet_ms_ >= kEscapeGapMs) escape_shut_ = false;
     const auto match_screen = [](ScreenId id) { return id == ScreenId::InGame || id == ScreenId::PauseMenu || id == ScreenId::ReplayControls; };
     const ScreenId before = router_.top();
-    const bool mission = (campaign_.camp_active || mission_running()) && (match_screen(before) || before == ScreenId::Loading);
+    const bool mission = (match_screen(before) || before == ScreenId::Loading) && (campaign_.camp_active || (!load_.worker.busy() && mission_running()));
     render::InputState seen = in;
     if (escape_shut_) seen.quit = false;
     const bool more = step_top(seen, dt_ms, scene, cam);
@@ -391,11 +530,19 @@ bool FrontEnd::step_screen(const render::InputState& in, float dt_ms,
 
 bool FrontEnd::step_top(const render::InputState& in, float dt_ms,
                         std::vector<render::SceneInstance>& scene, render::Camera& cam) {
+    cam.story = false;
     host_.cursor_x = in.mouse_x;
     host_.cursor_y = in.mouse_y;
     if (dt_ms > 0.0f) glue_clock_ms_ += double(dt_ms);
     note_input(in);
     release_menu_caches();
+    if (load_.worker.busy()) {
+        if (router_.top() == ScreenId::Loading) {
+            lobby_.pump_while_loading(load_.load_plan.done, load_.load_plan.steps.size());
+            return step_loading(in, dt_ms, scene, cam);
+        }
+        load_.worker.settle();
+    }
     menu_ahead_frame(in.view_w, in.view_h);
     net_frame();
     step_requests();

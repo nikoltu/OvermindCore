@@ -22,11 +22,14 @@ enum class HudButtonId : std::uint8_t {
     Wireframe, Portrait, Progress,
     Hero0, Hero1, Hero2, Hero3, Hero4, Hero5, Hero6, Hero7,
     Tip0, Tip1, Tip2, Tip3, Tip4, Tip5,
+    TouchPlus,
+    Alert0, Alert1, Alert2, Alert3, Alert4, Alert5,
     Count
 };
 
 inline constexpr int kHudHeroButtons = 8;
 inline constexpr int kHudTipButtons = 6;
+inline constexpr int kHudAlertButtons = 6;
 
 const char* hud_button_name(HudButtonId id);
 

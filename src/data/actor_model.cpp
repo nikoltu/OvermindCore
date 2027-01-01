@@ -61,8 +61,8 @@ std::string unit_actor_id(const Catalog& cat, const std::string& token) {
     static const std::string kFly = "Flying";
     if (cat.find("CActorUnit", token)) return token;
     if (!std::getenv("OMC_NO_BIRTH_ACTOR") && !token.empty()) {
-        static std::map<std::pair<const Catalog*, std::string>, std::string> cache;
-        const auto key = std::make_pair(&cat, token);
+        static thread_local std::map<std::pair<std::uint64_t, std::string>, std::string> cache;
+        const auto key = std::make_pair(cat.data_stamp(), token);
         if (auto it = cache.find(key); it != cache.end()) {
             if (!it->second.empty()) return it->second;
         } else {
@@ -127,11 +127,15 @@ std::array<float, 3> resolve_model_scale(const Catalog& cat, const std::string& 
     return out;
 }
 
+std::string unit_model_id(const Catalog& cat, const std::string& unit_name) {
+    const std::string unit = unit_actor_id(cat, unit_name);
+    const std::optional<std::string> am = cat.scalar("CActorUnit", unit, "Model");
+    return !am || am->empty() || am->find("##unitName##") != std::string::npos ? unit : *am;
+}
+
 std::array<float, 3> resolve_unit_model_scale(const Catalog& cat, const std::string& unit_name) {
     if (unit_name.empty()) return {1.0f, 1.0f, 1.0f};
-    const std::string unit = unit_actor_id(cat, unit_name);
-    std::optional<std::string> am = cat.scalar("CActorUnit", unit, "Model");
-    return resolve_model_scale(cat, (!am || am->empty() || am->find("##unitName##") != std::string::npos) ? unit : *am);
+    return resolve_model_scale(cat, unit_model_id(cat, unit_name));
 }
 
 std::string resolve_unit_squib_type(const Catalog& cat, const std::string& unit_name) {

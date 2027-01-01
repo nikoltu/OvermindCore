@@ -1,5 +1,6 @@
 #pragma once
 
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -8,6 +9,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "omc/campaign/texture_words.hpp"
 #include "omc/data/environment.hpp"
 #include "omc/formats/m3.hpp"
 
@@ -22,6 +24,13 @@ class TextureDefs;
 }
 
 namespace omc::app {
+
+bool room_models_old();
+
+class ModelAttempt;
+struct ModelWaits;
+
+enum class ModelUse : std::uint8_t { Unit, Weapon, Effect, Beam, Death };
 
 class MeleeModels {
 public:
@@ -69,6 +78,7 @@ public:
     };
     const std::vector<BurnState>& burn_states(casc::Storage& store, const std::string& unit_id);
     const formats::Model* cmodel(casc::Storage& store, const std::string& cmodel_id);
+    const formats::Model* sky_model(casc::Storage& store, const std::string& model_id);
     const formats::Model* effect_cmodel(casc::Storage& store, const std::string& cmodel_id);
     struct Glazed {
         const formats::Model* model = nullptr;
@@ -78,7 +88,9 @@ public:
     struct TexturePick {
         std::string id, slot, file;
     };
-    const formats::Model* textured_model(casc::Storage& store, const formats::Model& body, const std::vector<TexturePick>& picks);
+    const formats::Model* textured_model(casc::Storage& store, const formats::Model& body, const std::vector<TexturePick>& picks,
+                                         const std::string& token = {});
+    const formats::Model* dressed_model(casc::Storage& store, const formats::Model& body, const std::string& token, const std::string& expression, std::uint32_t pick);
     BeamModel actor_beam_model(casc::Storage& store, const std::string& beam_actor_id);
     const formats::Model* death_model(casc::Storage& store, const std::string& actor_model_id, unsigned pick = 0);
     const formats::Model* scaffold_model(casc::Storage& store, const std::string& actor_model_id, float scale[3]);
@@ -109,6 +121,7 @@ public:
         float znear = 0.0f;
         float zfar = 0.0f;
         float dof_focus = 0.0f, dof_start = 0.0f, dof_end = 0.0f, dof_amount = 0.0f;
+        formats::M3AnimRef dof_ref[4];
         data::EnvLight light;
         bool ok = false;
         bool cutscene_anims = false;
@@ -118,7 +131,12 @@ public:
     const Portrait* portrait(casc::Storage& store, const std::string& unit_id);
     const Portrait* camera_model(casc::Storage& store, const std::string& model_id, const std::string& light_id, const std::string& camera = std::string());
     const Portrait* cutscene_model(casc::Storage& store, const std::string& model_id, const std::string& light_id);
-    const Portrait* speaker_portrait(casc::Storage& store, const std::string& unit_id, const std::string& model_id);
+    const Portrait* speaker_portrait(casc::Storage& store, const std::string& unit_id, const std::string& model_id, const std::string& camera = std::string());
+    struct Focus {
+        float focus = 0.0f, start = 0.0f, end = 0.0f, amount = 0.0f;
+    };
+    static Focus camera_focus(const Portrait& p, std::uint32_t seq, float time_ms);
+    static Focus portrait_focus(const Portrait& p, const std::string& sequence, float time_ms);
     static float story_fovy(const Portrait& p, std::uint32_t seq, float time_ms);
     const Portrait* scene_model(casc::Storage& store, const std::string& path, const std::vector<std::string>& anim_files);
 
@@ -133,6 +151,7 @@ public:
 private:
     void resolve_one(casc::Storage& store, const std::string& token);
     bool apply_type_anims(casc::Storage& store, const std::string& token);
+    bool apply_type_anims(casc::Storage& store, const std::string& token, const std::string& key);
     std::map<std::string, std::vector<TypeAnim>> type_anims_;
     std::map<std::string, formats::Model> anim_base_;
     data::Catalog& catalog(casc::Storage& store);
@@ -167,6 +186,15 @@ private:
     };
     std::map<std::pair<const formats::Model*, std::string>, TexturedSlot> textured_;
     std::unique_ptr<campaign::TextureDefs> texture_defs_;
+    struct Wardrobe {
+        std::string model;
+        std::vector<std::string> groups, pictures;
+        bool listed = false;
+        std::vector<campaign::TextureDeclare> declares;
+    };
+    Wardrobe& wardrobe(casc::Storage& store, const std::string& token);
+    std::map<std::string, Wardrobe> wardrobes_;
+    std::vector<std::string> layer_pictures_;
     std::map<std::string, std::string> weapon_beam_;
     std::map<std::string, std::vector<BurnState>> burn_;
     std::map<std::string, formats::Model> burn_models_;
@@ -197,6 +225,17 @@ public:
     std::size_t memory_bytes(std::size_t* count) const;
     bool prefetch(casc::Storage& store, const std::string& token);
     bool prefetch_portrait(casc::Storage& store, const std::string& unit_id);
+    bool camera_ready(casc::Storage& store, const std::string& model_id, const std::string& light_id, const std::string& camera = std::string(), bool late = false);
+    bool build_ready(casc::Storage& store, const std::string& token), variation_ready(casc::Storage& store, const std::string& token, unsigned pick);
+    bool let_go(const std::string& key, bool late), given_up(const std::string& key) const, unit_late(casc::Storage& store, const std::string& token);
+    bool scene_ready(casc::Storage& store, const std::string& path, const std::vector<std::string>& anim_files, bool late = false);
+    bool speaker_ready(casc::Storage& store, const std::string& unit_id, const std::string& model_id, const std::string& camera = std::string());
+    bool unit_ready(casc::Storage& store, const std::string& token, std::size_t limit_bytes = 0);
+    bool effect_ready(casc::Storage& store, ModelUse use, const std::string& id, unsigned pick, std::vector<const formats::Model*>& made);
+    bool missing_unit(const std::string& token) const;
+    void let_go_waits();
+    std::shared_ptr<void> aside(std::function<void()> run);
+    bool aside_done(const std::shared_ptr<void>& job);
 
 private:
     data::Catalog* shared_catalog_ = nullptr;
@@ -214,6 +253,10 @@ private:
     mutable std::size_t weighed_count_ = 0, weighed_bytes_ = 0;
     std::unique_ptr<data::Catalog> catalog_;
     bool catalog_ready_ = false;
+    bool attempt(const std::string& key, const std::function<void(ModelAttempt&)>& run);
+    bool story_ids_apart(casc::Storage& store, const std::vector<std::string>& roots);
+    bool story_catalog_apart(casc::Storage& store, const std::vector<std::string>& roots, bool glue = false);
+    std::unique_ptr<ModelWaits> waits_;
 };
 
 }

@@ -54,6 +54,7 @@ public:
     }
 
 private:
+    friend struct StateBytes;
     std::vector<Scan> scans_;
 };
 

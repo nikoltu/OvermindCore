@@ -1,4 +1,5 @@
 #include "omc/data/environment.hpp"
+#include "omc/core/env_once.hpp"
 #include "omc/core/xml.hpp"
 #include "omc/data/catalog.hpp"
 
@@ -93,6 +94,44 @@ static void apply_light_frame(const XmlNode& frame, EnvLight& out) {
     }
 }
 
+static std::map<int, std::vector<const XmlNode*>> light_frames(const Catalog& cat, const std::string& light_id) {
+    static const bool kLastOnly = std::getenv("OMC_LIGHT_LAST_FRAME_OLD") != nullptr;
+    std::map<int, std::vector<const XmlNode*>> out;
+    auto collect = [&](const auto& nodes, bool last_only) {
+        for (const XmlNode& c : nodes) {
+            if (c.name != "ToDInfoArray") continue;
+            bool populated = !c.children.empty();
+            for (const auto& kv : c.attrs)
+                if (kv.first != "index") populated = true;
+            const int index = std::atoi(c.attr_or("index", "0").c_str());
+            if (!populated || index < 0) continue;
+            if (last_only) out[index].clear();
+            out[index].push_back(&c);
+        }
+    };
+    static const bool kWithParents = std::getenv("OMC_LIGHT_WITH_PARENTS") != nullptr;
+    if (kWithParents) {
+        for (const std::vector<XmlNode>* usual : {cat.tag_default_nodes("CLight"), cat.tag_default_indexed_nodes("CLight")})
+            if (usual) collect(*usual, false);
+        collect(cat.resolved("CLight", light_id), false);
+        return out;
+    }
+    collect(cat.resolved("CLight", light_id), true);
+    if (kLastOnly) return out;
+    const std::map<int, std::vector<const XmlNode*>> inherited = std::move(out);
+    out.clear();
+    collect(cat.find("CLight", light_id)->own, false);
+    for (const auto& [index, nodes] : inherited) out.emplace(index, nodes);
+    return out;
+}
+
+std::string light_for_level(const Catalog& cat, const std::string& light_id, int lighting_level) {
+    const char* const below = OMC_ENV_ONCE("OMC_LOW_LIGHTS");
+    if (!below || lighting_level >= std::atoi(below)) return light_id;
+    const std::string low = light_id + "_Low";
+    return cat.find("CLight", low) ? low : light_id;
+}
+
 EnvLight resolve_environment_light(const Catalog& cat, const std::string& tileset) {
     EnvLight out;
 
@@ -109,42 +148,25 @@ EnvLight resolve_environment_light(const Catalog& cat, const std::string& tilese
     if (!cat.find("CLight", out.light_id)) return out;
     out.found = true;
 
-    const XmlNode* frame = nullptr;
-    for (const XmlNode& c : cat.resolved("CLight", out.light_id)) {
-        if (c.name != "ToDInfoArray") continue;
-        const std::string idx = c.attr_or("index", "0");
-        if (!(idx.empty() || idx == "0")) continue;
-        bool populated = !c.children.empty();
-        for (const auto& kv : c.attrs)
-            if (kv.first != "index") populated = true;
-        if (populated) frame = &c;
-    }
-    if (!frame) return out;
-
-    apply_light_frame(*frame, out);
+    const std::map<int, std::vector<const XmlNode*>> frames = light_frames(cat, out.light_id);
+    const auto day = frames.find(0);
+    if (day == frames.end()) return out;
+    for (const XmlNode* frame : day->second) apply_light_frame(*frame, out);
     return out;
 }
 
 std::vector<EnvLight> environment_day_frames(const Catalog& cat, const std::string& light_id) {
-    std::map<int, const XmlNode*> frames;
-    if (cat.find("CLight", light_id))
-        for (const XmlNode& c : cat.resolved("CLight", light_id)) {
-            if (c.name != "ToDInfoArray") continue;
-            bool populated = !c.children.empty();
-            for (const auto& kv : c.attrs)
-                if (kv.first != "index") populated = true;
-            const int index = std::atoi(c.attr_or("index", "0").c_str());
-            if (populated && index >= 0) frames[index] = &c;
-        }
+    std::map<int, std::vector<const XmlNode*>> frames;
+    if (cat.find("CLight", light_id)) frames = light_frames(cat, light_id);
     std::vector<EnvLight> out;
     if (frames.empty()) return out;
     EnvLight first;
     first.found = true;
     first.light_id = light_id;
-    apply_light_frame(*frames.begin()->second, first);
-    for (const auto& [index, frame] : frames) {
+    for (const XmlNode* frame : frames.begin()->second) apply_light_frame(*frame, first);
+    for (const auto& [index, nodes] : frames) {
         out.push_back(first);
-        apply_light_frame(*frame, out.back());
+        for (const XmlNode* frame : nodes) apply_light_frame(*frame, out.back());
     }
     return out;
 }

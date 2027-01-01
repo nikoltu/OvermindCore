@@ -59,6 +59,11 @@ struct MatchContext {
     std::vector<std::uint32_t> selection;
     GameClock clock;
     double clock_ms = 0.0;
+    PlayerCatalogs& player_catalogs = match.player_catalogs();
+};
+
+struct PlayerView : PlayerCatalogScope {
+    PlayerView(const MatchContext& ctx, std::int32_t player) : PlayerCatalogScope(ctx.player_catalogs, ctx.cat, ctx.world, player) {}
 };
 
 }

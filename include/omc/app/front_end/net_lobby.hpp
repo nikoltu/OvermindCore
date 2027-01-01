@@ -50,6 +50,8 @@ struct NetLobby {
     void seat_config(MeleeGameConfig& cfg, bool replay, bool mission);
     void attach(MeleeGame& game, const data::Catalog& cat);
     void finish(MeleeGame* game);
+    void pump();
+    void pump_while_loading(std::size_t done, std::size_t steps);
     bool window(shell::Pass pass, std::uint32_t view_w, std::uint32_t view_h, const render::InputState* in, std::vector<std::uint8_t>* out, float dt_ms,
                 shell::Rect* covered, const shell::Faces& faces, ShellFx& fx);
 

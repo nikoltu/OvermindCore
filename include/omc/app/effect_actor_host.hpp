@@ -60,6 +60,7 @@ struct EffectActor {
     bool held = false;
     bool script = false;
     std::uint64_t script_key = 0;
+    std::uint64_t serial = 0;
     float z = 0.0f;
     float yaw = 0.0f;
     bool yaw_set = false;
@@ -113,9 +114,11 @@ public:
     void set_unit_send(UnitSend send) { unit_send_ = std::move(send); }
     bool bound() const { return cat_ != nullptr; }
     void take_unit_looks(const sim::World& w, std::vector<render::ActorInstance>& units);
+    bool ref_send(const std::string& name, std::uint32_t unit, const std::string& message);
     using DropTable = std::map<std::string, std::map<std::string, std::size_t>>;
     DropTable dropped(const sim::World& w) const;
     void observe(const sim::World& w, float dt_ms, bool ticked = true);
+    void clear_loose();
     const UnitLook* look(std::uint32_t unit) const {
         if (looks_.empty()) return nullptr;
         auto it = looks_.find(unit);
@@ -132,6 +135,7 @@ public:
     std::size_t skipped_filters() const { return skipped_filters_; }
     std::size_t skipped_families() const { return skipped_families_; }
     std::size_t action_damages() const { return action_damages_; }
+    std::vector<std::pair<std::uint32_t, render::ActorEventRule>> sounds_sent;
     std::vector<ActionReaction> take_reactions() { return std::move(reactions_); }
     std::uint64_t script_model_create(const std::string& cmodel);
     bool script_model_send(std::uint64_t key, const std::string& message);
@@ -158,6 +162,13 @@ private:
     void watch_jumps(const sim::World& w);
     std::vector<render::ActorEventRule> rules_of(const std::string& actor, const std::string& family) const;
     void cue_sound_actor(const std::string& actor);
+    struct RefTarget {
+        std::uint64_t serial = 0;
+        std::uint32_t unit = sim::kNoTarget;
+    };
+    std::map<std::string, RefTarget> refs_;
+    void take_refs(std::vector<render::ActorEventRule>& sent, std::uint64_t serial, std::uint32_t unit);
+    bool tell(EffectActor& a, const std::vector<std::string>& words);
     const std::string& name_of(std::unordered_map<std::uint32_t, std::string>& map, const char* family,
                                std::uint32_t tag) const;
     void model_events(EffectActor& a, int seq_before, float t_before);

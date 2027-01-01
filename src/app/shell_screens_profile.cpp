@@ -1,3 +1,4 @@
+#include "omc/app/setting_trouble.hpp"
 #include "omc/app/shell_screens.hpp"
 
 #include <algorithm>
@@ -59,7 +60,7 @@ bool screen_profile(Ui& ui, ShellCtx& ctx) {
         Opts o;
         o.hint = "Letters, digits, space and - _ . ; up to 24.";
         if (ui.text_field("profile/name", ui.at(L::kNameField), name, 24, "PLAYER", o)) {
-            if (!ctx.settings.set_profile_name(clean_name(name))) ctx.fx.toast("Setting could not be saved", true);
+            if (!ctx.settings.set_profile_name(clean_name(name))) ctx.fx.toast(setting_trouble(), true);
         }
     }
 
@@ -71,7 +72,7 @@ bool screen_profile(Ui& ui, ShellCtx& ctx) {
         Opts o;
         o.hint = "The race the setup offers you first; it also picks the default portrait.";
         if (ui.segmented("profile/race", ui.at(L::kTerranZergProtossRandom), {"Terran", "Zerg", "Protoss", "Random"}, cell, o)) {
-            if (!ctx.settings.set_profile_race(kRaceCells[cell])) ctx.fx.toast("Setting could not be saved", true);
+            if (!ctx.settings.set_profile_race(kRaceCells[cell])) ctx.fx.toast(setting_trouble(), true);
         }
     }
 
@@ -201,14 +202,14 @@ bool screen_portraits(Ui& ui, ShellCtx& ctx) {
     d.hotkey = 'W';
     d.hint = "Use the worker of your race as the portrait.";
     if (ui.button("pick/default", ui.at(L::kUseRaceDefault), "Use race default", ButtonKind::Normal, d)) {
-        if (!ctx.settings.set_profile_portrait("")) ctx.fx.toast("Setting could not be saved", true);
+        if (!ctx.settings.set_profile_portrait("")) ctx.fx.toast(setting_trouble(), true);
         ctx.router.cancel();
         return true;
     }
     Opts s;
     s.hint = "Use this portrait.";
     if (ui.button("pick/select", ui.at(L::kSelect), "Select", ButtonKind::Primary, s) || confirm_now) {
-        if (!ctx.settings.set_profile_portrait(chosen.format())) ctx.fx.toast("Setting could not be saved", true);
+        if (!ctx.settings.set_profile_portrait(chosen.format())) ctx.fx.toast(setting_trouble(), true);
         ctx.router.cancel();
         return true;
     }

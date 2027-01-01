@@ -9,14 +9,27 @@
 #include <utility>
 #include <vector>
 
+#include "omc/campaign/actor_births.hpp"
+#include "omc/campaign/computer_forms.hpp"
+#include "omc/campaign/unit_thinking.hpp"
+#include "omc/rules/player_catalog.hpp"
 #include "omc/script/state.hpp"
+#include "omc/sim/world_state.hpp"
+
+namespace omc::script {
+class Vm;
+}
 
 namespace omc::campaign {
+
+bool relative_point_old(const script::Vm& vm);
 
 inline bool native_switch(const char* name) {
     const char* e = std::getenv(name);
     return e && *e && *e != '0';
 }
+
+bool unload_command_old();
 
 struct ScriptAlert {
     std::int64_t seq = 0;
@@ -43,6 +56,27 @@ struct UnitWatch {
     bool alive = true;
     int cast_ability = -1;
     bool cast_done = false;
+    bool aloft = false;
+    std::uint8_t unloading = 0;
+};
+
+struct SaidStage {
+    std::int64_t unit = 0;
+    std::string ability;
+    int stage = 0;
+};
+
+struct StepCasts {
+    std::vector<sim::TapCast> casts;
+    std::vector<sim::TapStage> stages;
+    std::vector<SaidStage> said;
+};
+
+struct StageWatch {
+    int waiting = -1;
+    int running = -1;
+    bool walked = false;
+    bool channel = false;
 };
 
 struct AttackSeen {
@@ -60,11 +94,20 @@ struct RegionUnit {
     double x = 0, y = 0;
 };
 
+std::string catalog_value_key(const std::string& family, const std::string& entry, const std::string& path, std::int64_t player);
+
+struct NoiseWord {
+    std::int64_t host = 0;
+    std::string actor, message;
+};
+
 struct NativeState {
+    std::string mission;
     std::map<std::int64_t, std::string> ping_tooltips;
 
     std::vector<ScriptAlert> alerts;
     std::int64_t alert_seq = 0;
+    std::int64_t effects_cleared = 0;
 
     std::map<std::int64_t, UnitInfoText> info_text;
     std::array<int, 16> player_color{{-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}};
@@ -97,8 +140,20 @@ struct NativeState {
     std::int64_t time_paused = 0;
     bool seed_locked = false;
     int speed_minimum = 0;
+    std::map<std::string, std::int64_t> award_counts;
 
     std::set<std::pair<int, int>> muted_channels;
+    std::map<std::uint32_t, StageWatch> stages;
+
+    bool targeting = false;
+    std::map<std::uint32_t, std::uint32_t> targets;
+    std::map<std::uint32_t, std::string> forms;
+    std::map<std::uint32_t, std::uint32_t> warps;
+    ComputerForms computer_forms;
+    UnitThinking thinking;
+    app::PlayerCatalogs player_catalogs;
+    ActorRefs refs;
+    std::vector<NoiseWord> noise_words;
 
     bool has_more() const;
     void save(script::StateWriter& w) const;

@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <string>
 
+#include "omc/app/setting_trouble.hpp"
 #include "omc/app/display_question.hpp"
 #include "omc/app/front_end.hpp"
 #include "omc/app/overlay_draw.hpp"
@@ -89,7 +90,7 @@ bool FrontEnd::store_display(const DisplayWish& w) {
         ok = settings_.set(kDisplayWindowHeightKey, std::to_string(w.window_h)) && ok;
     }
     apply_performance_settings();
-    if (!ok) fx_.toast("Setting could not be saved", true);
+    if (!ok) fx_.toast(setting_trouble(), true);
     return ok;
 }
 

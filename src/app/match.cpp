@@ -147,6 +147,11 @@ void Match::tick(MatchRules& rules) {
                 cast_policy_->prime_autocast(world_, cfg_.human_slots[i], slot_primed_[i]);
             autocast_primed_ = slot_primed_.empty() ? 0 : slot_primed_[0];
         }
+        if (cfg_.mission) {
+            if (autocast_primed_ == 0 || others_primed_.size() != players_) others_primed_.assign(players_, 0);
+            for (int p = 0; p < int(players_); ++p)
+                if (!is_human(p) && autocasts(p)) cast_policy_->prime_autocast(world_, p, others_primed_[std::size_t(p)]);
+        }
     }
     {
         OMC_PROF_SCOPE("st.world");
@@ -197,6 +202,10 @@ void Match::tick(MatchRules& rules) {
             else if (world_.tick() % 4 == 0)
                 cast_policy_->run_autocast(world_, h);
         }
+        for (int p = 0; cfg_.mission && p < int(players_); ++p) {
+            if (is_human(p) || !autocasts(p) || (!world_.scan_phase() && world_.tick() % 4 != 0)) continue;
+            record_ai_writes(p, [&] { cast_policy_->run_autocast(world_, p, world_.scan_phase()); });
+        }
     }
     {
         LogRecorder::Mute mute(recorder());
@@ -236,6 +245,11 @@ bool Match::is_human(std::int32_t player) const {
     if (player < 0) return false;
     if (cfg_.human_slots.empty()) return player == cfg_.human_player;
     return std::find(cfg_.human_slots.begin(), cfg_.human_slots.end(), int(player)) != cfg_.human_slots.end();
+}
+
+bool Match::autocasts(std::int32_t player) const {
+    static const bool kOld = std::getenv("OMC_MISSION_AUTOCAST_OLD") != nullptr;
+    return is_human(player) || (!kOld && cfg_.mission && player >= 0);
 }
 
 std::vector<int> Match::humans() const {
@@ -325,7 +339,7 @@ bool Match::admitted(const TimedOrder& t) const {
         const std::int64_t minerals = c.mineral_cost * n, gas = c.gas_cost * n;
         constexpr std::int64_t most = std::numeric_limits<std::int32_t>::max();
         if (minerals < 0 || gas < 0 || minerals > most || gas > most) return false;
-        return MeleeCommands::can_train(world_, t.unit_id, c.proto, int(minerals), int(gas), MeleeCommands::kPendingCap)
+        return MeleeCommands::can_train(world_, t.unit_id, c.proto, int(minerals), int(gas), MeleeCommands::kPendingCap, int(n))
             .allowed();
     }
     return true;

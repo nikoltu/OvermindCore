@@ -1,4 +1,5 @@
 #include "scene_internal.hpp"
+#include "clip_blend.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -57,6 +58,21 @@ int glow_plane(const formats::M3Layer& L) {
     }
 }
 
+bool lacks_diffuse(const formats::M3Material& mat) {
+    return std::none_of(mat.layers.begin(), mat.layers.end(), [](const formats::M3Layer& L) { return L.usage == "Diffuse"; });
+}
+
+bool black_base(const formats::Model& m, int mi, bool diffuse_gone) {
+    static const bool kWhiteOld = std::getenv("OMC_UNSHADED_BASE_WHITE_OLD") != nullptr;
+    static const bool kShadedBlack = std::getenv("OMC_SHADED_BASE_BLACK") != nullptr;
+    if (mi < 0 || std::size_t(mi) >= m.materials.size()) return false;
+    const formats::M3Material& mat = m.materials[std::size_t(mi)];
+    if (formats::material_is_additive(mat)) return true;
+    if (mat.blend_mode == formats::kBlendMod || mat.blend_mode == formats::kBlendMod2x || (!diffuse_gone && !lacks_diffuse(mat))) return false;
+    const bool glows = std::any_of(mat.layers.begin(), mat.layers.end(), [](const formats::M3Layer& L) { return L.usage == "Emissive" || L.usage == "Emissive2"; });
+    return glows && ((mat.flags & 0x10u) != 0 ? !kWhiteOld : kShadedBlack);
+}
+
 bool emis_op_old() {
     static const bool old = std::getenv("OMC_EMIS_OP_OLD") != nullptr;
     return old;
@@ -94,8 +110,7 @@ bool zero_mask_hidden(const SceneInstance& inst, int mi) {
     if (!zl || zl->raw_record.empty() || zl->anim.midtone_offset > 0.0f) return false;
     float b = zl->anim.bright_mult;
     if (zl->anim.bright_mult_flags != 0 && inst.seq >= 0)
-        animated_layer_field(*inst.model, std::uint32_t(inst.seq), zl->anim.bright_mult_interp, zl->anim.bright_mult_flags, zl->anim.bright_mult_id, inst.time_ms, 1,
-                             &zl->anim.bright_mult, &b, glayers(inst));
+        layer_field_now(inst, zl->anim.bright_mult_interp, zl->anim.bright_mult_flags, zl->anim.bright_mult_id, 1, &zl->anim.bright_mult, &b);
     return b <= 0.0f;
 }
 
@@ -202,6 +217,39 @@ void layer_uv_place(const float til[2], float angle, const float off[2], float o
 bool diffuse_uv_centred(const formats::M3Layer& L) {
     static const bool on = std::getenv("OMC_DIFFUSE_UV_CENTRE") != nullptr;
     return on && L.word40 != 5 && (L.word40 < 16 || L.word40 > 18);
+}
+
+std::uint32_t decal_rules(const formats::Model& m, int mi) {
+    static const bool kOld = std::getenv("OMC_DECAL_PLAIN_OLD") != nullptr;
+    if (kOld || mi < 0 || std::size_t(mi) >= m.materials.size()) return 0u;
+    const formats::M3Material& mat = m.materials[std::size_t(mi)];
+    for (const formats::M3Layer& L : mat.layers) {
+        if (L.usage != "Decal") continue;
+        static constexpr std::uint32_t kOps[] = {1u, 2u, 3u, 0u, 0u, 0u, 4u};
+        const std::uint32_t op = mat.decal_op < 7u ? kOps[mat.decal_op] : 0u;
+        return ((L.word40 == 0 ? 1u : 0u) | (op << 1)) << 18;
+    }
+    return 0u;
+}
+
+bool decal_changes(const formats::M3Layer& L) {
+    static const bool kOld = std::getenv("OMC_DECAL_PLAIN_OLD") != nullptr;
+    return !kOld && L.usage == "Decal" &&
+           (L.word44 != 1 || L.anim.bright_mult != 1.0f || L.anim.midtone_offset != 0.0f || L.anim.brightness != 1.0f || (L.word36 & 0x10u) != 0);
+}
+
+void decal_bake(const formats::M3Layer& L, std::vector<std::uint8_t>& rgba) {
+    for (std::size_t px = 0; px + 3 < rgba.size(); px += 4) {
+        float c[4];
+        for (int k = 0; k < 4; ++k) c[k] = float(rgba[px + std::size_t(k)]) / 255.0f;
+        if (L.word44 == 0) c[3] = 1.0f;
+        if (L.word44 >= 2 && L.word44 <= 5) c[0] = c[1] = c[2] = c[3] = c[L.word44 == 2 ? 3 : L.word44 - 3];
+        c[3] *= L.anim.brightness;
+        for (int k = 0; k < 4; ++k) {
+            const float v = ((L.word36 & 0x10u) != 0 ? 1.0f - c[k] : c[k]) * L.anim.bright_mult + L.anim.midtone_offset;
+            rgba[px + std::size_t(k)] = std::uint8_t(std::lround(std::clamp(v, 0.0f, 1.0f) * 255.0f));
+        }
+    }
 }
 
 bool material_uv_xform(const formats::Model& m, int mi, int seq, float time_ms, float out[3], const ClipLayers* gl) {

@@ -86,7 +86,7 @@ void HudView::draw_minimap_buttons(const MatchContext& ctx, HudPass& pass) {
                              "Assets/Textures/btn-minimap-toggleallies.dds"};
     const HudButtonId kIds[3] = {HudButtonId::MinimapPing, HudButtonId::MinimapTerrain, HudButtonId::MinimapColor};
     const double kTop[3] = {1200.0 - 229.0 - 42.0, 1200.0 - 178.0 - 42.0, 1200.0 - 127.0 - 42.0};
-    const double bx = 395.0 - 9.0 - 42.0;
+    const double bx = 395.0 - 9.0 - 42.0 + edge_left();
     for (int i = 0; i < 3; ++i) {
         const HudButton* hb = pass.buttons.find(kIds[i]);
         if (!hb) continue;
@@ -153,7 +153,7 @@ void HudView::draw_helper_buttons(const MatchContext& ctx, HudPass& pass) {
     if (icon_g.empty() || icon_g[0] == '@') icon_g = "Assets/Textures/ui_console_helperbutton_icon_warpgate_prot.dds";
     for (char& ch : icon_g)
         if (ch == '\\') ch = '/';
-    const double kLeft[3] = {0.0, 87.0, 174.0};
+    const double kLeft[3] = {edge_left(), 87.0 + edge_left(), 174.0 + edge_left()};
     const std::string* kIcon[3] = {&icon_w, &icon_a, &icon_g};
     const char* kKey[3] = {"F1", "F2", ""};
     const double bottom = 1200.0 - 327.0 + 25.0;
@@ -202,8 +202,8 @@ void HudView::draw_clock(const MatchContext& ctx, HudPass& pass) {
         clock_traced_ = true;
         std::fprintf(stderr, "[clock] '%s' digits %d px, space %d px, em %d px\n", clock.c_str(), tw_digits, draw::text_w(" ", 1), fpx);
     }
-    const int x0 = pass.px(290.0), y0 = pass.px(1200.0 - 302.0 - 44.0), y1 = pass.px(1200.0 - 302.0);
-    const int tx = pass.px(305.0);
+    const int x0 = pass.px(290.0 + edge_left()), y0 = pass.px(1200.0 - 302.0 - 44.0), y1 = pass.px(1200.0 - 302.0);
+    const int tx = pass.px(305.0 + edge_left());
     const int x1 = tx + tw + pass.px(10.0);
     if (plate.ok() && plate.w >= 2 && plate.h >= 2)
         draw_clock_plate(pen, plate, x0, y0, x1 - x0, y1 - y0, std::min(pass.px(double(int(plate.w) / 2)), (x1 - x0) / 2), sc);
@@ -273,11 +273,11 @@ void HudView::draw_menu_label(const MatchContext& ctx, HudPass& pass, double x0,
     draw::set_forced_font_px(saved_px);
 }
 
-void HudView::draw_menu_bar(const MatchContext& ctx, HudPass& pass, double bottom) {
+void HudView::draw_menu_bar(const MatchContext& ctx, HudPass& pass, double bottom, double inset) {
     if (pass.presentation.hides(UiFrame::MenuBar)) return;
     const HudPen& pen = pass.pen;
     const int hr = pass.race;
-    const double canvas_w = double(ref_height()) * double(pen.view_w) / double(pen.view_h);
+    const double canvas_w = double(ref_height()) * double(pen.view_w) / double(pen.view_h) - inset;
     const std::string p = skin_tex(hr, "menubar_background");
     const double bx0 = canvas_w - 241.0, by0 = bottom - 56.0;
     pen.icon(icons.get(*ctx.store, p.c_str()), pass.px(bx0), pass.px(by0), pass.px(canvas_w), pass.px(bottom));
@@ -304,6 +304,21 @@ void HudView::draw_menu_bar(const MatchContext& ctx, HudPass& pass, double botto
     }
 }
 
+void HudView::draw_touch_plus(const MatchContext& ctx, HudPass& pass) {
+    const HudButton* b = pass.buttons.find(HudButtonId::TouchPlus);
+    if (!b) return;
+    const HudPen& pen = pass.pen;
+    const IconAtlas::Icon& face = icons.get(*ctx.store, skin_tex(pass.race, (std::string("minimapbutton_") + hud_look_suffix(pass.buttons.look(*b))).c_str()).c_str());
+    pen.icon(face.ok() ? face : icons.get(*ctx.store, skin_tex(pass.race, "minimapbutton_normal").c_str()), b->rect.x0, b->rect.y0, b->rect.x1, b->rect.y1);
+    int rgb[3] = {40, 125, 75};
+    hud_console_color(*ctx.store, pass.race, "StandardButtonBorder", rgb);
+    const int cx = (b->rect.x0 + b->rect.x1) / 2, cy = (b->rect.y0 + b->rect.y1) / 2, arm = b->rect.w() / 4, thick = std::max(1, b->rect.w() / 16);
+    const int light = b->toggled ? 255 : 0;
+    for (const HudRect& r : {HudRect{cx - arm, cy - thick, cx + arm, cy + thick}, HudRect{cx - thick, cy - arm, cx + thick, cy + arm}})
+        draw::fill(pen.out, pen.view_w, pen.view_h, r.x0, r.y0, r.x1, r.y1, std::uint8_t(std::max(rgb[0], light)), std::uint8_t(std::max(rgb[1], light)),
+                   std::uint8_t(std::max(rgb[2], light)), 255);
+}
+
 void HudView::draw_console_widgets(const MatchContext& ctx, HudPass& pass) {
     if (ctx.cfg.human_player >= 0 && ctx.store && pass.console.authored && !OMC_ENV_ONCE("OMC_NO_CONSOLE_WIDGET_ART")) {
         pass.cell_art = icons.get(*ctx.store, skin_tex(pass.race, "commandbutton_normal")).ok();
@@ -311,9 +326,23 @@ void HudView::draw_console_widgets(const MatchContext& ctx, HudPass& pass) {
         draw_helper_buttons(ctx, pass);
         draw_clock(ctx, pass);
         draw_alliance_button(ctx, pass);
-        draw_menu_bar(ctx, pass);
+        draw_menu_bar(ctx, pass, 1200.0 - 267.0, edge_right());
+        draw_touch_plus(ctx, pass);
     }
     pass.lap.lap("ov.widget_art");
+}
+
+void HudView::make_ahead(const MatchContext& ctx, int race) {
+    if (!ctx.store) return;
+    load_overlay_font(ctx);
+    if (!OMC_ENV_ONCE("OMC_MENU_LABEL_DEFAULT_FACE")) style_font(ctx, "MenuBarButton", "UI/Fonts/Eurostile-Bol.otf", race);
+    for (const char* part : {"menubar_background", "menubutton_normal", "commandbutton_normal", "minimapbutton_normal", "helperbutton_background", "timer_background"})
+        icons.get(*ctx.store, skin_tex(race, part));
+    for (const char* icon : {"Assets/Textures/ui_console_icon_help.dds", "Assets/Textures/ui_console_icon_chat.dds", "Assets/Textures/ui_console_icon_social.dds",
+                             "Assets/Textures/waypointline.dds", kCounter})
+        icons.get(*ctx.store, icon);
+    int rgb[3] = {0, 0, 0};
+    hud_console_color(*ctx.store, race, "ColorMenuButtonIcon", rgb);
 }
 
 }

@@ -29,6 +29,8 @@ public:
     explicit PcmCache(std::size_t limit) : limit_(limit) {}
 
     PcmRef get(const std::string& key, const std::function<PcmClip()>& make);
+    PcmRef find(const std::string& key);
+    void put(const std::string& key, const PcmRef& clip);
     void trim();
     void set_limit(std::size_t bytes);
 

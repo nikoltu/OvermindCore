@@ -19,6 +19,8 @@ namespace omc::app {
 struct CameraRig;
 struct MatchContext;
 
+bool build_site_old();
+
 struct ArmedCommand {
     struct PlacementGhost {
         bool active = false;
@@ -103,6 +105,10 @@ struct ArmedCommand {
     void snap_site(const MatchContext& ctx, sim::Fixed& wx, sim::Fixed& wy) const;
     bool on_grid(const MatchContext& ctx, sim::Fixed wx, sim::Fixed wy) const;
     bool site_clear(const MatchContext& ctx, const CameraRig& camera, sim::Fixed wx, sim::Fixed wy, bool grid) const;
+    bool site_fits(const MatchContext& ctx, const CameraRig& camera, sim::Fixed wx, sim::Fixed wy, bool grid,
+                   std::uint32_t builder, sim::CmdError& why) const;
+    void show_site(const MatchContext& ctx, const CameraRig& camera, sim::Fixed wx, sim::Fixed wy, bool funds, bool fits,
+                   sim::CmdError why);
     static bool on_live_gas(const MatchContext& ctx, sim::Fixed wx, sim::Fixed wy);
 
     void rebuild_groups(const MatchContext& ctx, const std::vector<std::string>& unit_types);

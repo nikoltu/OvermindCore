@@ -1,11 +1,15 @@
 #include "frame_record.hpp"
 
+#include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <string>
 
+#include "draw_boxes.hpp"
 #include "mesh_materials.hpp"
+#include "omc/render/look_env.hpp"
 #include "omc/render/shadow_mesh.hpp"
 
 namespace omc::render {
@@ -25,7 +29,7 @@ struct SceneRenderer::ShadowPass {
     Mat4 vp;
     VkBuffer list = VK_NULL_HANDLE;
     float texels_per_unit = 0.0f, most_texels = 0.0f;
-    bool asked = false, slim = false, keeps = false, still = false, facing = false;
+    bool asked = false, slim = false, keeps = false, whole_kept = false, still = false, facing = false, by_rest = false;
     float dim = 0.0f;
     StillHash key;
     double full = 0.0, drawn = 0.0;
@@ -53,6 +57,9 @@ static void caster_mask(const SceneInstance& inst, int dmi, float maskpc[4]) {
         if (const int cm = cutout_mask_channel(sm); cm > 0 && !masked) {
             maskpc[0] = 2.0f;
             maskpc[1] = float(cm);
+            static const bool kMaskUvOld = std::getenv("OMC_MASK_CUTOUT_UV_OLD") != nullptr;
+            for (const formats::M3Layer& ly : sm.layers)
+                if (!kMaskUvOld && ly.usage == "AlphaMask" && ly.word40 == 1) maskpc[1] += 8.0f;
         }
         if (maskpc[2] > 0.0f && material_cutout_without_team(sm)) maskpc[3] = -2.0f;
     }
@@ -71,15 +78,11 @@ static bool material_casts(const formats::Model& m, int mi) {
     if (material_unshadowed(m, mi)) return false;
     if (mi < 0 || std::size_t(mi) >= m.materials.size()) return true;
     const formats::M3Material& mat = m.materials[std::size_t(mi)];
-    if (formats::material_is_additive(mat) || formats::material_is_modulate(mat)) return false;
+    if (mat.volume || formats::material_is_additive(mat) || formats::material_is_modulate(mat)) return false;
     static const bool kDisplaceCasts = std::getenv("OMC_DISPLACE_CASTS") != nullptr;
     if (!kDisplaceCasts && mat.displace > 0.0f) return false;
     static const bool kNoCast = std::getenv("OMC_SHADOW_IGNORE_NOCAST") == nullptr;
     return !(kNoCast && !m.vertex_alpha_coverage && !m.cliff_skin_opaque && (mat.flags & 0x20u) != 0);
-}
-
-static bool mirrored(const Mat4& w) {
-    return w.m[0] * (w.m[5] * w.m[10] - w.m[6] * w.m[9]) - w.m[4] * (w.m[1] * w.m[10] - w.m[2] * w.m[9]) + w.m[8] * (w.m[1] * w.m[6] - w.m[2] * w.m[5]) < 0.0f;
 }
 
 static std::shared_ptr<ShadowJob> no_lists() {
@@ -174,6 +177,21 @@ void find_same_draws(SceneMesh& mesh, const std::vector<std::uint32_t>& tri) {
     }
 }
 
+static bool shadow_part_old() {
+    static const bool old = std::getenv("OMC_SHADOW_PART_OLD") != nullptr;
+    return old;
+}
+
+static bool shadow_redraw_old() {
+    static const bool old = std::getenv("OMC_SHADOW_REDRAW_OLD") != nullptr;
+    return old;
+}
+
+static std::uint64_t picture_key(const std::vector<ShadowLater>& casters, const StillHash& key) {
+    if (casters.empty()) return ~std::uint64_t(0);
+    return std::all_of(casters.begin(), casters.end(), [](const ShadowLater& l) { return l.still; }) ? key.at : 0;
+}
+
 static bool box_past_light(const Mat4& light, const std::array<Vec3, 2>& box) {
     return box[0].x <= box[1].x && box[0].y <= box[1].y && box[0].z <= box[1].z && box_outside_clip(light, box[0], box[1]);
 }
@@ -242,8 +260,8 @@ void SceneRenderer::draw_caster(const FrameRecord& fr, ShadowPass& pass, std::si
     if (pass.slim) scratch_.shadow_solid.assign(mesh.draws.size(), 0);
     for (size_t d = 0; d < mesh.draws.size(); ++d) {
         if (d < caster_first || d >= caster_end) continue;
-        if (!record_switches().shadow_cull_old && d < mesh.draw_box_static.size() && mesh.draw_box_static[d] &&
-            (box_outside_light(light_world, mesh.draw_box[d]) || (pass.slim && box_past_light(light_world, mesh.draw_box[d])))) {
+        const std::array<Vec3, 2>* box = record_switches().shadow_cull_old ? nullptr : draw_box_now(scratch_, mesh, i, d);
+        if (box && (box_outside_light(light_world, *box) || (pass.slim && box_past_light(light_world, *box)))) {
             ++scratch_.shadow_culled;
             continue;
         }
@@ -319,14 +337,14 @@ void SceneRenderer::draw_casters(FrameRecord& fr, ShadowPass& pass, const std::v
             continue;
         }
         pass.still = false;
-        if (pass.keeps && caster_still(inst)) {
+        if ((pass.keeps || pass.whole_kept) && caster_still(inst)) {
             StillHash own;
             own.word(inst.model->identity.value());
             own.word(inst.mesh_version);
             own.word(inst.model->bones.empty() ? std::uint64_t(-1) : std::uint64_t(inst.seq));
             own.floats(inst.world.m.data(), 16);
             own.floats(inst.team.data(), 4);
-            pass.still = still_.stood(own.at);
+            pass.still = (pass.whole_kept && !pass.by_rest) || still_.stood(own.at);
             if (pass.still) pass.key.word(own.at);
         }
         draw_caster(fr, pass, i, caster_first, caster_end);
@@ -365,7 +383,8 @@ void SceneRenderer::lamp_globals(FrameRecord& fr, const std::vector<FrameLight>&
     GlobalsUBO& globals = fr.globals;
     fr.lamp_vp.clear();
     for (float& v : globals.lampMeta) v = 0.0f;
-    if (!OMC_ENV_ONCE("OMC_LAMP_SHADOWS_OLD") && fr.shadow_q == ShadowQuality::Full && globals.shadowParams[2] > 0.0f && globals.lightMeta[0] > 0.0f) {
+    const bool level = !tun_.live_quality || render_quality().lamp_shadows();
+    if (level && !OMC_LOOK_ENV("OMC_LAMP_SHADOWS_OLD") && fr.shadow_q == ShadowQuality::Full && globals.shadowParams[2] > 0.0f && globals.lightMeta[0] > 0.0f) {
         const auto weight = [&](std::size_t i) { return std::max({lights[i].col.x, lights[i].col.y, lights[i].col.z}) * lights[i].att_far; };
         std::vector<std::size_t> pick;
         for (std::size_t i = 0; i < count; ++i) {
@@ -395,40 +414,140 @@ void SceneRenderer::lamp_globals(FrameRecord& fr, const std::vector<FrameLight>&
 void SceneRenderer::record_lamp_shadows(FrameRecord& fr) {
     if (fr.lamp_vp.empty()) return;
     const VkCommandBuffer cmd = fr.cmd;
+    OMC_PROF_SCOPE("rec.lamp_shadows");
+    ShadowPass pass;
+    pass.by_kind = true;
+    pass.slim = !shadow_switches().old;
+    static const bool kBothSides = std::getenv("OMC_LAMP_SHADOW_SIDES_OLD") != nullptr;
+    static const bool kRedrawOld = std::getenv("OMC_LAMP_REDRAW_OLD") != nullptr;
+    pass.facing = !kBothSides;
+    pass.whole_kept = !kRedrawOld;
+    std::array<std::vector<ShadowLater>, kMaxLampShadows> casters;
+    std::array<bool, kMaxLampShadows> stands{};
+    std::size_t kept = 0;
+    std::vector<std::uint8_t> shown(fr.live.size(), 0);
+    for (std::size_t k = 0; k < fr.lamp_vp.size(); ++k) {
+        pass.vp = fr.lamp_vp[k];
+        pass.key = StillHash{};
+        pass.key.floats(pass.vp.m.data(), 16);
+        for (std::size_t i = 0; i < fr.live.size(); ++i)
+            shown[i] = scratch_.in_lamp[i] && (i >= scratch_.inst_aabb.size() || !box_outside_light(pass.vp, scratch_.inst_aabb[i]));
+        draw_casters(fr, pass, shown);
+        casters[k] = scratch_.shadow_later;
+        const std::uint64_t holds = kRedrawOld ? 0 : picture_key(casters[k], pass.key);
+        stands[k] = holds != 0 && lamp_holds_[k] == holds;
+        lamp_holds_[k] = holds;
+        kept += stands[k];
+    }
+    frame_prof_count("lamps.casting", double(fr.lamp_vp.size()));
+    frame_prof_count("lamps.kept", double(kept));
+    if (kept == fr.lamp_vp.size()) return;
+    if (kept == 0)
+        for (std::size_t k = fr.lamp_vp.size(); k < kMaxLampShadows; ++k) lamp_holds_[k] = 0;
     VkClearValue clear;
     clear.depthStencil = {1.0f, 0};
     VkRenderPassBeginInfo bi{};
     bi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
-    bi.renderPass = pipes_.shadow_pass.get();
+    bi.renderPass = kept ? pipes_.shadow_pass_more.get() : pipes_.shadow_pass.get();
     bi.framebuffer = lamps_.fb.get();
     bi.renderArea = {{0, 0}, {lamps_.base_dim, lamps_.base_dim}};
     bi.clearValueCount = 1;
     bi.pClearValues = &clear;
-    OMC_PROF_SCOPE("rec.lamp_shadows");
     vkCmdBeginRenderPass(cmd, &bi, VK_SUBPASS_CONTENTS_INLINE);
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipes_.shadow.get());
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipes_.layout.get(), 2, 1, &fr.frame.global_set, 0, nullptr);
-    ShadowPass pass;
     pass.bound = pipes_.shadow.get();
-    pass.by_kind = true;
-    pass.slim = !shadow_switches().old;
-    static const bool kBothSides = std::getenv("OMC_LAMP_SHADOW_SIDES_OLD") != nullptr;
-    pass.facing = !kBothSides;
     const std::uint32_t tile = lamps_.base_dim / 2;
-    std::vector<std::uint8_t> shown(fr.live.size(), 0);
     for (std::size_t k = 0; k < fr.lamp_vp.size(); ++k) {
+        if (stands[k]) continue;
         const VkRect2D area{{std::int32_t((k & 1) * tile), std::int32_t((k >> 1) * tile)}, {tile, tile}};
         const VkViewport view{float(area.offset.x), float(area.offset.y), float(tile), float(tile), 0, 1};
         vkCmdSetViewport(cmd, 0, 1, &view);
         vkCmdSetScissor(cmd, 0, 1, &area);
+        if (kept) {
+            const VkClearAttachment wipe{VK_IMAGE_ASPECT_DEPTH_BIT, 0, clear};
+            const VkClearRect where{area, 0, 1};
+            vkCmdClearAttachments(cmd, 1, &wipe, 1, &where);
+        }
         pass.vp = fr.lamp_vp[k];
-        for (std::size_t i = 0; i < fr.live.size(); ++i)
-            shown[i] = scratch_.in_lamp[i] && (i >= scratch_.inst_aabb.size() || !box_outside_light(pass.vp, scratch_.inst_aabb[i]));
-        draw_casters(fr, pass, shown);
+        scratch_.shadow_later.swap(casters[k]);
         draw_planned(fr, pass, true, true);
     }
     vkCmdEndRenderPass(cmd);
     now().timer.mark(cmd, "gpu.lamp_shadows");
+}
+
+VkRect2D SceneRenderer::caster_texels(const FrameRecord& fr, const ShadowPass& pass, const ShadowLater& l) {
+    const VkRect2D all{{0, 0}, {tun_.shadow_dim, tun_.shadow_dim}};
+    const SceneInstance& inst = *fr.live[l.inst];
+    const std::array<Vec3, 2>* own = draw_box_now(scratch_, ensure_mesh(*inst.model, inst.mesh_version), l.inst, l.draw);
+    if (!own && (l.inst >= scratch_.inst_aabb.size() || moves_past_box(inst))) return all;
+    const std::array<Vec3, 2> box = own ? turned_box(inst.world, *own) : scratch_.inst_aabb[l.inst];
+    if (!(box[0].x <= box[1].x && box[0].y <= box[1].y && box[0].z <= box[1].z)) return all;
+    const float dim = float(tun_.shadow_dim);
+    float x0 = dim, y0 = dim, x1 = 0.0f, y1 = 0.0f;
+    for (int c = 0; c < 8; ++c) {
+        const float p[3] = {box[c & 1].x, box[(c >> 1) & 1].y, box[c >> 2].z};
+        float at[4];
+        for (std::size_t r = 0; r < 4; ++r) at[r] = pass.vp.m[r] * p[0] + pass.vp.m[r + 4] * p[1] + pass.vp.m[r + 8] * p[2] + pass.vp.m[r + 12];
+        const float x = (at[0] / at[3] * 0.5f + 0.5f) * dim, y = (at[1] / at[3] * 0.5f + 0.5f) * dim;
+        if (!(at[3] > 0.0f) || !std::isfinite(x) || !std::isfinite(y)) return all;
+        x0 = std::min(x0, x), y0 = std::min(y0, y), x1 = std::max(x1, x), y1 = std::max(y1, y);
+    }
+    const auto edge = [dim](float v) { return std::int32_t(std::clamp(v, 0.0f, dim)); };
+    const std::int32_t left = edge(x0 - 2.0f), top = edge(y0 - 2.0f), right = edge(x1 + 3.0f), bottom = edge(y1 + 3.0f);
+    if (right <= left || bottom <= top) return {{0, 0}, {0, 0}};
+    return {{left, top}, {std::uint32_t(right - left), std::uint32_t(bottom - top)}};
+}
+
+static VkRect2D both_rects(const VkRect2D& a, const VkRect2D& b) {
+    if (!a.extent.width) return b;
+    if (!b.extent.width) return a;
+    const std::int32_t x = std::min(a.offset.x, b.offset.x), y = std::min(a.offset.y, b.offset.y);
+    const std::int32_t right = std::max(a.offset.x + std::int32_t(a.extent.width), b.offset.x + std::int32_t(b.extent.width));
+    const std::int32_t bottom = std::max(a.offset.y + std::int32_t(a.extent.height), b.offset.y + std::int32_t(b.extent.height));
+    return {{x, y}, {std::uint32_t(right - x), std::uint32_t(bottom - y)}};
+}
+
+static bool rects_meet(const VkRect2D& a, const VkRect2D& b) {
+    return a.extent.width && b.extent.width && a.offset.x < b.offset.x + std::int32_t(b.extent.width) && b.offset.x < a.offset.x + std::int32_t(a.extent.width) &&
+           a.offset.y < b.offset.y + std::int32_t(b.extent.height) && b.offset.y < a.offset.y + std::int32_t(a.extent.height);
+}
+
+VkRect2D SceneRenderer::shadow_part(const FrameRecord& fr, ShadowPass& pass) {
+    const VkRect2D whole{{0, 0}, {tun_.shadow_dim, tun_.shadow_dim}};
+    if (shadow_part_old() || !pass.by_kind || !(pass.keeps || pass.whole_kept)) {
+        still_.laid = 0;
+        return whole;
+    }
+    VkRect2D moved{};
+    for (const ShadowLater& l : scratch_.shadow_later)
+        if (!l.still) moved = both_rects(moved, caster_texels(fr, pass, l));
+    const VkRect2D part = still_.laid == pass.key.at ? both_rects(moved, still_.moved) : whole;
+    still_.laid = pass.key.at;
+    still_.moved = moved;
+    if (part.extent.width == tun_.shadow_dim && part.extent.height == tun_.shadow_dim) return whole;
+    std::vector<ShadowLater>& later = scratch_.shadow_later;
+    later.erase(std::remove_if(later.begin(), later.end(), [&](const ShadowLater& l) { return l.still && !rects_meet(part, caster_texels(fr, pass, l)); }), later.end());
+    return part;
+}
+
+void SceneRenderer::open_shadow_part(const FrameRecord& fr, const VkRect2D& part) {
+    const VkCommandBuffer cmd = fr.cmd;
+    VkRenderPassBeginInfo bi = vk_init<VkRenderPassBeginInfo>(VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO);
+    bi.renderPass = pipes_.shadow_pass_more.get();
+    bi.framebuffer = shadow_.fb.get();
+    bi.renderArea = part;
+    vkCmdBeginRenderPass(cmd, &bi, VK_SUBPASS_CONTENTS_INLINE);
+    const VkViewport view{0, 0, float(tun_.shadow_dim), float(tun_.shadow_dim), 0, 1};
+    vkCmdSetViewport(cmd, 0, 1, &view);
+    vkCmdSetScissor(cmd, 0, 1, &part);
+    VkClearAttachment wipe{VK_IMAGE_ASPECT_DEPTH_BIT, 0, {}};
+    wipe.clearValue.depthStencil = {1.0f, 0};
+    const VkClearRect where{part, 0, 1};
+    vkCmdClearAttachments(cmd, 1, &wipe, 1, &where);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipes_.shadow.get());
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipes_.layout.get(), 2, 1, &fr.frame.global_set, 0, nullptr);
 }
 
 void SceneRenderer::open_shadow(const FrameRecord& fr, VkFramebuffer to) {
@@ -455,8 +574,11 @@ void SceneRenderer::open_shadow(const FrameRecord& fr, VkFramebuffer to) {
 
 StillPlan::Step SceneRenderer::plan_still(FrameRecord& fr, ShadowPass& pass) {
     static const bool kOld = std::getenv("OMC_SHADOW_STILL_OLD") != nullptr;
-    pass.keeps = !kOld && meshes_.shadow_lists && pass.by_kind && fr.shadow_q == ShadowQuality::Full && !shadow_.lent && !still_.refused;
+    static const bool kFullOld = std::getenv("OMC_SHADOW_STILL_FULL_OLD") != nullptr;
+    pass.keeps = !kOld && (meshes_.shadow_lists || !kFullOld) && pass.by_kind && fr.shadow_q == ShadowQuality::Full && !shadow_.lent && !still_.refused;
     if (!pass.keeps) still_.drop(frames_);
+    pass.whole_kept = !pass.keeps && pass.by_kind && !shadow_.lent && !shadow_redraw_old();
+    pass.by_rest = !shadow_part_old();
     if (still_.dim != tun_.shadow_dim) still_.plan.forget();
     still_.seen.clear();
     pass.key.word(tun_.shadow_dim);
@@ -501,17 +623,26 @@ void SceneRenderer::record_shadow(FrameRecord& fr) {
         pass.most_texels = std::min(1.0f, fr.globals.shadowParams[1] * (fr.box.zfar - fr.box.znear) / texel);
     }
     const StillPlan::Step step = pass.by_kind ? plan_still(fr, pass) : StillPlan::Step::Whole;
-    open_shadow(fr, shadow_.fb.get());
-    pass.bound = pipes_.shadow.get();
-    if (step != StillPlan::Step::Whole) {
-        bind_shadow(fr, pass, pipes_.shadow_still.get());
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipes_.layout.get(), 0, 1, &still_.set, 0, nullptr);
-        vkCmdDraw(cmd, 3, 1, 0, 0);
+    const std::uint64_t holds = shadow_redraw_old() || shadow_.lent || !pass.by_kind ? 0 : picture_key(scratch_.shadow_later, pass.key);
+    const bool stands = holds != 0 && step != StillPlan::Step::Build && still_.standing == holds;
+    still_.standing = holds;
+    frame_prof_count("shadow.pass_kept", stands ? 1.0 : 0.0);
+    const VkRect2D part = stands ? VkRect2D{} : shadow_part(fr, pass);
+    frame_prof_count("shadow.texels_drawn_over", double(part.extent.width) * double(part.extent.height));
+    if (!stands && part.extent.width) {
+        if (part.extent.width < tun_.shadow_dim || part.extent.height < tun_.shadow_dim) open_shadow_part(fr, part);
+        else open_shadow(fr, shadow_.fb.get());
+        pass.bound = pipes_.shadow.get();
+        if (step != StillPlan::Step::Whole) {
+            bind_shadow(fr, pass, pipes_.shadow_still.get());
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipes_.layout.get(), 0, 1, &still_.set, 0, nullptr);
+            vkCmdDraw(cmd, 3, 1, 0, 0);
+        }
+        if (pass.by_kind) draw_planned(fr, pass, true, step == StillPlan::Step::Whole);
+        else draw_casters(fr, pass, scratch_.in_light);
+        if (pass.group >= 0) now().timer.mark(cmd, shadow_group_label(std::uint8_t(pass.group)));
+        vkCmdEndRenderPass(cmd);
     }
-    if (pass.by_kind) draw_planned(fr, pass, true, step == StillPlan::Step::Whole);
-    else draw_casters(fr, pass, scratch_.in_light);
-    if (pass.group >= 0) now().timer.mark(cmd, shadow_group_label(std::uint8_t(pass.group)));
-    vkCmdEndRenderPass(cmd);
     now().timer.mark(cmd, "gpu.shadow.end");
     frame_prof_count("shadow.triangles_whole", pass.full);
     frame_prof_count("shadow.triangles_drawn", pass.drawn);

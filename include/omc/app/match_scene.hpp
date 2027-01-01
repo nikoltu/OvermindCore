@@ -15,13 +15,17 @@
 #include "omc/rules/ability.hpp"
 #include "omc/app/creep_engulf.hpp"
 #include "omc/app/effect_actor_host.hpp"
+#include "omc/app/flyer_helper.hpp"
+#include "omc/app/ground_cut.hpp"
 #include "omc/app/shield_flare.hpp"
+#include "omc/app/water_heights.hpp"
 #include "omc/data/actor_catalog.hpp"
 #include "omc/data/catalog.hpp"
 #include "omc/formats/m3.hpp"
 #include "omc/formats/placed_objects.hpp"
 #include "omc/render/actor.hpp"
 #include "omc/render/actor_rules.hpp"
+#include "omc/render/clip_memory.hpp"
 #include "omc/render/cloak_look.hpp"
 #include "omc/render/fog_field.hpp"
 #include "omc/render/scene.hpp"
@@ -46,18 +50,35 @@ struct MatchScene {
         float caustics_falloff = 0, caustics_tiling = 0, caustics_fps = 0;
     };
 
+    struct WaterBody {
+        const formats::Model* source = nullptr;
+        formats::Model fx;
+        std::vector<formats::Model> caustics;
+    };
+
+    struct WaterPart {
+        std::string type;
+        float z = 0.0f;
+        WaterLevel start;
+        formats::Model model;
+        WaterBody body;
+    };
+
     struct PickPose {
         const formats::Model* model = nullptr;
         render::Mat4 world;
         int seq = -1;
         float time_ms = 0.0f;
         std::uint64_t frame = 0;
+        std::array<float, 3> tint = {1.0f, 1.0f, 1.0f};
+        float opacity = 1.0f;
     };
 
     struct Corpse {
         const formats::Model* model = nullptr;
         int seq = -1;
         float time_ms = 0.0f;
+        int turns = 0;
         float length_ms = 0.0f;
         float x = 0.0f, y = 0.0f, z = 0.0f;
         std::array<float, 3> scale = {1.0f, 1.0f, 1.0f};
@@ -109,6 +130,7 @@ struct MatchScene {
         float yaw = 0.0f;
         float scale = 1.0f;
         int player = -1;
+        std::uint64_t serial = 0;
         std::uint32_t host = 0xffffffffu;
         float host_dyaw = 0.0f;
     };
@@ -119,6 +141,9 @@ struct MatchScene {
         int seq[3] = {-1, -1, -1};
         int phase = 0;
         float time_ms = 0.0f;
+        int turns = 0;
+        float blend_ms = 0.0f;
+        std::uint64_t serial = 0;
         float x = 0.0f, y = 0.0f, z = 0.0f, yaw = 0.0f;
         int player = -1;
     };
@@ -132,6 +157,7 @@ struct MatchScene {
         int seq[3] = {-1, -1, -1};
         int phase = 0;
         float time_ms = 0.0f;
+        int turns = 0;
         float idle_ms = 0.0f;
         float keep_ms = 1000.0f;
         int beam_bone = -1;
@@ -178,6 +204,7 @@ struct MatchScene {
         int seq = -1;
         bool forever = false;
         int then_seq = -1;
+        float blend_ms = 0.0f;
         std::array<float, 3> scale = {1.0f, 1.0f, 1.0f};
     };
     static constexpr std::uint32_t kNoFxHost = 0xffffffffu;
@@ -215,10 +242,16 @@ struct MatchScene {
     const formats::Model* roads = nullptr;
     std::array<float, 4> water_rgba = {1.0f, 1.0f, 1.0f, 1.0f};
     WaterLook water_look;
-    std::vector<formats::Model> water_caustics_models;
+    WaterBody water_body;
+    std::vector<std::string> water_types;
+    float water_z_offset = 0.0f;
+    std::vector<std::unique_ptr<WaterPart>> water_parts;
+    WaterStates water_states;
+    campaign::GroundState script_ground;
+    double script_ground_tick = 0.0;
+    GroundCuts* ground_cuts = nullptr;
+    std::vector<render::SceneInstance> cliffs_shown;
     std::vector<std::uint8_t> map_water_xml;
-    formats::Model water_fx_model;
-    const formats::Model* water_fx_source = nullptr;
     std::vector<render::Vec3> prev_pos;
     std::vector<render::Vec3> curr_pos;
     const formats::Model* producer_model = nullptr;
@@ -229,7 +262,14 @@ struct MatchScene {
     const std::vector<formats::PlacedDoodad>* fluff = nullptr;
     const std::vector<render::SceneInstance>* cliffs = nullptr;
     std::vector<PickPose> pick_pose;
+    std::function<float(const sim::Unit& unit, float x, float y)> floor_height;
     std::uint64_t pick_frame = 0;
+    struct PickPart {
+        std::uint32_t unit = 0;
+        PickPose pose;
+    };
+    std::vector<PickPart> pick_parts;
+    void note_part(std::uint32_t unit, const render::SceneInstance& inst);
     std::unordered_map<std::string, float> display_h_cache;
     std::unordered_map<std::uint64_t, float> model_diam_cache;
     std::unordered_map<std::uint32_t, double> blob_born_ms;
@@ -257,11 +297,18 @@ struct MatchScene {
     std::vector<double> halluc_since_ms;
     std::vector<Corpse> corpses;
     std::vector<DeathSplat> death_splats;
+    std::uint64_t splats_asked = 0;
     std::unordered_map<std::string, FxDecal> fx_decals;
     std::uint64_t fx_decal_frame = 0;
+    std::uint64_t fx_serial = 0;
     std::vector<ImpactFx> impacts;
     std::vector<EffectDoodad> effect_doodads;
     EffectActorHost fx_host;
+    std::int64_t loose_cleared = 0;
+    void clear_loose_effects(std::int64_t asked) {
+        if (asked > loose_cleared) impacts.clear(), fx_host.clear_loose();
+        loose_cleared = asked;
+    }
     std::unordered_map<std::string, std::string> addon_ids;
     std::vector<float> addon_total_ms;
     std::vector<BeamFx> beams;
@@ -273,6 +320,7 @@ struct MatchScene {
     std::vector<float> upg_flash_s;
     std::map<std::string, SeenShot> shots_seen;
     std::vector<SpentFx> spent_fx;
+    render::ClipMemory clips;
     bool morph_transition_models = false;
     bool morph_cocoon_models = false;
     bool zone_markers = false;
@@ -284,6 +332,7 @@ struct MatchScene {
     mutable std::unordered_map<std::string, std::string> zone_marker_names;
     std::map<std::string, std::string> option_swaps;
     std::unordered_map<std::string, float> authored_radius;
+    FlyerHelper flyer;
     std::map<std::pair<const data::Catalog*, std::string>, BlobShadowSpec> blob_specs;
     const data::Catalog* engulf_cat = nullptr;
     CreepEngulfSpec engulf_spec;

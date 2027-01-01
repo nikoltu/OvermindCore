@@ -66,6 +66,25 @@ private:
     std::vector<int32_t> sizes_;
 };
 
+inline int cargo_places(const World& world, std::uint32_t transport) {
+    const int most = world.units()[transport].cargo_count;
+    return most > 0 ? most - int(world.passengers(transport).size()) : INT32_MAX;
+}
+
+struct CargoRow {
+    int used = 0, most = 0;
+};
+
+inline CargoRow cargo_row(const World& world, std::uint32_t transport) {
+    static const bool old = std::getenv("OMC_CARGO_ROW_OLD") != nullptr;
+    const Unit& u = world.units()[transport];
+    const CargoRow space{int(world.cargo_used(transport)), int(u.cargo_space)};
+    if (old || u.cargo_count <= 0) return space;
+    const CargoRow count{int(world.passengers(transport).size()), int(u.cargo_count)};
+    const auto fuller = std::int64_t(count.used) * space.most - std::int64_t(space.used) * count.most;
+    return fuller > 0 || (fuller == 0 && count.most < space.most) ? count : space;
+}
+
 inline bool set_burrowed(World& world, std::uint32_t id, bool burrow) {
     if (id >= world.units().size()) return false;
     Unit& u = world.unit(id);

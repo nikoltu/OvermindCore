@@ -1,5 +1,8 @@
 #include "match_internal.hpp"
 
+#include "omc/app/player_options.hpp"
+#include "omc/campaign/mission_natives_state.hpp"
+
 namespace omc::app {
 
 float MeleeGame::GroundZ::max_z() const { return game->camera_.max_tier(); }
@@ -164,9 +167,31 @@ void CameraRig::turn(const MatchContext& ctx, const render::InputState& in, bool
     if (in.key_orbit_left) o += 1;
     if (in.key_orbit_right) o -= 1;
     if (o != 0.0f && !locked) control.orbit(o * ctx.cfg.orbit_speed * dt_s);
-    if (!locked && in.middle_down && (in.mouse_dx != 0.0f || in.mouse_dy != 0.0f))
-        control.pan(-in.mouse_dx * ctx.cfg.pan_mouse, in.mouse_dy * ctx.cfg.pan_mouse);
+    if (!locked && in.middle_down && (in.mouse_dx != 0.0f || in.mouse_dy != 0.0f)) {
+        const float pull = ctx.cfg.pan_mouse * (touch ? 1.0f : drag_factor(player_options()));
+        control.pan(-in.mouse_dx * pull, in.mouse_dy * pull);
+    }
     if (touch && in.middle_down && has_playable()) clamp_to_playable();
+}
+
+void CameraRig::go_to(const MatchContext& ctx, float x, float y, bool smart) {
+    const float dx = x - control.focus.x, dy = y - control.focus.y;
+    if (smart && dx * dx + dy * dy <= kGlideNear * kGlideNear) {
+        glide = Glide{control.focus.x, control.focus.y, x, y, 0.0f};
+        return;
+    }
+    glide.reset();
+    control.focus = {x, y, ground_z_at(ctx, x, y)};
+}
+
+void CameraRig::glide_on(const render::InputState& in, float dt_s) {
+    if (!glide) return;
+    if (user_scrolled || in.middle_down || follow.active) return glide.reset();
+    glide->at = std::min(1.0f, glide->at + dt_s / kGlideSeconds);
+    const float u = glide->at * (2.0f - glide->at);
+    control.focus.x = glide->x0 + (glide->x1 - glide->x0) * u;
+    control.focus.y = glide->y0 + (glide->y1 - glide->y0) * u;
+    if (glide->at >= 1.0f) glide.reset();
 }
 
 void CameraRig::hold_in_bounds() {
@@ -219,6 +244,39 @@ void CameraRig::settle_height(const MatchContext& ctx) {
     }
 }
 
+bool ScriptFollow::move(const campaign::GroupFollow* asked, const sim::World& world, const std::vector<render::Vec3>& before, float part, float& x,
+                        float& y) {
+    if (!asked) {
+        seq = 0;
+        return false;
+    }
+    double sx = 0.0, sy = 0.0;
+    int n = 0;
+    const double t = std::clamp(double(part), 0.0, 1.0);
+    for (const std::int64_t handle : asked->units) {
+        if (handle <= 0 || std::size_t(handle) > world.units().size()) continue;
+        const std::size_t id = std::size_t(handle - 1);
+        const sim::Unit& u = world.units()[id];
+        if (!u.alive) continue;
+        const double ux = u.x.to_double(), uy = u.y.to_double();
+        const bool known = id < before.size();
+        const double px = known ? double(before[id].x) : ux, py = known ? double(before[id].y) : uy;
+        sx += px + (ux - px) * t;
+        sy += py + (uy - py) * t;
+        ++n;
+    }
+    if (!n) return false;
+    const float cx = float(sx / n), cy = float(sy / n);
+    if (seq != asked->seq) {
+        seq = asked->seq;
+        dx = asked->offset ? x - cx : 0.0f;
+        dy = asked->offset ? y - cy : 0.0f;
+    }
+    x = cx + dx;
+    y = cy + dy;
+    return true;
+}
+
 void MeleeGame::update_camera(const render::InputState& in, float dt_s) {
     camera_.smooth_height = mission_view_.hooks.smooth_height;
     MissionCamera& scripted = mission_view_.script_camera;
@@ -226,9 +284,9 @@ void MeleeGame::update_camera(const render::InputState& in, float dt_s) {
     if (const campaign::CameraSteps* asked = mission_view_.hooks.camera_steps) scripted.take(*asked, camera_.control, script_tick);
     mission_view_.hooks.camera_steps = nullptr;
     const bool scene = cfg_.mission && (mission_view_.presentation.console_hidden || scripted.gliding());
-    if (!scene) camera_.zoom(in.wheel);
+    if (!scene && player_options().wheel_zoom) camera_.zoom(in.wheel);
     CameraRig::Scroll scroll;
-    scroll.edge = edge_margin();
+    scroll.edge = player_options().edge_scroll ? edge_margin() : -1e9f;
     scroll.locked = mission_view_.presentation.camera_locked || (scene && mission_view_.presentation.console_hidden);
     if (in.view_w && in.view_h) {
         refresh_hud_layout(in.view_w, in.view_h);
@@ -237,6 +295,7 @@ void MeleeGame::update_camera(const render::InputState& in, float dt_s) {
             hud_covers_point(in.view_w, in.view_h, &console, in.mouse_x, in.mouse_y) || hud_buttons_.at(in.mouse_x, in.mouse_y);
     }
     camera_.scroll(ctx_, in, scroll, dt_s);
+    if (scene && mission_view_.presentation.console_hidden && !campaign::native_switch("OMC_SCENE_FOLLOW_OLD")) camera_.follow.stop();
     if (camera_.follow.active) {
         float cx = 0.0f, cy = 0.0f;
         if (!selection_centre(cx, cy)) {
@@ -245,9 +304,29 @@ void MeleeGame::update_camera(const render::InputState& in, float dt_s) {
             camera_.control.focus.z = ground_z_at(camera_.control.focus.x, camera_.control.focus.y);
         }
     }
+    const campaign::GroupFollow* group = mission_view_.hooks.group_follow ? &*mission_view_.hooks.group_follow : nullptr;
+    if (mission_view_.hooks.script_follow.move(group, world_, scene_.prev_pos, float(mission_view_.hooks.room_part), camera_.control.focus.x,
+                                               camera_.control.focus.y)) {
+        camera_.follow.stop();
+        camera_.control.focus.z = ground_z_at(camera_.control.focus.x, camera_.control.focus.y);
+    }
+    camera_.glide_on(in, dt_s);
     camera_.turn(ctx_, in, scroll.locked, pointer_.touch_on, dt_s);
     scripted.drive(camera_.control, script_tick);
     if (!scene) camera_.hold_in_bounds();
+    camera_.settle_height(ctx_);
+}
+
+void MeleeGame::aim_script_camera() {
+    MissionPresentation& shown = mission_view_.presentation;
+    if (mission_view_.hooks.ramps && !campaign::native_switch("OMC_SCENE_RAMP_OLD")) mission_view_.hooks.ramps(mission_view_.hooks.room_now(), shown);
+    if (!cfg_.mission || mission_view_.story_view || campaign::native_switch("OMC_CAMERA_FRAME_LATE_OLD")) return;
+    MissionCamera& scripted = mission_view_.script_camera;
+    const double tick = double(world_.tick()) + mission_view_.hooks.room_part;
+    if (const campaign::CameraSteps* asked = mission_view_.hooks.camera_steps) scripted.take(*asked, camera_.control, tick);
+    mission_view_.hooks.camera_steps = nullptr;
+    if (!scripted.gliding()) return;
+    scripted.drive(camera_.control, tick);
     camera_.settle_height(ctx_);
 }
 
@@ -283,7 +362,12 @@ std::string MeleeGame::cursor_id(CursorState s) const {
 void MeleeGame::update_cursor(const render::InputState& in, Control& ctrl) {
     const bool armed = armed_.attack || armed_.patrol || armed_.move || armed_.build ||
                        armed_.refinery || has_pending_ability_cast();
-    const std::uint32_t over = ctrl.pick_target(world_, ScreenPoint{in.mouse_x, in.mouse_y});
+    std::uint32_t over = ctrl.pick_target(world_, ScreenPoint{in.mouse_x, in.mouse_y});
+    static const bool kFriendOld = std::getenv("OMC_CURSOR_FRIEND_OLD") != nullptr;
+    if (over == sim::kNoTarget && armed && !kFriendOld) {
+        const std::uint32_t body = ctrl.body_under(world_, ScreenPoint{in.mouse_x, in.mouse_y});
+        if (body != sim::kNoTarget && world_.are_allied(world_.unit(body).player, cfg_.human_player)) over = body;
+    }
     const int allegiance = over == sim::kNoTarget || over >= world_.units().size()
                                ? -1
                                : (world_.unit(over).player == cfg_.human_player
@@ -296,7 +380,7 @@ void MeleeGame::update_cursor(const render::InputState& in, Control& ctrl) {
                                           : CursorState::TargetNormal;
         return;
     }
-    if (in.view_w && in.view_h) {
+    if (in.view_w && in.view_h && player_options().edge_scroll) {
         const bool left = in.mouse_x <= edge_margin();
         const bool right = in.mouse_x >= float(in.view_w) - edge_margin();
         const bool top = in.mouse_y <= edge_margin();

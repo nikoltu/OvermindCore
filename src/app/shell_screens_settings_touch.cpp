@@ -1,3 +1,4 @@
+#include "omc/app/graphics_locks.hpp"
 #include "omc/app/shell_settings_touch.hpp"
 #include "omc/app/shell_retail.hpp"
 
@@ -98,6 +99,7 @@ struct TouchRow {
     std::function<bool(float)> slide;
     std::string note;
     std::function<std::string()> press;
+    std::uint32_t locked = 0;
 };
 
 struct Tab {
@@ -156,7 +158,22 @@ Tab controls_tab(ShellCtx& ctx) {
 
 TouchRow graphics(ShellSettings& st, const char* id, const char* name, const char* help) {
     const std::vector<const char*> names = graphics_names(id);
-    return choice(id, name, help, {names.begin(), names.end()}, graphics_level(st, id), [&st, id](int v) { return set_graphics_level(st, id, v); });
+    TouchRow r = choice(id, name, help, {names.begin(), names.end()}, graphics_level(st, id), [&st, id](int v) { return set_graphics_level(st, id, v); });
+    r.locked = graphics_locks(id, graphics_level(st, "shaders"));
+    return r;
+}
+
+TouchRow shadow_row(ShellSettings& st) {
+    if (touch_shadow_row_old()) {
+        TouchRow r = levels(st, "shadows", "Shadow quality", "Which models cast shadows.", ShellSettings::kShadowQualityKey, ShellSettings::shadow_quality_levels(), st.shadow_quality_level());
+        if (graphics_locks("shadows", graphics_level(st, "shaders")) & 2u) r.locked = 3u;
+        return r;
+    }
+    std::vector<std::string> names{"Off"};
+    for (const char* name : graphics_names("shadows")) names.push_back(name);
+    TouchRow r = choice("shadows", "Shadow quality", "Which models cast shadows.", names, shadow_choice(st), [&st](int v) { return set_shadow_choice(st, v); });
+    r.locked = shadow_choice_locks(st);
+    return r;
 }
 
 Tab gameplay_tab(ShellCtx& ctx) {
@@ -171,6 +188,11 @@ Tab gameplay_tab(ShellCtx& ctx) {
                             [&st](int v) { return st.set(ShellSettings::kAiDifficultyKey, std::to_string(v + 1)); }));
     t.rows.push_back(choice("life_bars", "Unit life bars", "When the bars over units show.", bars, int(st.unit_status_mode()),
                             [&st](int v) { return st.set(ShellSettings::kUnitStatusKey, std::to_string(v)); }));
+    if (!FlyerHelper::old()) {
+        t.keys.push_back(ShellSettings::kFlyerHelperKey);
+        t.rows.push_back(choice("flyer_helper", "Flyer helper", "When a flying unit shows its place on the ground.", {FlyerHelper::names().begin(), FlyerHelper::names().end()},
+                                int(st.flyer_helper()), [&st](int v) { return st.set(ShellSettings::kFlyerHelperKey, std::to_string(v)); }));
+    }
     t.rows.push_back(on_off(st, "badges", "Key badges on buttons", "Hotkey letters in the menus.", ShellSettings::kHotkeyBadgesKey, st.hotkey_badges()));
     return t;
 }
@@ -180,15 +202,25 @@ Tab video_tab(ShellCtx& ctx) {
     Tab t{"Video",
           {},
           {kDisplayVsyncKey, ShellSettings::kBgMotionKey, kUiScaleKey, kMenuSizeKey, ShellSettings::kShadowQualityKey, ShellSettings::kShadowMapKey, ShellSettings::kTerrainQualityKey,
-           ShellSettings::kDoodadDensityKey, ShellSettings::kRenderScaleKey, ShellSettings::kPortraitTextureKey, ShellSettings::kConsoleTextureKey, ShellSettings::kPortraitRateKey}};
+           ShellSettings::kDoodadDensityKey, ShellSettings::kRenderScaleKey, ShellSettings::kPortraitTextureKey, ShellSettings::kConsoleTextureKey, ShellSettings::kPortraitRateKey, ShellSettings::kFrameLimitKey}};
     for (const std::string& k : graphics_keys()) t.keys.push_back(k);
     const std::vector<const char*> presets = graphics_names("");
     t.rows.push_back(choice("preset", "Graphics quality", "Sets the detail rows below at once.", {presets.begin(), presets.end()}, touch_graphics_preset(st),
                             [&st](int v) { return set_touch_graphics_preset(st, v); }));
+    const bool all = !render::graphics_rows_old();
+    if (all) t.rows.push_back(graphics(st, "texture", "Texture quality", "Low and Medium leave out the largest pictures."));
     t.rows.push_back(graphics(st, "models", "Model quality", "Also sets the doodad density."));
     t.rows.push_back(graphics(st, "effects", "Effects quality", "How much detail effects show."));
-    t.rows.push_back(graphics(st, "shaders", "Shader quality", "How surfaces are lit."));
-    t.rows.push_back(levels(st, "shadows", "Shadow quality", "Which models cast shadows.", ShellSettings::kShadowQualityKey, ShellSettings::shadow_quality_levels(), st.shadow_quality_level()));
+    t.rows.push_back(graphics(st, "shaders", "Shader quality", all ? "How surfaces are lit. Models change with the next match." : "How surfaces are lit."));
+    if (all) {
+        t.rows.push_back(graphics(st, "lighting", "Lighting quality", "How many lamps shine at once."));
+        t.rows.push_back(graphics(st, "post", "Post-processing", "Glow, colour and depth of field."));
+        t.rows.push_back(graphics(st, "reflections", "Reflections", "Mirrored surroundings on surfaces."));
+        t.rows.push_back(graphics(st, "ssao", "Indirect shadows", "Soft shade in corners."));
+        t.rows.push_back(graphics(st, "portraits", "Unit portraits", "Off, a still picture or moving."));
+        t.rows.push_back(graphics(st, "movies", "Movie quality", "Size and rate of films."));
+    }
+    t.rows.push_back(shadow_row(st));
     t.rows.push_back(levels(st, "shadow_map", "Shadow detail", "Less detail draws softer edges.", ShellSettings::kShadowMapKey, ShellSettings::shadow_map_levels(), st.shadow_map_level()));
     t.rows.push_back(levels(st, "terrain", "Terrain quality", "How the ground textures blend.", ShellSettings::kTerrainQualityKey, ShellSettings::terrain_quality_levels(), st.terrain_quality_level()));
     t.rows.push_back(levels(st, "doodads", "Doodad density", "Leaves out small decoration.", ShellSettings::kDoodadDensityKey, ShellSettings::doodad_density_levels(), st.doodad_density_level()));
@@ -196,6 +228,7 @@ Tab video_tab(ShellCtx& ctx) {
     t.rows.push_back(levels(st, "portrait_tex", "Portrait texture quality", "Smaller uses less memory.", ShellSettings::kPortraitTextureKey, ShellSettings::portrait_texture_levels(), st.portrait_texture_level()));
     t.rows.push_back(levels(st, "console_tex", "Console texture quality", "The frame around the command card.", ShellSettings::kConsoleTextureKey, ShellSettings::console_texture_levels(), st.console_texture_level()));
     t.rows.push_back(levels(st, "portrait_rate", "Portrait frame rate", "How often the portrait is drawn.", ShellSettings::kPortraitRateKey, ShellSettings::portrait_rate_levels(), st.portrait_rate_level()));
+    if (all) t.rows.push_back(levels(st, "frame_limit", "Frame limit", "A hot phone is held at 30 until it cools.", ShellSettings::kFrameLimitKey, ShellSettings::frame_limit_levels(), st.frame_limit_level()));
     t.rows.push_back(choice("menu_size", "Menu size", "Size of the menus.", {"Automatic", "100 %", "125 %", "150 %"}, menu_size_choice(st),
                             [&st](int v) { return set_menu_size_choice(st, v); }));
     t.rows.push_back(slide("ui_scale", "UI scale", "Size of the interface in a match.", (st.ui_scale() - kUiScaleMin) / (kUiScaleMax - kUiScaleMin),
@@ -255,6 +288,7 @@ void draw_row(Ui& ui, ShellCtx& ctx, const TouchRow& r, Rect at) {
         }
     } else {
         int v = r.value;
+        o.locked = r.locked;
         if (ui.segmented("set/" + r.id, control, r.items, v, o)) {
             settings_saved(ctx, r.pick(v));
             changed = true;
@@ -274,7 +308,7 @@ bool control_mode_choice(Ui& ui, ShellCtx& ctx, Rect r) {
     o.hint = "What gives the orders in a match.";
     RetailGlue* rg = row_old ? nullptr : ctx.retail();
     if (rg) {
-        const float k = float(ui.view_h()) / RetailGlue::kRefH;
+        const float k = RetailGlue::tall(ui.view_w(), ui.view_h()) / RetailGlue::kRefH;
         static const bool low = std::getenv("OMC_CONTROL_MODE_LOW_OLD") != nullptr;
         const int finger = low ? 0 : std::min(r.h(), omc::platform::finger_px(float(ui.view_h())));
         const int h = std::max(int(std::lround(42.0f * k)), finger), y = (r.y0 + r.y1 - h) / 2;

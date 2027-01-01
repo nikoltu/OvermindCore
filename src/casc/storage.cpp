@@ -13,6 +13,7 @@
 #include <stdexcept>
 
 #include "omc/casc/blte.hpp"
+#include "omc/core/frame_prof.hpp"
 #include "omc/platform/file.hpp"
 
 namespace fs = std::filesystem;
@@ -150,6 +151,7 @@ std::vector<uint8_t> Storage::read_blte_stream(const Location& loc) const {
     }
     auto blob = platform::read_file_at(path, loc.offset, loc.size);
     g_bytes_read.fetch_add(blob.size(), std::memory_order_relaxed);
+    render::frame_prof_note("storage.bytes", double(blob.size()));
     auto is_blte = [&](size_t at) {
         return blob.size() >= at + 4 && blob[at] == 'B' && blob[at + 1] == 'L' &&
                blob[at + 2] == 'T' && blob[at + 3] == 'E';

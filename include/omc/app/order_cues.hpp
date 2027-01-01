@@ -38,6 +38,8 @@ struct FlashLook {
 };
 FlashLook selection_flash_look(const data::Catalog& cat);
 
+formats::Model cursor_quad(const formats::Model& splat, float extent);
+
 double effect_area_radius(const data::Catalog& cat, const std::string& effect);
 
 struct CursorSplatSpec {

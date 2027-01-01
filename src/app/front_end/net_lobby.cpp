@@ -1,6 +1,7 @@
 #include "omc/app/front_end/net_lobby.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdlib>
 
 #include "omc/app/net_play.hpp"
@@ -205,7 +206,7 @@ void NetLobby::seat_config(MeleeGameConfig& cfg, bool replay, bool mission) {
     std::array<int, 16> colours;
     if (seat_team_slots(slots, colours)) set_map_team_slots(colours);
     if (!net_match) return;
-    cfg.human_player = net->start().local_player;
+    cfg.human_player = net_seat;
     cfg.ai_difficulty = MeleeGameConfig{}.ai_difficulty;
 }
 
@@ -215,6 +216,16 @@ void NetLobby::attach(MeleeGame& game, const data::Catalog& cat) {
     game.attach_net(net);
     net_ui = shell::UiState{};
     net->loaded(data::sim_data_hash(cat));
+}
+
+void NetLobby::pump() {
+    net->pump(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+
+void NetLobby::pump_while_loading(std::size_t done, std::size_t steps) {
+    if (!net_match || !net) return;
+    pump();
+    if (net->stage() == NetStage::Loading && steps) net->set_progress(int(done * 100 / steps));
 }
 
 void NetLobby::finish(MeleeGame* game) {

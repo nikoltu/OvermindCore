@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdlib>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -20,7 +21,7 @@ struct RecordingHead {
     bool mission = false;
     bool map_missing = false;
     std::int32_t difficulty = 0;
-    std::string version;
+    std::string version, campaign;
 };
 
 struct RecordingFile {
@@ -32,6 +33,14 @@ struct RecordingFile {
 
     bool same(const RecordingFile& o) const { return path == o.path && time == o.time && size == o.size; }
 };
+
+enum class SaveVersion : std::uint8_t { Same, Older, Newer, Other, Unknown };
+
+bool save_version_old();
+SaveVersion compare_save_version(const std::string& wrote, const std::string& running);
+std::string save_version_mark(SaveVersion v);
+std::string save_version_text(const std::string& wrote, const std::string& running);
+std::string load_failure_text(const std::string& reason, const std::string& wrote, const std::string& running);
 
 RecordingHead read_recording_head(const std::string& path);
 
@@ -47,9 +56,31 @@ int kept_row(const std::vector<Row>& rows, int sel, const std::string& path) {
     return -1;
 }
 
+inline bool row_choice_old() {
+    static const bool old = std::getenv("OMC_SAVE_CHOICE_OLD") != nullptr;
+    return old;
+}
+
+template <class Row>
+int chosen_row(const std::vector<Row>& rows, int sel, const std::string& kept, int& lost) {
+    const int now = kept_row(rows, lost && !row_choice_old() ? 0 : sel, kept);
+    if (row_choice_old()) return now;
+    if (now >= 0) lost = 0;
+    else if (sel >= 0 && !kept.empty()) lost = 1;
+    return now;
+}
+
 template <class Row>
 std::string row_path(const std::vector<Row>& rows, int sel) {
     return sel >= 0 && sel < int(rows.size()) ? rows[std::size_t(sel)].path : std::string();
 }
+
+template <class Row>
+std::string path_to_keep(const std::vector<Row>& rows, int sel, bool fresh, const std::string& kept) {
+    if (!row_choice_old()) return sel < 0 ? kept : row_path(rows, sel);
+    return fresh ? row_path(rows, sel) : std::string();
+}
+
+inline bool pressed_twice(bool twice, const std::string& now, const std::string& before) { return twice && (row_choice_old() || now == before); }
 
 }

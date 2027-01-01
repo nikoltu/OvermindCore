@@ -77,7 +77,8 @@ void MissionScript::bind_text_natives() {
             const std::int64_t id = c.i(0);
             if (id < 1 || id > std::int64_t(transmissions_.size())) return Value{};
             const std::int64_t offset = script::whole_number(std::ceil(c.f(1) * script::Vm::kTicksPerSecond));
-            const std::int64_t left = transmissions_[std::size_t(id - 1)].end_tick + offset - rt_.vm().now();
+            const std::int64_t early = script::whole_number(std::floor(std::abs(c.f(1)) * script::Vm::kTicksPerSecond));
+            const std::int64_t left = transmissions_[std::size_t(id - 1)].end_tick + (native_switch("OMC_TRANSMISSION_WAIT_BEFORE_END") ? -early : offset) - rt_.vm().now();
             if (left > 0) c.wait_ticks(left);
             return Value{};
         });

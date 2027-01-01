@@ -22,6 +22,7 @@ void host_pump(int timeout_ms);
 bool host_quit_requested();
 bool host_paused();
 void host_on_surface_lost(std::function<void()> fn);
+void host_on_background(std::function<void()> fn);
 
 TouchFrame host_touch_frame(double now_ms);
 std::vector<HostKey> host_take_keys();
@@ -41,6 +42,7 @@ void host_detach_thread();
 
 struct HostInsets {
     int left = 0, top = 0, right = 0, bottom = 0;
+    int corner = 0;
 };
 HostInsets host_safe_insets();
 float host_px_per_dp();

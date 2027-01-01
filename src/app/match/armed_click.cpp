@@ -1,4 +1,6 @@
 #include "match_internal.hpp"
+#include "omc/app/cast_refusal.hpp"
+#include "omc/sim/set_down.hpp"
 
 namespace omc::app {
 
@@ -72,6 +74,8 @@ void MeleeGame::click_refinery(const PointerFrame& f) {
             } else {
                 geyser_build(bw, geyser);
             }
+        } else if (!build_site_old()) {
+            world_.report_error(cfg_.human_player, sim::CmdError::CantBuildOnThat);
         }
     }
     armed_.refinery = false;
@@ -168,6 +172,14 @@ void MeleeGame::click_order(const PointerFrame& f) {
     }
 }
 
+static std::uint32_t cast_target_at(const Control& ctrl, const sim::World& world, const ScreenPoint& p) {
+    static const bool kAllyOld = std::getenv("OMC_CAST_ALLY_CLICK_OLD") != nullptr;
+    std::uint32_t at = ctrl.pick_target(world, p);
+    if (at == sim::kNoTarget) at = ctrl.pick_own(world, p);
+    if (at == sim::kNoTarget && !kAllyOld) at = ctrl.pick_ally(world, p);
+    return at;
+}
+
 void MeleeGame::click_cast(const PointerFrame& f) {
     const render::InputState& in = f.in;
     const Control& ctrl = f.ctrl;
@@ -178,13 +190,18 @@ void MeleeGame::click_cast(const PointerFrame& f) {
     if (!kCardSmartOld && (ptag == "CAbilHarvest" || ptag == "CAbilRepair" || ptag == "CAbilRally" ||
                            ptag == "CAbilTransport")) {
         if (card_smart_click(ptag, ctrl, f.at(), in.shift)) {
-            cancel_ability_cast();
+            if (ptag == "CAbilRally" && in.shift && !sim::SetDown::rally_queue_old()) armed_.cast_shift_kept = true;
+            else cancel_ability_cast();
             sim::Fixed cwx, cwy;
             const bool cpt = ctrl.ground_point(world_, f.at(), cwx, cwy);
             cue_after_order(cpt, float(cwx.to_double()), float(cwy.to_double()), sim::kNoTarget);
             sound_.play_order(ctx_, camera_, human_lead_caster(), data::UnitEvent::Confirm, kUiCueTrim);
         }
-    } else if (armed_.cast_mode == AbilTargetMode::Point) {
+    } else if (armed_.cast_mode == AbilTargetMode::Point || armed_.cast_mode == AbilTargetMode::UnitOrPoint) {
+        if (armed_.cast_mode == AbilTargetMode::UnitOrPoint) {
+            const std::uint32_t tgt = cast_target_at(ctrl, world_, f.at());
+            if (tgt != sim::kNoTarget && cast_pending_at_target(tgt, in.shift)) return cue_confirm_target(tgt);
+        }
         sim::Fixed wx, wy;
         if (ctrl.ground_point(world_, f.at(), wx, wy)) {
             const std::uint32_t caster = human_lead_caster();
@@ -195,9 +212,9 @@ void MeleeGame::click_cast(const PointerFrame& f) {
             }
         }
     } else {
-        std::uint32_t tgt = ctrl.pick_target(world_, f.at());
-        if (tgt == sim::kNoTarget)
-            tgt = ctrl.pick_own(world_, f.at());
+        const std::uint32_t tgt = cast_target_at(ctrl, world_, f.at());
+        static const bool kRefusalOld = std::getenv("OMC_CAST_REFUSAL_OLD") != nullptr;
+        if (tgt == sim::kNoTarget && !kRefusalOld) world_.report_error(cfg_.human_player, sim::CmdError::MustTargetUnit);
         if (tgt != sim::kNoTarget && cast_pending_at_target(tgt, in.shift)) cue_confirm_target(tgt);
     }
 }

@@ -1,3 +1,4 @@
+#include "omc/core/env_once.hpp"
 #include "omc/data/catalog.hpp"
 
 #include <algorithm>
@@ -151,6 +152,7 @@ std::optional<Catalog::BehaviorBuff> Catalog::behavior_buff(const std::string& b
                 if (idx == "Benign" && on) bb.benign = true;
                 if (idx == "Summoned" && on) bb.summoned = true;
                 if (idx == "Passive" && on) bb.passive = true;
+                if (idx == "Stasis" && on) bb.stasis = true;
                 if (idx == "SuppressLifeRegen" && on) bb.no_life_regen = true;
                 if (idx == "SuppressShieldsRegen" && on) bb.no_shield_regen = true;
                 if (idx == "SuppressEnergyRegen" && on) bb.no_energy_regen = true;
@@ -209,6 +211,7 @@ Catalog::DamageResponse Catalog::behavior_damage_response(const std::string& beh
         if (n.name != "DamageResponse") continue;
         r.present = true;
         if (auto v = field(n, "ModifyFraction")) r.fraction = *v;
+        if (auto v = field(n, "Chance")) r.chance = *v;
         if (auto v = field(n, "ModifyLimit")) r.modify_limit = *v;
         if (auto v = field(n, "ClampMaximum")) r.clamp_max = *v;
         if (auto v = field(n, "ClampMinimum")) r.clamp_min = *v;
@@ -229,6 +232,7 @@ Catalog::DamageResponse Catalog::behavior_damage_response(const std::string& beh
             }
         }
         for (const core::XmlNode& k : n.children) {
+            if (k.name == "Handled" && !k.attr_or("value", "").empty()) r.handled = k.attr_or("value", "");
             if (k.name == "Kind" && k.attr_or("index", "") == "Spell" && k.attr_or("value", "") == "0")
                 r.excludes_spell = true;
             if (k.name != "Kind") continue;
@@ -546,6 +550,39 @@ std::string Catalog::behavior_weapon_enable(const std::string& behavior_id) cons
                 if (const std::string* val = v.attr("value"); val && !val->empty()) return *val;
     }
     return {};
+}
+
+const std::vector<Catalog::WeaponSwitch>& Catalog::weapon_switches(const std::string& unit_id) const {
+    static const bool old = std::getenv("OMC_WEAPON_SWITCH_READ_OLD") != nullptr;
+    const auto [at, fresh] = weapon_switches_.try_emplace(unit_id);
+    if (fresh || old || field_read_log_ || field_touch_log_) at->second = read_weapon_switches(unit_id);
+    return at->second;
+}
+
+std::vector<Catalog::WeaponSwitch> Catalog::read_weapon_switches(const std::string& unit_id) const {
+    std::vector<WeaponSwitch> out;
+    for (const std::string& beh : array_links("CUnit", unit_id, "BehaviorArray")) {
+        if (beh.empty() || !find("CBehavior", beh)) continue;
+        WeaponSwitch s;
+        s.behavior = beh;
+        for (const core::XmlNode& n : resolved("CBehavior", beh)) {
+            if (n.name != "Modification") continue;
+            for (const core::XmlNode& v : n.children) {
+                const std::string w = v.attr_or("value", "");
+                if (w.empty()) continue;
+                if (v.name == "WeaponEnableArray") s.enable.push_back(w);
+                else if (v.name == "WeaponDisableArray") s.disable.push_back(w);
+            }
+        }
+        if (s.enable.empty() && s.disable.empty()) continue;
+        s.requirement = scalar("CBehavior", beh, "Requirements").value_or("");
+        s.conditional = !array_links("CBehavior", beh, "DisableValidatorArray").empty() ||
+                        !array_links("CBehavior", beh, "RemoveValidatorArray").empty() ||
+                        scalar_num("CBehavior", beh, "Duration").value_or(0.0) > 0.0;
+        if (s.conditional && s.requirement.empty() && OMC_ENV_ONCE("OMC_WEAPON_SWITCH_LIVE_OLD")) continue;
+        out.push_back(std::move(s));
+    }
+    return out;
 }
 
 }

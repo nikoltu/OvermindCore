@@ -39,6 +39,7 @@ struct MissionPanelRows {
     std::map<std::string, std::string> text;
     std::vector<std::pair<std::string, std::string>> stats;
     std::vector<std::string> achievements;
+    std::vector<std::string> uncounted;
 };
 
 struct MissionObjectiveRow {
@@ -99,6 +100,7 @@ struct ShellCtx {
         bool replay = false;
         std::size_t done = 0, total = 0;
         float elapsed_ms = 0.0f;
+        float bar = 0.0f;
         const campaign::MissionInfo* mission = nullptr;
         std::string help;
     };
@@ -150,11 +152,17 @@ struct ShellCtx {
     void set_campaign_difficulty(int d);
     bool start_mission(const char* via);
     std::string campaign_room();
-    bool continue_to_room();
+    bool in_picked_campaign(const std::string& map_path);
+    std::string left_game();
+    bool continue_left_game();
+    bool continue_to_room(const char* via = "Continue to story");
     bool begin_campaign(int difficulty);
     bool leave_mission(const char* via);
     bool can_play_again() const;
     bool play_mission_again();
+    bool restart_mission();
+    bool quit_campaign();
+    bool open_saves_after_defeat();
     const IconAtlas::Icon* data_image(const std::string& path);
     struct RecordingRow {
         std::string path, name, date, map, matchup;
@@ -162,7 +170,8 @@ struct ShellCtx {
         bool readable = false, map_missing = false;
         bool foreign = false;  // a file of the installed game in the player's own folder: listed, not playable here
         std::string kind;      // Campaign, Challenge, Multiplayer or empty
-        std::string difficulty, image, version;
+        std::string difficulty, image, version, campaign;
+        bool other_campaign = false;
         std::string reason;
         bool autosave = false;
         bool old_build = false;
@@ -173,6 +182,7 @@ struct ShellCtx {
         std::vector<Player> players;
     };
     const IconAtlas::Icon* glue_image(const std::string& ref);
+    const IconAtlas::Icon* achievement_image(const std::string& icon);
     std::vector<RecordingRow> recordings(bool saves);
     int selected_recording() const;
     void select_recording(int index);
@@ -213,6 +223,7 @@ struct ShellCtx {
     bool in_match() const;
     Race match_race() const;
     bool result_over_match() const;
+    MatchResult::Outcome outcome() const;
     void close_result_dialog();
     float result_dialog_ms() const;
     void return_to_game();
@@ -286,6 +297,7 @@ void chrome_clock_on_top(Ui& ui, ShellCtx& ctx);
 void chrome_front(Ui& ui, ShellCtx& ctx);
 void chrome_chat_front(Ui& ui, ShellCtx& ctx);
 void toasts(Ui& ui, ShellCtx& ctx);
+bool undrawn_answers_old();
 bool profile_old();
 bool social_old();
 void social_overlay(Ui& ui, ShellCtx& ctx);
@@ -298,6 +310,8 @@ enum class Confirm { None, Yes, No };
 Confirm confirm(Ui& ui, const std::string& id, const std::string& title, const std::string& body, const std::string& no_label,
                 const std::string& yes_label, bool danger = false);
 
+bool load_failed_window(Ui& ui, std::string& text, bool start = false);
+bool load_question_window(Ui& ui, std::string& text);
 bool save_window_old();
 bool data_setup_old();
 bool folder_buttons_old();
@@ -328,6 +342,7 @@ bool options_glue_old();
 bool options_chrome_old();
 bool screen_settings(Ui&, ShellCtx&);
 void apply_variables_graphics(ShellSettings& st);
+int first_start_graphics(ShellSettings& st, const render::FirstLevel& pick);
 bool screen_profile(Ui&, ShellCtx&);
 bool screen_portraits(Ui&, ShellCtx&);
 bool screen_replays(Ui&, ShellCtx&);
@@ -385,6 +400,20 @@ void placed_text(Ui& ui, RetailGlue& rg, Rect r, const std::string& text);
 void paint_campaign_scene(Ui& ui, RetailGlue& rg, const RetailGlue::Scene& sc, const std::vector<std::string>& skip,
                           const std::map<std::string, ui::FrameLook>& looks = {}, int only_subtree = -1);
 bool mission_award_old();
+void keep_awards(ShellSettings& settings, const std::vector<std::string>& awarded, long long when);
+void keep_award_counts(ShellSettings& settings, const AchievementCatalog& catalog, const std::map<std::string, std::int64_t>& counts, long long when);
+inline constexpr const char* kHiddenAward = "Hidden achievement";
+inline constexpr const char* kHiddenAwardText = "Keep playing to find out.";
+bool award_frames_old();
+bool award_hidden(const AchievementDef& d, bool earned);
+std::string award_progress(const ShellSettings& settings, const AchievementDef& d);
+Rect caption_in_band(Rect r, const ui::FontStyle& style, std::uint32_t view_h, RetailGlue* glue = nullptr);
+struct PictureCover {
+    std::vector<int> before, after;
+};
+PictureCover over_picture(const RetailGlue& rg, const RetailGlue::Scene& sc, int border, const ui::Rect& picture, const std::vector<std::string>& skip = {});
+RetailGlue::Scene victory_scene(RetailGlue& rg, const RetailGlue::Scene& sc);
+void victory_captions(Ui& ui, RetailGlue& rg, const RetailGlue::Scene& sc, const std::map<std::string, std::string>& text, const Align* align = nullptr);
 void achievement_frames(Ui& ui, ShellCtx& ctx, RetailGlue& rg, const RetailGlue::Scene& sc, const std::vector<std::string>& ids);
 void campaign_labels(Ui& ui, RetailGlue& rg, const RetailGlue::Scene& sc, const std::map<std::string, std::string>& text);
 struct MapPickerBox {

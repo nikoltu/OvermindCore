@@ -89,9 +89,10 @@ void FrameSlots::create_pools(const GpuContext& gpu, std::size_t count) {
     }
 }
 
-void FrameSlots::write_globals(VkDevice dev, VkWriteDescriptorSet w) const {
-    for (const FrameSlot& slot : at) {
+void FrameSlots::write_globals(VkDevice dev, VkWriteDescriptorSet w) {
+    for (FrameSlot& slot : at) {
         if (slot.global_set == VK_NULL_HANDLE) continue;
+        ++slot.touched;
         w.dstSet = slot.global_set;
         vkUpdateDescriptorSets(dev, 1, &w, 0, nullptr);
     }
@@ -99,6 +100,7 @@ void FrameSlots::write_globals(VkDevice dev, VkWriteDescriptorSet w) const {
 
 void FrameSlot::fit_fx(const GpuContext& gpu, std::uint32_t records) {
     if (records <= fx_cap && fx.buf.get()) return;
+    ++touched;
     uint32_t cap = fx_cap ? fx_cap : 64;
     while (cap < records) cap *= 2;
     std::vector<FxRecord> zero(cap, FxRecord{});
@@ -116,9 +118,15 @@ void FrameSlot::fit_fx(const GpuContext& gpu, std::uint32_t records) {
     }
 }
 
+bool FrameSlot::bone_homes_old() {
+    static const bool old = std::getenv("OMC_BONE_HOMES_OLD") != nullptr;
+    return old;
+}
+
 void FrameSlot::fit_bones(const GpuContext& gpu, VkDescriptorSetLayout layout, BoneSlot& slot, std::size_t bones) {
     static_assert(sizeof(Mat4) == 64);
     if (slot.buf.at && bones <= slot.bones) return;
+    if (slot.set || bone_homes_old()) ++touched;
     slot.bones = (bones + 31) & ~std::size_t(31);
     slot.buf = make_mapped_buffer(gpu.pd, gpu.dev, VkDeviceSize(slot.bones) * sizeof(Mat4), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, nullptr);
     if (!slot.set) slot.set = gpu.alloc_set(bone_pool, bone_pools_extra, layout, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, 4096, "bone");

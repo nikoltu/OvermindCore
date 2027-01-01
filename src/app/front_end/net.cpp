@@ -93,7 +93,7 @@ bool FrontEnd::net_join(const std::string& address, std::uint16_t port) {
 
 void FrontEnd::net_frame() {
     if (!lobby_.net) return;
-    lobby_.net->pump(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count());
+    lobby_.pump();
     const NetStage stage = lobby_.net->stage();
     if (lobby_.net_match) {
         if (skirmish_) return;
@@ -149,12 +149,12 @@ void FrontEnd::finish_match_setup() {
         if (lobby_.slots[p].controller == MeleeSlot::Controller::Human) skirmish_->set_player_name(int(p), seat_name(int(p)));
 }
 
-int shell::ShellCtx::own_seat() const { return fe.own_seat(); }
-std::string shell::ShellCtx::seat_name(int seat) const { return fe.seat_name(seat); }
-int shell::ShellCtx::rival_seat() const { return fe.rival_seat(); }
+int shell::ShellCtx::own_seat() const { return fe.seen_lobby().own_seat(); }
+std::string shell::ShellCtx::seat_name(int seat) const { return fe.seen_lobby().seat_name(seat, fe.settings_.profile_name()); }
+int shell::ShellCtx::rival_seat() const { return own_seat() == 0 ? 1 : 0; }
 
 bool shell::ShellCtx::player_color(int player, theme::Rgb& out) {
-    const std::vector<MeleeSlot>& seats = fe.lobby_.slots;
+    const std::vector<MeleeSlot>& seats = fe.seen_lobby().slots;
     const bool seated = player >= 0 && std::size_t(player) < seats.size() && seats[std::size_t(player)].colour >= 0;
     return team_color(seated ? seats[std::size_t(player)].colour : player, out);
 }

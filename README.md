@@ -13,7 +13,7 @@
 
 <p align="center">
   <img alt="Status: alpha" src="https://img.shields.io/badge/status-alpha-orange">
-  <img alt="Version v0.2.405-alpha" src="https://img.shields.io/badge/version-v0.2.405--alpha-blue">
+  <img alt="Version v0.2.487-alpha" src="https://img.shields.io/badge/version-v0.2.487--alpha-blue">
   <img alt="Platform: Windows, Android in progress" src="https://img.shields.io/badge/platform-Windows%20%7C%20Android%20(in%20progress)-0078D6?logo=windows&logoColor=white">
   <img alt="Licence: GPL-3.0-or-later" src="https://img.shields.io/badge/licence-GPL--3.0--or--later-blue">
   <img alt="Code: C++17, Vulkan, GLSL" src="https://img.shields.io/badge/code-C%2B%2B17%20%7C%20Vulkan%20%7C%20GLSL-lightgrey">
@@ -257,6 +257,8 @@ timeline
   source is divided into files by subject, and a match on the tested phone runs about twice as fast.
 - **29 December, v0.2.405** - the first three missions are won by hand, from the menu to the bridge of the ship. People in rooms and
   scenes move smoothly, and the room has its star map, armory and research console.
+- **1 January, v0.2.487** - the ship between missions has all its rooms, purchases and talks, people speak with moving
+  faces, menus and missions can be heard, and the first five missions have been won by hand.
 
 <table>
   <tr>
@@ -305,8 +307,10 @@ Legend: **Working** - in the regular test runs · **In progress** - partly built
 | Simulation | Determinism (fixed point, state hash) | Working | |
 | Rendering | Vulkan renderer, effects, HUD from game data | In progress | |
 | Platform | Windows 10 / 11 | Working | |
-| Platform | Android phones and tablets | In progress | Matches on a phone at about 40 frames a second; engine only in the APK, game data read from your copy |
+| Platform | Android phones and tablets with a Snapdragon processor | In progress | Matches on a phone at about 40 frames a second; engine only in the APK, game data read from your copy |
+| Platform | Android devices with other chips (Exynos, Mali graphics and the rest) | Community only | Not supported and not tested |
 | Platform | Touch and pen control | In progress | Three layouts: Double tap, Classic, Smart; keyboard and mouse unchanged |
+| Platform | macOS and Linux | Community only | Not supported and not tested |
 | Tooling | Machine-learning API protocol (optional) | Working | `-DOMC_API=ON` |
 | Multiplayer | LAN | In progress | One to eight seats, lobby, chat, vote on a lost player and a way back into the match; not yet tried on many different computers |
 
@@ -366,6 +370,9 @@ cmake --build build --target overmindcore
 
 The client is written to `build/overmindcore_v<version>-<stage>.exe`. The API protocol is an optional build feature
 (`-DOMC_API=ON` / `OFF`).
+
+On Android only devices with a **Snapdragon** processor are supported. Exynos, chips with Mali graphics and all others are
+not supported and not tested; support for them, as for macOS and Linux, can come only from the community.
 
 The Android project is in `android/` (NDK 26.3, CMake 3.22.1, Java 17):
 

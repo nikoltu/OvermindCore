@@ -155,6 +155,10 @@ void SceneEmitter::unit_height(UnitFrame& uf) {
             if (t > 0.0f) uf.wz *= std::max(0.0f, 1.0f - t / float(u.land_desc.to_double()));
         }
     }
+    if (uf.shown_flying && !u.land_pending) {
+        const auto& heights = mission_view_.hooks.room.heights;
+        if (const auto own = heights.find(std::int64_t(u.id) + 1); own != heights.end()) uf.wz = float(own->second.at(mission_view_.hooks.room_now()));
+    }
     if (const float lh = scene_.lift_air_height(u); lh >= 0.0f) {
         uf.wz = lh;
         uf.lifted_draw = true;
@@ -192,6 +196,7 @@ void SceneEmitter::unit_place(UnitFrame& uf) {
     if (cat_) unit_height(uf);
     uf.wz += (!uf.lifted_draw &&
         (uf.shown_flying || uf.wz > 0.0f)) ? air_z_at(uf.wx, uf.wy) : ground_z_at(uf.wx, uf.wy);
+    if (scene_.floor_height) uf.wz += scene_.floor_height(u, uf.wx, uf.wy);
     inst.world = render::translation(uf.wx, uf.wy, uf.wz) * render::scaling(uf.ms[0], uf.ms[1], uf.ms[2]);
 }
 

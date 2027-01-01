@@ -25,10 +25,15 @@ enum TouchPlace : unsigned {
     kTouchUsable = 1u << 5,
     kTouchTargetUnit = 1u << 6,
     kTouchOther = 1u << 7,
+    kTouchTip = 1u << 8,
+    kTouchTab = 1u << 9,
+    kTouchPane = 1u << 10,
+    kTouchAuto = 1u << 11,
+    kTouchPanel = kTouchMenu | kTouchMinimap | kTouchConsole | kTouchTip | kTouchTab | kTouchPane | kTouchAuto,
     kTouchUnit = kTouchOwnUnit | kTouchUsable | kTouchTargetUnit | kTouchOther,
     kTouchWorld = kTouchUnit | kTouchField,
     kTouchOrderable = kTouchField | kTouchUsable | kTouchTargetUnit,
-    kTouchAnywhere = 0xffu
+    kTouchAnywhere = 0xfffu
 };
 
 enum TouchAim : unsigned {

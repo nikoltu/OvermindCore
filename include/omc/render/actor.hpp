@@ -57,6 +57,9 @@ struct AnimSlot {
     float blend_out_ms = -1.0f;
     bool timed = false;
     std::uint32_t play = 0;
+    bool looped = false;
+    bool full_match = false;
+    std::uint32_t take = 0;
 };
 
 struct ActorEventRule {
@@ -107,6 +110,9 @@ struct ActorChild {
     bool finishing = false;
     float finish_len_ms = 0.0f;
     bool addition = false;
+    bool sited = false;
+    bool own_scale = false;
+    bool ending = false;
     std::string site;
     std::shared_ptr<SiteRun> site_run;
     float offset[3] = {0.0f, 0.0f, 0.0f};
@@ -203,6 +209,7 @@ struct ActorInstance {
     bool baseline_stopped = false;
 
     std::vector<formats::M3Event> last_events;
+    bool clip_told = false;
 
     std::vector<AnimSlot> slots;
 
@@ -223,6 +230,8 @@ struct ActorInstance {
     std::map<std::string, std::size_t> dropped_verbs;
     std::vector<std::string> texture_picks;
     bool textures_seeded = false;
+    std::string slot_wish;
+    bool slot_chosen = false, slot_seeded = false;
     void drop_verb(const ActorEventRule& r);
     float bus_tint[3] = {1.0f, 1.0f, 1.0f};
     bool bus_tint_set = false;
@@ -260,6 +269,10 @@ struct ActorInstance {
     bool hides_for_good(const ActorEventRule& r) const;
     int route_sends = 0;
     std::vector<ActorEventRule> outbox;
+    std::vector<ActorEventRule> refs_sent;
+    std::vector<ActorEventRule> sounds_sent;
+    std::string last_made;
+    bool keep_ref(const ActorEventRule& r);
     void send(const std::string& verb, const std::vector<std::string>& args);
     std::size_t unanswerable_filters = 0;
     std::map<std::string, int> status;
@@ -276,6 +289,7 @@ struct ActorInstance {
     void start_slot(const ActorEventRule& r, const ActorEvent& ev,
                     std::set<std::string>& bracket_started);
     void stop_slot(const ActorEventRule& r);
+    void end_clip(const std::string& slot);
     void destroy_children(const ActorEvent& ev);
     bool timer_armed(const std::string& name) const;
 
@@ -290,8 +304,15 @@ struct ActorInstance {
     void fit_slot_to_event(const std::string& slot, const ActorEvent& ev);
     void anim_play(const std::string& name, const std::vector<std::string>& props,
                    bool looping = true, int priority = 0, bool full_match = false);
+    int clip_of(const std::vector<std::string>& props, bool full_match, std::uint32_t take) const;
+    void late_clips();
+    void regroup_loops(const std::vector<std::string>& before);
+    void raise_model_events();
+    void told(const std::string& verb);
+    float first_step(float dt_ms);
     void report_missing_clip(const std::string& name);
     void time_slot(const std::string& name, const AnimArgs& how);
+    void complete_slot(const std::string& name, float share);
     float play_blend_ms();
     void anim_clear(const std::string& name);
     void anim_clear_all_but(const std::string& name);
@@ -301,6 +322,8 @@ struct ActorInstance {
     AnimSlot* top_slot();
     int current_sequence();
     float current_time() const;
+    float current_rate() const;
+    bool looped() const;
     ClipLayers global_layers() const;
     const std::vector<std::string>& tokens_of(AnimState s) const;
     int sequence_of(AnimState s);
@@ -395,6 +418,8 @@ struct ActorDriver {
     std::vector<const ActorRules*> rules;
     const formats::Model* default_model = nullptr;
     const ActorRules* default_rules = nullptr;
+    static const formats::Model* late_model();
+    const formats::Model* model_of(std::uint32_t unit_id) const;
     AudioSink* audio = nullptr;
 
     void set_model(uint32_t unit_id, const formats::Model* m) {

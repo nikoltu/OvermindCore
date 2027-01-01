@@ -1,6 +1,8 @@
 #include "omc/data/environment.hpp"
+#include "omc/render/face_pose.hpp"
 #include "omc/render/menu_layer_pass.hpp"
 #include "omc/render/queue_lock.hpp"
+#include "omc/render/pixel_ids.hpp"
 #include "omc/render/scene.hpp"
 
 #include <vulkan/vulkan.h>
@@ -18,6 +20,7 @@
 #include <iterator>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -79,6 +82,7 @@ Buffer make_readback_buffer(VkPhysicalDevice pd, VkDevice dev, VkDeviceSize size
         gpu_use_bytes(GpuUse::Other) -= sz;
     });
     check(vkBindBufferMemory(dev, raw, rawmem, 0), "vkBindBufferMemory(readback)");
+    out.note = note_buffer(bi.usage, req.size);
     return out;
 }
 
@@ -241,7 +245,11 @@ RenderResult render_scene(const std::vector<SceneInstance>& instances,
     bbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     check(vkBeginCommandBuffer(cmd, &bbi), "vkBeginCommandBuffer");
 
+    PixelShot pixels;
+    const bool number = pixel_ids_path() && !Device::shared_is_adopted();
+    pixel_shot() = number ? &pixels : nullptr;
     sr.record(cmd, live, cam, pverts, pgroups);
+    pixel_shot() = nullptr;
 
     VkImageMemoryBarrier lb{};
     lb.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
@@ -287,13 +295,25 @@ RenderResult render_scene(const std::vector<SceneInstance>& instances,
     check(vkMapMemory(dev, readback.mem.get(), 0, rbytes, 0, &mapped), "vkMapMemory(readback)");
     std::memcpy(out.rgba.data(), mapped, size_t(rbytes));
     vkUnmapMemory(dev, readback.mem.get());
+    if (number) write_pixel_ids(dev, pixels, out.rgba, width, height, {});
     if (marks) mem_mark("render_scene: drawn + read back");
     return out;
 }
 
 namespace {
 
-constexpr std::chrono::milliseconds kTargetsIdle{2000};
+std::chrono::milliseconds targets_idle() {
+    static const std::chrono::milliseconds idle = [] {
+        const char* e = std::getenv("OMC_TARGETS_IDLE_MS");
+        return std::chrono::milliseconds(e && *e ? std::atoi(e) : 2000);
+    }();
+    return idle;
+}
+
+std::recursive_mutex& targets_mutex() {
+    static std::recursive_mutex m;
+    return m;
+}
 
 std::shared_ptr<Image>& shared_shadow_map() {
     static std::shared_ptr<Image> map;
@@ -308,6 +328,7 @@ std::map<std::pair<uint32_t, uint32_t>, std::shared_ptr<SceneTargets>>& shared_t
 }
 
 void share_shadow(VkPhysicalDevice pd, VkDevice dev, SceneRenderer::Tunables& tun) {
+    const std::lock_guard<std::recursive_mutex> hold(targets_mutex());
     uint32_t dim = tun.shadow_dim;
     if (const char* sd = std::getenv("OMC_SHADOW_DIM")) {
         const int v = std::atoi(sd);
@@ -325,19 +346,26 @@ void share_shadow(VkPhysicalDevice pd, VkDevice dev, SceneRenderer::Tunables& tu
 
 void share_targets(SceneRenderer::Tunables& tun, uint32_t w, uint32_t h) {
     if (menu_targets_old()) return;
+    const std::lock_guard<std::recursive_mutex> hold(targets_mutex());
     g_targets_shared = true;
     std::shared_ptr<SceneTargets>& set = shared_target_sets()[{w, h}];
     if (!set) set = std::make_shared<SceneTargets>();
     tun.shared_targets = set;
 }
 
+void drop_shadow_map(bool always) {
+    const std::lock_guard<std::recursive_mutex> hold(targets_mutex());
+    if (always || shared_shadow_map().use_count() == 1) shared_shadow_map().reset();
+}
+
 void free_targets(VkQueue queue, bool idle_only) {
+    const std::lock_guard<std::recursive_mutex> hold(targets_mutex());
     const auto now = std::chrono::steady_clock::now();
     bool waited = false;
     auto& sets = shared_target_sets();
     for (auto it = sets.begin(); it != sets.end();) {
         SceneTargets& t = *it->second;
-        if (t.filled() && (!idle_only || now - t.used > kTargetsIdle)) {
+        if (t.filled() && t.drawing == 0 && (!idle_only || now - t.used > targets_idle())) {
             if (!waited) queue_drain(Device::shared_headless("render_scene").device(), queue);
             waited = true;
             t.clear();
@@ -346,13 +374,28 @@ void free_targets(VkQueue queue, bool idle_only) {
     }
 }
 
-void use_targets(VkQueue queue, SceneRenderer& sr) {
-    const std::shared_ptr<SceneTargets>& set = sr.tunables().shared_targets;
-    if (!set) return;
-    set->used = std::chrono::steady_clock::now();
-    free_targets(queue, true);
-    sr.ensure_targets();
-}
+class TargetsInUse {
+public:
+    TargetsInUse(VkQueue queue, SceneRenderer& sr) : set_(sr.tunables().shared_targets) {
+        if (!set_) return;
+        const std::lock_guard<std::recursive_mutex> hold(targets_mutex());
+        set_->used = std::chrono::steady_clock::now();
+        free_targets(queue, true);
+        sr.ensure_targets();
+        ++set_->drawing;
+    }
+    ~TargetsInUse() {
+        if (!set_) return;
+        const std::lock_guard<std::recursive_mutex> hold(targets_mutex());
+        set_->used = std::chrono::steady_clock::now();
+        --set_->drawing;
+    }
+    TargetsInUse(const TargetsInUse&) = delete;
+    TargetsInUse& operator=(const TargetsInUse&) = delete;
+
+private:
+    std::shared_ptr<SceneTargets> set_;
+};
 
 void free_all_targets() {
     if (g_targets_shared) free_targets(Device::shared_headless("render_scene").graphics_queue(), false);
@@ -414,7 +457,7 @@ RenderResult render_scene_session(const std::string& key, const std::vector<Scen
     static const std::size_t kKeep = std::getenv("OMC_PORTRAIT_SESSION_ONE") ? 1u : 24u;
     static const bool kOwnShadow = std::getenv("OMC_PORTRAIT_SHADOW_OWN") != nullptr;
     std::shared_ptr<Image>& shared_shadow = shared_shadow_map();
-    static std::vector<std::unique_ptr<Session>> sessions;
+    static thread_local std::vector<std::unique_ptr<Session>> sessions;
     struct KeysOf {
         static bool find(const std::string& k, uint32_t w, uint32_t h) {
             for (const auto& s : sessions)
@@ -440,7 +483,7 @@ RenderResult render_scene_session(const std::string& key, const std::vector<Scen
             if (!sessions.empty() || shared_shadow_map()) {
                 queue_drain(Device::shared_headless("render_scene").device(), Device::shared_headless("render_scene").graphics_queue());
                 sessions.clear();
-                if (menu_targets_old() || shared_shadow_map().use_count() == 1) shared_shadow_map().reset();
+                drop_shadow_map(menu_targets_old());
             }
         }
     };
@@ -488,6 +531,7 @@ RenderResult render_scene_session(const std::string& key, const std::vector<Scen
         if (!kOwnShadow) {
             share_shadow(pd, dev, tun);
         }
+        const std::lock_guard<std::recursive_mutex> hold(targets_mutex());
         share_targets(tun, width, height);
         s->sr = std::make_unique<SceneRenderer>(pd, dev, queue, gfx, width, height, VK_FORMAT_R8G8B8A8_UNORM, storage, std::string(), tun);
         if (env) s->sr->set_environment(*env);
@@ -562,7 +606,7 @@ RenderResult render_scene_session(const std::string& key, const std::vector<Scen
         ++scene_ahead_stats().misses;
         frame_prof_count("ps.ahead_miss", 1.0);
     }
-    use_targets(queue, sr);
+    const TargetsInUse in_use(queue, sr);
     { OMC_PROF_SCOPE("ps.prepare"); sr.prepare(live, nullptr); }
     if (made) {
         const double d = (double(sessions_bytes()) - double(bytes_before)) / (1024.0 * 1024.0);
@@ -647,7 +691,7 @@ struct KeptScene {
 };
 
 std::vector<std::unique_ptr<KeptScene>>& kept_scenes() {
-    static std::vector<std::unique_ptr<KeptScene>> v;
+    static thread_local std::vector<std::unique_ptr<KeptScene>> v;
     return v;
 }
 
@@ -688,6 +732,9 @@ void sig_instance(SigHash& s, const SceneInstance& i) {
     s.val(i.seq);
     s.val(i.time_ms);
     s.val(i.alive_ms);
+    s.val(i.fx_clock_ms);
+    s.val(i.fx_scaled_ms);
+    s.val(i.looped);
     s.val(i.clip_rate);
     s.val(i.mesh_version);
     s.val(i.opacity);
@@ -703,7 +750,7 @@ void sig_instance(SigHash& s, const SceneInstance& i) {
     s.val(i.blend2_layers.size());
     for (const ClipLayer& l : i.blend2_layers) { s.val(l.seq); s.val(l.time_ms); s.val(l.weight); }
     s.val(i.global_layers.size());
-    for (const ClipLayer& l : i.global_layers) { s.val(l.seq); s.val(l.time_ms); s.val(l.weight); }
+    for (const ClipLayer& l : i.global_layers) { s.val(l.seq); s.val(l.time_ms); s.val(l.weight); s.val(l.turns); }
     s.val(i.turret_bone);
     s.val(i.turret_yaw);
     s.val(i.look.size());
@@ -718,6 +765,7 @@ void sig_instance(SigHash& s, const SceneInstance& i) {
     s.val(i.reach_weapon_bone);
     s.bytes(i.reach_target.data(), sizeof(float) * 3);
     s.val(i.coverage);
+    s.val(i.source_id);
     s.val(i.trail_id);
     s.val(i.trail_time_s);
     s.vec(i.path_from);
@@ -725,7 +773,16 @@ void sig_instance(SigHash& s, const SceneInstance& i) {
     s.val(i.path_ended_s);
     s.val(i.emit_end_ms);
     s.val(i.clip_tail);
+    s.val(i.clip_since_ms);
+    s.val(i.clip_split);
+    s.val(i.tail_split);
     s.val(i.pass_group);
+    s.val(i.backdrop);
+    if (!i.model) return;
+    if (const FaceWorn face = face_worn(*i.model, i.trail_id)) {
+        s.val(face.over->weight);
+        s.bytes(face.over->channels.data(), sizeof(float) * face.over->channels.size());
+    }
 }
 
 }
@@ -757,6 +814,8 @@ std::uint64_t scene_signature(const std::vector<const SceneInstance*>& live, con
     s.val(cam.dof_end);
     s.val(cam.dof_amount);
     s.val(cam.dof_radius_px);
+    s.val(cam.dof_start_near);
+    s.val(cam.dof_end_near);
     s.val(env);
     if (env) {
         s.str(env->light_id);
@@ -804,7 +863,7 @@ void release_kept_scenes() {
     if (!v.empty()) {
         queue_drain(Device::shared_headless("render_scene").device(), Device::shared_headless("render_scene").graphics_queue());
         v.clear();
-        if (!menu_targets_old() && shared_shadow_map().use_count() == 1) shared_shadow_map().reset();
+        if (!menu_targets_old()) drop_shadow_map(false);
     }
     free_all_targets();
 }
@@ -867,6 +926,7 @@ RenderResult render_scene_kept(const std::string& key, const std::vector<SceneIn
         tun.halve_textures = false;
         tun.gpu_timing = gpu_prof_switch() ? 1 : 0;
         if (!menu_targets_old()) share_shadow(pd, dev, tun);
+        const std::lock_guard<std::recursive_mutex> hold(targets_mutex());
         share_targets(tun, width, height);
         k->sr = std::make_unique<SceneRenderer>(pd, dev, queue, gfx, width, height, VK_FORMAT_R8G8B8A8_UNORM, storage, std::string(), tun);
         if (env) k->sr->set_environment(*env);
@@ -925,7 +985,7 @@ RenderResult render_scene_kept(const std::string& key, const std::vector<SceneIn
         ++scene_ahead_stats().misses;
         frame_prof_count("ks.ahead_miss", 1.0);
     }
-    use_targets(queue, sr);
+    const TargetsInUse in_use(queue, sr);
     { OMC_PROF_SCOPE("ks.prepare"); sr.prepare(live, &light_only); }
 
     check(vkResetCommandBuffer(K.cmd, 0), "vkResetCommandBuffer(kept)");

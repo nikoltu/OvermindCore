@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "omc/render/frame_stage.hpp"
+#include "omc/ui/paint_probe.hpp"
 
 namespace omc::render {
 
@@ -18,12 +19,12 @@ struct OverlayRowSpan {
 };
 
 std::vector<OverlayRowSpan> overlay_changed_rows(std::vector<uint8_t>& shown, const std::vector<uint8_t>& next,
-                                                 uint32_t width, uint32_t height);
+                                                 uint32_t width, uint32_t height, const std::vector<ui::PaintRect>* only = nullptr);
 
 bool record_overlay_upload(VkCommandBuffer cmd, FrameStage& stage, VkImage image, std::vector<uint8_t>& shown, const std::vector<uint8_t>& next,
-                           uint32_t width, uint32_t height, VkImageLayout settled_layout);
+                           uint32_t width, uint32_t height, VkImageLayout settled_layout, const std::vector<ui::PaintRect>* only = nullptr);
 bool record_overlay_upload(VkDevice dev, VkCommandBuffer cmd, VkDeviceMemory stage_mem, VkBuffer stage, VkImage image,
                            std::vector<uint8_t>& shown, const std::vector<uint8_t>& next, uint32_t width, uint32_t height,
-                           VkImageLayout settled_layout);
+                           VkImageLayout settled_layout, const std::vector<ui::PaintRect>* only = nullptr);
 
 }

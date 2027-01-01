@@ -5,13 +5,15 @@
 #include <functional>
 #include <memory>
 
+#include "omc/audio/device_loop.hpp"
+
 namespace omc::audio {
 
 class WasapiSink {
 public:
     using FillFn = std::function<void(std::int16_t* out, std::size_t frames)>;
 
-    WasapiSink();
+    explicit WasapiSink(DeviceLoop::MakeFn make = {});
     ~WasapiSink();
     WasapiSink(const WasapiSink&) = delete;
     WasapiSink& operator=(const WasapiSink&) = delete;
@@ -22,6 +24,7 @@ public:
 
     bool active() const;
     std::uint32_t rate() const;
+    std::uint64_t heard_frames() const;
 
 private:
     struct Impl;

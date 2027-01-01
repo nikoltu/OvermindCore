@@ -28,6 +28,7 @@ public:
     uint64_t state() const { return state_; }
 
 private:
+    friend struct StateBytes;
     uint64_t state_;
 };
 

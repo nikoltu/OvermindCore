@@ -37,10 +37,12 @@ struct InterceptorMagSpec {
     double leash = 0;
     double build_time = 0;
     double launch_range = 0;
+    double launch_scan = 0;
     std::string launch_weapon;
     std::vector<double> launch_periods{};
     int launch_count = 0;
     std::string launch_upgrade;
+    std::vector<std::pair<std::string, int>> limit_upgrades;
     std::vector<double> launch_periods_up{};
     std::string ability;
     std::string command;

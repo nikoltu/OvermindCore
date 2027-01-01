@@ -84,8 +84,15 @@ void MeleeGame::selection_hotkeys(const render::InputState& in) {
         prev_num_[d] = in.key_num[d];
     }
     const data::StringTable& hk = cat_->hotkeys();
+    static const bool keys_old = std::getenv("OMC_SELECT_KEYS_OLD") != nullptr;
+    const std::vector<std::uint32_t> before = selection_;
     group_hotkeys(hk, kin);
-    if (ui_hotkey_fires(hk, "IdleWorker", kin)) select_next_idle_worker();
+    if (ui_hotkey_fires(hk, "IdleWorker", kin)) {
+        float cx = 0.0f, cy = 0.0f;
+        const bool found = select_next_idle_worker() != sim::kNoTarget;
+        if (found && !keys_old && take_double_tap(kHeroTapSlot - 2) && selection_centre(cx, cy))
+            camera_.control.focus = {cx, cy, ground_z_at(cx, cy)};
+    }
     if (ui_hotkey_fires(hk, "ArmySelect", kin)) {
         const std::vector<uint32_t> army = army_units();
         set_selection(army);
@@ -94,6 +101,10 @@ void MeleeGame::selection_hotkeys(const render::InputState& in) {
             camera_.control.focus = {cx, cy, ground_z_at(cx, cy)};
     }
     if (ui_hotkey_fires(hk, "TownCamera", kin)) camera_.show_next_town(ctx_);
+    if (!keys_old && selection_ != before) {
+        cancel_ability_cast();
+        clear_armed_modals();
+    }
 }
 
 void MeleeGame::selection_digits(const render::InputState& in) {

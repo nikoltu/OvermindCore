@@ -2,9 +2,12 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <iterator>
 
 namespace omc::platform {
+
+static constexpr std::size_t kRawMost = 256;
 
 TouchConfig TouchConfig::for_density(float px_per_mm, const TouchLimits& limits) {
     TouchConfig c;
@@ -60,6 +63,12 @@ void TouchGestures::lose_pen() {
 bool TouchGestures::is_palm(const PointerEvent& ev) const {
     if (cfg_.palm_major_px <= 0.0f || (cfg_.gestures && !pen_known_ && !cfg_.has_pen)) return false;
     return ev.contact_major * cfg_.contact_scale >= cfg_.palm_major_px;
+}
+
+std::vector<PointerEvent> TouchGestures::take_raw() {
+    std::vector<PointerEvent> out;
+    out.swap(raw_);
+    return out;
 }
 
 std::vector<Gesture> TouchGestures::take_gestures() {
@@ -190,14 +199,17 @@ void TouchGestures::reject_fingers() {
         mode_ = Mode::Idle;
         primary_ = -1;
     } else if (mode_ != Mode::PenDown) {
+        if (mode_ == Mode::Dragging) {
+            drop_press();
+            mode_ = Mode::HeldRight;
+        }
         all_up();
     }
 }
 
 void TouchGestures::drop_pen() {
     end_contact(at_x_, at_y_, true);
-    cur_.left = cur_.right = false;
-    push();
+    drop_press();
     rest(cur_.x, cur_.y);
     mode_ = Mode::Idle;
     primary_ = -1;
@@ -276,11 +288,18 @@ void TouchGestures::rest(float x, float y) {
     cur_.y = y;
 }
 
+void TouchGestures::drop_press() {
+    static const bool old = std::getenv("OMC_TOUCH_CANCEL_OLD") != nullptr;
+    const float x = cur_.x, y = cur_.y;
+    if (cfg_.gestures && !old) cur_.x = cur_.y = -1.0f;
+    cur_.left = cur_.right = false;
+    push();
+    cur_.x = x;
+    cur_.y = y;
+}
+
 void TouchGestures::enter_multi() {
-    if (mode_ == Mode::Dragging) {
-        cur_.left = false;
-        push();
-    }
+    if (mode_ == Mode::Dragging) drop_press();
     mode_ = Mode::Multi;
     auto it = fingers_.begin();
     const Finger a = it->second;
@@ -427,6 +446,10 @@ void TouchGestures::finger_event(const PointerEvent& ev) {
     if (mode_ == Mode::Dragging && ev.id == primary_) {
         cur_.x = ux;
         cur_.y = uy;
+        if (cancelled) {
+            drop_press();
+            mode_ = Mode::HeldRight;
+        }
     }
     if (fingers_.empty()) all_up();
 }
@@ -478,9 +501,13 @@ void TouchGestures::pen_event(const PointerEvent& ev) {
                 pen_in_range_ = false;
                 primary_ = -1;
             }
-            cur_.left = false;
-            cur_.right = false;
-            push();
+            if (ev.action == PointerAction::Cancel) {
+                drop_press();
+            } else {
+                cur_.left = false;
+                cur_.right = false;
+                push();
+            }
             rest(cur_.x, cur_.y);
             mode_ = Mode::Idle;
             break;
@@ -492,6 +519,7 @@ void TouchGestures::feed(const PointerEvent& ev, double now_ms) {
     if (cfg_.gestures) {
         check_hold();
         if (!admit(ev)) return;
+        if (raw_.size() < kRawMost || ev.action != PointerAction::Move) raw_.push_back(ev);
     }
     if (ev.tool == PointerTool::Pen) {
         pen_event(ev);

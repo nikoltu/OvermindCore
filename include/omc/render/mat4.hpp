@@ -67,6 +67,9 @@ struct Vec3 {
     float x = 0, y = 0, z = 0;
 };
 
+constexpr float& axis(Vec3& v, int a) { return a == 0 ? v.x : a == 1 ? v.y : v.z; }
+constexpr const float& axis(const Vec3& v, int a) { return a == 0 ? v.x : a == 1 ? v.y : v.z; }
+
 inline Vec3 sub(const Vec3& a, const Vec3& b) { return {a.x - b.x, a.y - b.y, a.z - b.z}; }
 inline Vec3 cross(const Vec3& a, const Vec3& b) {
     return {a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x};

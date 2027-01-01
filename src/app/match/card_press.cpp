@@ -1,6 +1,17 @@
 #include "match_internal.hpp"
+#include "omc/app/cast_refusal.hpp"
 
 namespace omc::app {
+
+bool runs_by_itself(const data::Catalog& cat, const sim::Unit& u, const std::string& unit_type, const std::string& ability) {
+    static const bool old = std::getenv("OMC_CLOAK_OTHER_TOGGLES_OLD") != nullptr;
+    const bool creeps = u.has_toggle_creep && u.creep_gen_on, veiled = u.cloaked && u.can_cloak();
+    if (old || (!creeps && !veiled)) return creeps || veiled;
+    const std::string creep = cat.unit_toggled_creep_source(unit_type);
+    for (const std::string& b : cat.array_links("CAbil", ability, "BehaviorArray"))
+        if ((creeps && b == creep) || (veiled && cat.cloak_drain(b))) return true;
+    return false;
+}
 
 void MeleeGame::toggle_autocast_at(const PointerFrame& f) {
     if (f.card_off) return;
@@ -81,6 +92,17 @@ bool MeleeGame::click_queue(const PointerFrame& f) {
 bool MeleeGame::click_group_pane(const PointerFrame& f) {
     const render::InputState& in = f.in;
     if (hud_group_pane_ids_.empty()) return false;
+    const auto pick_kind = [&](std::uint32_t id) {
+        rebuild_subgroups();
+        const std::vector<Subgroup>& kinds = armed_.groups.subgroups;
+        std::size_t at = 0;
+        while (at < kinds.size() && std::find(kinds[at].units.begin(), kinds[at].units.end(), id) == kinds[at].units.end()) ++at;
+        if (at == kinds.size() || (!in.key_ctrl && (in.shift || at == armed_.groups.active))) return false;
+        if (in.key_ctrl) set_selection(std::vector<std::uint32_t>(kinds[at].units));
+        else armed_.groups.active = at;
+        group_page_ = 0;
+        return true;
+    };
     for (const HudPageButton& pb : hud_page_buttons_)
         if (f.over(pb.rect)) {
             group_page_ = pb.page;
@@ -90,6 +112,7 @@ bool MeleeGame::click_group_pane(const PointerFrame& f) {
         const HudRect s = hud_group_slot(in.view_w, in.view_h, int(i), &f.console);
         if (s.w() <= 0 || !f.over(s)) continue;
         const std::uint32_t id = hud_group_pane_ids_[i];
+        if (!touch_kind_old() && pick_kind(id)) return true;
         if (in.shift) {
             std::vector<std::uint32_t> rest;
             for (std::uint32_t k : selection_)
@@ -108,15 +131,19 @@ bool MeleeGame::press_panel(const PointerFrame& f) {
     pointer_.dragging = false;
     if (f.hot_slot < 0 && (click_cargo(f) || click_queue(f) || click_group_pane(f))) return true;
     const CardLayout layout = command_card_layout();
-    const int slot = f.hot_slot >= 0 ? f.hot_slot : f.card_off ? -1 : command_cell_at(f);
+    const bool barred = f.hot_slot < 0 && !f.card_off && mission_view_.hooks.menu_items.off(campaign::CommandKind::Buttons);
+    if (barred && command_cell_at(f) >= 0) say_forbidden();
+    const int slot = f.hot_slot >= 0 ? f.hot_slot : f.card_off || barred ? -1 : command_cell_at(f);
     if (slot >= 0 && slot < kCommandCols * kCommandRows && slot < CommandCard::kSlots)
         press_card_slot(layout, slot, in.shift);
     return false;
 }
 
 void MeleeGame::press_card_slot(const CardLayout& layout, int slot, bool shift) {
+    const PlayerView view(ctx_, cfg_.human_player);
     const CommandButton& cell = layout.card.slots[slot];
     if (cell.is_passive) return;
+    tell_mission_of_button(slot, cell);
     if (cell.select_larva != sim::kNoTarget) {
         press_select_larva(cell.select_larva);
         return;
@@ -194,6 +221,7 @@ bool MeleeGame::cancel_channels() {
 }
 
 void MeleeGame::cancel_sites(std::uint32_t building) {
+    const PlayerView view(ctx_, cfg_.human_player);
     disarm_orders();
     static const bool kCancelOneOld = std::getenv("OMC_CANCEL_ALL_BUILDINGS_OLD") != nullptr;
     std::vector<std::uint32_t> sites{building};
@@ -251,7 +279,11 @@ bool MeleeGame::press_ability(const CardLayout& layout, int slot, bool shift) {
                                  [&](const AbilityCardEntry& e) { return e.slot == slot; });
     if (it == layout.abilities.end()) return false;
     const AbilityCardEntry& ab = *it;
+    if (!ab.requirement_met && cat_ && !OMC_ENV_ONCE("OMC_REQUIREMENT_WORD_OLD"))
+        if (const std::string word = data::unmet_requirement_text(*cat_, cat_->button_requirement(ab.ability, ab.command), human_tech_state(human_lead_caster())); !word.empty())
+            messages_.emit(MsgZone::Error, word, hud_authored_ && hud_authored_->error_timing.ok() ? hud_authored_->error_timing.duration_ms / 1000.0f : 5.0f);
     if (!ab.requirement_met || !cat_ || refuse_ability_press(ab, layout.card.slots[slot].cooldown)) return true;
+    if (ability_target_mode(*cat_, ab.ability) == AbilTargetMode::Instant) report_cast_refusal(world_, cat_, cfg_.human_player, selection_, ab.ability, {});
     disarm_orders();
     if (press_liberator(ab, shift) || press_verb(ab, shift)) return true;
     const data::Catalog::Entry* entry = cat_->find("CAbil", ab.ability);
@@ -299,6 +331,8 @@ bool MeleeGame::press_verb(const AbilityCardEntry& ab, bool shift) {
             if (human_research(ab.ability, ab.command, pid)) break;
         return true;
     }
+    static const bool kPlainOld = std::getenv("OMC_CARD_BEHAVIOR_TOGGLE_OLD") != nullptr;
+    if (!kPlainOld && entry && entry->tag == "CAbilBehavior" && (ab.command == "On" || ab.command == "Off")) return true;
     if (ab.command == "Return" && cat_->is_harvest_ability(ab.ability)) {
         human_return_cargo(human_lead_caster());
         return true;
@@ -332,12 +366,24 @@ void MeleeGame::press_cast(const AbilityCardEntry& ab, bool shift) {
     }
 }
 
+bool MeleeGame::hire_spent(const TrainCardEntry& e) {
+    static const bool old = std::getenv("OMC_HIRE_CHARGE_WORD_OLD") != nullptr;
+    if (old || e.charges < 0 || e.charges >= world_.train_row(e.producer, e.unit).charge_use) return false;
+    world_.report_error(cfg_.human_player, sim::CmdError::NotEnoughCharges);
+    return true;
+}
+
 bool MeleeGame::press_train(const CardLayout& layout, int slot) {
     const auto it = std::find_if(layout.trains.begin(), layout.trains.end(),
                                  [&](const TrainCardEntry& e) { return e.slot == slot; });
     if (it == layout.trains.end()) return false;
     const TrainCardEntry& tr = *it;
-    if (!tr.requirement_met || refuse_cost(tr.minerals, tr.gas) || (!tr.warp && refuse_supply(tr.unit))) return true;
+    if (tr.requirement_met && tr.cooldown > 0.0f) {
+        world_.report_error(cfg_.human_player, sim::CmdError::Cooldown);
+        return true;
+    }
+    if (!tr.requirement_met && tr.tech_met && hire_spent(tr)) return true;
+    if (!tr.requirement_met || refuse_cost(tr.minerals, tr.gas) || (!tr.warp && refuse_supply(tr.unit, tr.count))) return true;
     disarm_orders();
     if (tr.warp) {
         armed_.build = armed_.refinery = false;

@@ -73,7 +73,7 @@ void FogTextures::flush(const GpuContext& gpu, FrameRing& frames, FrameSlots& sl
     pending.clear();
 }
 
-void FogTextures::upload(const GpuContext& gpu, UploadQueue& uploads, FrameRing& frames, const FrameSlots& slots, VkDescriptorSet tm_set, uint32_t iw, uint32_t ih, const std::vector<uint8_t>& rgba) {
+void FogTextures::upload(const GpuContext& gpu, UploadQueue& uploads, FrameRing& frames, FrameSlots& slots, VkDescriptorSet tm_set, uint32_t iw, uint32_t ih, const std::vector<uint8_t>& rgba) {
     const bool recreate = !image.img.get() || iw != w || ih != h;
     if (recreate) {
         gpu.wait_frames(frames);
@@ -118,7 +118,7 @@ void FogTextures::upload(const GpuContext& gpu, UploadQueue& uploads, FrameRing&
     }
 }
 
-void FogTextures::upload_creep(const GpuContext& gpu, UploadQueue& uploads, FrameRing& frames, const FrameSlots& slots, uint32_t iw, uint32_t ih, const std::vector<uint8_t>& r8) {
+void FogTextures::upload_creep(const GpuContext& gpu, UploadQueue& uploads, FrameRing& frames, FrameSlots& slots, uint32_t iw, uint32_t ih, const std::vector<uint8_t>& r8) {
     const bool recreate = !creep.img.get() || iw != creep_w || ih != creep_h;
     if (recreate) {
         gpu.wait_frames(frames);
@@ -175,7 +175,7 @@ float FogTextures::alpha_at(float x, float y) const {
     return (at(x0, y0) * (1.0f - fx) + at(x1, y0) * fx) * (1.0f - fy) + (at(x0, y1) * (1.0f - fx) + at(x1, y1) * fx) * fy;
 }
 
-void FogTextures::set(const GpuContext& gpu, UploadQueue& uploads, FrameRing& frames, const FrameSlots& slots, VkDescriptorSet tm_set, const FogField& fog) {
+void FogTextures::set(const GpuContext& gpu, UploadQueue& uploads, FrameRing& frames, FrameSlots& slots, VkDescriptorSet tm_set, const FogField& fog) {
     OMC_PROF_SCOPE("set_fog");
     if (!fog.valid()) {
         if (present) upload(gpu, uploads, frames, slots, tm_set, 1, 1, {0, 0, 0, 0});

@@ -70,4 +70,21 @@ std::int64_t host_tick_rate() {
 
 void host_sleep_ms(int ms) { ::Sleep(DWORD(ms)); }
 
+void host_sleep_precise(double ms) {
+    if (!(ms > 0.0)) return;
+    struct Timer {
+        HANDLE h = ::CreateWaitableTimerExW(nullptr, nullptr, 0x00000002, TIMER_ALL_ACCESS);
+        Timer() {
+            if (!h) h = ::CreateWaitableTimerExW(nullptr, nullptr, 0, TIMER_ALL_ACCESS);
+        }
+        ~Timer() {
+            if (h) ::CloseHandle(h);
+        }
+    };
+    static thread_local const Timer timer;
+    LARGE_INTEGER due;
+    due.QuadPart = -LONGLONG(ms * 10000.0);
+    if (due.QuadPart < 0 && timer.h && ::SetWaitableTimer(timer.h, &due, 0, nullptr, nullptr, FALSE)) ::WaitForSingleObject(timer.h, INFINITE);
+}
+
 }

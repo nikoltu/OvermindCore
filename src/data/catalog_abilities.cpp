@@ -83,7 +83,7 @@ Catalog::unit_command_cards(const std::string& unit_id) const {
             CommandCardSlot cs;
             cs.index = int(si);
             std::string abil_cmd;
-            std::string row, col;
+            std::string row, col, glossary;
             for (const core::XmlNode* b : slots[si].writes) {
                 merge_attr(*b, "Type", cs.type);
                 merge_attr(*b, "AbilCmd", abil_cmd);
@@ -92,9 +92,11 @@ Catalog::unit_command_cards(const std::string& unit_id) const {
                 merge_attr(*b, "Requirements", cs.requirements);
                 merge_attr(*b, "Row", row);
                 merge_attr(*b, "Column", col);
+                merge_attr(*b, "ShowInGlossary", glossary);
             }
             cs.row = parse_int(row);
             cs.col = parse_int(col);
+            cs.glossary = glossary != "0" && glossary != "false";
             if (!abil_cmd.empty()) {
                 const std::size_t comma = abil_cmd.find(',');
                 cs.ability = comma == std::string::npos ? abil_cmd : abil_cmd.substr(0, comma);
@@ -160,8 +162,12 @@ Catalog::unit_ability_card_buttons(const std::string& unit_id) const {
         for (const CommandCardSlot& s : card.slots) {
             if (s.type != "AbilCmd" || s.ability.empty()) continue;
             bool dup = false;
-            for (const AbilityCardButton& e : out)
-                if (e.ability == s.ability && e.command == s.command) { dup = true; break; }
+            for (AbilityCardButton& e : out)
+                if (e.ability == s.ability && e.command == s.command) {
+                    e.glossary = e.glossary || s.glossary;
+                    dup = true;
+                    break;
+                }
             if (dup) continue;
             AbilityCardButton e;
             e.ability = s.ability;
@@ -170,6 +176,7 @@ Catalog::unit_ability_card_buttons(const std::string& unit_id) const {
             e.row = s.row;
             e.col = s.col;
             e.card = card.index;
+            e.glossary = s.glossary;
             out.push_back(std::move(e));
         }
     return out;
@@ -186,8 +193,17 @@ Catalog::AbilityAutocast Catalog::ability_autocast(const std::string& abil_id) c
         if (*idx == "AutoCast") a.offered = on;
         else if (*idx == "AutoCastOn") a.on_by_default = on;
     }
+    if (const Entry* e = find("CAbil", abil_id); e && e->tag == "CAbilSpecialize" && !std::getenv("OMC_MINE_RESTOCK_OLD"))
+        for (const core::XmlNode& row : resolved("CAbil", abil_id))
+            for (const core::XmlNode& n : row.children) {
+                if (row.name != "InfoArray" || n.name != "Flags") continue;
+                const bool on = n.attr_or("value", "1") != "0";
+                if (n.attr_or("index", "") == "AutoCast") a.offered = on;
+                else if (n.attr_or("index", "") == "AutoCastOn") a.on_by_default = on;
+            }
     if (auto r = scalar_num("CAbil", abil_id, "AutoCastRange")) a.range = *r;
     else if (auto c = scalar_num("CAbil", abil_id, "Range")) a.range = *c;
+    a.acquire_attackers = scalar_num("CAbil", abil_id, "AcquireAttackers").value_or(0.0) != 0.0;
     if (auto f = scalar("CAbil", abil_id, "AutoCastFilters"); f && !f->empty()) {
         const std::size_t semi = f->find(';');
         if (semi != std::string::npos && f->find("Enemy", semi) != std::string::npos)
@@ -218,9 +234,25 @@ bool Catalog::unit_has_worker_rally(const std::string& unit_id) const {
     return false;
 }
 
+bool Catalog::rally_command_serves_workers(const std::string& abil_id, const std::string& command) const {
+    if (command.empty()) return false;
+    const std::string last(1, command.back());
+    int row = 0;
+    for (const core::XmlNode& n : resolved("CAbil", abil_id)) {
+        if (n.name != "InfoArray") continue;
+        ++row;
+        const std::string index = n.attr_or("index", std::to_string(row - 1));
+        const bool named = index == command || (!index.empty() && index.find_first_not_of("0123456789") == std::string::npos &&
+                                                std::to_string(std::atoi(index.c_str()) + 1) == last);
+        if (named && n.attr_or("UseFilters", "").compare(0, 6, "Worker") == 0) return true;
+    }
+    return false;
+}
+
 bool Catalog::unit_rally_exempt(const std::string& unit_id) const {
-    auto fam = families_.find("CAbil");
-    if (fam == families_.end()) return false;
+    const auto& all = ground().families_;
+    auto fam = all.find("CAbil");
+    if (fam == all.end()) return false;
     for (const auto& [abil_id, entry] : fam->second) {
         if (entry.tag != "CAbilRally") continue;
         int validated = 0, rejected = 0;
@@ -372,7 +404,7 @@ void Catalog::build_range_rings() const {
     std::vector<std::string> actor_fams;
     if (kRingFamilyOld) actor_fams.push_back("CActor");
     else
-        for (const auto& kv : families_)
+        for (const auto& kv : ground().families_)
             if (kv.first.rfind("CActor", 0) == 0) actor_fams.push_back(kv.first);
     std::sort(actor_fams.begin(), actor_fams.end());
     auto fam_of = [&](const std::string& id) -> const std::string* {

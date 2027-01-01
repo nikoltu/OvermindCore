@@ -53,14 +53,35 @@ void SceneRenderer::upload_particles(FrameRecord& fr) {
     }
 }
 
+static bool group_shows(const FrameRecord& fr, const SceneRenderer::ParticleGroup& pg) {
+    static const bool kOld = std::getenv("OMC_PARTICLE_VIEW_OLD") != nullptr;
+    const std::size_t end = std::size_t(pg.first) + pg.count;
+    if (kOld || end > fr.pverts.size()) return true;
+    if (!pg.count) return false;
+    Vec3 mn{1e30f, 1e30f, 1e30f}, mx{-1e30f, -1e30f, -1e30f};
+    for (std::size_t k = pg.first; k < end; ++k) {
+        const float* p = fr.pverts[k].pos;
+        if (!std::isfinite(p[0] + p[1] + p[2])) return true;
+        mn = {std::min(mn.x, p[0]), std::min(mn.y, p[1]), std::min(mn.z, p[2])};
+        mx = {std::max(mx.x, p[0]), std::max(mx.y, p[1]), std::max(mx.z, p[2])};
+    }
+    return !box_outside_clip(fr.view_proj, mn, mx);
+}
+
 void SceneRenderer::choose_copies(FrameRecord& fr) {
+    if (fr.draw_particles)
+        for (const ParticleGroup& pg : fr.pgroups) fr.group_shows.push_back(group_shows(fr, pg));
+    frame_prof_count("particles.groups_unseen", double(std::count(fr.group_shows.begin(), fr.group_shows.end(), std::uint8_t(0))));
     static const bool kSoftParticles = std::getenv("OMC_NO_SOFT_PARTICLES") == nullptr;
     fr.soft_depth = fr.water_depth;
     if (fr.draw_particles && kSoftParticles)
-        for (const ParticleGroup& pg : fr.pgroups) fr.soft_depth = fr.soft_depth || pg.depth_blend > 0.0f;
-    fr.need_depth = fr.soft_depth || (record_switches().displace_depth_fix && fr.displace_live);
+        for (std::size_t g = 0; g < fr.pgroups.size(); ++g) fr.soft_depth = fr.soft_depth || (fr.group_shows[g] && fr.pgroups[g].depth_blend > 0.0f);
+    find_volumes(fr);
+    fr.need_depth = !fr.volumes.empty() || fr.soft_depth || fr.soft_mesh.depth || (record_switches().displace_depth_fix && fr.displace_live);
     if (fr.draw_particles)
-        for (const ParticleGroup& pg : fr.pgroups) fr.need_copy = fr.need_copy || pg.displace;
+        for (std::size_t g = 0; g < fr.pgroups.size(); ++g) fr.need_copy = fr.need_copy || (fr.group_shows[g] && fr.pgroups[g].displace);
+    frame_prof_count("copies.depth", fr.need_depth ? 1.0 : 0.0);
+    frame_prof_count("copies.colour_asked", fr.need_copy ? 1.0 : 0.0);
 }
 
 void SceneRenderer::draw_particle_groups(FrameRecord& fr) {
@@ -77,6 +98,7 @@ void SceneRenderer::draw_particle_groups(FrameRecord& fr) {
     vkCmdBindVertexBuffers(cmd, 0, 1, &pvb, &poff);
     uint32_t bound_blend = UINT32_MAX;
     for (size_t g = 0; g < fr.pgroups.size(); ++g) {
+        if (!fr.group_shows[g]) continue;
         static const bool kGlowMask = std::getenv("OMC_NO_GLOW_MASK") == nullptr;
         const bool glow = kGlowMask && fr.pgroups[g].glow && !cam.transparent_clear;
         const uint32_t want_blend = fr.pgroups[g].blend | (glow ? 0x100u : 0u);
@@ -108,7 +130,7 @@ void SceneRenderer::draw_particle_groups(FrameRecord& fr) {
             pmvp[17] = 0.0f;
             pmvp[18] = fr.pgroups[g].mask_mul;
             pmvp[19] = float(targets_.width);
-            pmvp[20] = fr.pgroups[g].mask2_tex >= 0 ? 1.0f : 0.0f;
+            pmvp[20] = fr.pgroups[g].mask2_tex >= 0 ? fr.pgroups[g].mask2_code : 0.0f;
             pmvp[21] = float(targets_.height);
             pmvp[22] = 0.0f;
             pmvp[23] = 4.0f;
@@ -118,12 +140,14 @@ void SceneRenderer::draw_particle_groups(FrameRecord& fr) {
         }
         vkCmdPushConstants(cmd, pipes_.part_pipe_layout.get(), VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 128, pmvp);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipes_.part_pipe_layout.get(), 0, 1, &fr.part_set[g], 0, nullptr);
+        if (fr.tap) tap_particles(fr, g, pmvp);
         vkCmdDraw(cmd, fr.pgroups[g].count, 1, fr.pgroups[g].first, 0);
     }
 }
 
 void SceneRenderer::record_particles(FrameRecord& fr) {
     if (fr.draw_particles) draw_particle_groups(fr);
+    end_parts(fr);
     vkCmdEndRenderPass(fr.cmd);
     now().timer.mark(fr.cmd, "gpu.particles");
 }

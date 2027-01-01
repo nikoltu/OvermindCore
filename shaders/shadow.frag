@@ -16,7 +16,8 @@ void main() {
         if (pc.maskX.w > 2.5 || pc.maskO.z > 0.5) muv.x = clamp(muv.x, 0.0, 1.0);
         if (pc.maskX.w > 2.5 || pc.maskO.w > 0.5) muv.y = clamp(muv.y, 0.0, 1.0);
         vec4 m = texture(alphaMask, muv);
-        float cov = pc.mask.y < 1.5 ? m.a : pc.mask.y < 2.5 ? m.r : pc.mask.y < 3.5 ? m.g : m.b;
+        const float channel = mod(pc.mask.y, 8.0);
+        float cov = channel < 1.5 ? m.a : channel < 2.5 ? m.r : channel < 3.5 ? m.g : m.b;
         if (cov < (maskCut ? pc.mask.z : 0.5)) discard;
     }
 }

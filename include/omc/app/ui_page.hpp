@@ -20,7 +20,7 @@ struct UiWords {
     campaign::DialogColor color;
     const char* across = "Left";
     const char* down = "Top";
-    bool off = false, wrap = true, tail = false;
+    bool off = false, dull = false, wrap = true, tail = false;
     int height = 0;
     int shadow = -1;
 };
@@ -37,7 +37,10 @@ struct UiSize {
 };
 
 ui::Rect place_rect(const ui::Rect& in, campaign::DialogAnchor at, campaign::DialogAnchor own, float x, float y, float w, float h);
+ui::Rect place_inside(const ui::Rect& in, campaign::DialogAnchor at, float x, float y, float w, float h);
 UiSize measure_words(const UiPageHost& host, const UiWords& words, float scale, float most_width);
+
+float script_canvas_scale(std::uint32_t view_w, std::uint32_t view_h);
 
 class UiPage {
 public:

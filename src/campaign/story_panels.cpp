@@ -241,7 +241,7 @@ bool StoryPanels::still(std::int32_t id) const {
     if (!e || e->kind != StoryKind::Troop || troops_old()) return false;
     std::string model = e->text(StoryText::Model);
     for (char& c : model) c = char(std::tolower(static_cast<unsigned char>(c)));
-    return model == "none" && !e->text(StoryText::Image).empty();
+    return (model == "none" || model == "invisible") && !e->text(StoryText::Image).empty();
 }
 
 std::string StoryPanels::cost_text(std::int32_t id) const {
@@ -476,6 +476,9 @@ bool StoryPanels::next_event(StoryEvent& out) {
 }
 
 void StoryPanels::save(script::StateWriter& w) const {
+    [[maybe_unused]] const auto& [
+        entries_, extras_, next_id_, last_, open_, titles_, chosen_, balance_, difficulties_, settles_, queue_, log_, events_, serial_,
+        revision_] = *this;
     w.i32(next_id_);
     w.count(entries_.size());
     for (const auto& [id, e] : entries_) {

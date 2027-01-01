@@ -13,6 +13,8 @@ class World;
 
 namespace omc::campaign {
 
+inline constexpr const char* kMinimapPing = "MinimapPing";
+
 struct MissionPing {
     std::string model;
     std::vector<int> players;
@@ -30,6 +32,8 @@ class MissionPings {
   public:
     std::int64_t create(std::vector<int> players, std::string model, sim::Fixed x, sim::Fixed y, std::int64_t now,
                         std::int64_t duration_ticks);
+    void create_minimap(std::vector<int> players, sim::Fixed x, sim::Fixed y, std::int64_t now, std::int64_t duration_ticks, std::uint8_t r,
+                        std::uint8_t g, std::uint8_t b);
     std::int64_t last_created() const { return last_; }
     bool destroy(std::int64_t id) { return items_.erase(id) != 0; }
     bool move(std::int64_t id, sim::Fixed x, sim::Fixed y);

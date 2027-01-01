@@ -1,5 +1,8 @@
 #include "scene_emitter.hpp"
 
+#include "omc/render/clip_clock.hpp"
+#include "omc/sim/set_down.hpp"
+
 namespace omc::app {
 
 static float selection_ring_radius(std::unordered_map<std::string, float>& authored, const data::Catalog* cat,
@@ -224,7 +227,7 @@ void SceneEmitter::emit_unit_ranges(UnitFrame& uf) {
         for (const data::Catalog::RangeRing& rr : cat_->unit_range_rings(u.catalog_id))
             if (rr.on_selection) radii.push_back(rr.radius);
         if (!armed_.cast_abil.empty())
-            if (const auto r = cat_->ability_range_ring(armed_.cast_abil)) radii.push_back(*r);
+            if (const auto r = (ctx_.casts ? ctx_.casts->catalog_of(world_, u.player, armed_.cast_abil) : *cat_).ability_range_ring(armed_.cast_abil)) radii.push_back(*r);
         for (double rad : radii) emit_range_ring(uf.wx, uf.wy, uf.wz, float(rad) + float(u.radius.to_double()));
     }
 }
@@ -253,8 +256,11 @@ void SceneEmitter::emit_unit_marks(UnitFrame& uf) {
     const Unit& u = uf.u;
     unit_ring_colour(uf);
     if (mission_view_.hooks.ring_shown(u.id, uf.selected, mission_view_.hooks.room_tick + double(alpha))) emit_selection_ring(uf);
-    if (!uf.selected && u.id == pointer_.hover_unit && u.player >= 0) emit_hover_ring(uf);
-    emit_unit_ranges(uf);
+    if (!mission_view_.hooks.rings_hidden) {
+        if (!uf.selected && ((u.id == pointer_.hover_unit && u.player >= 0) || mission_view_.hooks.speaking.count(u.id))) emit_hover_ring(uf);
+        emit_unit_ranges(uf);
+    }
+    emit_flyer_helper(uf);
     emit_lift_tethers(uf);
 }
 
@@ -281,24 +287,29 @@ void SceneEmitter::emit_rally_flags() {
         for (uint32_t sid : selection_) {
             if (sid >= world_.units().size()) continue;
             const Unit& su = world_.units()[sid];
-            if (!su.alive || su.player != cfg_.human_player || !su.has_rally || su.catalog_id.empty()) continue;
+            if (!su.alive || su.player != cfg_.human_player || su.catalog_id.empty()) continue;
             const int race = cat_->unit_race_index(su.catalog_id);
             const char* rid = race == 1 ? "CommandUIHarnessRallyProtoss" : race == 2
                 ? "CommandUIHarnessRallyZerg" : "CommandUIHarnessRallyTerran";
             const formats::Model* rm = models_->cmodel(*ui_store_, rid);
             if (!rm) continue;
-            const float rx = float(su.rally_x.to_double()), ry = float(su.rally_y.to_double());
-            render::SceneInstance ri;
-            ri.model = rm;
-            ri.world = render::translation(rx, ry, ground_z_at(rx, ry));
-            ri.seq = render::select_sequence(*rm, {"Stand"}, sid);
-            if (ri.seq >= 0 && std::size_t(ri.seq) < rm->sequences.size()) {
-                const float len = float(rm->sequences[std::size_t(ri.seq)].length_ms());
-                ri.time_ms = len > 0.0f ? float(std::fmod(clock_ms_, double(len))) : 0.0f;
+            std::uint32_t point = 0;
+            for (const sim::SetDown::Leg& leg : sim::SetDown::rally_legs(su)) {
+                const float rx = float(leg.x1.to_double()), ry = float(leg.y1.to_double());
+                render::SceneInstance ri;
+                ri.model = rm;
+                ri.source_id = point == 0 ? render::source_id(render::SourceKind::Rally, sid) : render::source_id(render::SourceKind::Rally, sid, point);
+                ++point;
+                ri.world = render::translation(rx, ry, ground_z_at(rx, ry));
+                ri.seq = render::select_sequence(*rm, {"Stand"}, sid);
+                if (ri.seq >= 0 && std::size_t(ri.seq) < rm->sequences.size()) {
+                    const float len = float(rm->sequences[std::size_t(ri.seq)].length_ms());
+                    render::show_clip(ri, render::clip_clock(clock_ms_, double(len)));
+                }
+                ri.team = team_colour_for(cat_, su.player, false);
+                ri.team_emissive = team_emissive_for(cat_, su.player);
+                scene.push_back(ri);
             }
-            ri.team = team_colour_for(cat_, su.player, false);
-            ri.team_emissive = team_emissive_for(cat_, su.player);
-            scene.push_back(ri);
         }
 }
 
@@ -331,6 +342,15 @@ void SceneEmitter::emit_placement_ghost() {
         inst.team_emissive = team_emissive_for(cat_, cfg_.human_player);
         inst.opacity = 0.5f;
         inst.tint = all ? std::array<float, 3>{0.6f, 1.0f, 0.6f} : std::array<float, 3>{1.0f, 0.45f, 0.45f};
+        static const bool kHoloOld = std::getenv("OMC_PLACEMENT_HOLO_OLD") != nullptr;
+        if (!kHoloOld && gm != models_->cmodel(*ui_store_, armed_.ghost.unit_id)) {
+            inst.opacity = 1.0f;
+            if (all) inst.tint = {1.0f, 1.0f, 1.0f};
+            if (inst.seq >= 0 && std::size_t(inst.seq) < gm->sequences.size()) {
+                const float len = float(gm->sequences[std::size_t(inst.seq)].length_ms());
+                render::show_clip(inst, render::clip_clock(clock_ms_, double(len)));
+            }
+        }
         scene.push_back(inst);
     }
 }

@@ -1,9 +1,16 @@
 #include "omc/core/frame_prof.hpp"
+#include "omc/audio/mixer.hpp"
+#include "omc/render/gamma_pass.hpp"
 #include "omc/render/quality.hpp"
+#include "omc/render/first_level.hpp"
+#include "omc/render/frame_limit.hpp"
+#include "omc/render/gpu_report.hpp"
 #include "omc/render/window_control.hpp"
 #include "omc/render/game_window.hpp"
 
+#include "omc/platform/app_host.hpp"
 #include "omc/platform/app_window.hpp"
+#include "omc/platform/display_control.hpp"
 #include "omc/platform/host_clock.hpp"
 
 #include <vulkan/vulkan.h>
@@ -17,6 +24,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -24,6 +32,9 @@
 #include "omc/casc/storage.hpp"
 #include "omc/render/device.hpp"
 #include "omc/render/overlay_pass.hpp"
+#include "omc/render/pipeline_store.hpp"
+#include "omc/render/look_trials.hpp"
+#include "omc/render/pixel_ids.hpp"
 #include "omc/render/scene.hpp"
 #include "omc/render/scene_renderer.hpp"
 #include "omc/render/surface_choice.hpp"
@@ -32,10 +43,12 @@
 #include "omc/render/vk_helpers.hpp"
 #include "omc/render/vk_raii.hpp"
 #include "omc/render/wsi_device.hpp"
+#include "omc/render/blur_pass.hpp"
 #include "omc/render/menu_layer_pass.hpp"
 #include "omc/render/offscreen.hpp"
 #include "omc/render/queue_lock.hpp"
 #include "omc/render/scene_kept.hpp"
+#include "scene/upload_slices.hpp"
 
 static const uint32_t kOverlayVertSpv[] =
 #include "overlay.vert.spv.h"
@@ -70,10 +83,13 @@ struct DecodeGuard {
 struct OfferGuard {
     VkDevice dev;
     ~OfferGuard() {
+        const std::lock_guard<std::mutex> nobody_draws(offscreen_mutex());
         MenuLayers& layers = menu_layers();
         if (layers.stop) layers.stop();
         layers.clear();
         layers.supported = layers.window = false;
+        layers.news.taken = layers.news.wanted = false;
+        layers.news.picture = nullptr;
         layers.cursor = MenuCursor{};
         if (Device::shared_is_adopted()) {
             device_idle(dev);
@@ -134,6 +150,7 @@ struct GameWindow {
     SurfaceFacts facts;
     const VkSurfaceFormatKHR fmt = read_surface();
     const bool two_frames = max_frames == 0 && frames_in_flight() > 1;
+    UploadSlices slices;
     SceneRenderer scene_renderer = SceneRenderer(pd, dev, queue, gfx, scaled_extent(width, render_quality().scale_pct),
                                                  scaled_extent(height, render_quality().scale_pct), fmt.format, storage, texture_root, tunables());
     FrameRing& frames = renderer_frames();
@@ -154,12 +171,16 @@ struct GameWindow {
     Unique<VkPipeline> ovlPipeline = make_overlay_pipeline();
     VkPipeline rawOvlPipeline = ovlPipeline.get();
     std::unique_ptr<MenuLayerPass> layer_pass = make_layer_pass();
+    std::unique_ptr<BlurPass> blur_pass;
+    std::unique_ptr<GammaPass> gamma_pass;
+    bool swap_reads = false;
     Image ovlTex = make_image(pd, dev, kTexColor,
                               VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
                               VK_IMAGE_ASPECT_COLOR_BIT, width, height);
     Buffer ovlStaging = make_overlay_staging();
     uint32_t ovl_w = width, ovl_h = height;
     std::vector<uint8_t> ovl_shown;
+    std::unique_ptr<PixelShot> pixels;
     Unique<VkDescriptorPool> ovlPool = make_overlay_pool();
     VkDescriptorPool rawOvlPool = ovlPool.get();
     VkDescriptorSet ovlSet = make_overlay_set();
@@ -168,7 +189,8 @@ struct GameWindow {
         if (s) vkDestroySwapchainKHR(dev, s, nullptr); });
     std::vector<VkImage> swap_images;
     std::vector<Unique<VkImageView>> swap_views;
-    std::vector<Unique<VkFramebuffer>> framebuffers;
+    std::vector<Unique<VkFramebuffer>> framebuffers, scene_frames;
+    bool drawn_straight = false;
     std::vector<Unique<VkSemaphore>> submitSem;
     uint32_t nimg = 0;
     uint32_t sc_w = width, sc_h = height;
@@ -180,10 +202,17 @@ struct GameWindow {
     const bool swapchain_made = first_swapchain();
     LostGuard lost_guard{watch_surface()};
     FrameClock frame_clock;
+    FramePacer pacer;
+    double heat_asked_ms = -1e9, screen_hz = 0.0;
     platform::WindowInput prev = accum;
+    platform::HeldKeys held_keys;
     WindowResult result = first_result();
     std::vector<SceneInstance> scene;
     std::vector<uint8_t> overlay;
+    uint64_t news_shown = 0;
+    bool ovl_up = false;
+
+    const std::vector<uint8_t>& canvas() const { return menu_layers().news.picture ? *menu_layers().news.picture : overlay; }
     Camera cam;
     bool running = true;
     DisplayGuard display_guard{*window};
@@ -205,6 +234,7 @@ struct GameWindow {
     platform::AppWindow& watch_surface() {
         window->on_surface_lost([this] {
                 drop_surface();
+                save_pipelines();
                 surface_losses = 0;
             });
         return *window;
@@ -246,6 +276,9 @@ struct GameWindow {
             facts.allocations = props.limits.maxMemoryAllocationCount;
             facts.depth_linear = (depth.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) != 0;
             std::fprintf(stderr, "%s\n", surface_line(facts).c_str());
+            device_facts().kind.store(int(props.deviceType));
+            device_facts().heap_mb.store(device_local_mb(pd));
+            device_facts().fresh.store(true);
         }
         return fmt;
     }
@@ -413,10 +446,7 @@ struct GameWindow {
         ovlGpi.pDynamicState = &dyn;
         ovlGpi.layout = rawOvlLayout;
         ovlGpi.renderPass = rawPass;
-        VkPipeline rawOvlPipeline = VK_NULL_HANDLE;
-        check(vkCreateGraphicsPipelines(dev, SharedPipelines::of(dev)->cache(), 1, &ovlGpi, nullptr, &rawOvlPipeline),
-              "vkCreateGraphicsPipelines(overlay)");
-        return Unique<VkPipeline>(rawOvlPipeline, [dev = dev](VkPipeline p) { vkDestroyPipeline(dev, p, nullptr); });
+        return SharedPipelines::of(dev, pd)->create(ovlGpi, "vkCreateGraphicsPipelines(overlay)");
     }
 
     std::unique_ptr<MenuLayerPass> make_layer_pass() {
@@ -495,6 +525,7 @@ struct GameWindow {
         device_idle(dev);
         frames.idle();
         framebuffers.clear();
+        scene_frames.clear();
         swap_views.clear();
         submitSem.clear();
         swap_images.clear();
@@ -560,6 +591,7 @@ struct GameWindow {
                                 VK_IMAGE_ASPECT_COLOR_BIT, ui_w, ui_h);
             if (!two_frames) ovlStaging = make_buffer(pd, dev, VkDeviceSize(ui_w) * ui_h * 4, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, nullptr);
             ovl_shown.clear();
+            ovl_up = false;
             VkDescriptorImageInfo odii{rawSampler, ovlTex.view.get(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
             VkWriteDescriptorSet ow{};
             ow.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
@@ -583,6 +615,7 @@ struct GameWindow {
         if (extent.width == 0 || extent.height == 0) return false;
 
         framebuffers.clear();
+        scene_frames.clear();
         swap_views.clear();
         submitSem.clear();
         swap_images.clear();
@@ -597,6 +630,9 @@ struct GameWindow {
         sci.imageExtent = extent;
         sci.imageArrayLayers = 1;
         sci.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        if (pixel_ids_path() || ui::layout_blur_on()) sci.imageUsage |= caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+        swap_reads = (sci.imageUsage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0;
+        window_control().gamma_works.store(swap_reads);
         sci.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
         sci.preTransform = choose_transform(caps);
         sci.compositeAlpha = choose_composite_alpha(caps.supportedCompositeAlpha, std::getenv("OMC_SURFACE_ALPHA_OLD") != nullptr);
@@ -628,6 +664,7 @@ struct GameWindow {
         sc_w = extent.width;
         sc_h = extent.height;
         scene_renderer.resize(scaled_extent(sc_w, render_quality().scale_pct), scaled_extent(sc_h, render_quality().scale_pct));
+        scene_frames.resize(swap_views.size());
         overlay_size();
         return true;
     }
@@ -654,6 +691,7 @@ struct GameWindow {
 
     Turn take_messages() {
         window->pump();
+        audio::house_sound().front.store(accum.active && !accum.minimized);
         if (accum.quit) running = false;
         if (!window->ready()) {
             if (!running) return Turn::Stop;
@@ -733,6 +771,7 @@ struct GameWindow {
         in.right_pressed = accum.right && !prev.right;
         in.right_released = !accum.right && prev.right;
         in.middle_down = accum.middle;
+        for (int k = 0; k < 2; ++k) in.side_down[k] = accum.side[k];
         in.shift = accum.shift;
         in.key_pan_left = accum.pan_left;
         in.key_pan_right = accum.pan_right;
@@ -749,7 +788,12 @@ struct GameWindow {
         in.key_ctrl = accum.ctrl;
         for (int d = 0; d < 10; ++d) in.key_num[d] = accum.num[d];
         in.key_char = accum.key_char;
+        in.key_again.swap(accum.key_again);
+        accum.key_again.clear();
         in.key_tokens.swap(accum.key_tokens);
+        held_keys.follow(accum.key_moves, accum.active && !accum.minimized);
+        in.key_moves.swap(accum.key_moves);
+        accum.key_moves.clear();
         in.key_alt = accum.alt;
         in.text.swap(accum.text);
         accum.text.clear();
@@ -769,15 +813,17 @@ struct GameWindow {
             if (s.model && s.model->vertex_count && !s.model->indices.empty()) live.push_back(&s);
 
         std::unordered_map<const formats::Model*, bool> model_ready;
-        auto ready_to_draw = [&](const formats::Model* m) {
+        slices.begin();
+        auto ready_to_draw = [&](const formats::Model* m, std::uint64_t version) {
             if (!world_async_loads() || !storage || result.frames_presented == 0 || scene_renderer.has_mesh(m)) return true;
             auto it = model_ready.find(m);
             if (it != model_ready.end()) return it->second;
-            const bool r = SceneRenderer::request_model_textures(*m, storage, texture_root, 0);
+            const bool r = slices.shown(scene_renderer, *m, version, storage, texture_root);
             model_ready.emplace(m, r);
             return r;
         };
-        live.erase(std::remove_if(live.begin(), live.end(), [&](const SceneInstance* s) { return !ready_to_draw(s->model); }), live.end());
+        if (world_async_loads() && storage && result.frames_presented) slices.serve_awaited(scene_renderer, storage, texture_root);
+        live.erase(std::remove_if(live.begin(), live.end(), [&](const SceneInstance* s) { return !ready_to_draw(s->model, s->mesh_version); }), live.end());
         {
             std::size_t waiting = 0;
             for (const auto& kv : model_ready) waiting += kv.second ? 0 : 1;
@@ -790,7 +836,7 @@ struct GameWindow {
         emitting = live;
         for (const SceneInstance& s : scene)
             if (s.model && !(s.model->vertex_count && !s.model->indices.empty()) &&
-                (!s.model->particles.empty() || !s.model->ribbons.empty()) && ready_to_draw(s.model))
+                (!s.model->particles.empty() || !s.model->ribbons.empty()) && ready_to_draw(s.model, s.mesh_version))
                 emitting.push_back(&s);
         { OMC_PROF_SCOPE("particles"); build_particles(scene_renderer, emitting, cam, pverts, pgroups); }
         frame_prof_count("instances", double(scene.size()));
@@ -798,13 +844,21 @@ struct GameWindow {
 
     void record_scene(VkCommandBuffer cmd, uint32_t idx, bool covered, const Draws& live, const std::vector<SceneRenderer::ParticleVertex>& pverts,
                       const std::vector<SceneRenderer::ParticleGroup>& pgroups) {
+        const bool same_size = scene_renderer.width() == sc_w && scene_renderer.height() == sc_h;
+        if (same_size && !scene_frames[idx]) scene_frames[idx] = scene_renderer.window_frame(swap_views[idx].get(), sc_w, sc_h);
+        const bool straight = !covered && same_size && scene_frames[idx];
+        drawn_straight = straight;
         if (!covered) {
+            if (straight) scene_renderer.show_in({scene_frames[idx].get(), swap_images[idx]});
             scene_renderer.record(cmd, live, cam, pverts, pgroups);
+            scene_renderer.show_in({});
             scene_renderer.gpu_timer().scene_done(cmd);
         }
         frame_live().drawn = int(scene_renderer.lit_drawn());
         frame_live().width = sc_w;
         frame_live().height = sc_h;
+        frame_prof_count("window.copies", covered || straight ? 0.0 : 1.0);
+        if (straight) return;
 
         VkImageMemoryBarrier lb{};
         lb.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
@@ -845,20 +899,43 @@ struct GameWindow {
         }
     }
 
+    std::vector<ui::BlurArea> blur_areas() {
+        if (ui::blur_sheet().empty() || !swap_reads || !blur_format_ok(pd, fmt.format)) return {};
+        if (!blur_pass) blur_pass = std::make_unique<BlurPass>(pd, dev, fmt.format, frames);
+        return ui::blur_sheet().areas();
+    }
+
+    void picture_back(VkCommandBuffer cmd, uint32_t idx) const {
+        VkImageMemoryBarrier b{};
+        b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        b.oldLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+        b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b.image = swap_images[idx];
+        b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        b.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        b.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
+    }
+
     void record_overlay(VkCommandBuffer cmd, uint32_t idx, bool has_overlay) {
         if (layer_pass) {
             OMC_PROF_SCOPE("layers.upload");
             layer_pass->upload(cmd, menu_layers());
         }
-        if (has_overlay) {
+        if (has_overlay && !menu_layers().news.stays) {
             OMC_PROF_SCOPE("ovl.upload");
+            const CanvasNews& news = menu_layers().news;
+            const std::vector<ui::PaintRect>* only = news.picture && news.from && news.from == news_shown ? &news.rects : nullptr;
+            news_shown = news.picture ? news.serial : 0;
             if (two_frames)
-                record_overlay_upload(cmd, stage, ovlTex.img.get(), ovl_shown, overlay, ui_w, ui_h, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+                record_overlay_upload(cmd, stage, ovlTex.img.get(), ovl_shown, canvas(), ui_w, ui_h, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, only);
             else
-                record_overlay_upload(dev, cmd, ovlStaging.mem.get(), ovlStaging.buf.get(), ovlTex.img.get(), ovl_shown, overlay, ui_w, ui_h,
-                                      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+                record_overlay_upload(dev, cmd, ovlStaging.mem.get(), ovlStaging.buf.get(), ovlTex.img.get(), ovl_shown, canvas(), ui_w, ui_h,
+                                      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, only);
         }
 
+        const std::vector<ui::BlurArea> blurred = blur_areas();
         VkRenderPassBeginInfo rbi{};
 
         rbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
@@ -867,8 +944,17 @@ struct GameWindow {
         rbi.renderArea = {{0, 0}, {sc_w, sc_h}};
         rbi.clearValueCount = 0;
         rbi.pClearValues = nullptr;
+        if (!blurred.empty()) {
+            if (layer_pass && menu_layers().on) {
+                vkCmdBeginRenderPass(cmd, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+                layer_pass->draw(cmd, menu_layers(), sc_w, sc_h, LayerPart::Behind);
+                vkCmdEndRenderPass(cmd);
+                picture_back(cmd, idx);
+            }
+            blur_pass->record(cmd, swap_images[idx], sc_w, sc_h, blurred);
+        }
         vkCmdBeginRenderPass(cmd, &rbi, VK_SUBPASS_CONTENTS_INLINE);
-        if (layer_pass) layer_pass->draw(cmd, menu_layers(), sc_w, sc_h);
+        if (layer_pass) layer_pass->draw(cmd, menu_layers(), sc_w, sc_h, blurred.empty() ? LayerPart::All : LayerPart::Front);
         if (has_overlay) {
         VkViewport ovp{0, 0, float(sc_w), float(sc_h), 0, 1};
         VkRect2D oscis{{0, 0}, {sc_w, sc_h}};
@@ -879,6 +965,20 @@ struct GameWindow {
         vkCmdDraw(cmd, 3, 1, 0, 0);
         }
         if (layer_pass) layer_pass->draw_cursor(cmd, menu_layers(), sc_w, sc_h);
+        vkCmdEndRenderPass(cmd);
+    }
+
+    void record_gamma(VkCommandBuffer cmd, uint32_t idx, float power) {
+        if (!gamma_pass) gamma_pass = std::make_unique<GammaPass>(pd, dev, fmt.format, rawPass, frames);
+        picture_back(cmd, idx);
+        gamma_pass->copy(cmd, swap_images[idx], sc_w, sc_h);
+        VkRenderPassBeginInfo rbi{};
+        rbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+        rbi.renderPass = rawPass;
+        rbi.framebuffer = framebuffers[idx].get();
+        rbi.renderArea = {{0, 0}, {sc_w, sc_h}};
+        vkCmdBeginRenderPass(cmd, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+        gamma_pass->draw(cmd, power);
         vkCmdEndRenderPass(cmd);
     }
 
@@ -905,16 +1005,35 @@ struct GameWindow {
         check(vkBeginCommandBuffer(cmd, &bbi), "vkBeginCommandBuffer");
 
         const bool has_layers = layer_pass && menu_layers().on;
-        const bool covered = has_layers && menu_layers().back && live.empty() && emitting.empty();
+        const bool under_window = has_overlay && menu_layers().canvas_covers && !room_under_window_old() && !pixel_ids_asked();
+        const bool covered = under_window || (has_layers && menu_layers().back && live.empty() && emitting.empty());
+        if (covered && scene_renderer.gpu_timer().grouped()) scene_renderer.gpu_timer().begin(cmd);
+        if (pixel_ids_asked()) pixels = std::make_unique<PixelShot>();
+        pixel_shot() = pixels.get();
         record_scene(cmd, idx, covered, live, pverts, pgroups);
-        if (has_overlay || has_layers || (layer_pass && menu_layers().cursor.on)) record_overlay(cmd, idx, has_overlay);
+        pixel_shot() = nullptr;
+        const float power = swap_reads ? window_control().gamma.load() : 1.0f;
+        if (has_overlay || has_layers || (layer_pass && menu_layers().cursor.on) || power != 1.0f) record_overlay(cmd, idx, has_overlay);
         else record_plain_end(cmd, idx);
+        if (power != 1.0f) record_gamma(cmd, idx, power);
+        if (pixels) copy_shown(pd, dev, cmd, swap_images[idx], fmt.format, sc_w, sc_h, *pixels);
         scene_renderer.gpu_timer().mark(cmd, "gpu.hud");
         check(vkEndCommandBuffer(cmd), "vkEndCommandBuffer");
     }
 
+    void write_pixels() {
+        check(queue_drain(dev, queue), "vkQueueWaitIdle(pixel ids)");
+        const MenuLayers& l = menu_layers();
+        std::vector<PixelCover> covers;
+        if (l.on)
+            for (const std::vector<std::uint8_t>& c : l.canvas) covers.push_back({&c, l.w, l.h});
+        covers.push_back({&canvas(), ui_w, ui_h});
+        write_pixel_ids(dev, *pixels, shown_rgba(dev, *pixels), sc_w, sc_h, covers);
+        pixels.reset();
+    }
+
     void submit(const InFlight& flight, VkFence raw_fence, VkCommandBuffer cmd, uint32_t idx, VkSwapchainKHR cur_swap, std::chrono::steady_clock::time_point input_taken) {
-        VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+        VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_TRANSFER_BIT | (drawn_straight ? VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT : 0);
         VkSemaphore waitSem = flight.acquired.get(), sigSem = submitSem[idx].get();
         VkSubmitInfo si{};
         si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
@@ -927,6 +1046,7 @@ struct GameWindow {
         si.pSignalSemaphores = &sigSem;
         check(queue_submit(queue, 1, &si, raw_fence), "vkQueueSubmit");
         frames.submitted();
+        if (pixels) write_pixels();
 
         VkPresentInfoKHR ppi{};
 
@@ -974,6 +1094,10 @@ struct GameWindow {
         std::vector<SceneRenderer::ParticleVertex> pverts;
         std::vector<SceneRenderer::ParticleGroup> pgroups;
         find_draws(live, emitting, light_only, pverts, pgroups);
+        if (look_trials_asked() && !live.empty()) {
+            const data::EnvLight env = env_provider ? env_provider() : data::EnvLight{};
+            draw_look_trials({pd, dev, queue, gfx}, scene_renderer, {live, cam, pverts, pgroups, env_provider ? &env : nullptr});
+        }
 
         VkSwapchainKHR cur_swap = swapchain.get();
         uint32_t idx = 0;
@@ -994,12 +1118,29 @@ struct GameWindow {
         return true;
     }
 
+    static double clock_ms() { return double(platform::host_ticks()) * 1000.0 / double(platform::host_tick_rate()); }
+
+    void hold_rate() {
+        if (graphics_rows_old()) return;
+        const double now = clock_ms();
+        if (now - heat_asked_ms > 5000.0) {
+            heat_asked_ms = now;
+            pacer.feel(platform::host_thermal_status(), platform::host_mobile());
+            screen_hz = double(platform::display_control().info().desktop.mhz) / 1000.0;
+        }
+        const double wait = pacer.wait_ms(now, pacer.limit(frame_limit().fps.load(), window_control().vsync.load() != 0, screen_hz));
+        constexpr double kSpinMs = 1.0;
+        if (wait > kSpinMs) platform::host_sleep_precise(wait - kSpinMs);
+        while (clock_ms() < now + wait) std::this_thread::yield();
+    }
+
     bool turn() {
         OMC_PROF_SCOPE("loop_iter");
         InFlight& flight = flights[frames.slot()];
         VkFence raw_fence = flight.done.get();
         const VkCommandBuffer cmd = flight.cmd;
         if (two_frames) wait_frame(raw_fence);
+        hold_rate();
         const auto input_taken = std::chrono::steady_clock::now();
         if (const Turn t = take_messages(); t != Turn::Go) return t == Turn::Again;
         if (rawSurf == VK_NULL_HANDLE)
@@ -1014,12 +1155,16 @@ struct GameWindow {
         const InputState in = take_input(msx, msy);
         scene.clear();
         overlay.clear();
+        menu_layers().news.picture = nullptr;
+        menu_layers().news.taken = true;
+        menu_layers().news.stays = false;
         bool cont;
         { OMC_PROF_SCOPE("frame_cb"); cont = frame(in, dt_ms, scene, cam, overlay); }
         if (result.frames_presented == 0) mem_mark("first frame: step + overlay (callback)");
         if (!cont || accum.quit) running = false;
         if (rawSurf == VK_NULL_HANDLE) return true;
-        const bool has_overlay = overlay.size() == size_t(ui_w) * size_t(ui_h) * 4;
+        if (!menu_layers().news.stays) ovl_up = canvas().size() == size_t(ui_w) * size_t(ui_h) * 4;
+        const bool has_overlay = ovl_up;
         if (env_provider) scene_renderer.set_environment(env_provider());
         if (!two_frames) wait_frame(raw_fence);
         return draw_frame(flight, raw_fence, cmd, has_overlay, input_taken);

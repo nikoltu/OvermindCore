@@ -21,6 +21,7 @@
 #include "omc/formats/terrain.hpp"
 #include "omc/formats/tga.hpp"
 #include "omc/formats/terrain_grid.hpp"
+#include "omc/core/install_ids.hpp"
 #include "omc/core/nav_grid.hpp"
 #include "omc/core/terrain_map.hpp"
 
@@ -135,6 +136,12 @@ struct LoadedMap {
         if (block_source.empty() || !nav.in_bounds(x, y)) return;
         block_source[std::size_t(y) * std::size_t(nav.width()) + std::size_t(x)] |= src;
     }
+    std::vector<std::pair<int, int>> cells_of_bodies() const {
+        std::vector<std::pair<int, int>> cells;
+        for (std::size_t i = 0; i < block_source.size(); ++i)
+            if (block_source[i] == kBlockBody) cells.emplace_back(int(i % std::size_t(nav.width())), int(i / std::size_t(nav.width())));
+        return cells;
+    }
     bool has_cliff_levels = false;
     WaterMap water;
     std::vector<HardTile> hard_tiles;
@@ -163,6 +170,14 @@ inline bool measure_lowest_tier_height(const LoadedMap& map, float& lowest_heigh
 template <class Archive>
 inline void load_map_content(const Archive& arc, LoadedMap& out);
 
+inline bool tells_story(const std::vector<std::string>& dependencies) {
+    for (std::string name : dependencies) {
+        for (char& c : name) c = char(std::tolower(static_cast<unsigned char>(c)));
+        if (name.find(app::install_ids::kStoryPackage) != std::string::npos) return true;
+    }
+    return false;
+}
+
 struct AuthoredPathing {
     LoadedMap& out;
     const int nw = out.nav.width(), nh = out.nav.height();
@@ -173,6 +188,7 @@ struct AuthoredPathing {
         std::size_t(out.cliff.width) * std::size_t(out.cliff.height);
     const int cw2 = int(out.cliff.width);
     const bool halo_old = std::getenv("OMC_HALO_OLD") != nullptr;
+    const bool narrow_old = halo_old || !tells_story(out.dependencies) || std::getenv("OMC_NARROW_RAMP_OLD") != nullptr;
     std::vector<std::uint8_t> ramp_open_cluster;
     int vw = 0, vh = 0;
     bool heights_ok = false;
@@ -184,6 +200,17 @@ struct AuthoredPathing {
     bool ramp_cell(int cx, int cy) const {
         return have_ramp_mask && cx >= 0 && cy >= 0 && cx < cw2 && cy < int(out.cliff.height) &&
                (out.cliff.raw[std::size_t(cy) * std::size_t(cw2) + std::size_t(cx)] & 63) != 0;
+    }
+    int ramp_step(int cx, int cy) const { return ramp_cell(cx, cy) ? out.cliff.raw[std::size_t(cy) * std::size_t(cw2) + std::size_t(cx)] & 63 : 0; }
+    bool narrow_diagonal_ramp(int x, int y) const {
+        const int step = ramp_step(x, y), widest = 3;
+        for (const int slant : {1, -1}) {
+            int across = 1;
+            for (const int way : {1, -1})
+                for (int n = way; across <= widest && ramp_step(x + n, y + n * slant) == step; n += way) ++across;
+            if (across > 1 && across <= widest) return true;
+        }
+        return false;
     }
     int vlevel(int vx, int vy) const { return out.sync_height.level[std::size_t(vy) * vw + vx]; }
     int vheight(int vx, int vy) const { return int(out.sync_height.height_i16[std::size_t(vy) * vw + vx]); }
@@ -242,7 +269,7 @@ struct AuthoredPathing {
         for (int y = 0; y < mh; ++y) {
             for (int x = 0; x < mw; ++x) {
                 if (!out.cell_flags.blocked(std::uint32_t(x), std::uint32_t(y))) continue;
-                if (ramp_cell(x, y) && ramp_stays_open(x, y)) {
+                if (ramp_cell(x, y) && (ramp_stays_open(x, y) || (!narrow_old && narrow_diagonal_ramp(x, y)))) {
                     ++out.ramp_rescued;
                     continue;
                 }
@@ -431,6 +458,24 @@ inline void block_outside(LoadedMap& out) {
     }
 }
 
+inline void open_painted_pathing(LoadedMap& out) {
+    if (out.painted.empty() || std::getenv("OMC_PAINTED_OPEN_OLD") != nullptr) return;
+    const int w = std::min(int(out.width), out.nav.width()), h = std::min(int(out.height), out.nav.height());
+    const std::size_t stride = std::size_t(out.nav.width()), n = stride * std::size_t(out.nav.height());
+    for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x) {
+            const std::size_t i = std::size_t(y) * stride + std::size_t(x);
+            if (!out.painted.cell_pathable(std::uint32_t(x), std::uint32_t(y)) || (out.block_source[i] & LoadedMap::kBlockOutside)) continue;
+            out.nav.mark_cliff(x, y, false);
+            out.nav.set_ramp(x, y, true);
+            if (!out.nav.is_blocked_cell(x, y)) continue;
+            out.nav.set_blocked(x, y, false);
+            if (out.blocked_cells > 0) --out.blocked_cells;
+            if (out.place_only_block.size() != n) out.place_only_block.assign(n, 0);
+            out.place_only_block[i] = 1;
+        }
+}
+
 inline void block_below_zero(LoadedMap& out) {
     for (int y = 0; y < out.nav.height(); ++y)
         for (int x = 0; x < out.nav.width(); ++x) {
@@ -482,6 +527,16 @@ inline void read_terrain_description(const Archive& arc, LoadedMap& out, Terrain
 }
 
 template <class Archive>
+inline void read_dependencies(const Archive& arc, LoadedMap& out) {
+    if (!arc.contains("DocumentHeader")) return;
+    try {
+        out.dependencies = parse_document_dependencies(arc.read_file("DocumentHeader"));
+    } catch (const std::exception&) {
+        out.dependencies.clear();
+    }
+}
+
+template <class Archive>
 inline void read_cliff_levels(const Archive& arc, LoadedMap& out) {
     try {
         out.cliff = CliffMap::parse(arc.read_file("t3SyncCliffLevel"));
@@ -492,6 +547,7 @@ inline void read_cliff_levels(const Archive& arc, LoadedMap& out) {
         }
         if (!out.painted.empty()) apply_painted_pathing(out);
         if (!out.cell_flags.empty()) {
+            read_dependencies(arc, out);
             AuthoredPathing cells(out);
             cells.apply();
         }
@@ -548,6 +604,7 @@ inline LoadedMap load_map_terrain_from(const Archive& arc) {
     block_outside(out);
     block_below_zero(out);
     block_void_tier(out);
+    open_painted_pathing(out);
 
     load_map_content(arc, out);
     return out;
@@ -573,13 +630,7 @@ inline void load_map_content(const Archive& arc, LoadedMap& out) {
         } catch (const std::exception&) {
         }
     }
-    if (arc.contains("DocumentHeader")) {
-        try {
-            out.dependencies = parse_document_dependencies(arc.read_file("DocumentHeader"));
-        } catch (const std::exception&) {
-            out.dependencies.clear();
-        }
-    }
+    if (out.dependencies.empty()) read_dependencies(arc, out);
     if (arc.contains("t3HardTile")) {
         try {
             out.hard_tiles = parse_hard_tiles(arc.read_file("t3HardTile"));
@@ -693,6 +744,12 @@ inline sim::TerrainMap build_terrain_map(const LoadedMap& map) {
                 t.clear_flag(x, y, sim::kBuildable);
             }
         }
+    for (const std::pair<int, int>& c : map.cells_of_bodies()) {
+        const std::size_t i = std::size_t(c.second) * std::size_t(nav.width()) + std::size_t(c.first);
+        const bool place_only = i < map.place_only_block.size() && map.place_only_block[i];
+        if (nav.is_blocked_cell(c.first, c.second) && !nav.is_ramp_cell(c.first, c.second) && !place_only)
+            t.set_flag(c.first, c.second, sim::kUnderBody);
+    }
     const SyncHeightMap& sh = map.sync_height;
     if (std::getenv("OMC_PLACEMENT_RAMP_SLOPE_OLD") == nullptr && !sh.empty() &&
         sh.height_i16.size() == std::size_t(sh.width) * std::size_t(sh.height)) {
@@ -701,15 +758,17 @@ inline sim::TerrainMap build_terrain_map(const LoadedMap& map) {
         auto vh16 = [&](int vx, int vy) { return int(sh.height_i16[std::size_t(vy) * std::size_t(vw) + std::size_t(vx)]); };
         for (int y = 0; y < nav.height() && y + 1 < vh; ++y)
             for (int x = 0; x < nav.width() && x + 1 < vw; ++x) {
-                if (!t.is_buildable(x, y) || nav.is_ramp_cell(x, y)) continue;
+                if ((!t.is_buildable(x, y) && !t.test(x, y, sim::kUnderBody)) || nav.is_ramp_cell(x, y)) continue;
                 bool by_ramp = false;
                 for (int dy = -1; dy <= 1 && !by_ramp; ++dy)
                     for (int dx = -1; dx <= 1 && !by_ramp; ++dx)
                         by_ramp = nav.in_bounds(x + dx, y + dy) && nav.is_ramp_cell(x + dx, y + dy);
                 if (!by_ramp) continue;
                 const int hs[4] = {vh16(x, y), vh16(x + 1, y), vh16(x, y + 1), vh16(x + 1, y + 1)};
-                if (*std::max_element(hs, hs + 4) - *std::min_element(hs, hs + 4) > kRampSlopeSpan)
+                if (*std::max_element(hs, hs + 4) - *std::min_element(hs, hs + 4) > kRampSlopeSpan) {
                     t.clear_flag(x, y, sim::kBuildable);
+                    t.clear_flag(x, y, sim::kUnderBody);
+                }
             }
     }
     return t;

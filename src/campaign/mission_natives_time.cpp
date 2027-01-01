@@ -49,6 +49,9 @@ void MissionScript::bind_time_natives() {
 }
 
 void MissionScript::bind_small_natives() {
+    if (!native_switch("OMC_MISSION_ANSWERS_OLD"))
+        for (const char* name : {"UserDataInstanceCount", "CurrentDateTimeGet", "UserDataInstance", "UserDataGetString"})
+            bind_room(name, [](NativeCall&) { return Value{}; });
     bind_room("DateTimeIsAfter", [](NativeCall& c) { return Value::of_bool(c.i(0) > c.i(1)); });
     bind_room("DateTimeIsBefore", [](NativeCall& c) { return Value::of_bool(c.i(0) < c.i(1)); });
     bind_room("UnitClearInfoText", [this](NativeCall& c) {

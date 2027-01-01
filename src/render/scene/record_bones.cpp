@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstring>
+#include <functional>
 #include <map>
 #include "omc/render/anim.hpp"
 #include "omc/render/frame_poses.hpp"
@@ -147,6 +148,35 @@ void SceneRenderer::upload_bones_old(FrameRecord& fr) {
     frame_prof_count("bone.distinct_poses", double(pose_cache.size()));
 }
 
+static void count_calls(const std::vector<const SceneInstance*>& live, const MeshCache& meshes, const std::vector<std::uint8_t>& shown, const std::vector<VkDescriptorSet>& bones,
+                        const char* single, const char* one_pose, const char* one_model) {
+    struct Drawn {
+        std::uint64_t model = 0;
+        VkDescriptorSet pose = VK_NULL_HANDLE;
+        std::size_t draws = 0;
+    };
+    static thread_local std::vector<Drawn> drawn;
+    drawn.clear();
+    std::size_t all = 0, by_pose = 0, by_model = 0;
+    for (std::size_t i = 0; i < live.size(); ++i) {
+        const auto it = shown[i] ? meshes.meshes.find(SceneRenderer::model_key(*live[i]->model)) : meshes.meshes.end();
+        if (it != meshes.meshes.end()) drawn.push_back({it->first, bones[i], it->second.draws.size()});
+    }
+    std::sort(drawn.begin(), drawn.end(), [](const Drawn& a, const Drawn& b) {
+        return a.model != b.model ? a.model < b.model : std::less<VkDescriptorSet>()(a.pose, b.pose);
+    });
+    for (std::size_t i = 0; i < drawn.size(); ++i) {
+        const Drawn& d = drawn[i];
+        const bool model = i == 0 || drawn[i - 1].model != d.model;
+        all += d.draws;
+        if (model || drawn[i - 1].pose != d.pose) by_pose += d.draws;
+        if (model) by_model += d.draws;
+    }
+    frame_prof_count(single, double(all));
+    frame_prof_count(one_pose, double(by_pose));
+    frame_prof_count(one_model, double(by_model));
+}
+
 void SceneRenderer::record_bones(FrameRecord& fr) {
     const std::vector<const SceneInstance*>& live = fr.live;
     const Camera& cam = fr.cam;
@@ -155,6 +185,7 @@ void SceneRenderer::record_bones(FrameRecord& fr) {
     if (!bones_old)
         for (size_t i = 0; i < live.size(); ++i) scratch_.seen[i] = scratch_.in_view[i] || scratch_.in_light[i] || scratch_.in_lamp[i];
     scratch_.bone_set.assign(live.size(), VK_NULL_HANDLE);
+    scratch_.pose_of.assign(live.size(), -1);
     const auto t_bone0 = std::chrono::steady_clock::now();
     if (!bones_old) {
         upload_bones(live, cam);
@@ -165,6 +196,10 @@ void SceneRenderer::record_bones(FrameRecord& fr) {
     frame_prof_count("bone.live_instances", double(live.size()));
     frame_prof_count("lit.drawn", double(scratch_.lit_drawn));
     frame_prof_count("lit.culled", double(scratch_.lit_culled));
+    if (frame_prof().on) {
+        count_calls(live, meshes_, scratch_.in_view, scratch_.bone_set, "calls.view", "calls.view_by_pose", "calls.view_by_model");
+        count_calls(live, meshes_, scratch_.in_light, scratch_.bone_set, "calls.shadow", "calls.shadow_by_pose", "calls.shadow_by_model");
+    }
 }
 
 }

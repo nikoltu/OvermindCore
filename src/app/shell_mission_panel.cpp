@@ -599,7 +599,13 @@ bool mission_has_reward_row(const campaign::CampaignFlow& flow, const campaign::
 
 std::string mission_panel_frame_art() { return {}; }
 std::string mission_objective(const campaign::MissionInfo&) { return {}; }
-std::string mission_reward(const campaign::MissionInfo&) { return {}; }
+std::string mission_reward(const campaign::MissionInfo& m) {
+    static const bool old = std::getenv("OMC_MISSION_REWARD_OLD") != nullptr;
+    std::string out = std::to_string(m.reward);
+    if (old || m.reward <= 0) return {};
+    for (int at = int(out.size()) - 3; at > 0; at -= 3) out.insert(std::size_t(at), " ");
+    return out;
+}
 std::string mission_contact_name(const campaign::MissionInfo&) { return {}; }
 std::string mission_contact_tip(const campaign::MissionInfo&) { return {}; }
 std::string mission_contact_portrait(const campaign::MissionInfo&) { return {}; }

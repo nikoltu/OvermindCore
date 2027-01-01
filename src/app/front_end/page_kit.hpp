@@ -101,6 +101,7 @@ struct Ctl {
 
 void compose_controls(const Board& b, const std::vector<Ctl>& ctls);
 
+theme::Rgb toast_edge(bool error);
 void draw_toasts(const Board& b, const std::vector<ShellFx::Toast>& toasts);
 
 void draw_tooltip(const Board& b, int mx, int my, const std::string& text);

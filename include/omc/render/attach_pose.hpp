@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <vector>
 
 #include "omc/data/attach_query.hpp"
@@ -15,6 +16,7 @@ struct HostPose {
     float turret_yaw = 0.0f;
     const ClipLayers* layers = nullptr;
     const LookAims* look = nullptr;
+    std::uint32_t face = 0;
 };
 
 bool point_transform(const HostPose& host, int point, Mat4& out);

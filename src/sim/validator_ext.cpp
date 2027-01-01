@@ -20,10 +20,10 @@ bool cmp_fixed(std::uint8_t cmp, Fixed a, Fixed b) {
 
 }
 
-bool World::revealed_by_behavior(int32_t player, const Unit& target) const {
+bool World::revealed_by_behavior(int32_t player, const Unit& target, bool by_detection) const {
     if (player < 0) return false;
     for (const BehaviorInstance& b : target.behaviors) {
-        if (!b.reveal || b.disabled) continue;
+        if (!(b.reveal || (by_detection && b.detected)) || b.disabled) continue;
         if (!b.permanent && b.timer.raw() <= 0) continue;
         int32_t owner = b.fx_origin;
         if (owner < 0 && b.caster < units_.size()) owner = units_[b.caster].player;
@@ -49,15 +49,18 @@ void World::follow_scans() {
 }
 
 bool World::point_visible_to(int32_t player, Fixed x, Fixed y) const {
+    static const bool kRevealedOld = std::getenv("OMC_REVEALED_POINT_OLD") != nullptr;
     if (player < 0) return true;
+    if (!kRevealedOld && script_revealed(player, x, y)) return true;
     if (scan_reveals(player, x, y, false)) return true;
     for (const Unit& a : units_) {
-        if (!a.alive || a.sight.raw() <= 0 || aboard_unseeing(a)) continue;
+        const Fixed sight = unit_sight(a, a.sight);
+        if (!a.alive || sight.raw() <= 0 || aboard_unseeing(a)) continue;
         const bool by_team = are_allied(a.player, player);
         const bool by_grant = a.vision_player >= 0 && are_allied(a.vision_player, player);
         if (!by_team && !by_grant) continue;
         const Fixed dx = x - a.x, dy = y - a.y;
-        if (dx * dx + dy * dy > a.sight * a.sight) continue;
+        if (dx * dx + dy * dy > sight * sight) continue;
         if (placement_.configured()) {
             const bool sees_over = a.flying || a.vision_height.raw() >= Fixed::from_int(15).raw();
             const std::uint8_t viewer_level = sees_over ? std::uint8_t(0xFF) : placement_.level_at(a.x, a.y);
@@ -204,7 +207,7 @@ bool World::validator_passes_ext(const std::vector<ValidatorOp>& ops, const Vali
             return false;
         }
         case ValidatorOp::WeaponFiring: {
-            const bool firing = u.windup_timer.raw() > 0 || u.backswing_timer.raw() > 0;
+            const bool firing = u.windup_timer.raw() > 0 || u.free_shot.timer.raw() > 0 || u.backswing_timer.raw() > 0;
             return firing == v.find;
         }
         case ValidatorOp::UnitTracked: {
@@ -230,7 +233,7 @@ bool World::validator_passes_ext(const std::vector<ValidatorOp>& ops, const Vali
             return dx * dx + dy * dy <= reach * reach;
         }
         case ValidatorOp::NoMarker:
-            return ctx.marker == 0 || std::find(u.markers.begin(), u.markers.end(), ctx.marker) == u.markers.end();
+            return ctx.marker == 0 || std::none_of(u.markers.begin(), u.markers.end(), [&](const Unit::Mark& m) { return m.cast == ctx.marker && (v.marker_link == 0 || m.link == v.marker_link) && (m.until == 0 || m.until > tick_); });
         default: break;
     }
     return true;
@@ -390,6 +393,9 @@ bool World::validator_passes(const std::vector<ValidatorOp>& ops, std::uint16_t 
                 else if (v.field == 4) have = u.flying ? Fixed::from_int(1) : Fixed();
                 else if (v.field == 5) have = (u.wpn_damage.raw() > 0 || u.wpn2_damage.raw() > 0 || u.has_burrowed_wpn || hosts_interceptors(u.id)) ? Fixed::from_int(1) : Fixed();
                 else if (v.field == 6) have = Fixed::from_int(u.race_code);
+                else if (v.field == 7) {
+                    if (const UnitCharge* c = unit_charge(v.abil_tag)) have = Fixed::from_int(c->spec.max - unit_charge_count(u.id, v.abil_tag));
+                }
                 else {
                     for (std::size_t s = 0; s < abilities_.size(); ++s)
                         if (abilities_[s].abil_tag == v.abil_tag) {

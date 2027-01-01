@@ -1,10 +1,12 @@
 #include "scene_internal.hpp"
+#include "draw_boxes.hpp"
 
 #include <algorithm>
 #include <cmath>
 
 #include "omc/core/par_rows.hpp"
 #include "omc/render/anim.hpp"
+#include "omc/render/face_pose.hpp"
 #include "omc/render/frame_poses.hpp"
 #include "omc/core/frame_prof.hpp"
 #include "omc/render/mat4_fast.hpp"
@@ -146,7 +148,20 @@ BoneAsk bone_ask(const SceneInstance& inst) {
     return a;
 }
 
-void skin_instance(const SceneInstance& inst, const Camera& cam, const BoneAsk& ask, const BoneWorlds& w, std::vector<Mat4>& bone_mats) {
+void skin_instance(const SceneInstance& inst, const Camera& cam, const BoneAsk& ask, const BoneWorlds& clip, std::vector<Mat4>& bone_mats, const FaceWorn* face) {
+    BoneWorlds w = clip;
+    if (face && *face) {
+        thread_local std::vector<Mat4> worn[3];
+        const auto wear = [&](const std::vector<Mat4>*& world, std::vector<Mat4>& to) {
+            if (!world) return;
+            to = *world;
+            face_apply(*inst.model, *face->bones, *face->over, to);
+            world = &to;
+        };
+        wear(w.main, worn[0]);
+        wear(w.prev, worn[1]);
+        wear(w.prev2, worn[2]);
+    }
     skin_into(*inst.model, *w.main, bone_mats);
     if (bone_mats.empty()) bone_mats.push_back(Mat4::identity());
     if (inst.beam_bone >= 0 && size_t(inst.beam_bone) < bone_mats.size() &&
@@ -178,13 +193,18 @@ void skin_instance(const SceneInstance& inst, const Camera& cam, const BoneAsk& 
     }
     if (ask.billboarded && inst.model->bones.size() == bone_mats.size()) {
         const std::vector<Mat4>& bwm = *w.main;
-        const Vec3 fwd = normalize(sub(cam.center, cam.eye));
-        const Vec3 right = normalize(cross(fwd, cam.up));
-        const Vec3 upv = cross(right, fwd);
+        static const bool kLookOld = std::getenv("OMC_BILLBOARD_LOOK_OLD") != nullptr;
+        const Vec3 view = normalize(sub(cam.center, cam.eye));
+        const Vec3 cam_up = cross(normalize(cross(view, cam.up)), view);
         for (const formats::Model::Billboard& bb : inst.model->billboards) {
             if ((bb.type & 0xffu) != 6u || size_t(bb.bone) >= bwm.size()) continue;
             const Mat4& wb = bwm[size_t(bb.bone)];
             const Mat4 ww = inst.world * wb;
+            const Vec3 ray = sub({ww.m[12], ww.m[13], ww.m[14]}, cam.eye);
+            const bool at_eye = !kLookOld && (bb.type >> 8) != 0 && dot(ray, ray) > 1e-6f;
+            const Vec3 fwd = at_eye ? normalize(ray) : view;
+            const Vec3 right = normalize(cross(fwd, cam_up));
+            const Vec3 upv = cross(right, fwd);
             float s[3];
             for (int c = 0; c < 3; ++c) {
                 const float* col = &ww.m[size_t(c) * 4];
@@ -235,10 +255,15 @@ void skin_instance(const SceneInstance& inst, const Camera& cam, const BoneAsk& 
 void SceneRenderer::upload_bones(const std::vector<const SceneInstance*>& live, const Camera& cam) {
     std::vector<BoneSlot>& slots = now().bone_slots;
     BoneSlot& still_bones = now().still_bones;
+    BoneHomes& homes = now().bone_homes;
+    const bool old_homes = FrameSlot::bone_homes_old();
+    homes.begin();
     std::size_t still = 1;
     scratch_.bone_jobs.clear();
     scratch_.bone_first.clear();
+    scratch_.pose_of.assign(live.size(), -1);
     std::size_t posed = 0, shared = 0, layered = 0;
+    std::vector<FaceWorn> faces;
     for (std::size_t i = 0; i < live.size(); ++i) {
         const SceneInstance& inst = *live[i];
         if (!(inst.seq >= 0 && !inst.model->bones.empty())) {
@@ -247,11 +272,13 @@ void SceneRenderer::upload_bones(const std::vector<const SceneInstance*>& live, 
         }
         if (!scratch_.seen[i]) continue;
         ++posed;
-        const BoneAsk ask = bone_ask(inst);
+        BoneAsk ask = bone_ask(inst);
+        FaceWorn face = face_worn(*inst.model, inst.trail_id);
+        if (face) ask.shareable = false;
         BoneJob job;
         job.inst = i;
         const std::uint32_t seq = std::uint32_t(inst.seq);
-        job.main = scratch_.poses.want(*inst.model, seq, inst.time_ms, inst.turret_bone, inst.turret_yaw, ask.global, ask.look);
+        job.main = scratch_.poses.want(*inst.model, seq, drawn_time(inst), inst.turret_bone, inst.turret_yaw, ask.global, ask.look);
         if (inst.beam_bone >= 0) job.plain = scratch_.poses.want(*inst.model, seq, inst.time_ms, -1, 0.0f, nullptr, nullptr);
         if (inst.reach_tip_bone >= 0) job.reach = scratch_.poses.want(*inst.model, seq, inst.time_ms, inst.turret_bone, inst.turret_yaw, ask.global, nullptr);
         if (ask.blending) {
@@ -262,6 +289,7 @@ void SceneRenderer::upload_bones(const std::vector<const SceneInstance*>& live, 
             job.prev2 = scratch_.poses.want(*inst.model, std::uint32_t(inst.blend2_seq), inst.blend2_time_ms, inst.turret_bone, inst.turret_yaw, ask.prev2_layers, ask.look);
             job.weight2 = float_bits(inst.blend2_weight);
         }
+        const std::uint64_t name = old_homes ? 0 : homes.name(model_key(*inst.model) ^ (inst.source_id * 0x9e3779b97f4a7c15ull));
         int at = -1;
         if (ask.shareable) {
             if (std::size_t(job.main) >= scratch_.bone_first.size()) scratch_.bone_first.resize(std::size_t(job.main) + 1, -1);
@@ -276,14 +304,26 @@ void SceneRenderer::upload_bones(const std::vector<const SceneInstance*>& live, 
                 job.next = scratch_.bone_first[std::size_t(job.main)];
                 scratch_.bone_first[std::size_t(job.main)] = at;
             }
+            if (const SceneMesh& mesh = ensure_mesh(*inst.model, inst.mesh_version); !mesh.bone_box.empty()) {
+                job.boxes = &mesh.bone_box;
+                job.draws = mesh.draws.size();
+            }
+            job.slot = old_homes ? std::size_t(at) : homes.take(name, inst.model->bones.size());
             scratch_.bone_jobs.push_back(job);
-            if (slots.size() < scratch_.bone_jobs.size()) slots.emplace_back();
-            now().fit_bones(gpu_, pipes_.bone_layout.get(), slots[std::size_t(at)], inst.model->bones.size());
+            if (face) {
+                faces.resize(scratch_.bone_jobs.size());
+                faces.back() = std::move(face);
+            }
+            if (slots.size() <= job.slot) slots.resize(job.slot + 1);
+            now().fit_bones(gpu_, pipes_.bone_layout.get(), slots[job.slot], inst.model->bones.size());
         } else {
             ++shared;
             if (ask.blending || ask.global) ++layered;
         }
-        scratch_.bone_set[i] = slots[std::size_t(at)].set;
+        const std::size_t slot = scratch_.bone_jobs[std::size_t(at)].slot;
+        if (!old_homes) homes.stay(name, slot);
+        scratch_.bone_set[i] = slots[slot].set;
+        if (scratch_.bone_jobs[std::size_t(at)].boxes) scratch_.pose_of[i] = at;
     }
     if (still > still_bones.bones || !still_bones.buf.at) {
         now().fit_bones(gpu_, pipes_.bone_layout.get(), still_bones, still);
@@ -293,11 +333,13 @@ void SceneRenderer::upload_bones(const std::vector<const SceneInstance*>& live, 
     for (std::size_t i = 0; i < live.size(); ++i)
         if (!(live[i]->seq >= 0 && !live[i]->model->bones.empty())) scratch_.bone_set[i] = still_bones.set;
     scratch_.poses.solve();
+    if (scratch_.pose_box.size() < scratch_.bone_jobs.size()) scratch_.pose_box.resize(scratch_.bone_jobs.size());
     const struct Work {
         SceneRenderer& r;
         const std::vector<const SceneInstance*>& live;
         const Camera& cam;
         std::vector<BoneSlot>& slots;
+        const std::vector<FaceWorn>& faces;
         void run(int a, int b) const {
             thread_local std::vector<Mat4> skin;
             for (int k = a; k < b; ++k) {
@@ -305,11 +347,12 @@ void SceneRenderer::upload_bones(const std::vector<const SceneInstance*>& live, 
                 const SceneInstance& inst = *live[j.inst];
                 const auto world = [&](int e) { return e < 0 ? nullptr : &r.scratch_.poses.at(e); };
                 const BoneWorlds w{world(j.main), world(j.plain), world(j.reach), world(j.prev), world(j.prev2)};
-                skin_instance(inst, cam, bone_ask(inst), w, skin);
-                std::memcpy(slots[std::size_t(k)].buf.at, skin.data(), skin.size() * sizeof(Mat4));
+                skin_instance(inst, cam, bone_ask(inst), w, skin, std::size_t(k) < faces.size() ? &faces[std::size_t(k)] : nullptr);
+                if (j.boxes) pose_boxes(*j.boxes, j.draws, skin, r.scratch_.pose_box[std::size_t(k)]);
+                std::memcpy(slots[j.slot].buf.at, skin.data(), skin.size() * sizeof(Mat4));
             }
         }
-    } work{*this, live, cam, slots};
+    } work{*this, live, cam, slots, faces};
     const int jobs = int(scratch_.bone_jobs.size());
     if (jobs < 48) work.run(0, jobs);
     else core::RowPool::instance().run(0, jobs, 8, [&work](int a, int b) { work.run(a, b); });
@@ -317,6 +360,7 @@ void SceneRenderer::upload_bones(const std::vector<const SceneInstance*>& live, 
     frame_prof_count("bone.pose_hits", double(shared));
     frame_prof_count("bone.layered_hits", double(layered));
     frame_prof_count("bone.distinct_poses", double(jobs));
+    frame_prof_count("bone.poses_computed", double(scratch_.poses.computed()));
 }
 
 }

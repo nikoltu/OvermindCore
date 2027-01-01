@@ -169,6 +169,7 @@ int MeleeGame::select_rank(const sim::Unit& u) const {
 std::uint32_t MeleeGame::click_select_at(const Control& ctrl, const ScreenPoint& p) const {
     const std::uint32_t hit = ctrl.click_pick(world_, p);
     if (hit != sim::kNoTarget) return hit;
+    if (const std::uint32_t drawn = ctrl.drawn_pick(world_, p); drawn != sim::kNoTarget) return drawn;
     auto hidden = [&](std::uint32_t id) {
         return select_hidden(world_, world_.units()[id], cfg_.human_player);
     };
@@ -259,6 +260,39 @@ bool MeleeGame::PickVolumesOf::volumes(std::uint32_t id, std::vector<PickVolume>
     if (m.has_tight_hit) add(m.hit_tight, true);
     for (const formats::M3HitShape& s : m.hit_fuzzy) add(s, false);
     return true;
+}
+
+bool MeleeGame::PickVolumesOf::bounds(std::uint32_t id, std::vector<PickVolume>& out) const {
+    if (id >= game->scene_.pick_pose.size() || game->mission_view_.story_view) return false;
+    const PickPose& p = game->scene_.pick_pose[id];
+    if (!p.model || p.frame != game->scene_.pick_frame || p.model->has_tight_hit || !p.model->hit_fuzzy.empty()) return false;
+    PickVolume box;
+    std::vector<PickVolume> body;
+    if (!whole_body(*p.model, p.world, -1, 0.0f, body) || body.empty()) return false;
+    box = body.front();
+    if (!(box.size[0] > 0.0f && box.size[1] > 0.0f && box.size[2] > 0.0f)) return false;
+    box.whole = 0.0f;
+    out.push_back(box);
+    return true;
+}
+
+std::uint32_t MeleeGame::PickVolumesOf::drawn_at(const float* o, const float* d, const std::function<bool(std::uint32_t)>& wanted, float* t) const {
+    if (game->mission_view_.story_view) return sim::kNoTarget;
+    const MatchScene& scene = game->scene_;
+    std::uint32_t best = sim::kNoTarget;
+    float limit = 1.0f;
+    const auto offer = [&](std::uint32_t id, const PickPose& p) {
+        if (id >= scene.pick_pose.size() || scene.pick_pose[id].frame != scene.pick_frame) return;
+        if (!p.model || p.frame != scene.pick_frame || p.model == scene.driver.default_model || !wanted(id)) return;
+        const float at = drawn_hit({id, p.model, p.world, p.seq, p.time_ms}, o, d, true, limit);
+        if (at < 0.0f) return;
+        limit = at;
+        best = id;
+    };
+    for (std::uint32_t id = 0; id < scene.pick_pose.size(); ++id) offer(id, scene.pick_pose[id]);
+    for (const MatchScene::PickPart& part : scene.pick_parts) offer(part.unit, part.pose);
+    if (t) *t = limit;
+    return best;
 }
 
 bool MeleeGame::PickVolumesOf::may_hit(std::uint32_t id, const float* o, const float* d) const {
@@ -382,8 +416,13 @@ void MeleeGame::wire_box_rules(Control& c) const {
 
 void MeleeGame::wire_pick_seen(Control& c) const {
     c.set_pick_seen([this](const sim::Unit& u) {
-        if (fog_view_.reveal || fog_view_.vision.width() <= 0 || (u.attributes & sim::kAttrStructure)) return true;
-        return fog_view_.vision.state_at(u.x, u.y) == sim::Visibility::Visible;
+        if (fog_view_.reveal || fog_view_.vision.width() <= 0 || fog_view_.vision.state_at(u.x, u.y) == sim::Visibility::Visible) return true;
+        if (!(u.attributes & sim::kAttrStructure)) return false;
+        static const bool kUnknownOld = std::getenv("OMC_PICK_UNKNOWN_BUILDING_OLD") != nullptr;
+        if (kUnknownOld) return true;
+        const auto last = fog_view_.snapshots.find(u.id);
+        if (last == fog_view_.snapshots.end()) return !overlay_hover_hidden(u.id);
+        return last->second.x == float(u.x.to_double()) && last->second.y == float(u.y.to_double());
     });
 }
 

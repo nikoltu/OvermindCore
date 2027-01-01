@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <stdexcept>
 #include <vector>
 
@@ -31,6 +32,24 @@ struct VorbisUnsupported : VorbisError {
 };
 
 VorbisIdent probe_ogg_vorbis(const std::vector<std::uint8_t>& ogg_bytes);
+
+class VorbisReader {
+public:
+    explicit VorbisReader(const std::vector<std::uint8_t>& ogg_bytes);
+    ~VorbisReader();
+    VorbisReader(const VorbisReader&) = delete;
+    VorbisReader& operator=(const VorbisReader&) = delete;
+
+    int channels() const;
+    std::uint32_t rate() const;
+    std::int64_t final_granule() const;
+    std::size_t frames() const;
+    bool read(std::vector<std::int16_t>& out, std::size_t frames);
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
 
 VorbisPcm decode_ogg_vorbis(const std::vector<std::uint8_t>& ogg_bytes);
 

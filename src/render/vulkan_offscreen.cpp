@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "omc/render/console_panel.hpp"
+#include "omc/render/queue_lock.hpp"
 #include "omc/data/catalog.hpp"
 #include "omc/core/frame_prof.hpp"
 #include "omc/render/scene_renderer.hpp"
@@ -164,7 +165,7 @@ std::vector<std::uint8_t> render_portrait(casc::Storage& store, const formats::M
         cam.dof_start = pd.start;
         cam.dof_end = pd.end;
         cam.dof_amount = pd.amount;
-        cam.dof_radius_px = kRadius * std::max(1.0f, pd.px_scale);
+        cam.dof_radius_px = kRadius * std::max(portrait_dof_old() ? 1.0f : std::max(1.0f, float(h) / 720.0f), pd.px_scale);
     }
     std::vector<render::SceneInstance> scene{inst};
     data::EnvLight flipped;
@@ -256,6 +257,7 @@ ConsoleTexture render_console_models(casc::Storage& store, const data::Catalog& 
     if (!width) return tex;
     const data::Catalog::ConsoleSkinModels m = cat.console_skin_models(skin_id, console_asset_race(skin_id));
     if (!m.ok()) return tex;
+    const std::lock_guard<std::mutex> device_stays(render::offscreen_mutex());
 
     const std::string* paths[3] = {&m.minimap, &m.info, &m.command};
     const float* pos[3] = {m.minimap_pos, m.info_pos, m.command_pos};

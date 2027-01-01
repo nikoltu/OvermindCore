@@ -23,7 +23,7 @@ struct MeleeGame::ReplayState {
     std::vector<sim::VisionGrid> seen;
     std::vector<ReplayFog> fog;
     MusicState music;
-    bool music_paused = false, script_music = false;
+    bool script_music = false;
     std::size_t cursor = 0, speeds = 0;
     bool exact = false;
 };
@@ -41,6 +41,11 @@ std::size_t state_bytes(const sim::World& w, std::size_t seen_cells) {
 
 bool MeleeGame::replay_seek_old() {
     static const bool old = std::getenv("OMC_REPLAY_SEEK_OLD") != nullptr;
+    return old;
+}
+
+bool score_by_frame() {
+    static const bool old = std::getenv("OMC_SCORE_FRAME_OLD") != nullptr;
     return old;
 }
 
@@ -91,7 +96,7 @@ void MeleeGame::begin_jump_sound() {
 void MeleeGame::end_jump_sound() {
     if (replay_sound_old()) return;
     if (sound_.speaker && sound_.jump_voice >= 0) {
-        if (!sound_.music_paused && sound_.music.soundtrack_id == sound_.jump_track && sound_.speaker->voice_active(sound_.jump_voice)) {
+        if (!sound_.music.paused && sound_.music.soundtrack_id == sound_.jump_track && sound_.speaker->voice_active(sound_.jump_voice)) {
             sound_.music.voice = sound_.jump_voice;
             sound_.music.playing = true;
         } else {
@@ -127,7 +132,6 @@ void MeleeGame::keep_replay_state() {
     s->seen = replay_.seen;
     s->fog = replay_.fog;
     s->music = sound_.music;
-    s->music_paused = sound_.music_paused;
     s->script_music = sound_.script_music;
     s->cursor = replay_.cursor;
     s->speeds = replay_.speeds;
@@ -160,7 +164,7 @@ void MeleeGame::restore_replay_state(const ReplayState& s) {
     if (!replay_sound_old()) {
         const bool other = sound_.music.soundtrack_id != s.music.soundtrack_id;
         if (other) sound_.music = s.music;
-        sound_.music_paused = s.music_paused;
+        sound_.music.paused = s.music.paused;
         sound_.script_music = s.script_music;
         if (other) {
             sound_.music.voice = -1;
@@ -213,7 +217,7 @@ bool MeleeGame::run_replay_seek(double budget_ms) {
         keep_replay_state();
         replay_tick();
         message_log_forward();
-        observe_score();
+        if (score_by_frame()) observe_score();
         replay_look();
         world_.take_hit_events();
         world_.take_launch_events();
@@ -243,7 +247,7 @@ void MeleeGame::start_view_over() {
     scene_.driver.actors.clear();
     scene_.driver.placed.assign(n, 1);
     for (std::size_t p = 0; p < layout_.players.size(); ++p) {
-        const std::size_t done = world_.researched(int(p)).size();
+        const std::size_t done = sim::RuleAccess::upgrade_level(world_, int(p));
         scene_.driver.upgrades_seen[int(p)] = done;
         if (p < scene_.upg_seen.size()) scene_.upg_seen[p] = done;
     }
@@ -261,7 +265,7 @@ void MeleeGame::start_view_over() {
     scene_.shots_seen.clear();
     scene_.spent_fx.clear();
     scene_.nova_prev.clear();
-    flash_hp_.clear();
+    hud_.flash_hp.clear();
     flash_ms_.clear();
     scene_.halluc_since_ms.clear();
     scene_.blob_born_ms.clear();

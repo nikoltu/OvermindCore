@@ -11,6 +11,8 @@ using campaign::ScriptSound;
 namespace {
 
 constexpr double kDrift = 0.5;
+constexpr float kSilent = 0.001f, kHeardStep = 0.02f;
+constexpr std::uint32_t kReachMs = 100;
 constexpr std::int64_t kTail = kSoundSecond / 4;
 
 std::uint32_t ms(std::int64_t t) { return std::uint32_t(std::min<std::int64_t>((t + 999) / 1000, 86400000)); }
@@ -19,28 +21,65 @@ double cursor_of(const ScriptSound& s, const audio::PcmClip& c) { return double(
 
 }
 
-void ScriptSoundPlayer::begin(audio::Mixer& mixer, const ScriptSound& s, Track& t) const {
+const audio::PcmClip* ScriptSoundPlayer::Track::clip() const {
+    if (!from.feed) return from.clip.get();
+    const audio::PcmFeed::State state = from.feed->state.load();
+    return state == audio::PcmFeed::State::Waiting || state == audio::PcmFeed::State::Failed ? nullptr : from.feed->clip.get();
+}
+
+bool ScriptSoundPlayer::Track::failed() const {
+    if (from.feed) return from.feed->state.load() == audio::PcmFeed::State::Failed;
+    return from.empty() || from.clip->rate == 0;
+}
+
+float ScriptSoundPlayer::loudness(const campaign::ScriptSounds& sounds, const ScriptSound& s, const Track& t) const {
+    const campaign::SoundNoise* n = sounds.noise(s.id);
+    if (!n) return t.own_gain;
+    return n->silent() ? 0.0f : t.own_gain * (host_.reach ? host_.reach(s, *n) : 1.0f);
+}
+
+bool ScriptSoundPlayer::pinned(const campaign::ScriptSounds& sounds, const ScriptSound& s) const {
+    return s.waited || s.channel == "Dialogue" || sounds.channel(player_, s.channel).paused;
+}
+
+void ScriptSoundPlayer::begin(audio::Mixer& mixer, const ScriptSound& s, Track& t, bool only_free) const {
+    const audio::PcmClip* clip = t.clip();
+    if (!clip && t.first > 0) return;
     t.moves = s.moves;
     t.volume_changes = s.volume_changes;
     t.pitch = s.pitch.to_double();
     audio::Voice v;
-    v.owner = t.clip;
-    v.samples = t.clip->samples.data();
-    v.frame_count = t.clip->frames();
-    v.src_rate = t.clip->rate;
-    v.channels = t.clip->channels;
-    v.cursor = cursor_of(s, *t.clip);
+    if (t.from.feed) {
+        v.owner = t.from.feed->clip;
+        v.feed = t.from.feed;
+    } else {
+        v.owner = t.from.clip;
+        v.samples = clip->samples.data();
+        v.frame_count = clip->frames();
+        v.src_rate = v.file_rate = clip->rate;
+        v.channels = clip->channels;
+    }
+    const bool late = t.from.feed && s.position >= t.first && double(s.position - t.first) <= kDrift * double(kSoundSecond);
+    if (clip) v.cursor = double(late ? t.first : s.position) / double(kSoundSecond) * double(clip->rate);
     v.loop = s.loop;
     v.hold = true;
     v.pitch = t.pitch;
     v.gain = t.gain * float(s.volume.now().to_double());
     if (!s.channel.empty()) v.bus = mixer.bus(s.channel);
-    if (v.cursor >= double(v.frame_count)) {
+    if (clip && v.cursor >= double(clip->frames())) {
         t.over = !s.loop;
         if (t.over) return;
         v.cursor = 0.0;
     }
+    const float level = t.gain * float(s.volume.to.to_double()) * mixer.bus_loudness(v.bus);
+    if (host_.admit && !host_.admit(mixer, s.sound, level, t.pinned, only_free)) {
+        t.over = !s.loop;
+        t.dropped = s.loop;
+        return;
+    }
+    t.dropped = false;
     t.voice = mixer.add_voice(v);
+    if (host_.enter) host_.enter(t.voice, s.sound, t.pinned);
     mixer.replace_voice(t.voice, v);
     if (s.volume.left() > 0) mixer.set_voice_gain(t.voice, t.gain * float(s.volume.to.to_double()), ms(s.volume.left()));
     if (!running_) mixer.stop(t.voice);
@@ -58,9 +97,11 @@ void ScriptSoundPlayer::update(const campaign::ScriptSounds& sounds, bool runnin
     for (const auto& [id, s] : sounds.sounds()) {
         if (!(s.players & campaign::player_bit(player_)) || tracks_.count(id)) continue;
         Track t;
-        t.clip = host_.clip(s.sound, s.variation);
-        t.over = !t.clip || t.clip->empty() || t.clip->rate == 0;
-        t.gain = host_.gain ? host_.gain(s.sound, s.variation) : 1.0f;
+        t.from = host_.clip(s.sound, s.variation);
+        t.over = t.failed();
+        t.first = s.position;
+        t.pinned = pinned(sounds, s);
+        t.own_gain = t.gain = host_.gain ? host_.gain(s.sound, s.variation) : 1.0f;
         fresh.emplace(id, std::move(t));
     }
     host_.mixer([&](audio::Mixer& m) {
@@ -104,24 +145,50 @@ void ScriptSoundPlayer::update(const campaign::ScriptSounds& sounds, bool runnin
             running_ = running;
             for (auto& [id, t] : tracks_) {
                 if (t.voice < 0 || t.over) continue;
-                if (running) m.start(t.voice);
-                else m.stop(t.voice);
+                if (!running) m.stop(t.voice);
+                else m.start(t.voice);
+                if (running && host_.enter) host_.enter(t.voice, sounds.sound(id)->sound, t.pinned);
             }
         }
         for (auto& [id, t] : tracks_) {
             const ScriptSound& s = *sounds.sound(id);
             const bool moved = t.moves != s.moves;
+            if (const bool now = pinned(sounds, s); now != t.pinned) {
+                t.pinned = now;
+                if (host_.pin && t.voice >= 0) host_.pin(t.voice, now);
+            }
+            if (sounds.noise(id) && !t.failed()) {
+                const float now = loudness(sounds, s, t);
+                if (now < kSilent) {
+                    if (t.voice >= 0) end(m, t);
+                    t.dropped = true;
+                    continue;
+                }
+                const bool turn = std::fabs(now - t.gain) > kHeardStep * std::max(t.gain, kSilent);
+                if (turn) t.gain = now;
+                if (turn && t.voice >= 0) m.set_voice_gain(t.voice, t.gain * float(s.volume.to.to_double()), kReachMs);
+            }
             if (t.over && !moved) continue;
-            if (!t.clip || t.clip->empty()) continue;
+            if (t.failed()) {
+                t.over = true;
+                continue;
+            }
+            const audio::PcmClip* clip = t.clip();
+            if (t.dropped) {
+                begin(m, s, t, !t.pinned);
+                continue;
+            }
             if (t.voice >= 0 && !moved) {
                 const audio::Voice* v = m.voice(t.voice);
                 if (!v || (running_ && !v->active)) {
-                    t.over = true;
+                    t.dropped = s.loop && host_.admit && v;
+                    t.over = !t.dropped;
+                    if (v) m.release(t.voice);
                     t.voice = -1;
                     continue;
                 }
-                const double all = double(v->frame_count), away = std::fabs(v->cursor - cursor_of(s, *t.clip));
-                if ((s.loop ? std::min(away, std::fabs(all - away)) : away) <= kDrift * double(t.clip->rate)) {
+                const double all = double(v->frame_count), away = clip ? std::fabs(v->cursor - cursor_of(s, *clip)) : 0.0;
+                if (!clip || !v->samples || (s.loop ? std::min(away, std::fabs(all - away)) : away) <= kDrift * double(clip->rate)) {
                     if (t.volume_changes != s.volume_changes) m.set_voice_gain(t.voice, t.gain * float(s.volume.to.to_double()), ms(s.volume.left()));
                     if (t.pitch != s.pitch.to_double()) m.set_voice_pitch(t.voice, s.pitch.to_double());
                     t.volume_changes = s.volume_changes;
@@ -129,12 +196,15 @@ void ScriptSoundPlayer::update(const campaign::ScriptSounds& sounds, bool runnin
                     continue;
                 }
             }
+            if (moved) t.first = s.position;
             if (t.voice >= 0) end(m, t);
             t.over = false;
             begin(m, s, t);
         }
         for (auto& [id, t] : fresh) {
-            if (!t.over) begin(m, *sounds.sound(id), t);
+            if (!t.over && sounds.noise(id)) t.gain = loudness(sounds, *sounds.sound(id), t);
+            if (t.gain < kSilent && sounds.noise(id)) t.dropped = true;
+            else if (!t.over) begin(m, *sounds.sound(id), t);
             tracks_.emplace(id, std::move(t));
         }
     });

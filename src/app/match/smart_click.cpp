@@ -1,4 +1,5 @@
 #include "match_internal.hpp"
+#include <algorithm>
 
 namespace omc::app {
 
@@ -10,6 +11,16 @@ bool within_one(const Unit& u, sim::Fixed x, sim::Fixed y) {
     return dx * dx + dy * dy <= r * r;
 }
 
+bool serves(const sim::World& world, const Unit& u, int player) {
+    if (u.resource_left > 0 || u.is_gas) return true;
+    return (u.player == player && (world.is_halted(u.id) || world.wants_builder(u.id))) || (u.cargo_space > 0 && world.are_allied(u.player, player));
+}
+
+}
+
+bool near_foot_counts(const PickVolumes& shaped, std::uint32_t id, std::uint32_t body) {
+    std::vector<PickVolume> shapes;
+    return id == body || Control::order_pick_old() || !shaped.volumes(id, shapes);
 }
 
 void MeleeGame::find_smart_node(SmartTarget& t) const {
@@ -22,21 +33,24 @@ void MeleeGame::find_smart_node(SmartTarget& t) const {
             if (t.raw_node == sim::kNoTarget && !geyser_covered(u)) {
                 const sim::Fixed rr = u.radius + sim::Fixed::from_ratio(1, 2);
                 const sim::Fixed ex = u.x - t.gx, ey = u.y - t.gy;
-                if (ex * ex + ey * ey <= rr * rr) t.raw_node = u.id;
+                if (ex * ex + ey * ey <= rr * rr && near_foot_counts(pick_volumes_, u.id, t.body)) t.raw_node = u.id;
             }
             continue;
         }
         sim::Fixed r = u.radius + sim::Fixed::from_int(2);
         sim::Fixed dx = u.x - t.gx, dy = u.y - t.gy, d2 = dx * dx + dy * dy;
-        if (d2 > r * r) continue;
+        if (d2 > r * r || !near_foot_counts(pick_volumes_, u.id, t.body)) continue;
         if (t.node == sim::kNoTarget || d2 < best_d2) { t.node = u.id; best_d2 = d2; }
     }
 }
 
 std::uint32_t MeleeGame::smart_halted_site(const SmartTarget& t) const {
+    const bool worker = std::any_of(selection_.begin(), selection_.end(), [this](std::uint32_t id) {
+        return id < world_.units().size() && world_.unit(id).alive && world_.unit(id).is_worker;
+    });
     for (const Unit& u : world_.units()) {
-        if (!u.alive || u.player != cfg_.human_player || !world_.is_halted(u.id)) continue;
-        if (within_one(u, t.gx, t.gy)) return u.id;
+        if (!u.alive || u.player != cfg_.human_player || !(world_.is_halted(u.id) || (worker && world_.wants_builder(u.id)))) continue;
+        if (within_one(u, t.gx, t.gy) && near_foot_counts(pick_volumes_, u.id, t.body)) return u.id;
     }
     return sim::kNoTarget;
 }
@@ -45,7 +59,7 @@ std::uint32_t MeleeGame::smart_transport(const SmartTarget& t) const {
     for (const Unit& u : world_.units()) {
         if (!u.alive || u.cargo_space <= 0) continue;
         if (!world_.are_allied(u.player, cfg_.human_player)) continue;
-        if (within_one(u, t.gx, t.gy)) return u.id;
+        if (within_one(u, t.gx, t.gy) && near_foot_counts(pick_volumes_, u.id, t.body)) return u.id;
     }
     return sim::kNoTarget;
 }
@@ -70,17 +84,28 @@ MeleeGame::SmartTarget MeleeGame::smart_target(const PointerFrame& f) {
     const Control& ctrl = f.ctrl;
     SmartTarget t;
     t.have_point = ctrl.ground_point(world_, f.at(), t.gx, t.gy);
-    if (t.have_point) find_smart_node(t);
+    static const bool kFeetOld = std::getenv("OMC_SMART_FEET_OLD") != nullptr;
+    const std::uint32_t body = kFeetOld ? sim::kNoTarget : ctrl.body_under(world_, f.at());
+    SmartTarget at = t;
+    at.body = body;
+    if (body != sim::kNoTarget && serves(world_, world_.unit(body), cfg_.human_player)) {
+        at.have_point = true;
+        at.gx = world_.unit(body).x;
+        at.gy = world_.unit(body).y;
+    }
+    if (at.have_point) find_smart_node(at);
+    t.node = at.node;
+    t.raw_node = at.raw_node;
     t.enemy_under = ctrl.pick_target(world_, f.at()) != sim::kNoTarget;
     if (t.enemy_under) t.node = sim::kNoTarget;
     if (t.node != sim::kNoTarget || t.enemy_under) return t;
     if (t.raw_node != sim::kNoTarget) t.raw_refused = refuse_raw_node(f);
-    t.resume = smart_halted_site(t);
-    if (t.resume == sim::kNoTarget) t.transport = smart_transport(t);
+    t.resume = smart_halted_site(at);
+    if (t.resume == sim::kNoTarget) t.transport = smart_transport(at);
     return t;
 }
 
-std::vector<std::uint32_t> MeleeGame::smart_rally(const SmartTarget& t) {
+std::vector<std::uint32_t> MeleeGame::smart_rally(const SmartTarget& t, bool queued) {
     std::vector<std::uint32_t> producers;
     if (!t.have_point || !cat_) return producers;
     for (std::uint32_t id : selection_) {
@@ -91,16 +116,17 @@ std::vector<std::uint32_t> MeleeGame::smart_rally(const SmartTarget& t) {
         const std::string props =
             u.flying ? cat_->liftoff_target(u.catalog_id) : u.catalog_id;
         if (props.empty() || cat_->unit_rally_ability(props).empty()) continue;
-        rally_unit(id, t.gx, t.gy);
+        rally_unit(id, t.gx, t.gy, queued);
         producers.push_back(id);
     }
     return producers;
 }
 
 void MeleeGame::smart_resume(std::uint32_t site) {
+    int places = world_.builder_places(site);
     for (std::uint32_t id : selection_)
         if (id < world_.units().size() && world_.unit(id).alive &&
-            world_.unit(id).is_worker) {
+            world_.unit(id).is_worker && world_.unit(id).construct_target != site) {
             if (route_action()) {
                 ClientAction ab;
                 ab.kind = ActionKind::AssignBuilder;
@@ -110,7 +136,7 @@ void MeleeGame::smart_resume(std::uint32_t site) {
             } else {
                 world_.assign_builder(id, site);
             }
-            break;
+            if (--places <= 0) break;
         }
 }
 
@@ -198,7 +224,7 @@ void MeleeGame::trace_smart(const PointerFrame& f, const SmartTarget& t, std::si
 void MeleeGame::smart_click(const PointerFrame& f) {
     const Control& ctrl = f.ctrl;
     const SmartTarget t = smart_target(f);
-    const std::vector<std::uint32_t> producers = smart_rally(t);
+    const std::vector<std::uint32_t> producers = smart_rally(t, f.in.shift);
     if (!t.raw_refused) {
         if (t.resume != sim::kNoTarget) smart_resume(t.resume);
         else if (t.transport != sim::kNoTarget) smart_load(f, t.transport);

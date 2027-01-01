@@ -10,6 +10,9 @@
 #include "omc/render/input.hpp"
 
 namespace omc::app {
+
+omc::platform::ScreenCover menu_cover();
+
 class ShellSettings;
 }
 
@@ -20,6 +23,7 @@ inline constexpr int kShellScaleAuto = 0;
 inline constexpr int kShellScaleOptions[3] = {100, 125, 150};
 
 inline constexpr float kTouchRowMm = 9.0f;
+inline constexpr float kTouchLeastMm = 7.0f;
 inline constexpr float kListRowMm = 7.0f;
 inline constexpr float kSmallLetterMm = 2.0f;
 inline constexpr float kRowUnits = 56.0f;
@@ -96,6 +100,7 @@ private:
     float drop_at_ = 0.0f;
     float speed_x_ = 0.0f, speed_y_ = 0.0f, clock_ = 0.0f;
     std::uint32_t see_h_ = 0;
+    std::uint32_t sized_w_ = 0, sized_h_ = 0;
     bool span_known_ = false, centred_ = false;
     int span_x0_ = 0, span_x1_ = 0;
     std::string span_modal_;

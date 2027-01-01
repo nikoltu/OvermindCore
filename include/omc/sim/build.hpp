@@ -18,6 +18,7 @@ inline bool hidden_footprint_free(const Unit& u) {
 
 inline bool footprint_clear_of_nobuild(const World& world, const TerrainMap& terrain, int cx0, int cy0, int fw,
                                        int fh) {
+    if (DeadFootprints::forbids_building(world, cx0, cy0, fw, fh)) return false;
     for (const Unit& u : world.units()) {
         if (!u.alive || u.nobuild_offsets.empty()) continue;
         int ucx, ucy;

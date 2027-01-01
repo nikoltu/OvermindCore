@@ -11,6 +11,7 @@
 #include "omc/app/settings_snapshot.hpp"
 #include "omc/render/input.hpp"
 #include "omc/render/scene.hpp"
+#include "omc/render/first_level.hpp"
 #include "omc/render/quality.hpp"
 #include "omc/render/unit_overlay.hpp"
 #include "omc/ui/layout.hpp"
@@ -36,15 +37,20 @@ public:
         const char* key;
         const char* label;
         std::vector<const char*> categories;
+        float usual = 1.0f;
     };
     static const std::vector<Bus>& buses();
-    float bus_gain(const Bus& b) const { return get_float(b.key, 1.0f); }
+    float bus_gain(const Bus& b) const;
+    float heard_gain(const Bus& b) const;
+    float heard_gain(const Bus& b, const std::string& category) const;
     bool set_bus_gain(const Bus& b, float g);
 
     static constexpr char kUnitStatusKey[] = "gameplay.unit_status";
     static const std::vector<const char*>& unit_status_names();
     render::UnitOverlay::StatusBarOptions::Mode unit_status_mode() const;
     void cycle_unit_status(int dir);
+    static constexpr char kFlyerHelperKey[] = "gameplay.flyer_helper";
+    FlyerHelper::Show flyer_helper() const { return FlyerHelper::Show(std::max(0, std::min(2, get_int(kFlyerHelperKey, int(FlyerHelper::Show::Selected))))); }
     static constexpr char kGameSpeedKey[] = "gameplay.game_speed";
     GameClock::Speed game_speed() const;
     void cycle_game_speed(int dir);
@@ -81,6 +87,8 @@ public:
     bool achievement_earned(const std::string& id, long long* when = nullptr) const;
     bool earn_achievement(const std::string& id, long long when);
     int achievements_earned() const;
+    long long award_count(const std::string& term) const;
+    void keep_award_count(const std::string& term, long long n);
     void log_match(const MatchRecord& m);
     std::vector<MatchRecord> match_log() const;
     bool set_profile_race(LobbyRace r);
@@ -114,6 +122,9 @@ public:
     static constexpr char kShadowMapKey[] = "perf.shadow_map";
     static constexpr char kTerrainQualityKey[] = "perf.terrain";
     static constexpr char kDoodadDensityKey[] = "perf.doodads";
+    static constexpr char kFirstLevelKey[] = "gfx.first_level";
+    static constexpr char kFirstLevelWaits[] = "waits";
+    static constexpr char kFrameLimitKey[] = "display.frame_limit";
     struct Preset {
         const char* name;
         int shadows, shadow_map, terrain, doodads, render_scale;
@@ -138,6 +149,8 @@ public:
     static const std::vector<Level>& shadow_map_levels();
     static const std::vector<Level>& terrain_quality_levels();
     static const std::vector<Level>& doodad_density_levels();
+    static const std::vector<Level>& frame_limit_levels();
+    static constexpr int kFrameLimitDefault = 2;
     static const std::vector<std::string>& preset_names();
     static constexpr int kShadowQualityDefault = kPresets[kDefaultPreset].shadows;
     static constexpr int kRenderScaleDefault = kPresets[kDefaultPreset].render_scale;
@@ -152,6 +165,7 @@ public:
     int portrait_rate_level() const { return level(kPortraitRateKey, portrait_rate_levels(), kPortraitRateDefault); }
     int shadow_quality_level() const { return level(kShadowQualityKey, shadow_quality_levels(), kShadowQualityDefault); }
     int render_scale_level() const { return level(kRenderScaleKey, render_scale_levels(), kRenderScaleDefault); }
+    int frame_limit_level() const { return level(kFrameLimitKey, frame_limit_levels(), kFrameLimitDefault); }
     int shadow_map_level() const { return level(kShadowMapKey, shadow_map_levels(), kShadowMapDefault); }
     int terrain_quality_level() const { return level(kTerrainQualityKey, terrain_quality_levels(), kTerrainQualityDefault); }
     int doodad_density_level() const { return level(kDoodadDensityKey, doodad_density_levels(), kDoodadDensityDefault); }
@@ -202,6 +216,7 @@ struct ShellFx {
         std::string text;
         float ttl_ms = kToastMs;
         bool error = false;
+        bool warning = false;
     };
 
     float hover(const std::string& key) const;
@@ -212,6 +227,8 @@ struct ShellFx {
     bool settled() const;
     bool tip_due() const { return tip_ms >= kTipDelayMs; }
     void toast(std::string text, bool error);
+    void hint(std::string text);
+    void warn(std::string text);
     const std::vector<Toast>& toasts() const { return toasts_; }
 
     int focus = -1;
@@ -233,7 +250,7 @@ struct ShellKeys {
     bool tab = false, shift_tab = false, enter = false, space = false, backspace = false;
     bool left = false, right = false, up = false, down = false;
     bool page_up = false, page_down = false, home = false, end = false;
-    char letter = 0;
+    char letter = 0, typed = 0;
     bool del = false, f5 = false, ctrl_v = false, ctrl_r = false, escape = false, shift = false;
     std::string text;
     bool any() const;

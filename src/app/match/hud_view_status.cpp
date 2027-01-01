@@ -181,6 +181,7 @@ void HudView::render_status(const MatchContext& ctx, HudPass& pass, const std::v
     advance_trails(ctx);
     render::UnitOverlay::StatusBarOptions opts;
     opts.mode = bar_mode;
+    opts.team_colored = player_options().team_life;
     opts.reveal_all = pass.alt_held;
     opts.own_rows = !OMC_ENV_ONCE("OMC_NO_OWN_STATUS_ROWS");
     opts.viewer_player = pass.viewed;
@@ -189,6 +190,8 @@ void HudView::render_status(const MatchContext& ctx, HudPass& pass, const std::v
     opts.bar_width = &rows.bar_w;
     opts.bar_offset = &rows.bar_off;
     opts.rows_off = &rows.rows_off;
+    opts.forced = &pass.presentation.forced_bars;
+    opts.durations = &pass.presentation.duration_bars;
     opts.cargo_ok = &rows.cargo_ok;
     opts.px_scale = float(view_h) / 900.0f;
     opts.life_trail = &trail_life;

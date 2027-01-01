@@ -95,13 +95,21 @@ struct HudPauseRects {
     R save, load;
     R settings;
     R achievements, messages, pause;
+    R restart, quit_campaign, levels;
     bool ok = false;
 };
-enum class PauseQuitText { Surrender, AbortMission, QuitReplay, QuitCampaign };
+enum class PauseQuitText { Surrender, AbortMission, QuitReplay, QuitCampaign, EndGame, EndGamePage };
+struct EndPageItems {
+    bool abort = true, restart = true, levels = false;
+    int key() const { return (abort ? 0 : 1) + (restart ? 0 : 2) + (levels ? 4 : 0); }
+};
 struct PauseMenuState {
     bool paused = false;
     PauseQuitText quit = PauseQuitText::Surrender;
+    EndPageItems items{};
+    int level = 0;
 };
+inline constexpr char kLevelsControl[] = "DifficultyMenuControl";
 bool pause_menu_old();
 void pause_menu_edit(ui::Frame& root, const PauseMenuState& state);
 float pause_menu_ref_height();
@@ -111,7 +119,7 @@ struct PauseMenuView {
 };
 PauseMenuView pause_menu_view(const HudAuthoredRects::R& panel, std::uint32_t view_w, std::uint32_t view_h, float finger_px);
 float pause_menu_finger_px(std::uint32_t view_h);
-const HudPauseRects* hud_pause_rects(casc::Storage& store, float aspect, bool replay = false);
+const HudPauseRects* hud_pause_rects(casc::Storage& store, float aspect, bool replay = false, bool end_page = false, const EndPageItems& items = {});
 
 bool hud_console_color(casc::Storage& store, int race, const std::string& name, int rgb[3]);
 

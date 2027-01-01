@@ -2,15 +2,31 @@
 
 namespace omc::app {
 
+void MeleeGame::say_forbidden() {
+    const std::string& text = mission_view_.hooks.menu_items.refusal;
+    if (text.empty()) return;
+    const bool timed = hud_authored_ && hud_authored_->error_timing.ok();
+    messages_.emit(MsgZone::Error, text, timed ? hud_authored_->error_timing.duration_ms / 1000.0f : 5.0f);
+}
+
 int MeleeGame::card_key_slot(const render::InputState& in) {
+    if (!mission_view_.hooks.menu_items.off(campaign::CommandKind::Hotkeys)) return pressed_key_slot(in);
+    if (!mission_view_.hooks.menu_items.refusal.empty() && pressed_key_slot(in) >= 0) say_forbidden();
+    return -1;
+}
+
+int MeleeGame::pressed_key_slot(const render::InputState& in) {
+    char letter = in.key_char;
+    for (const std::string& k : in.key_again)
+        if (!letter && k.size() == 1) letter = k[0];
     if (card_hotkey_first_char_old())
-        return in.key_char && !in.key_ctrl && !in.key_alt && !selection_.empty()
-                   ? card_slot_for_key(command_card_layout().card, in.key_char)
+        return letter && !in.key_ctrl && !in.key_alt && !selection_.empty()
+                   ? card_slot_for_key(command_card_layout().card, letter)
                    : -1;
-    if (in.key_ctrl || in.key_alt || selection_.empty() || (!in.key_char && in.key_tokens.empty() && !armed_.esc_card))
+    if (in.key_ctrl || in.key_alt || selection_.empty() || (!letter && in.key_tokens.empty() && !armed_.esc_card))
         return -1;
     std::vector<std::string> keys;
-    if (in.key_char) keys.emplace_back(1, in.key_char);
+    if (letter) keys.emplace_back(1, letter);
     for (const std::string& t : in.key_tokens) keys.push_back(t);
     if (armed_.esc_card) keys.emplace_back("Escape");
     return card_slot_for_keys(command_card_layout().card, keys);
@@ -61,12 +77,20 @@ void MeleeGame::aim_build_ghost(const PointerFrame& f) {
             snap_build_site(wx, wy);
             armed_.site_x = wx;
             armed_.site_y = wy;
-            const bool clear = armed_.site_clear(ctx_, camera_, wx, wy, true);
+            const std::uint32_t hand = armed_.build_caster == sim::kNoTarget ? builder_for(wx, wy) : sim::kNoTarget;
+            sim::CmdError why = sim::CmdError::None;
+            const bool clear = build_site_old() ? armed_.site_clear(ctx_, camera_, wx, wy, true)
+                                                : armed_.site_fits(ctx_, camera_, wx, wy, true, hand, why);
             armed_.site_ok = clear &&
                            world_.player(cfg_.human_player).minerals >= armed_.cost &&
                            world_.player(cfg_.human_player).gas >= armed_.gas_cost;
             static const bool kNoGhost = std::getenv("OMC_NO_PLACEMENT_GHOST") != nullptr;
-            if (!kNoGhost) {
+            if (!kNoGhost && !build_site_old()) {
+                armed_.show_site(ctx_, camera_, wx, wy,
+                                 world_.player(cfg_.human_player).minerals >= armed_.cost &&
+                                     world_.player(cfg_.human_player).gas >= armed_.gas_cost,
+                                 clear, why);
+            } else if (!kNoGhost) {
                 bool site = world_.player(cfg_.human_player).minerals >= armed_.cost &&
                             world_.player(cfg_.human_player).gas >= armed_.gas_cost &&
                             world_.creep_placement_ok(armed_.proto, wx, wy) &&
@@ -148,6 +172,7 @@ void MeleeGame::look_at_minimap(float wx, float wy) {
 bool MeleeGame::drag_minimap_view(const PointerFrame& f) {
     const render::InputState& in = f.in;
     if (pointer_.minimap_drag && (!in.left_down || camera_.map_w <= 0.0f)) pointer_.minimap_drag = false;
+    if (mission_view_.hooks.menu_items.off(campaign::CommandKind::Minimap)) pointer_.minimap_drag = pointer_.minimap_rdrag = false;
     if (pointer_.minimap_rdrag &&
         (!in.right_down || camera_.map_w <= 0.0f || !modal_armed())) pointer_.minimap_rdrag = false;
     if (!(pointer_.minimap_rdrag && !in.right_pressed && !in.left_pressed) && !(pointer_.minimap_drag &&
@@ -169,6 +194,7 @@ bool MeleeGame::ping_click(const PointerFrame& f) {
     const render::InputState& in = f.in;
     const Control& ctrl = f.ctrl;
     if (!(in.left_pressed || in.right_pressed) || !(hud_ui_.minimap.ping_armed || in.key_alt)) return false;
+    if (mission_view_.hooks.menu_items.off(campaign::CommandKind::Pings)) return say_forbidden(), false;
     float pwx = 0.0f, pwy = 0.0f;
     bool have_point = false;
     if (on_minimap(f)) {
@@ -191,6 +217,7 @@ void MeleeGame::minimap_click(const PointerFrame& f) {
     const render::InputState& in = f.in;
     static const bool kMinimapCastOld = std::getenv("OMC_MINIMAP_CAST_OLD") != nullptr;
     if (!in.left_pressed && !in.right_pressed) return;
+    if (mission_view_.hooks.menu_items.off(campaign::CommandKind::Minimap)) return say_forbidden();
     float wx, wy;
     minimap_point(f, wx, wy);
     if (in.right_pressed && !kMinimapCastOld && modal_armed()) {
@@ -210,7 +237,7 @@ void MeleeGame::minimap_click(const PointerFrame& f) {
         }
         pointer_.dragging = false;
     }
-    if (in.right_pressed && !selection_.empty()) minimap_move(f);
+    if (in.right_pressed && !selection_.empty()) mission_view_.hooks.menu_items.off(campaign::CommandKind::SmartClick) ? say_forbidden() : minimap_move(f);
 }
 
 void MeleeGame::minimap_move(const PointerFrame& f) {
@@ -228,7 +255,7 @@ void MeleeGame::minimap_move(const PointerFrame& f) {
         if (cat_ && u.alive && u.player == cfg_.human_player && !u.constructing && !u.catalog_id.empty()) {
             const std::string props = u.flying ? cat_->liftoff_target(u.catalog_id) : u.catalog_id;
             if (!props.empty() && !cat_->unit_rally_ability(props).empty()) {
-                rally_unit(id, o.tx, o.ty);
+                rally_unit(id, o.tx, o.ty, in.shift);
                 continue;
             }
         }
@@ -272,12 +299,13 @@ bool MeleeGame::selection_controlled() const {
 MeleeGame::PointerFrame MeleeGame::pointer_frame(const render::InputState& in, const Control& ctrl,
                                                  const ConsolePanel& console) {
     PointerFrame f{in, ctrl, console, HudRect{}};
-    if (!mission_view_.presentation.hides(UiFrame::Minimap))
+    const bool drawn = mission_view_.presentation.hud_drawn();
+    if (drawn && !mission_view_.presentation.hides(UiFrame::Minimap))
         f.minimap = hud_minimap_rect(in.view_w, in.view_h, console_tex_.ok() ? &console : nullptr);
-    f.info_off = mission_view_.presentation.hides(UiFrame::Info);
-    f.card_off = mission_view_.presentation.hides(UiFrame::CommandCard);
+    f.info_off = !drawn || mission_view_.presentation.hides(UiFrame::Info);
+    f.card_off = !drawn || mission_view_.presentation.hides(UiFrame::CommandCard);
     f.over_minimap = f.over(f.minimap);
-    f.over_bar = hud_covers_point(in.view_w, in.view_h, &console, in.mouse_x, in.mouse_y) ||
+    f.over_bar = (drawn && hud_covers_point(in.view_w, in.view_h, &console, in.mouse_x, in.mouse_y)) ||
                  hud_buttons_.at(in.mouse_x, in.mouse_y);
     f.hot_slot = card_key_slot(in);
     return f;
@@ -328,7 +356,7 @@ void MeleeGame::handle_commands(const render::InputState& in, float aspect) {
         return;
     }
     if (in.right_pressed && f.over_bar && cast_policy_ && cat_ && !selection_.empty()) {
-        toggle_autocast_at(f);
+        mission_view_.hooks.menu_items.off(campaign::CommandKind::Buttons) ? say_forbidden() : toggle_autocast_at(f);
         return;
     }
     if (f.hot_slot >= 0 || (in.left_pressed && f.over_bar)) {
@@ -339,7 +367,7 @@ void MeleeGame::handle_commands(const render::InputState& in, float aspect) {
     if (in.left_released && pointer_.dragging) release_drag(f);
 
     const bool right_cancelled = in.right_pressed && cancel_armed_by_right(f);
-    if (in.right_pressed && !right_cancelled && !f.over_bar && selection_controlled()) smart_click(f);
+    if (in.right_pressed && !right_cancelled && !f.over_bar && selection_controlled()) mission_view_.hooks.menu_items.off(campaign::CommandKind::SmartClick) ? say_forbidden() : smart_click(f);
 
     const std::uint32_t lead = human_lead_caster();
     sound_.play_selection(ctx_, camera_, lead, pointer_.select_click);

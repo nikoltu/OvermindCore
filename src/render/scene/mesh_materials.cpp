@@ -1,4 +1,5 @@
 #include "mesh_materials.hpp"
+#include "clip_blend.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -9,6 +10,7 @@
 #include <string>
 
 #include "omc/core/env_once.hpp"
+#include "omc/render/soft_edge.hpp"
 #include "scene_internal.hpp"
 
 namespace omc::render {
@@ -78,7 +80,7 @@ static bool offset_now(const SceneInstance& inst, const formats::M3Layer& L, flo
     if (inst.seq < 0 || a.uv_offset_flags == 0) return false;
     out[0] = a.uv_offset[0];
     out[1] = a.uv_offset[1];
-    animated_layer_field(*inst.model, std::uint32_t(inst.seq), a.uv_offset_interp, a.uv_offset_flags, a.uv_offset_id, inst.time_ms, 2, a.uv_offset, out, &inst.global_layers);
+    layer_field_now(inst, a.uv_offset_interp, a.uv_offset_flags, a.uv_offset_id, 2, a.uv_offset, out, kOffsetTurns);
     return true;
 }
 
@@ -143,6 +145,20 @@ void mesh_fresnel_rows(SceneMesh& mesh, const formats::Model& m) {
 
 void mesh_uv_rows(SceneMesh& mesh, const formats::Model& m) {
     mesh.draw_uvx.assign(mesh.draws.size(), 0);
+    static const bool kStillOld = std::getenv("OMC_EMIS_UV_STILL_OLD") != nullptr;
+    for (const auto& dr : mesh.draws)
+        if (!kStillOld && dr.material >= 0 && std::size_t(dr.material) < m.materials.size())
+            for (const formats::M3Layer& L : m.materials[std::size_t(dr.material)].layers) {
+                if (L.usage == "Decal") mesh.any_glow_moved = mesh.any_glow_moved || decal_rules(m, dr.material) != 0;
+                if (L.usage == "Emissive")
+                    mesh.any_glow_moved = mesh.any_glow_moved || L.anim.uv_offset[0] != 0.0f || L.anim.uv_offset[1] != 0.0f || L.anim.uv_angle[2] != 0.0f ||
+                                          L.anim.uv_offset_flags || L.anim.uv_angle_flags;
+            }
+    static const bool kAloneOld = std::getenv("OMC_PAGE_GLOW_ALONE_OLD") != nullptr;
+    for (const auto& dr : mesh.draws)
+        if (!kAloneOld && dr.material >= 0 && std::size_t(dr.material) < m.materials.size())
+            for (const formats::M3Layer& L : m.materials[std::size_t(dr.material)].layers) mesh.any_glow_moved = mesh.any_glow_moved || (L.usage == "Emissive" && L.anim.flipbook_rows > 0);
+    mesh.any_glow_moved = mesh.any_glow_moved || (!kAloneOld && mesh.any_fres);
     for (size_t i = 0; i < mesh.draws.size(); ++i) {
         const int mat = mesh.draws[i].material;
         if (mat < 0 || std::size_t(mat) >= m.materials.size()) continue;
@@ -162,6 +178,7 @@ void mesh_mask_levels(SceneMesh& mesh, const formats::Model& m) {
     for (size_t i = 0; i < mesh.draws.size(); ++i) {
         const int mat = mesh.draws[i].material;
         if (mat < 0 || std::size_t(mat) >= m.materials.size()) continue;
+        if (mesh.layer_gone(i, 4)) continue;
         const formats::M3Layer* L = formats::material_alpha_mask(m.materials[std::size_t(mat)]);
         static const bool kMaskAnim = std::getenv("OMC_SHIELD_FLARE_OLD") == nullptr;
         if (kMaskAnim && L && L->usage == "AlphaMask" && !L->raw_record.empty() && (L->anim.bright_mult_flags != 0 || L->anim.midtone_flags != 0)) {
@@ -223,13 +240,15 @@ void mesh_env_rows(SceneMesh& mesh, const formats::Model& m, const TextureCache&
                          env->image_path.c_str(), unsigned(env->word40), double(strength), double(env->anim.bright_mult), double(env->anim.brightness), double(env->anim.midtone_offset),
                          unsigned(env->word36), unsigned(env->word44), mask ? mask->image_path.c_str() : "-", double(code), double(mul), double(add),
                          m.materials[std::size_t(mat)].name.c_str(), unsigned(m.materials[std::size_t(mat)].blend_mode), unsigned(m.materials[std::size_t(mat)].flags));
+        const bool strength_old = OMC_ENV_ONCE("OMC_REFLECT_STRENGTH_ONCE_OLD") != nullptr;
         code += 16.0f * (sphere_img ? mode : (mode == 3.0f ? 3.0f : 0.0f));
         if (mask && !std::getenv("OMC_ENV_MASK_NO_BITS")) {
-            if (mask->word36 & 0x10u) code += 64.0f;
+            if ((mask->word36 & 0x10u) && !mesh.layer_gone(i, 6)) code += 64.0f;
             if (mask->word36 & 0x20u) code += 128.0f;
         }
         if (mask && mask->word40 == 1 && !OMC_ENV_ONCE("OMC_REFLECT_MASK_UV_OLD")) code += 256.0f;
-        mesh.draw_env[i] = {strength, code, mul, add};
+        if (!strength_old) code += 512.0f + ((env->word36 & 0x20u) != 0 ? 1024.0f : 0.0f) + 2048.0f * std::round(std::clamp(env->anim.brightness, 0.0f, 16.0f) * 64.0f);
+        mesh.draw_env[i] = {strength_old ? strength : env->anim.bright_mult, code, mul, add};
         mesh.any_env = true;
     }
 }
@@ -300,6 +319,7 @@ void mesh_axis_clamps(SceneMesh& mesh, const formats::Model& m) {
     for (size_t i = 0; i < mesh.draws.size(); ++i) {
         const int mat = mesh.draws[i].material;
         if (mat < 0 || std::size_t(mat) >= m.materials.size()) continue;
+        if (soft_edge_reach(m.materials[std::size_t(mat)]) > 0.0f) mesh.any_soft = true;
         mesh.draw_axis_clamp[i] = formats::material_axis_clamp(m.materials[std::size_t(mat)]);
         if (mesh.draw_axis_clamp[i]) mesh.any_axis_clamp = true;
     }

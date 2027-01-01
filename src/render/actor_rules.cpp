@@ -43,6 +43,11 @@ bool is_number(const std::string& s) {
 
 }
 
+bool names_clip_number(const std::string& word) {
+    static const bool kOld = std::getenv("OMC_ANIM_CLIP_NUMBER_OLD") != nullptr;
+    return !kOld && word.size() == 2 && word[0] >= '0' && word[0] <= '9' && word[1] >= '0' && word[1] <= '9';
+}
+
 bool anim_arg_is_flags(const std::string& arg) {
     static const char* kFlags[] = {
         "FullMatch", "PlayForever",       "NonLooping",        "Looping",
@@ -62,7 +67,8 @@ bool anim_arg_is_flags(const std::string& arg) {
 
 static void read_anim_timing(const std::vector<std::string>& args, std::size_t at, AnimArgs& out) {
     static const bool kOld = std::getenv("OMC_ANIM_PLAY_ARGS_OLD") != nullptr;
-    if (kOld || at != 2 || at >= args.size()) return;
+    static const bool kWordsOld = std::getenv("OMC_ANIM_CLIP_WORDS_OLD") != nullptr;
+    if (kOld || at < 2 || (kWordsOld && at != 2) || at >= args.size()) return;
     for (const std::string& p : split_props(args[at]))
         if (p == "RandomStartOffset") out.random_start = true;
     const auto number = [&](std::size_t i, float& v) {
@@ -97,6 +103,7 @@ AnimArgs anim_args_of(const std::vector<std::string>& args) {
             }
         --end;
     }
+    if (end > 1 && end < args.size() && names_clip_number(args[end])) ++end;
     out.looping = non_looping ? false : (looping ? true : true);
     out.loop_flagged = non_looping || looping;
     read_anim_timing(args, end, out);

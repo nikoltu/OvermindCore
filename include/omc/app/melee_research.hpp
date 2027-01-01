@@ -8,6 +8,7 @@
 #include "omc/rules/ability.hpp"
 #include "omc/data/upgrades.hpp"
 #include "omc/core/fixed.hpp"
+#include "omc/sim/rule_access.hpp"
 #include "omc/sim/world.hpp"
 
 namespace omc::data {
@@ -86,7 +87,7 @@ private:
 
     void apply(int player, const std::string& id, bool counted = false) {
         const std::vector<std::string> just{id};
-        const std::uint32_t count = world_ ? std::uint32_t(world_->researched(player).size()) : 0u;
+        const std::uint32_t count = world_ ? sim::RuleAccess::upgrade_level(*world_, player) : 0u;
         for (Bind& b : binds_) {
             if (!b.ai || b.ai->player() != player) continue;
             ai::MeleeConfig& cfg = b.ai->config();
@@ -101,7 +102,7 @@ private:
     void apply_one(const std::string& name, ai::BuildItem& item,
                    const std::vector<std::string>& just, bool counted, std::uint32_t count) {
         if (name.empty()) return;
-        apply_unit_upgrades(*cat_, *up_, name, just, item.proto);
+        apply_unit_upgrades(*cat_, *up_, name, just, item.proto, world_ ? &world_->researched(item.proto.player) : nullptr);
         if (counted) item.proto.upgrades_folded = count;
     }
 

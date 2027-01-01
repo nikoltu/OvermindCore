@@ -1,6 +1,7 @@
 #include "omc/platform/file.hpp"
 #include "omc/platform/host_clock.hpp"
 
+#include <cerrno>
 #include <time.h>
 
 #include <chrono>
@@ -33,5 +34,15 @@ std::int64_t host_ticks() {
 std::int64_t host_tick_rate() { return 1000000000; }
 
 void host_sleep_ms(int ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); }
+
+void host_sleep_precise(double ms) {
+    if (!(ms > 0.0)) return;
+    const std::int64_t due = host_ticks() + std::int64_t(ms * 1e6);
+    timespec at{};
+    at.tv_sec = decltype(at.tv_sec)(due / host_tick_rate());
+    at.tv_nsec = decltype(at.tv_nsec)(due % host_tick_rate());
+    while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &at, nullptr) == EINTR) {
+    }
+}
 
 }

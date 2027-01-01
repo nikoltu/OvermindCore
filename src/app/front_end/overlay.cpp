@@ -5,9 +5,11 @@
 #include <cstdio>
 #include <cstdlib>
 
+#include "omc/app/player_options.hpp"
 #include "omc/app/ui_repaint.hpp"
 #include "omc/core/frame_prof.hpp"
 #include "omc/render/menu_layers.hpp"
+#include "omc/ui/blur_sheet.hpp"
 
 #include "front_end_internal.hpp"
 #include "page_kit.hpp"
@@ -127,28 +129,59 @@ bool FrontEnd::paint_shell_part(std::uint32_t view_w, std::uint32_t view_h, std:
     return true;
 }
 
+bool CampaignFlow::picture_stays(std::chrono::steady_clock::time_point waits_since) const {
+    constexpr auto kLoadingLongest = std::chrono::seconds(6);
+    if (painted == Painted::Room || ModelHold::canvas_any_old()) return true;
+    return painted == Painted::Loading && std::chrono::steady_clock::now() - waits_since < kLoadingLongest;
+}
+
 void FrontEnd::build_overlay(std::uint32_t view_w, std::uint32_t view_h,
                              std::vector<std::uint8_t>& out) {
     render::frame_prof_count("view.w", double(view_w));
     render::frame_prof_count("view.h", double(view_h));
     render::MenuLayers& layers = render::menu_layers();
+    const ScreenId top = router_.top();
+    const bool held = !load_.worker.busy() && skirmish_ && skirmish_->mission_hooks().hold.on && layers.view_w == view_w && layers.view_h == view_h;
+    const bool menu = held && skirmish_->pause_menu_open() && !ModelHold::menu_old();
+    if (held && !menu && (top == ScreenId::InGame || top == ScreenId::ReplayControls)) {
+        const bool given = !campaign_.held_picture.empty();
+        if (given) out = std::exchange(campaign_.held_picture, {});
+        layers.news.stays = !given && !ModelHold::canvas_old() && campaign_.picture_stays(skirmish_->mission_hooks().hold.since);
+        if (given || layers.news.stays || ModelHold::canvas_old()) return;
+    }
+    if (menu && campaign_.held_picture.empty()) campaign_.held_picture = out;
+    if (!held) campaign_.held_picture.clear();
     layers.cursor.on = false;
+    layers.canvas_covers = false;
+    layers.news.picture = nullptr;
+    layers.news.wanted = false;
+    layers.news.stays = false;
+    const bool room = (top == ScreenId::InGame || top == ScreenId::ReplayControls) && skirmish_ && !skirmish_->pause_menu_open();
+    campaign_.painted = top == ScreenId::Loading ? CampaignFlow::Painted::Loading : room ? CampaignFlow::Painted::Room : CampaignFlow::Painted::Other;
     layers.view_w = view_w;
     layers.view_h = view_h;
+    ui::blur_sheet().tick(glue_clock_ms_);
     if (paint_layers(view_w, view_h)) out.clear();
     else {
         build_overlay_body(view_w, view_h, out);
+        if (!out.empty()) layers.news.picture = nullptr;
         paint_display_question(view_w, view_h, out);
     }
     if (top_layer_) top_layer_(view_w, view_h, out);
     OMC_PROF_SCOPE("ui.cursor");
     host_.cursor_drawn = false;
     if (!host_.wants_cursor(view_w, view_h)) return;
-    const bool in_match = skirmish_ && (router_.top() == ScreenId::InGame || router_.top() == ScreenId::ReplayControls);
+    const bool in_match = (router_.top() == ScreenId::InGame || router_.top() == ScreenId::ReplayControls) && skirmish_;
+    const bool asks = router_.top() != ScreenId::Loading && skirmish_ && (skirmish_->pause_menu_open() || (campaign_.mission_match && campaign_.mission_match->script().question_open()));
+    if (router_.top() == ScreenId::InGame && skirmish_ && (skirmish_->mission_hooks().cursor_hidden || skirmish_->mission_hooks().cursor_rest.hidden) && !asks && !campaign::native_switch("OMC_SCRIPT_CURSOR_OLD")) {
+        host_.cursor_drawn = true;
+        return;
+    }
     std::string id = in_match ? skirmish_->cursor_id(skirmish_->cursor_state()) : std::string();
     if (in_match && !skirmish_->mission_hooks().pointer_cursor.empty() && cat_.cursor_look(skirmish_->mission_hooks().pointer_cursor)) id = skirmish_->mission_hooks().pointer_cursor;
     if (id.empty()) id = "Arrow";
-    host_.paint_cursor(store_, cat_, id, layers, view_w, view_h, out);
+    if (!layers.supported || render::menu_gpu_layers_old()) layers.news.ground(out);
+    host_.paint_cursor(store_, load_.worker.busy() ? host_.arrow : cat_.cursor_look(id), layers, view_w, view_h, out);
 }
 
 void FrontEnd::paint_replay_screen(std::uint32_t view_w, std::uint32_t view_h, std::vector<std::uint8_t>& out) {
@@ -182,10 +215,60 @@ void FrontEnd::paint_replay_screen(std::uint32_t view_w, std::uint32_t view_h, s
     text_at(b, b.s(theme::kScreenPad), b.s(theme::kPagePad), cap, theme::kTypeScreenTitle, theme::kTextHi);
 }
 
+bool FrontEnd::canvas_alone(std::uint32_t view_w, std::uint32_t view_h) const {
+    if (!campaign_.held_picture.empty() || !render::menu_layers().news.taken || KeptPaint::canvas_old() || ui::layout_blur_on() || !view_w || !view_h || !skirmish_ || skirmish_->replay_active()) return false;
+    const HudMenuUi& menu = skirmish_->hud_ui().menu;
+    if (menu.help_open || menu.social_open || menu.chat_panel_open || menu.message_log_open) return false;
+    if (!fx_.toasts().empty() || lobby_.net_match || lobby_.countdown_ms > 0.0f) return false;
+    if (omc::platform::display_control().trial_left_ms(omc::platform::display_clock_ms()) > 0) return false;
+    if (!campaign_.mission_match) return true;
+    const campaign::MissionScript& script = campaign_.mission_match->script();
+    return !script.credits_shown() && !script.ending_film_shown();
+}
+
+bool FrontEnd::over_standing(std::uint32_t view_w, std::uint32_t view_h, std::vector<std::uint8_t>& out, const std::function<void()>& under, const KeptPaint::Draw& draw) {
+    constexpr double kLookAgainMs = 250.0;
+    std::uint64_t key = canvas_alone(view_w, view_h) && !open_layers().is_open(ScreenLayer::Window) ? skirmish_->standing_hud(view_w, view_h) : 0;
+    if (!key) return false;
+    if (!campaign::native_switch("OMC_SUBTITLE_LATE_OLD") && player_options().subtitles) key ^= 0x9e3779b97f4a7c15ull;
+    const bool same = key == under_key_ && over_match_.holds(view_w, view_h) && glue_clock_ms_ >= under_ms_ && glue_clock_ms_ - under_ms_ < kLookAgainMs;
+    if (!same) {
+        under();
+        under_key_ = key;
+        under_ms_ = glue_clock_ms_;
+    }
+    render::CanvasNews& news = render::menu_layers().news;
+    news.wanted = true;
+    over_match_.run_over(out, view_w, view_h, draw, same);
+    news.wanted = false;
+    return true;
+}
+
 void FrontEnd::paint_match_screen(std::uint32_t view_w, std::uint32_t view_h, std::vector<std::uint8_t>& out) {
-    skirmish_->set_shell_cover(false, false);
-    skirmish_->build_overlay(view_w, view_h, out);
-    story_paint(view_w, view_h, out);
+    ui::blur_sheet().open(int(view_w), int(view_h), {0.0f, 0.0f, float(view_w), float(view_h)});
+    const bool held = !campaign_.held_picture.empty();
+    if (!held && story_window_alone(view_w, view_h, out)) return;
+    const bool menu_last = !open_layers().hears(ScreenLayer::Film) && !menu_under_old() && view_w && view_h;
+    const auto under = [&] {
+        if (held) {
+            out = campaign_.held_picture;
+            return;
+        }
+        skirmish_->set_shell_cover(menu_last, false);
+        skirmish_->build_overlay(view_w, view_h, out);
+        story_paint(view_w, view_h, out);
+        ending_paint(view_w, view_h, out);
+        skirmish_->set_shell_cover(false, false);
+    };
+    if (menu_last && skirmish_->pause_menu_open() &&
+        over_standing(view_w, view_h, out, under, [&](std::vector<std::uint8_t>& to) { skirmish_->menu_layers_draw(view_w, view_h, to); }))
+        return;
+    over_match_.forget();
+    under_key_ = 0;
+    under();
+    if (menu_last || held) {
+        skirmish_->menu_layers_draw(view_w, view_h, out);
+    }
     if (!fx_.toasts().empty() && view_w && view_h && out.size() == std::size_t(view_w) * view_h * 4) {
         Board b{out, view_w, view_h};
         host_.dress(b);
@@ -218,10 +301,27 @@ void FrontEnd::keep_shell_frame(bool shell_done, ScreenId screen, std::uint32_t 
 bool FrontEnd::paint_shell_screen(ScreenId screen, std::uint32_t view_w, std::uint32_t view_h, std::vector<std::uint8_t>& out) {
     if ((settings_over_match() || result_over_match()) && view_w && view_h && skirmish_) {
         static const bool menu_under_old = std::getenv("OMC_OPTIONS_MENU_UNDER_OLD") != nullptr;
-        skirmish_->set_shell_cover(!menu_under_old, false);
-        skirmish_->build_overlay(view_w, view_h, out);
-        out.resize(std::size_t(view_w) * view_h * 4, 0);
-        if (run_shell_screen(shell::Pass::Paint, view_w, view_h, nullptr, &out, 0.0f, nullptr, nullptr)) return true;
+        const auto under = [&] {
+            skirmish_->set_shell_cover(!menu_under_old, false);
+            const bool held = !campaign_.held_picture.empty();
+            if (held) out = campaign_.held_picture;
+            else skirmish_->build_overlay(view_w, view_h, out);
+            out.resize(std::size_t(view_w) * view_h * 4, 0);
+            if (!held && settings_over_match() && skirmish_->pause_menu_open() && !app::menu_under_old()) {
+                story_paint(view_w, view_h, out);
+                ending_paint(view_w, view_h, out);
+            }
+        };
+        bool done = false;
+        const auto page = [&](std::vector<std::uint8_t>& to) { done = run_shell_screen(shell::Pass::Paint, view_w, view_h, nullptr, &to, 0.0f, nullptr, nullptr); };
+        if (!over_standing(view_w, view_h, out, under, page)) {
+            under_key_ = 0;
+            under();
+            over_match_.run(out, view_w, view_h, page);
+        }
+        if (done) return true;
+    } else {
+        over_match_.forget();
     }
     if (paint_shell_part(view_w, view_h, out)) return true;
     {

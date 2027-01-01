@@ -54,7 +54,7 @@ void MeleeGame::finish_mission_feed() {
         if (id < world_.units().size() && world_.units()[id].alive) sel.push_back(id);
     set_selection(std::move(sel));
     take_speed(m.speed);
-    focus_camera(float(m.view_x.to_double()), float(m.view_y.to_double()));
+    if (m.unit_count) focus_camera(float(m.view_x.to_double()), float(m.view_y.to_double()));
 }
 
 void MeleeGame::name_mission_player(const OrderLog* saved, const std::string& profile) {
@@ -140,6 +140,7 @@ bool MeleeGame::run_mission_input(const MissionInput& in) {
 bool MeleeGame::mission_input(const MissionInput& in) {
     if (replay_drive_) return false;
     if (in.kind != MissionInputKind::Surrender) note_mission_input(in);
+    mission_view_.hooks.touch.note(in);
     return run_mission_input(in);
 }
 

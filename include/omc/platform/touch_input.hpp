@@ -27,6 +27,7 @@ void set_touch_pick_dp(int dp);
 
 struct TouchBatch {
     std::vector<Gesture> gestures;
+    std::vector<PointerEvent> raw;
     float view_w = 0, view_h = 0;
     float px_per_dp = 0;
     double now_ms = 0;
@@ -44,5 +45,6 @@ inline constexpr float kFingerMm = 9.0f;
 float screen_dpi(float measured, float nominal);
 int finger_px(float view_h);
 TouchBatch take_touch();
+void forget_touch();
 
 }

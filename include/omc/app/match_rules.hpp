@@ -14,6 +14,7 @@ namespace omc::app {
 enum class PlayerRule : std::int32_t { None = 0, Leave = 1, ShareControl = 2 };
 
 class PlayerRules {
+    friend struct MatchBytes;
 public:
     static constexpr std::int32_t kPlayers = 32;
 

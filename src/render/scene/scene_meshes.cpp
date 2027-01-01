@@ -1,4 +1,5 @@
 #include "scene_internal.hpp"
+#include "draw_boxes.hpp"
 #include "mesh_materials.hpp"
 
 #include <algorithm>
@@ -19,6 +20,8 @@ bool SceneRenderer::model_key_old() {
 }
 
 std::unordered_map<std::uint64_t, SceneMesh>::iterator MeshCache::drop(FrameRing& frames, std::unordered_map<std::uint64_t, SceneMesh>::iterator it) {
+    near_.fill({});
+    ++dropped;
     frames.after([this, sets = std::move(it->second.draw_set)] {
         for (VkDescriptorSet s : sets)
             if (s != VK_NULL_HANDLE) free_sets.push_back(s);
@@ -141,8 +144,8 @@ static void mesh_bounds(SceneMesh& mesh, const formats::Model& m) {
     for (uint32_t i = 0; i < m.vertex_count; ++i)
         for (int a = 0; a < 3; ++a) {
             const float c = m.positions[i * 3 + a];
-            (&mesh.lmin.x)[a] = std::min((&mesh.lmin.x)[a], c);
-            (&mesh.lmax.x)[a] = std::max((&mesh.lmax.x)[a], c);
+            axis(mesh.lmin, a) = std::min(axis(mesh.lmin, a), c);
+            axis(mesh.lmax, a) = std::max(axis(mesh.lmax, a), c);
         }
     if (mesh.lmin.x > mesh.lmax.x) { mesh.lmin = {0, 0, 0}; mesh.lmax = {0, 0, 0}; }
     if (!m.bones.empty()) mesh.reach = pose_reach(m);
@@ -160,8 +163,8 @@ static void mesh_draw_boxes(SceneMesh& mesh, const std::vector<uint32_t>& tri, c
             const Vertex& v = verts[tri[k]];
             if (v.weight[0] + v.weight[1] + v.weight[2] + v.weight[3] > 0.001f) { fixed = false; break; }
             for (int a = 0; a < 3; ++a) {
-                (&bmn.x)[a] = std::min((&bmn.x)[a], v.pos[a]);
-                (&bmx.x)[a] = std::max((&bmx.x)[a], v.pos[a]);
+                axis(bmn, a) = std::min(axis(bmn, a), v.pos[a]);
+                axis(bmx, a) = std::max(axis(bmx, a), v.pos[a]);
             }
         }
         if (fixed && bmn.x <= bmx.x && end <= tri.size()) {
@@ -171,11 +174,26 @@ static void mesh_draw_boxes(SceneMesh& mesh, const std::vector<uint32_t>& tri, c
     }
 }
 
+static std::uint16_t gone_layers(const formats::Model& m, int mat, std::array<int, 11>& tex, const TextureCache& textures) {
+    static const bool kOld = std::getenv("OMC_LAYER_FILE_GONE_OLD") != nullptr;
+    if (kOld || mat < 0 || std::size_t(mat) >= m.materials.size()) return 0;
+    const std::pair<const char*, int> usual[11] = {{"Diffuse", textures.white}, {"Normal", textures.normal_flat}, {"Emissive", textures.emissive_none}, {"Specular", textures.specular_none},
+                                                   {"AlphaMask", textures.white}, {"EnvironmentVIO", textures.emissive_none}, {"EnvironmentVIOMask", textures.white}, {"Decal", textures.clear},
+                                                   {"AmbientOcclusion", textures.white}, {second_mask_usage(m, mat), textures.white}, {"Emissive2", textures.emissive_none}};
+    std::uint16_t gone = 0;
+    if ((tex[0] == textures.white || tex[0] == textures.emissive_none) && !layer_of(m, mat, "Diffuse").empty()) {
+        gone = 1;
+        tex[0] = black_base(m, mat, true) ? textures.emissive_none : textures.white;
+    }
+    for (std::size_t s = 1; s < 11; ++s)
+        if (usual[s].first && tex[s] == usual[s].second && !layer_of(m, mat, usual[s].first).empty()) gone = std::uint16_t(gone | 1u << s);
+    return gone;
+}
+
 static void mesh_textures(SceneMesh& mesh, const formats::Model& m, const GpuContext& gpu, UploadQueue& uploads, TextureCache& textures) {
     for (size_t i = 0; i < mesh.draws.size(); ++i) {
         int mat = mesh.draws[i].material;
-        const bool adds = mat >= 0 && std::size_t(mat) < m.materials.size() && formats::material_is_additive(m.materials[std::size_t(mat)]);
-        mesh.draw_tex[i] = {textures.resolve(gpu, uploads, m, mat, "Diffuse", adds ? textures.emissive_none : textures.white),
+        mesh.draw_tex[i] = {textures.resolve(gpu, uploads, m, mat, "Diffuse", black_base(m, mat) ? textures.emissive_none : textures.white),
                             textures.resolve(gpu, uploads, m, mat, "Normal", textures.normal_flat),
                             textures.resolve(gpu, uploads, m, mat, "Emissive", textures.emissive_none),
                             textures.resolve(gpu, uploads, m, mat, "Specular", textures.specular_none),
@@ -186,6 +204,7 @@ static void mesh_textures(SceneMesh& mesh, const formats::Model& m, const GpuCon
                             OMC_ENV_ONCE("OMC_AO_LAYER") ? textures.resolve(gpu, uploads, m, mat, "AmbientOcclusion", textures.white) : textures.white,
                             textures.resolve(gpu, uploads, m, mat, second_mask_usage(m, mat), textures.white),
                             OMC_ENV_ONCE("OMC_NO_EMISSIVE2") ? textures.emissive_none : textures.resolve(gpu, uploads, m, mat, "Emissive2", textures.emissive_none)};
+        mesh.draw_gone[i] = gone_layers(m, mat, mesh.draw_tex[i], textures);
     }
 }
 
@@ -219,14 +238,25 @@ void MeshCache::create_sets(const GpuContext& gpu, const ScenePipelines& pipes, 
 }
 
 SceneMesh& MeshCache::ensure(const GpuContext& gpu, UploadQueue& uploads, FrameRing& frames, const ScenePipelines& pipes, TextureCache& textures, const formats::Model& m, std::uint64_t version) {
+    static const bool kNearOld = std::getenv("OMC_MESH_NEAR_OLD") != nullptr;
     const std::uint64_t key = SceneRenderer::model_key(m);
+    Near& near = near_[std::size_t(key & (near_.size() - 1))];
+    if (near.mesh && near.key == key && near.version == version && !kNearOld) {
+        near.mesh->used = textures.round;
+        return *near.mesh;
+    }
     auto it = meshes.find(key);
     if (it != meshes.end()) {
-        if (it->second.version == version) return it->second;
+        if (it->second.version == version) {
+            it->second.used = textures.round;
+            near = {key, version, &it->second};
+            return it->second;
+        }
         drop(frames, it);
     }
     SceneMesh mesh;
     mesh.version = version;
+    mesh.used = textures.round;
     mesh.at = &m;
     mesh.alive = m.identity.watch();
     std::vector<uint32_t> tri;
@@ -238,7 +268,9 @@ SceneMesh& MeshCache::ensure(const GpuContext& gpu, UploadQueue& uploads, FrameR
     }
     mesh_bounds(mesh, m);
     mesh_draw_boxes(mesh, tri, verts);
+    if (!m.bones.empty()) mesh.bone_box = bone_boxes(mesh.draws, tri, verts);
     mesh.draw_tex.resize(mesh.draws.size());
+    mesh.draw_gone.assign(mesh.draws.size(), 0);
     BatchScope batch_scope(textures, gpu, uploads, m);
     mesh_textures(mesh, m, gpu, uploads, textures);
     mesh_mask_rows(mesh, m, textures);

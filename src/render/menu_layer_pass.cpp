@@ -63,7 +63,7 @@ void turn(VkCommandBuffer cmd, VkImage image, VkImageLayout from, VkImageLayout 
     vkCmdPipelineBarrier(cmd, src, dst, 0, 0, nullptr, 0, nullptr, 1, &b);
 }
 
-Unique<VkPipeline> layer_pipeline(VkDevice dev, VkRenderPass pass, VkPipelineLayout layout, VkShaderModule vs, VkShaderModule fs, bool blend) {
+Unique<VkPipeline> layer_pipeline(SharedPipelines& shared, VkRenderPass pass, VkPipelineLayout layout, VkShaderModule vs, VkShaderModule fs, bool blend) {
     VkPipelineShaderStageCreateInfo stages[2]{};
     for (int i = 0; i < 2; ++i) {
         stages[i].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
@@ -110,9 +110,7 @@ Unique<VkPipeline> layer_pipeline(VkDevice dev, VkRenderPass pass, VkPipelineLay
     gpi.pDynamicState = &dyn;
     gpi.layout = layout;
     gpi.renderPass = pass;
-    VkPipeline raw = VK_NULL_HANDLE;
-    check(vkCreateGraphicsPipelines(dev, SharedPipelines::of(dev)->cache(), 1, &gpi, nullptr, &raw), "vkCreateGraphicsPipelines(menu layers)");
-    return Unique<VkPipeline>(raw, [dev](VkPipeline p) { vkDestroyPipeline(dev, p, nullptr); });
+    return shared.create(gpi, "vkCreateGraphicsPipelines(menu layers)");
 }
 
 std::vector<uint8_t> read_image(const LayerImage& image) {
@@ -232,8 +230,9 @@ MenuLayerPass::MenuLayerPass(VkPhysicalDevice pd, VkDevice dev, VkRenderPass pas
 
     const Unique<VkShaderModule> vs = make_shader(dev, kLayerVertSpv, sizeof(kLayerVertSpv));
     const Unique<VkShaderModule> fs = make_shader(dev, kLayerFragSpv, sizeof(kLayerFragSpv));
-    opaque_ = layer_pipeline(dev, pass, raw_layout, vs.get(), fs.get(), false);
-    over_ = layer_pipeline(dev, pass, raw_layout, vs.get(), fs.get(), true);
+    const std::shared_ptr<SharedPipelines> shared = SharedPipelines::of(dev, pd);
+    opaque_ = layer_pipeline(*shared, pass, raw_layout, vs.get(), fs.get(), false);
+    over_ = layer_pipeline(*shared, pass, raw_layout, vs.get(), fs.get(), true);
 
     const uint32_t count = uint32_t(frames.count());
     const VkDescriptorPoolSize psz{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kSlots * count};
@@ -289,66 +288,94 @@ void MenuLayerPass::size(Canvas& c, uint32_t w, uint32_t h, Slot slot) {
     bind(slot, c.tex.view.get());
 }
 
-void MenuLayerPass::copy(VkCommandBuffer cmd, Canvas& c, VkBuffer from, const std::vector<VkBufferImageCopy>& regions) {
+void MenuLayerPass::copy(VkCommandBuffer cmd, VkImage image, bool& fresh, VkBuffer from, const std::vector<VkBufferImageCopy>& regions) {
     if (regions.empty()) return;
-    const VkImage image = c.tex.img.get();
-    turn(cmd, image, c.fresh ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+    turn(cmd, image, fresh ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
          VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
     vkCmdCopyBufferToImage(cmd, from, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, uint32_t(regions.size()), regions.data());
     turn(cmd, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
          VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
-    c.fresh = false;
+    fresh = false;
 }
 
 void MenuLayerPass::upload(VkCommandBuffer cmd, MenuLayers& l) {
-    show(back_, l.on ? l.back : nullptr);
-    show(over_image_, l.on ? l.over : nullptr);
+    const ui::PaintRect all{0, 0, int(l.w), int(l.h)};
+    bool want[2];
+    for (int n = 0; n < 2; ++n) {
+        want[n] = l.on && l.w && l.h && l.canvas[n].size() == std::size_t(l.w) * l.h * 4 && (n == 0 || l.over_front);
+        Canvas& c = canvas_[n];
+        if (!l.on || (want[n] && (c.w != l.w || c.h != l.h))) {
+            slices_[n] = SliceCanvas{};
+            size(c, want[n] ? l.w : 0, want[n] ? l.h : 0, n ? kHigh : kLow);
+        }
+        slices_[n].want(want[n], all);
+        if (want[n])
+            for (const MenuLayers::Dirty& d : l.dirty)
+                if (d.layer == n) slices_[n].dirty(d.rect);
+    }
+    struct Part {
+        int n;
+        bool aside;
+        VkBuffer from;
+        std::vector<VkBufferImageCopy> regions;
+    };
+    std::vector<Part> parts;
+    const auto put = [&](int n, bool aside, const ui::PaintRect& r) {
+        Canvas& c = canvas_[n];
+        const std::vector<std::uint8_t>& px = l.canvas[n];
+        const std::size_t row = std::size_t(l.w) * 4, off = std::size_t(r.x0) * 4, len = std::size_t(r.x1 - r.x0) * 4, place = std::size_t(r.y0) * row + off;
+        const FrameStage::Piece to = stage_ ? stage_->take(std::size_t(r.area()) * 4)
+                                            : FrameStage::Piece{static_cast<std::uint8_t*>(c.stage.at) + place, c.stage.buf.get(), VkDeviceSize(place)};
+        const std::size_t step = stage_ ? len : row;
+        for (int y = r.y0; y < r.y1; ++y) std::memcpy(to.at + std::size_t(y - r.y0) * step, px.data() + std::size_t(y) * row + off, len);
+        VkBufferImageCopy b{};
+        b.bufferOffset = to.offset;
+        b.bufferRowLength = stage_ ? 0 : l.w;
+        b.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        b.imageOffset = {r.x0, r.y0, 0};
+        b.imageExtent = {uint32_t(r.x1 - r.x0), uint32_t(r.y1 - r.y0), 1};
+        if (parts.empty() || parts.back().n != n || parts.back().from != to.buf) parts.push_back(Part{n, aside, to.buf, {}});
+        parts.back().regions.push_back(b);
+        l.upload_px += std::uint64_t(r.area());
+    };
+    const auto spare = [&](int n) {
+        canvas_[n].spare = make_image(pd_, dev_, kFormat, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_ASPECT_COLOR_BIT, l.w, l.h);
+        canvas_[n].spare_fresh = true;
+    };
+    const auto record = [&] {
+        for (const Part& p : parts) {
+            Canvas& c = canvas_[p.n];
+            copy(cmd, p.aside ? c.spare.img.get() : c.tex.img.get(), p.aside ? c.spare_fresh : c.fresh, p.from, p.regions);
+        }
+        parts.clear();
+    };
+    const auto swap = [&](int n) {
+        record();
+        std::swap(canvas_[n].tex, canvas_[n].spare);
+        std::swap(canvas_[n].fresh, canvas_[n].spare_fresh);
+        bind(n ? kHigh : kLow, canvas_[n].tex.view.get());
+    };
+    const bool live = want[0] && slices_[0].seen && (back_ || !l.back);
+    const bool whole = slice_step(pace_, slices_, want, all, live, put, spare, swap, &UploadPace::now);
+    record();
+    if (whole) {
+        show(back_, l.on ? l.back : nullptr);
+        show(over_image_, l.on ? l.over : nullptr);
+        front_ = l.on && l.over_front;
+        for (int n = 0; n < 2; ++n)
+            if (!want[n]) canvas_[n].fresh = true;
+    }
+    if (l.on) {
+        frame_prof_count("layers.upload_bytes", double(pace_.bytes));
+        frame_prof_count("layers.upload_ms", pace_.ms);
+        frame_prof_count("layers.upload_waits", double(pace_.waits));
+    }
     if (back_) bind(kBack, back_->image.view.get());
     if (over_image_) bind(kOver, over_image_->image.view.get());
     for (const LayerImage* i : {back_.get(), over_image_.get()})
         if (i)
             turn(cmd, i->image.img.get(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
                  VK_ACCESS_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
-    for (int n = 0; n < 2; ++n) {
-        const std::vector<std::uint8_t>& px = l.canvas[n];
-        const bool have = l.on && l.w && l.h && px.size() == std::size_t(l.w) * l.h * 4 && (n == 0 || l.over_front);
-        Canvas& c = canvas_[n];
-        if (!have) {
-            if (!l.on) size(c, 0, 0, n ? kHigh : kLow);
-            else c.fresh = true;
-            continue;
-        }
-        size(c, l.w, l.h, n ? kHigh : kLow);
-        std::vector<ui::PaintRect> rects;
-        if (c.fresh) rects.push_back(ui::PaintRect{0, 0, int(l.w), int(l.h)});
-        else
-            for (const MenuLayers::Dirty& d : l.dirty)
-                if (d.layer == n) rects.push_back(d.rect);
-        std::vector<VkBufferImageCopy> regions;
-        FrameStage::Piece to;
-        if (stage_ && !rects.empty()) {
-            std::size_t bytes = 0;
-            for (const ui::PaintRect& r : rects) bytes += std::size_t(r.area()) * 4;
-            to = stage_->take(bytes);
-        }
-        for (const ui::PaintRect& r : rects) {
-            const std::size_t row = std::size_t(l.w) * 4, off = std::size_t(r.x0) * 4, len = std::size_t(r.x1 - r.x0) * 4;
-            std::uint8_t* const at = stage_ ? to.at : static_cast<std::uint8_t*>(c.stage.at) + std::size_t(r.y0) * row + off;
-            const std::size_t step = stage_ ? len : row;
-            for (int y = r.y0; y < r.y1; ++y) std::memcpy(at + std::size_t(y - r.y0) * step, px.data() + std::size_t(y) * row + off, len);
-            VkBufferImageCopy b{};
-            b.bufferOffset = stage_ ? to.offset : std::size_t(r.y0) * row + off;
-            b.bufferRowLength = stage_ ? 0 : l.w;
-            to.at += stage_ ? std::size_t(r.area()) * 4 : 0;
-            to.offset += std::size_t(r.area()) * 4;
-            b.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-            b.imageOffset = {r.x0, r.y0, 0};
-            b.imageExtent = {uint32_t(r.x1 - r.x0), uint32_t(r.y1 - r.y0), 1};
-            regions.push_back(b);
-            l.upload_px += std::uint64_t(r.area());
-        }
-        copy(cmd, c, stage_ ? to.buf : c.stage.buf.get(), regions);
-    }
     l.dirty.clear();
     const MenuCursor& cur = l.cursor;
     if (!cur.on || !cur.rgba || !cur.w || !cur.h) return;
@@ -369,7 +396,7 @@ void MenuLayerPass::upload(VkCommandBuffer cmd, MenuLayers& l) {
     b.bufferOffset = piece.offset;
     b.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     b.imageExtent = {cur.w, cur.h, 1};
-    copy(cmd, cursor_, piece.buf, {b});
+    copy(cmd, cursor_.tex.img.get(), cursor_.fresh, piece.buf, {b});
 }
 
 void MenuLayerPass::quad(VkCommandBuffer cmd, Slot slot, bool opaque) {
@@ -379,16 +406,18 @@ void MenuLayerPass::quad(VkCommandBuffer cmd, Slot slot, bool opaque) {
     vkCmdDraw(cmd, 3, 1, 0, 0);
 }
 
-void MenuLayerPass::draw(VkCommandBuffer cmd, const MenuLayers& l, uint32_t width, uint32_t height) {
+void MenuLayerPass::draw(VkCommandBuffer cmd, const MenuLayers& l, uint32_t width, uint32_t height, LayerPart part) {
     const VkViewport full{0.0f, 0.0f, float(width), float(height), 0.0f, 1.0f};
     const VkRect2D all{{0, 0}, {width, height}};
     vkCmdSetViewport(cmd, 0, 1, &full);
     vkCmdSetScissor(cmd, 0, 1, &all);
-    if (l.on) {
+    if (l.on && part != LayerPart::Front) {
         if (back_) quad(cmd, kBack, true);
         if (over_image_) quad(cmd, kOver, false);
+    }
+    if (l.on && part != LayerPart::Behind) {
         if (!canvas_[0].fresh) quad(cmd, kLow, false);
-        if (l.over_front) {
+        if (front_) {
             if (over_image_) quad(cmd, kOver, false);
             if (!canvas_[1].fresh) quad(cmd, kHigh, false);
         }
@@ -399,7 +428,7 @@ void MenuLayerPass::draw_cursor(VkCommandBuffer cmd, const MenuLayers& l, uint32
     const MenuCursor& cur = l.cursor;
     if (!cur.on || cursor_.fresh || !cursor_.w || !l.view_w || !l.view_h) return;
     const float sx = float(width) / float(l.view_w), sy = float(height) / float(l.view_h);
-    const VkViewport vp{cur.x * sx, cur.y * sy, float(cursor_.w) * sx, float(cursor_.h) * sy, 0.0f, 1.0f};
+    const VkViewport vp{cur.x * sx, cur.y * sy, float(cursor_.w) * cur.scale * sx, float(cursor_.h) * cur.scale * sy, 0.0f, 1.0f};
     const int x0 = std::clamp(int(std::floor(vp.x)), 0, int(width)), y0 = std::clamp(int(std::floor(vp.y)), 0, int(height));
     const int x1 = std::clamp(int(std::ceil(vp.x + vp.width)), x0, int(width)), y1 = std::clamp(int(std::ceil(vp.y + vp.height)), y0, int(height));
     if (x1 <= x0 || y1 <= y0) return;

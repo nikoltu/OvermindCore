@@ -66,6 +66,7 @@ std::optional<GlueScreen> GlueScreen::harvest(casc::Storage& store,
             return strings.resolve(ref);
         };
 
+        const ui::StyleHeight lines = layout_line_heights(store);
         const float cx0 = canvas.x, cy0 = canvas.y;
         const float cx1 = canvas.x + canvas.w, cy1 = canvas.y + canvas.h;
         GlueScreen out;
@@ -75,7 +76,7 @@ std::optional<GlueScreen> GlueScreen::harvest(casc::Storage& store,
                 if (std::find(opts.hidden.begin(), opts.hidden.end(), top.name) != opts.hidden.end()) continue;
                 ui::Frame inst = set.instantiate(top);
                 const std::vector<ui::SolvedFrame> solved =
-                    ui::solve_layout(inst, canvas, resolve_text, ui::FrameCollapsed{}, opts.data);
+                    ui::solve_layout(inst, canvas, resolve_text, ui::FrameCollapsed{}, opts.data, lines);
                 auto hidden_offline = [](const std::string& v) {
                     return v == "False" || v == "false" || v == "{$BattleUI/@IsOnline}";
                 };

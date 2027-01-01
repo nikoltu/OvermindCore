@@ -12,6 +12,8 @@ struct XmlNode;
 
 namespace omc::campaign {
 
+enum class TalkSkip { Recorded = 0, Whole = 1, Line = 2 };
+
 struct ConversationIndex {
     std::string id;
     std::string name;
@@ -47,6 +49,8 @@ class ConversationStates {
     const ConversationIndex* index(const std::string& state_index) const;
     std::size_t index_count(const std::string& state_id) const;
     std::string index_key(const std::string& state_id, int i) const;
+
+    int mission_reward(const std::vector<std::string>& words) const;
 
     std::size_t raw_states() const { return raw_.size(); }
 

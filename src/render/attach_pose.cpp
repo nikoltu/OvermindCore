@@ -5,6 +5,7 @@
 #include <memory>
 
 #include "omc/render/clip_tracks.hpp"
+#include "omc/render/face_pose.hpp"
 #include "omc/render/mat4_fast.hpp"
 
 namespace omc::render {
@@ -63,9 +64,11 @@ bool point_transform(const HostPose& h, int point, Mat4& out) {
     const std::size_t count = h.model->bones.size();
     std::size_t b = h.model->attachments[std::size_t(point)].bone;
     if (b >= count) return false;
-    if (whole_pose(h)) {
+    const FaceWorn face = face_worn(*h.model, h.face);
+    if (face || whole_pose(h)) {
         static thread_local std::vector<Mat4> world;
         pose_world_into(*h.model, std::uint32_t(h.seq), h.time_ms, h.turret_bone, h.turret_yaw, h.layers, h.look, world);
+        if (face) face_apply(*h.model, *face.bones, *face.over, world);
         out = world[b];
         return true;
     }

@@ -16,6 +16,11 @@ struct WideHash {
         mix(std::uint64_t(v));
     }
     void put(Fixed v, Fixed usual = Fixed()) { put(std::int64_t(v.raw()), std::int64_t(usual.raw())); }
+    void extra(std::uint32_t tag, std::int64_t v) {
+        if (v == 0) return;
+        mix(0xE7000000u + tag);
+        mix(std::uint64_t(v));
+    }
     void begin(std::uint32_t section) { at = section << 16; }
     void item(std::uint32_t section, std::uint64_t key) {
         begin(section);
@@ -105,8 +110,17 @@ struct WideHash {
         put(b.fx_py);
         put(b.fx_has_point);
         put(b.fx_frame_tag);
+        put(b.fx_marker);
         for (const EffectFrame& f : b.rv_frames) frame(f);
         put(b.rate_mult, one);
+        extra(1, b.life_regen.raw());
+        extra(8, (b.switched_off ? 1 : 0) + (b.cargo_given ? 2 : 0));
+        extra(7, b.energy_cost.raw() - one.raw());
+        extra(11, b.regen_life.raw() - one.raw());
+        extra(9, b.regen_shields.raw() - one.raw());
+        extra(10, b.regen_energy.raw() - one.raw());
+        extra(12, b.queue_rate.raw() - one.raw());
+        extra(13, b.progress_rate.raw() - one.raw());
     }
 };
 
@@ -159,6 +173,13 @@ std::uint64_t World::state_hash_state(std::uint64_t h) const {
         w.item(9, d.id);
         w.put(d.cleared);
     }
+    for (const DeadPrint& p : map_.dead_prints) {
+        w.item(60, p.unit);
+        w.put(p.lasting);
+        w.put(p.left);
+        w.put(std::int64_t(p.no_walking.size()));
+        w.put(std::int64_t(p.no_building.size()));
+    }
     for (std::size_t i = 0; i < map_.conjoined.size(); ++i) {
         w.item(10, i);
         w.put(map_.conjoined[i].collapsed);
@@ -185,6 +206,7 @@ std::uint64_t World::state_hash_state(std::uint64_t h) const {
         w.put(c.launch_idx);
         w.put(c.launch_timer);
         w.put(c.auto_build);
+        if (c.refill_only) w.put(c.count_start);
     }
     for (std::size_t i = 0; i < production_.novas.size(); ++i) {
         const Nova& n = production_.novas[i];
@@ -198,6 +220,13 @@ std::uint64_t World::state_hash_state(std::uint64_t h) const {
         w.put(n.duration);
         w.put(n.caster, kNoTarget);
     }
+    if (events_.event_tap)
+        for (std::size_t i = 0; i < players_.size(); ++i) {
+            if (players_[i].minerals_collected == 0 && players_[i].gas_collected == 0) continue;
+            w.item(27, i);
+            w.put(players_[i].minerals_collected);
+            w.put(players_[i].gas_collected);
+        }
     for (const PendingResearch& p : production_.research_pending) {
         w.item(16, p.producer);
         w.put(p.minerals);
@@ -217,6 +246,13 @@ std::uint64_t World::state_hash_state(std::uint64_t h) const {
         w.put(b.proto.player);
         w.put(b.mineral_cost);
         w.put(b.gas_cost);
+        for (const Order& o : b.before) {
+            w.put(std::uint32_t(o.type));
+            w.put(o.target, kNoTarget);
+            w.put(o.tx);
+            w.put(o.ty);
+        }
+        if (b.forgotten) w.put(std::uint32_t(1));
     }
 
     for (std::size_t i = 0; i < effect_state_.persistents.size(); ++i) {
@@ -229,6 +265,7 @@ std::uint64_t World::state_hash_state(std::uint64_t h) const {
         w.put(p.allies);
         w.put(p.affiliation);
         w.put(p.excludes_structure);
+        w.put(p.rocks);
         w.put(p.follow, kNoTarget);
         w.put(p.face_x, one);
         w.put(p.face_y);
@@ -244,11 +281,18 @@ std::uint64_t World::state_hash_state(std::uint64_t h) const {
         w.put(p.target, kNoTarget);
         w.put(p.missile);
         w.put(p.channeled);
+        w.extra(7, p.of_weapon);
+        w.extra(13, p.silent_end);
         w.put(p.marker);
         w.put(p.radius_bonus);
         w.put(p.first_index, -1);
         for (const EffectFrame& f : p.frames) w.frame(f);
         w.behavior(p.on_hit);
+        w.extra(3, p.initial_shift.first.raw());
+        w.extra(4, p.initial_shift.second.raw());
+        w.extra(5, p.expire_shift.first.raw());
+        w.extra(6, p.expire_shift.second.raw());
+        w.extra(8, p.weapon_hold);
     }
     for (std::size_t i = 0; i < effect_state_.healers.size(); ++i) {
         w.item(20, i);
@@ -314,6 +358,7 @@ std::uint64_t World::state_hash_state(std::uint64_t h) const {
         w.put(f.py);
         w.put(f.has_point);
         w.put(f.frame_tag);
+        w.put(f.marker);
         w.put(f.holder_dead);
         w.frame(f.f0);
         w.frame(f.f1);
@@ -324,11 +369,24 @@ std::uint64_t World::state_hash_state(std::uint64_t h) const {
         w.put(u.commandable, true);
         w.put(u.hidden);
         w.put(u.script_paused);
+        w.extra(2, std::int64_t(u.script_states));
+        w.extra(3, u.wpn_switched);
+        w.extra(9, u.cargo_ride == kNoTarget ? 0 : std::int64_t(u.cargo_ride) + 1);
+        if (const FreeShot& f = u.free_shot; f.timer.raw() > 0) {
+            w.extra(4, f.timer.raw());
+            w.extra(5, std::int64_t(f.target) + 1);
+            w.extra(6, f.damage.raw());
+            w.extra(7, f.slot);
+        }
+        w.extra(12, u.crawl_lag);
         w.put(u.mimic_player, -1);
         w.put(u.vision_player, -1);
         w.put(u.death_code);
         w.put(u.death_finals_fired);
         w.put(u.upgrades_folded);
+        if (u.upgrades_named) w.extra(3, u.upgrades_owed ? 2 : 1);
+        for (const std::string& id : u.upgrades_held)
+            for (const char c : id) w.extra(4, std::int64_t(static_cast<unsigned char>(c)) + 1);
         w.put(u.cargo_at_death);
         w.put(u.life_last_hp);
         w.put(u.shield_last_total);
@@ -429,7 +487,7 @@ std::uint64_t World::state_hash_state(std::uint64_t h) const {
         w.put(u.lift_raised);
 
         for (const Unit::DeferredCooldown& d : u.defer_cd) w.item(33, std::uint32_t(d.wait));
-        for (const std::uint32_t m : u.markers) w.item(34, m);
+        for (const Unit::Mark& m : u.markers) w.item(34, (m.cast | (std::uint64_t(m.until) << 32)) ^ (std::uint64_t(m.link) << 16));
         for (const auto& t : u.tracked_units) w.item(35, (std::uint64_t(t.first) << 32) | t.second);
         for (const Waypoint& p : u.path) w.item(36, (std::uint64_t(std::uint32_t(p.x.raw())) << 32) | std::uint32_t(p.y.raw()));
         for (std::size_t i = 0; i < u.orders.size(); ++i) {

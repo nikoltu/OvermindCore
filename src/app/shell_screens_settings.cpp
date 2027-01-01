@@ -1,3 +1,5 @@
+#include "omc/app/setting_trouble.hpp"
+#include "omc/app/graphics_locks.hpp"
 #include "omc/app/shell_settings_parts.hpp"
 
 #include <algorithm>
@@ -61,7 +63,7 @@ std::vector<std::string> wrap(const Ui& ui, const std::string& s, theme::Type ro
 }
 
 void saved(ShellCtx& ctx, bool ok) {
-    if (!ok) ctx.fx.toast("Setting could not be saved", true);
+    if (!ok) ctx.fx.toast(setting_trouble(), true);
 }
 
 void gameplay(Page& p, bool client_only) {
@@ -232,9 +234,12 @@ void performance(Page& p, bool client_only) {
         {"portrait_rate", "Portrait frame rate", "How often the talking portrait is drawn again. A lower rate frees the frame for the match.",
          ShellSettings::kPortraitRateKey, ShellSettings::portrait_rate_levels(), ShellSettings::kPortraitRateDefault,
          ctx.settings.portrait_rate_level()},
+        {"frame_limit", "Frame limit", "The most pictures per second. Screen follows the monitor. A phone that runs hot is held at 30 until it has cooled down.",
+         ShellSettings::kFrameLimitKey, ShellSettings::frame_limit_levels(), ShellSettings::kFrameLimitDefault, ctx.settings.frame_limit_level()},
     };
     for (const Perf& f : perfs) {
         if (client_only && (std::string(f.id) == "shadows" || std::string(f.id) == "terrain")) continue;
+        if (render::graphics_rows_old() && std::string(f.id) == "frame_limit") continue;
         const Rect c = p.row({f.id, f.name, f.help, f.levels[std::size_t(f.dflt)].name, "At once"});
         int v = f.value;
         Opts o;
@@ -294,7 +299,7 @@ bool overlay_check(Ui& ui, RetailGlue& rg, Rect r, const std::string& id, const 
     if (hit) v = !v;
     std::vector<std::uint8_t>* out = ui.canvas();
     if (!out) return hit;
-    const float k = float(ui.view_h()) / RetailGlue::kRefH;
+    const float k = RetailGlue::tall(ui.view_w(), ui.view_h()) / RetailGlue::kRefH;
     const ui::PaintImage box = rg.image(bl.hover > 0.5f || bl.focused ? "@@UI/StandardCheckBoxHover" : "@@UI/StandardCheckBox");
     ui::PaintTarget t;
     t.rgba = out;
@@ -390,7 +395,8 @@ std::vector<std::string> tab_keys(int tab) {
         }
         case kPerformance: {
             std::vector<std::string> k = {ShellSettings::kPortraitTextureKey, ShellSettings::kConsoleTextureKey, ShellSettings::kPortraitRateKey, ShellSettings::kShadowQualityKey,
-                                          ShellSettings::kRenderScaleKey,     ShellSettings::kShadowMapKey,      ShellSettings::kTerrainQualityKey, ShellSettings::kDoodadDensityKey};
+                                          ShellSettings::kRenderScaleKey,     ShellSettings::kShadowMapKey,      ShellSettings::kTerrainQualityKey, ShellSettings::kDoodadDensityKey,
+                                          ShellSettings::kFrameLimitKey};
             if (!graphics_levels_old())
                 for (const std::string& g : gfx_keys()) k.push_back(g);
             return k;
@@ -480,30 +486,6 @@ bool graphics_levels_old() {
     return old;
 }
 
-// The game's own level names for the Graphics page, and how each level drives this client's renderer.
-//
-// Names come from the game's strings (UI/GraphicsLevel/*, UI/On, UI/Off, UI/2D, UI/3D, UI/Custom, UI/Windowed...).
-// The current value is the player's own pick in this client ("gfx.<id>"), else the player's Variables.txt, else the
-// level of the default preset. Variables.txt values are only SHOWN until the player changes a row: they do not
-// change the renderer by themselves.
-//
-// Game level -> internal render setting (levels as indexes into the game's list):
-//   Resolution    1st/2nd/3rd size in the list  -> render scale 100 / 75 / 50 %   (list is empty and greyed in Windowed)
-//   Lighting      Low Medium High Ultra         -> shadow map 512 / 1024 / 2048 / 2048
-//   Shadows       Low Medium High Ultra         -> shadow quality Off / Units only / Full / Full
-//   Terrain       Low Medium High Ultra         -> terrain Low / Medium / High / High
-//   Models        Low Medium High               -> doodad density Low / Medium / All
-//   Unit Portraits Off 2D 3D                    -> portrait texture 512 / 1024 / Full
-//   Movies        Off Low Medium High           -> portrait rate 15 / 15 / 30 / every frame
-//   Texture Quality Low Medium High Ultra       -> console texture Half / Half / Full / Full
-//   Shaders, Post-Processing, Physics, Reflections, Effects, Indirect Shadows, Display Mode refresh: kept and shown,
-//   no renderer setting behind them yet (Display Mode drives the window mode setting).
-//   Graphics Quality Low..Extreme sets every row above to its preset level (kGfxPreset); other combinations read Custom.
-//   Before the player changes a row, Graphics Quality shows Variables.txt GraphicsOptionOverallQualityVer7 (0..4 = Low..Extreme, above = Custom).
-//   The preset rows in kGfxPreset are this client's own choice: the game's per-level table is not in its data files.
-// Red text marks a level above the recommended one for the row. The game's rule for that is not in its data (only
-// the GPU table GPUQualityLevels.txt, which names one overall level per GPU), so no row is red unless
-// OMC_GFX_RECOMMENDED names the recommended levels ("effects=2,physics=3").
 struct GfxRow {
     const char* id;
     const char* frame;
@@ -556,7 +538,7 @@ struct GfxDrive {
     int to[5];
 };
 
-const GfxDrive kGfxDrive[] = {
+const std::vector<GfxDrive> kGfxDriveOld = {
     {kGfxLighting, ShellSettings::kShadowMapKey, &ShellSettings::shadow_map_levels, {2, 1, 0, 0, 0}},
     {kGfxShadows, ShellSettings::kShadowQualityKey, &ShellSettings::shadow_quality_levels, {2, 1, 0, 0, 0}},
     {kGfxTerrain, ShellSettings::kTerrainQualityKey, &ShellSettings::terrain_quality_levels, {2, 1, 0, 0, 0}},
@@ -566,6 +548,33 @@ const GfxDrive kGfxDrive[] = {
     {kGfxTexture, ShellSettings::kConsoleTextureKey, &ShellSettings::console_texture_levels, {1, 1, 0, 0, 0}},
 };
 
+const std::vector<GfxDrive> kGfxDriveRows = {
+    {kGfxShadows, ShellSettings::kShadowQualityKey, &ShellSettings::shadow_quality_levels, {2, 1, 0, 0, 0}},
+    {kGfxShadows, ShellSettings::kShadowMapKey, &ShellSettings::shadow_map_levels, {2, 1, 0, 0, 0}},
+    {kGfxTerrain, ShellSettings::kTerrainQualityKey, &ShellSettings::terrain_quality_levels, {2, 1, 0, 0, 0}},
+    {kGfxModels, ShellSettings::kDoodadDensityKey, &ShellSettings::doodad_density_levels, {2, 1, 0, 0, 0}},
+    {kGfxPortraits, ShellSettings::kPortraitTextureKey, &ShellSettings::portrait_texture_levels, {2, 1, 0, 0, 0}},
+    {kGfxPortraits, ShellSettings::kPortraitRateKey, &ShellSettings::portrait_rate_levels, {2, 2, 0, 0, 0}},
+    {kGfxTexture, ShellSettings::kConsoleTextureKey, &ShellSettings::console_texture_levels, {1, 1, 0, 0, 0}},
+};
+
+const std::vector<GfxDrive>& gfx_drives() { return render::graphics_rows_old() ? kGfxDriveOld : kGfxDriveRows; }
+
+bool gfx_row_available(int row) { return row != kGfxPhysics || render::graphics_rows_old(); }
+
+const char* gfx_hint(const GfxRow& r) {
+    if (render::graphics_rows_old() || std::string(r.id) != "shaders") return r.hint;
+    return "Shader quality. The surfaces of models change with the next match.";
+}
+
+int gfx_preset_level(int row, int preset) { return graphics_allowed(gfx_rows()[std::size_t(row)].id, kGfxPreset[row][preset], kGfxPreset[kGfxShaders][preset]); }
+
+bool gfx_drives_match(const ShellSettings& st, int p) {
+    for (const GfxDrive& d : gfx_drives())
+        if (st.has(d.key) && st.level(d.key, d.levels(), 0) != d.to[gfx_preset_level(d.row, p)]) return false;
+    return true;
+}
+
 std::string gfx_key(const GfxRow& r) { return std::string("gfx.") + r.id; }
 
 std::vector<std::string> gfx_keys() {
@@ -574,43 +583,84 @@ std::vector<std::string> gfx_keys() {
     return out;
 }
 
+int gfx_file_level(int row) {
+    if (row == kGfxSsao && !render::graphics_rows_old()) return -1;
+    return PlayerVariables::get_int(gfx_rows()[std::size_t(row)].var, -1);
+}
+
+bool shadows_off(const ShellSettings& st) {
+    if (touch_shadow_row_old() || st.shadow_quality_level() != kNoShadows) return false;
+    const std::string v = st.get("gfx.shadows");
+    if (!v.empty()) return std::atoi(v.c_str()) != 0;
+    return (gfx_file_level(kGfxShadows) >= 0 ? gfx_file_level(kGfxShadows) : kGfxPreset[kGfxShadows][kGfxDefaultPreset]) != 0;
+}
+
 int gfx_level(const ShellSettings& st, int row) {
     const GfxRow& r = gfx_rows()[std::size_t(row)];
     const int n = int(r.refs.size());
+    if (row == kGfxShadows && shadows_off(st)) return 0;
     const std::string v = st.get(gfx_key(r));
     if (!v.empty()) return std::clamp(std::atoi(v.c_str()), 0, n - 1);
-    const int x = PlayerVariables::get_int(r.var, -1);
+    const int x = gfx_file_level(row);
     if (x >= 0) return std::min(x, n - 1);
     return std::min(kGfxPreset[row][kGfxDefaultPreset], n - 1);
 }
 
-bool gfx_set(ShellSettings& st, int row, int level) {
-    const GfxRow& r = gfx_rows()[std::size_t(row)];
-    level = std::clamp(level, 0, int(r.refs.size()) - 1);
-    bool ok = st.set(gfx_key(r), std::to_string(level));
-    for (const GfxDrive& d : kGfxDrive)
+bool gfx_store(ShellSettings& st, int row, int level) {
+    bool ok = st.set(gfx_key(gfx_rows()[std::size_t(row)]), std::to_string(level));
+    for (const GfxDrive& d : gfx_drives())
         if (d.row == row) ok = st.set_level(d.key, d.levels(), d.to[std::min(level, 4)]) && ok;
     return ok;
 }
 
+int gfx_open(const ShellSettings& st, int row, int level) { return graphics_allowed(gfx_rows()[std::size_t(row)].id, level, gfx_level(st, kGfxShaders)); }
+
+bool gfx_pull(ShellSettings& st) {
+    bool ok = true;
+    for (int row = 0; row < kGfxRows; ++row) {
+        if (row == kGfxShadows && shadows_off(st)) continue;
+        const int now = gfx_level(st, row), open = gfx_open(st, row, now);
+        if (open == now) continue;
+        const std::string key = gfx_key(gfx_rows()[std::size_t(row)]);
+        if (!st.stored(key).empty()) {
+            ok = gfx_store(st, row, open) && ok;
+            continue;
+        }
+        st.set_default(key, std::to_string(open));
+        for (const GfxDrive& d : gfx_drives())
+            if (d.row == row) st.set_default(d.key, d.levels()[std::size_t(d.to[std::min(open, 4)])].token);
+    }
+    return ok;
+}
+
+bool gfx_set(ShellSettings& st, int row, int level) {
+    level = std::clamp(level, 0, int(gfx_rows()[std::size_t(row)].refs.size()) - 1);
+    const bool ok = gfx_store(st, row, row == kGfxShaders ? level : gfx_open(st, row, level));
+    return row == kGfxShaders ? gfx_pull(st) && ok : ok;
+}
+
+
 int gfx_preset_of(const ShellSettings& st) {
+    const bool old = render::graphics_rows_old();
     bool own = false;
-    for (const std::string& k : gfx_keys()) own = own || !st.get(k).empty();
+    for (const std::string& k : gfx_keys()) own = own || !(old ? st.get(k) : st.stored(k)).empty();
+    if (!old)
+        for (const GfxDrive& d : gfx_drives()) own = own || !st.stored(d.key).empty();
     if (!own) {
         const int overall = PlayerVariables::get_int("GraphicsOptionOverallQualityVer7[21]", -1);
         if (overall >= 0) return std::min(overall, kGfxPresetCount);
     }
     for (int p = 0; p < kGfxPresetCount; ++p) {
-        bool same = true;
-        for (int row = 0; row < kGfxRows && same; ++row) same = gfx_level(st, row) == std::min(kGfxPreset[row][p], int(gfx_rows()[std::size_t(row)].refs.size()) - 1);
-        if (same) return p;
+        bool same = !shadows_off(st);
+        for (int row = 0; row < kGfxRows && same; ++row) same = gfx_level(st, row) == std::min(gfx_preset_level(row, p), int(gfx_rows()[std::size_t(row)].refs.size()) - 1);
+        if (same && (old || gfx_drives_match(st, p))) return p;
     }
     return kGfxPresetCount;
 }
 
 bool gfx_set_preset(ShellSettings& st, int p) {
     bool ok = true;
-    for (int row = 0; row < kGfxRows; ++row) ok = gfx_set(st, row, std::min(kGfxPreset[row][std::clamp(p, 0, kGfxPresetCount - 1)], int(gfx_rows()[std::size_t(row)].refs.size()) - 1)) && ok;
+    for (int row = 0; row < kGfxRows; ++row) ok = gfx_set(st, row, std::min(gfx_preset_level(row, std::clamp(p, 0, kGfxPresetCount - 1)), int(gfx_rows()[std::size_t(row)].refs.size()) - 1)) && ok;
     return ok;
 }
 
@@ -665,7 +715,7 @@ void screen_rows(ShellCtx& ctx, const omc::platform::DisplayInfo& info, int mode
         std::vector<std::string> names;
         for (const omc::platform::ScreenMode& m : sizes) names.push_back(size_text(m));
         const auto at = std::find(sizes.begin(), sizes.end(), cur);
-        if (pull("resolution", names, at == sizes.end() ? 0 : int(at - sizes.begin()), full ? "Size of the picture on the monitor" : "Size of the window", !sizes.empty(),
+        if (pull("resolution", names, at == sizes.end() ? 0 : int(at - sizes.begin()), std::string(full ? "Size of the picture on the monitor" : "Size of the window") + (render::graphics_rows_old() ? "" : ". To draw only the scene smaller: Performance, Render resolution"), !sizes.empty(),
                  false, picked)) {
             const omc::platform::ScreenMode& m = sizes[std::size_t(std::clamp(picked, 0, int(sizes.size()) - 1))];
             omc::platform::DisplayWish w = wish;
@@ -715,13 +765,15 @@ struct GraphicsPage {
     bool changed = false;
     int picked = 0;
 
-    bool pull(const std::string& id, std::vector<std::string> items, int cur, const std::string& hint, bool enabled, bool warn, int& picked) const {
+    bool pull(const std::string& id, std::vector<std::string> items, int cur, const std::string& hint, bool enabled, bool warn, int& picked, std::uint32_t locked = 0) const {
         auto it = bound.find(id);
         if (it == bound.end()) return false;
         Opts o;
         o.hint = hint;
         o.enabled = enabled;
+        if (!enabled && !render::graphics_rows_old()) o.why_disabled = hint;
         o.warn = warn;
+        o.locked = locked;
         int v = cur;
         if (warn) ui.publish_region("set/" + id + "/over", it->second, "Above the recommended level");
         const bool hit = ui.dropdown("set/" + id, it->second, items, v, o);
@@ -783,6 +835,16 @@ struct GraphicsPage {
             nw = int(ui.view_w());
             nh = int(ui.view_h());
         }
+        if (!render::graphics_rows_old()) {
+            if (screen_modes && dm != omc::platform::kDisplayBorderless) return;
+            std::vector<std::string> shares;
+            for (const ShellSettings::Level& lv : ShellSettings::render_scale_levels()) shares.push_back(size_text({nw * lv.value / 100 / 2 * 2, nh * lv.value / 100 / 2 * 2, 0}));
+            if (pull("resolution", shares, ctx.settings.render_scale_level(), "Size the scene is drawn at; the interface stays sharp. Also under Performance, Render resolution", true, false, picked)) {
+                saved(ctx, ctx.settings.set_level(ShellSettings::kRenderScaleKey, ShellSettings::render_scale_levels(), picked));
+                changed = true;
+            }
+            return;
+        }
         std::vector<std::string> sizes;
         if (windowed) {
             sizes.push_back(std::string());
@@ -801,7 +863,8 @@ struct GraphicsPage {
             const GfxRow& r = gfx_rows()[std::size_t(row)];
             const int cur = gfx_level(ctx.settings, row);
             const int rec = gfx_recommended(r.id);
-            if (pull(r.id, names(row), cur, r.hint, true, rec >= 0 && cur > rec, picked)) {
+            const bool open = gfx_row_available(row);
+            if (pull(r.id, names(row), cur, open ? gfx_hint(r) : "Not part of this client yet.", open, open && rec >= 0 && cur > rec, picked, graphics_locks(r.id, gfx_level(ctx.settings, kGfxShaders)))) {
                 saved(ctx, gfx_set(ctx.settings, row, picked));
                 changed = true;
             }
@@ -893,18 +956,34 @@ bool set_graphics_level(ShellSettings& settings, const std::string& id, int leve
     return row >= 0 && gfx_set(settings, row, level);
 }
 
+int shadow_choice(const ShellSettings& settings) { return shadows_off(settings) ? 0 : graphics_level(settings, "shadows") + 1; }
+
+std::uint32_t shadow_choice_locks(const ShellSettings& settings) { return graphics_locks("shadows", graphics_level(settings, "shaders")) << 1; }
+
+bool set_shadow_choice(ShellSettings& settings, int choice) {
+    if (choice > 0) return set_graphics_level(settings, "shadows", choice - 1);
+    return settings.set("gfx.shadows", "-1") && settings.set_level(ShellSettings::kShadowQualityKey, ShellSettings::shadow_quality_levels(), kNoShadows);
+}
+
 int graphics_preset(const ShellSettings& settings) {
     const int p = gfx_preset_of(settings);
-    if (p >= kGfxPresetCount) return -1;
-    for (const GfxDrive& d : kGfxDrive)
-        if (settings.has(d.key) && settings.level(d.key, d.levels(), 0) != d.to[kGfxPreset[d.row][p]]) return -1;
-    return p;
+    return p >= kGfxPresetCount || !gfx_drives_match(settings, p) ? -1 : p;
 }
 
 bool set_graphics_preset(ShellSettings& settings, int preset) { return gfx_set_preset(settings, preset); }
 
+bool graphics_available(const std::string& id) {
+    const int row = graphics_row(id);
+    return row >= 0 && gfx_row_available(row);
+}
+
+std::string graphics_hint(const std::string& id) {
+    const int row = graphics_row(id);
+    return row < 0 ? std::string() : gfx_hint(gfx_rows()[std::size_t(row)]);
+}
+
 void settings_saved(ShellCtx& ctx, bool ok) {
-    if (!ok) ctx.fx.toast("Setting could not be saved", true);
+    if (!ok) ctx.fx.toast(setting_trouble(), true);
 }
 
 void settings_opened(ShellCtx& ctx) {
@@ -930,16 +1009,59 @@ bool options_glue_old() {
     return old;
 }
 
-void apply_variables_graphics(ShellSettings& st) {
+constexpr int kFullTextureLevel = 2;
+
+static bool first_level_defaults(ShellSettings& st) {
+    const std::string kept = st.stored(ShellSettings::kFirstLevelKey);
+    const std::size_t cut = kept.find(':');
+    if (render::graphics_rows_old() || cut == std::string::npos) return false;
+    const int preset = std::clamp(std::atoi(kept.c_str()), 0, kGfxPresetCount - 1);
+    const std::size_t more = kept.find(':', cut + 1);
+    const auto level_of = [&](int row) {
+        const int level = gfx_preset_level(row, preset);
+        return row == kGfxTexture && more != std::string::npos ? std::max(level, kFullTextureLevel) : level;
+    };
+    for (int row = 0; row < kGfxRows; ++row) st.set_default(gfx_key(gfx_rows()[std::size_t(row)]), std::to_string(level_of(row)));
+    for (const GfxDrive& d : gfx_drives()) st.set_default(d.key, d.levels()[std::size_t(d.to[level_of(d.row)])].token);
+    st.set_default(ShellSettings::kRenderScaleKey, kept.substr(cut + 1, more == std::string::npos ? more : more - cut - 1));
+    return true;
+}
+
+int first_start_graphics(ShellSettings& st, const render::FirstLevel& pick) {
+    if (render::graphics_rows_old() || st.stored(ShellSettings::kFirstLevelKey) != ShellSettings::kFirstLevelWaits) return -1;
+    for (const std::string& k : gfx_keys())
+        if (!st.stored(k).empty()) return -1;
+    for (const LevelRow& r : kLevelRows)
+        if (!st.stored(r.key).empty()) return -1;
+    if (PlayerVariables::get_int("GraphicsOptionOverallQualityVer7[21]", -1) >= 0) return -1;
+    for (int row = 0; row < kGfxRows; ++row)
+        if (gfx_file_level(row) >= 0) return -1;
+    if (!st.set(ShellSettings::kFirstLevelKey, std::to_string(pick.preset) + ":" + std::to_string(pick.scale_pct) + (pick.full_textures ? ":full" : ""))) return -1;
+    return first_level_defaults(st) ? pick.preset : -1;
+}
+
+static void graphics_defaults(ShellSettings& st) {
+    first_level_defaults(st);
     static const bool old = std::getenv("OMC_GFX_APPLY_OLD") != nullptr;
     if (old) return;
-    for (const GfxDrive& d : kGfxDrive) {
+    if (!render::graphics_rows_old())
+        for (int row = 0; row < kGfxRows; ++row) {
+            const GfxRow& r = gfx_rows()[std::size_t(row)];
+            const int level = gfx_file_level(row);
+            if (level >= 0) st.set_default(gfx_key(r), std::to_string(std::min(level, int(r.refs.size()) - 1)));
+        }
+    for (const GfxDrive& d : gfx_drives()) {
         const GfxRow& r = gfx_rows()[std::size_t(d.row)];
         const int level = PlayerVariables::get_int(r.var, -1);
         if (level < 0) continue;
         const std::vector<ShellSettings::Level>& levels = d.levels();
         st.set_default(d.key, levels[std::size_t(d.to[std::min(std::min(level, int(r.refs.size()) - 1), 4)])].token);
     }
+}
+
+void apply_variables_graphics(ShellSettings& st) {
+    graphics_defaults(st);
+    gfx_pull(st);
 }
 
 bool screen_settings(Ui& ui, ShellCtx& ctx) {

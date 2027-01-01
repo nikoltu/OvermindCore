@@ -153,7 +153,7 @@ const ObjectTypes::Entry* ObjectTypes::find(const std::string& name) const {
 
 bool ObjectTypes::transient(const std::string& name) {
     for (const char* n : {"point", "player_group", "unit_group", "unit_ref", "ability_command", "unit_filter", "order",
-                          "sound_link"})
+                          "sound_link", "ai_filter"})
         if (name == n) return true;
     return false;
 }
@@ -242,7 +242,10 @@ bool Vm::read_objects(StateReader& r, State& s, std::string& error) const {
         const std::size_t size = r.count(1);
         const std::size_t start = r.position();
         std::unique_ptr<Object> o = e->make();
-        if (!e->load(*o, r) || !r.ok() || r.position() - start != size) {
+        const std::size_t whole = r.limit(start + size);
+        const bool read = e->load(*o, r);
+        r.limit(whole);
+        if (!read || !r.ok() || r.position() - start != size) {
             error = "script state is damaged: object " + std::to_string(id) + " of type " + name;
             return false;
         }

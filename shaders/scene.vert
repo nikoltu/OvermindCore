@@ -1,4 +1,7 @@
 #version 450
+#ifdef PIXEL_IDS
+#extension GL_GOOGLE_include_directive : require
+#endif
 layout(push_constant) uniform PC { mat4 world; vec4 team; } pc;
 layout(set = 1, binding = 0) readonly buffer Bones { mat4 bone[]; };
 layout(set = 2, binding = 0) uniform Globals {
@@ -53,3 +56,6 @@ void main() {
     vVAlpha = (inWeight.w == 0.0 && (inBone.w & 0x10000u) != 0u) ? float(inBone.w & 255u) / 255.0 : 2.0;
     vVShade = (inWeight.w == 0.0 && (inBone.w & 0x10000u) != 0u) ? 1.0 - float((inBone.w >> 8) & 255u) / 255.0 : 1.0;
 }
+#ifdef PIXEL_IDS
+#include "pixel_ids.glsl"
+#endif

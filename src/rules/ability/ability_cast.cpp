@@ -6,6 +6,7 @@
 
 #include "omc/rules/spawn.hpp"
 #include "omc/core/env_once.hpp"
+#include "omc/sim/effect_shares.hpp"
 #include "omc/core/xml.hpp"
 #include "omc/data/economy.hpp"
 #include "omc/sim/fixed_math.hpp"
@@ -248,6 +249,7 @@ static std::optional<AbilityBuild> recall_cast(const data::Catalog& cat, const s
         ea.search_affiliation = cat.effect_search_affiliation(rc->search_effect);
         ea.search_exclude_structure =
             cat.effect_search_excludes_structure(rc->search_effect);
+        ea.search_visible = cat.effect_search_rocks(rc->search_effect);
         ea.children = {0};
         b.tree = {tp, ea};
         b.tree_root = 1;
@@ -300,6 +302,8 @@ static std::optional<AbilityBuild> control_transfer_cast(const data::Catalog& ca
             b.def.kind = sim::EffectKind::ApplyBehavior;
             b.def.duration = Fixed::from_double(bb->duration);
             b.def.beh_control_transfer = true;
+            static const bool kNamelessOld = std::getenv("OMC_CONTROL_NAME_OLD") != nullptr;
+            if (!kNamelessOld) b.def.behavior_tag = behavior_id_hash(*ctb);
             if (auto r = cat.scalar("CAbil", abil_id, "Range"); r && !r->empty())
                 b.def.range = Fixed::parse(*r);
             b.energy_cost = cabil_energy(cat, abil_id);
@@ -329,6 +333,7 @@ static std::optional<AbilityBuild> set_cast(const data::Catalog& cat, const std:
             parse_ability_filters(cat, abil_id, mine);
             parse_ability_validators(cat, eff, mine);
             parse_ability_autocast_validators(cat, abil_id, mine);
+            mine.generic_root = true;
             return mine;
         }
     }
@@ -362,6 +367,7 @@ static std::optional<AbilityBuild> missile_cast(const data::Catalog& cat, const 
             bind_cast_times(cat, abil_id, missile);
             parse_ability_filters(cat, abil_id, missile);
             parse_ability_validators(cat, eff, missile);
+            missile.generic_root = true;
             return missile;
         }
     }
@@ -381,6 +387,7 @@ static std::optional<AbilityBuild> area_cast(const data::Catalog& cat, const std
             bind_cast_times(cat, abil_id, area);
             parse_ability_filters(cat, abil_id, area);
             parse_ability_validators(cat, eff, area);
+            area.generic_root = true;
             return area;
         }
     }
@@ -409,7 +416,22 @@ static std::optional<AbilityBuild> use_calldown_cast(const data::Catalog& cat, c
 static std::optional<AbilityBuild> teleport_cast(const data::Catalog& cat, const std::string& abil_id, const std::string& eff) {
     if (cat.effect_subclass(eff) == "Teleport") {
         AbilityBuild tp;
-        if (build_effect(cat, eff, tp) >= 0) {
+        if (!teleport_effect_old() && !campaign_tree_old() && !cat.scalar("CEffect", eff, "TeleportEffect").value_or("").empty()) {
+            tp.full_tree = true;
+            TreeBuild tb;
+            tb.ability_tree = tb.full_validators = true;
+            tb.full_tolerated = &tp.tolerated;
+            if (build_effect(cat, tb, eff, tp) < 0 || !tp.unbuilt.empty()) {
+                std::vector<std::string> left = std::move(tp.tolerated);
+                left.push_back("TeleportEffect of " + eff);
+                tp = AbilityBuild();
+                tp.tolerated = std::move(left);
+            }
+            mark_growing_area(tp);
+            for (sim::EffectNode& fn : tp.tree)
+                if (std::find(tp.frame_refs.begin(), tp.frame_refs.end(), fn.frame_tag) != tp.frame_refs.end()) fn.frame_saved = true;
+        }
+        if ((tp.tree.empty() ? build_effect(cat, eff, tp) : tp.tree_root) >= 0) {
             tp.def.kind = tp.tree[tp.tree_root].kind;
             if (auto r = cat.scalar_num("CEffect", eff, "Range"); r && *r > 0)
             {
@@ -530,6 +552,11 @@ static std::optional<AbilityBuild> jump_cast(const data::Catalog& cat, const std
     return std::nullopt;
 }
 
+static int32_t strikes_with_first(const data::Catalog& cat, const std::string& field, int32_t periods) {
+    const bool first = !sim::period_count_old() && !cat.scalar("CEffect", field, "InitialEffect").value_or("").empty();
+    return periods + (first ? 1 : 0);
+}
+
 static std::optional<AbilityBuild> guard_field_cast(const data::Catalog& cat, const std::string& abil_id, const std::string& eff) {
     if (cat.effect_subclass(eff) == "CreatePersistent" && !cat.effect_damage(eff)) {
         if (auto beh = cat.effect_apply_behavior(eff)) {
@@ -557,7 +584,7 @@ static std::optional<AbilityBuild> guard_field_cast(const data::Catalog& cat, co
                 field.kind = sim::EffectKind::CreatePersistent;
                 field.radius = Fixed::from_double(per->radius);
                 field.period = Fixed::from_double(per->period);
-                field.period_count = per->count;
+                field.period_count = strikes_with_first(cat, eff, per->count);
                 field.periodic = 0;
                 field.persist_allies = true;
                 field.persist_follow_source = true;
@@ -580,6 +607,39 @@ static std::optional<AbilityBuild> guard_field_cast(const data::Catalog& cat, co
     return std::nullopt;
 }
 
+static bool ticking_field(const data::Catalog& cat, const std::string& field, const std::string& beh, const data::Catalog::BehaviorBuff& bb,
+                          AbilityBuild& b) {
+    if (sim::buff_refresh_old() || bb.periodic_effect.empty() || bb.dmg_period <= 0.0) return false;
+    const auto searches = cat.array_links("CEffect", field, "PeriodicEffectArray");
+    const auto area = searches.empty() ? std::nullopt : cat.effect_enum_area(searches[0]);
+    if (!area || cat.effect_subclass(area->child) != "ApplyBehavior") return false;
+    sim::EffectNode rain = b.tree[std::size_t(b.tree_root)], buff, strike = b.tree[0];
+    std::vector<sim::EffectNode> tree;
+    buff.kind = sim::EffectKind::ApplyBehavior;
+    buff.duration = Fixed::from_double(cat.effect_apply_duration(area->child).value_or(bb.duration));
+    buff.behavior_tag = behavior_id_hash(beh);
+    buff.period = Fixed::from_double(bb.dmg_period);
+    buff.beh_max_stack = bb.max_stack;
+    buff.beh_max_stack_caster = bb.max_stack_caster;
+    buff.beh_refresh_stack = bb.refresh_stack;
+    const auto add = [&](const std::string& eff) {
+        const auto amount = cat.effect_damage_f(eff);
+        if (!amount || *amount <= 0.0) return sim::EffectRef(sim::kNoEffect);
+        strike.amount = Fixed::from_double(*amount);
+        tree.push_back(strike);
+        return sim::EffectRef(tree.size() - 1);
+    };
+    buff.initial = add(bb.initial_effect);
+    buff.periodic = add(bb.periodic_effect);
+    if (buff.periodic < 0) return false;
+    tree.push_back(buff);
+    rain.periodic = sim::EffectRef(tree.size() - 1);
+    tree.push_back(rain);
+    b.tree = std::move(tree);
+    b.tree_root = int32_t(b.tree.size()) - 1;
+    return true;
+}
+
 static void fill_persistent_cast(const data::Catalog& cat, const std::string& eff,
                                  const std::optional<data::Catalog::PersistentSpec>& per, AbilityBuild& b) {
     b.def.kind = sim::EffectKind::CreatePersistent;
@@ -589,6 +649,7 @@ static void fill_persistent_cast(const data::Catalog& cat, const std::string& ef
     b.def.period_count = per->count;
     b.def.persist_affiliation = per->affiliation;
     b.def.persist_excludes_structure = per->excludes_structure;
+    b.def.persist_rocks = per->rocks;
     std::string field = eff;
     {
         std::vector<std::string> q{eff};
@@ -606,6 +667,7 @@ static void fill_persistent_cast(const data::Catalog& cat, const std::string& ef
     }
     if (!cat.actors_on("Effect", field, "Start").empty() || !cat.actors_on("Effect", field, "Stop").empty())
         b.def.fx_tag = behavior_id_hash(field);
+    b.def.period_count = strikes_with_first(cat, field, per->count);
     if (b.def.amount.raw() > 0) {
         sim::EffectNode dmg;
         dmg.kind = sim::EffectKind::Damage;
@@ -618,6 +680,7 @@ static void fill_persistent_cast(const data::Catalog& cat, const std::string& ef
         pers.period_count = b.def.period_count;
         pers.persist_affiliation = b.def.persist_affiliation;
         pers.persist_excludes_structure = b.def.persist_excludes_structure;
+        pers.persist_rocks = b.def.persist_rocks;
         pers.persist_src = behavior_id_hash(eff);
         pers.periodic = 0;
         b.tree = {dmg, pers};
@@ -625,7 +688,7 @@ static void fill_persistent_cast(const data::Catalog& cat, const std::string& ef
         static const bool kVictimBuff = std::getenv("OMC_PERSIST_NO_VICTIM_BUFF") == nullptr;
         const std::optional<std::string> vb = kVictimBuff ? cat.effect_apply_behavior(eff) : std::nullopt;
         const auto vbb = vb ? cat.behavior_buff(*vb) : std::nullopt;
-        if (vb && vbb && vbb->duration > 0.0) {
+        if (vb && vbb && vbb->duration > 0.0 && !ticking_field(cat, field, *vb, *vbb, b)) {
             sim::EffectNode buff;
             buff.kind = sim::EffectKind::ApplyBehavior;
             buff.duration = Fixed::from_double(vbb->duration);
@@ -681,6 +744,7 @@ static bool fill_behavior_cast(const data::Catalog& cat, const std::string& eff,
     b.def.beh_benign = bb->benign;
     b.def.beh_summoned = bb->summoned;
     b.def.beh_passive = bb->passive;
+    b.def.beh_stasis = bb->stasis;
     b.def.beh_life_armor = sim::Fixed::from_double(bb->life_armor_bonus);
     b.def.beh_shield_armor = sim::Fixed::from_double(bb->shield_armor_bonus);
     b.def.beh_dmg_per_tick = Fixed::from_double(bb->dmg_per_tick);
@@ -809,6 +873,8 @@ int32_t register_ability(sim::World& world, const AbilityBuild& b) {
         to_global(node.impact);
         to_global(node.final_effect);
         to_global(node.resp_handled);
+        to_global(node.death_resp);
+        to_global(node.refresh);
         to_global(node.issue_effect);
         to_global(node.missile_interrupt);
         to_global(node.missile_launch);
@@ -844,21 +910,31 @@ void tree_shape(const AbilityBuild& b, int32_t idx, TreeShape& s, int depth) {
     ++s.payload;
     s.single = idx;
     if (n.initial >= 0 || n.periodic >= 0 || n.expire >= 0 || n.final_effect >= 0 || n.impact >= 0 ||
-        n.resp_handled >= 0 || !n.children.empty())
+        n.resp_handled >= 0 || n.death_resp >= 0 || n.refresh >= 0 || !n.children.empty())
         s.edges = true;
 }
 
-bool tree_adds(const AbilityBuild& t, const AbilityBuild& flat, bool instant) {
-    if (flat.def.kind == sim::EffectKind::CreatePersistent && !flat.tree.empty()) return growing_area(t);
+bool answers_damage(const sim::EffectNode& n) {
+    return n.beh_resp_fraction.raw() != Fixed::from_int(1).raw() || n.beh_resp_amount.raw() != 0 || n.beh_resp_clamp_min.raw() > 0 ||
+           n.beh_resp_clamp_max.raw() > 0;
+}
+
+bool renews(const AbilityBuild& t) {
+    return !sim::buff_refresh_old() && std::any_of(t.tree.begin(), t.tree.end(), [](const sim::EffectNode& n) { return n.refresh >= 0; });
+}
+
+bool tree_adds(const data::Catalog& cat, const std::string& eff, const AbilityBuild& t, const AbilityBuild& flat, bool instant) {
+    if (flat.def.kind == sim::EffectKind::CreatePersistent && !flat.tree.empty()) return growing_area(t) || renews(t) || field_parts(t) || timed_marks(t) || more_parts(cat, eff, t, flat);
     TreeShape s;
     tree_shape(t, t.tree_root, s, 0);
     if (s.payload == 0) return false;
     if (s.payload > 1 || s.edges) return true;
     const sim::EffectNode& n = t.tree[std::size_t(s.single)];
-    if (n.kind != flat.def.kind) return true;
+    if (n.kind != flat.def.kind || campaign_payload(n) || damage_parts(n)) return true;
     if (n.kind == sim::EffectKind::ApplyBehavior) {
         if (n.beh_permanent || n.beh_apply_count > 1) return true;
         if (n.beh_on_caster && !instant) return true;
+        if (answers_damage(n) && !OMC_ENV_ONCE("OMC_CAST_RESPONSE_OLD")) return true;
     }
     return false;
 }
@@ -875,11 +951,14 @@ std::optional<AbilityBuild> make_ability_ai(const data::Catalog& cat, const std:
 }
 
 static bool build_generic_tree(const data::Catalog& cat, const std::string& abil_id, const std::string& eff,
-                               const std::optional<AbilityBuild>& flat, AbilityBuild& t) {
+                               const std::optional<AbilityBuild>& flat, AbilityBuild& t,
+                               std::vector<std::string>* uncompiled = nullptr) {
     t.full_tree = true;
     TreeBuild tb;
+    tb.ability_tree = !campaign_tree_old();
     tb.full_validators = true;
     tb.full_tolerated = &t.tolerated;
+    tb.uncompiled = uncompiled;
     const int32_t built = build_effect(cat, tb, eff, t);
     static const bool kPrepOld = std::getenv("OMC_LOCK_ON_OLD") != nullptr;
     if (built >= 0 && !kPrepOld)
@@ -903,18 +982,34 @@ static bool build_generic_tree(const data::Catalog& cat, const std::string& abil
         if (std::find(t.frame_refs.begin(), t.frame_refs.end(), fn.frame_tag) != t.frame_refs.end()) fn.frame_saved = true;
     const data::Catalog::Entry* ae = cat.find("CAbil", abil_id);
     const bool instant = ae && ae->tag == "CAbilEffectInstant";
-    if (flat && !tree_adds(t, *flat, instant)) return false;
+    if (flat && !env_flag("OMC_EFFECT_TREE_ALL") && !tree_adds(cat, eff, t, *flat, instant)) return false;
     return true;
 }
 
-std::vector<std::string> effect_tree_gaps(const data::Catalog& cat, const std::string& abil_id) {
+AbilityGaps ability_gaps(const data::Catalog& cat, const std::string& abil_id) {
+    static const bool kOld = std::getenv("OMC_ROOT_GAP_REPORT_OLD") != nullptr;
+    AbilityGaps out;
     bool cascade = false;
     const std::optional<AbilityBuild> flat = make_ability_cascade(cat, abil_id, cascade);
     const std::string eff = cat.cabil_effect_link(abil_id);
-    if (!cascade || eff.empty()) return {};
+    const bool rooted = !kOld && flat && flat->generic_root;
+    if (eff.empty()) return out;
+    if (!cascade && !rooted) {
+        if (flat && !kOld) out.tolerated = flat->tolerated;
+        return out;
+    }
     AbilityBuild t;
-    build_generic_tree(cat, abil_id, eff, flat, t);
-    return t.unbuilt;
+    build_generic_tree(cat, abil_id, eff, cascade ? flat : std::nullopt, t, &out.validators);
+    out.unbuilt = std::move(t.unbuilt);
+    out.tolerated = std::move(t.tolerated);
+    std::vector<sim::ValidatorOp> ops;
+    std::vector<std::uint16_t> roots;
+    compile_autocast_validators(cat, abil_id, ops, roots, &out.validators);
+    return out;
+}
+
+std::vector<std::string> effect_tree_gaps(const data::Catalog& cat, const std::string& abil_id) {
+    return ability_gaps(cat, abil_id).unbuilt;
 }
 
 static std::optional<AbilityBuild> make_ability_body(const data::Catalog& cat, const std::string& abil_id);
@@ -924,17 +1019,25 @@ std::optional<AbilityBuild> make_ability(const data::Catalog& cat, const std::st
     if (b && !std::getenv("OMC_PLACE_APPROACH_OLD"))
         if (auto pu = cat.scalar("CAbil", abil_id, "PlaceUnit"); pu && !pu->empty())
             if (auto r = cat.scalar_num("CUnit", *pu, "Radius"); r && *r > 0) b->def.place_radius = sim::Fixed::from_double(*r);
+    if (b && !std::getenv("OMC_CAST_MINIMUM_RANGE_OLD"))
+        if (const auto r = cat.scalar("CAbil", abil_id, "MinimumRange"); r && !r->empty()) b->nearest = sim::Fixed::parse(*r);
     return b;
 }
 
 static std::optional<AbilityBuild> make_ability_body(const data::Catalog& cat, const std::string& abil_id) {
     bool cascade = false;
     std::optional<AbilityBuild> flat = make_ability_cascade(cat, abil_id, cascade);
-    if (!cascade || env_flag("OMC_EFFECT_TREE_OFF")) return flat;
+    const bool all = env_flag("OMC_EFFECT_TREE_ALL"), reduced = !cascade && flat && flat->generic_root;
+    if ((!cascade && !reduced) || env_flag("OMC_EFFECT_TREE_OFF")) return flat;
     const std::string eff = cat.cabil_effect_link(abil_id);
     if (eff.empty()) return flat;
     AbilityBuild t;
-    if (!build_generic_tree(cat, abil_id, eff, flat, t)) {
+    if (reduced && (!build_generic_tree(cat, abil_id, eff, std::nullopt, t) || (!all && !campaign_tree(t)))) {
+        static const bool kGapsOld = std::getenv("OMC_ROOT_GAP_REPORT_OLD") != nullptr;
+        if (!kGapsOld) flat->unbuilt = std::move(t.unbuilt);
+        return flat;
+    }
+    if (!reduced && !build_generic_tree(cat, abil_id, eff, flat, t)) {
         if (flat) flat->unbuilt = std::move(t.unbuilt);
         return flat;
     }

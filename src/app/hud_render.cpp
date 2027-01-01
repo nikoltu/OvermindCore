@@ -685,7 +685,7 @@ void paint_kept_texels(std::vector<std::uint8_t>& img, std::uint32_t out_w, std:
     for (int py = 0; py < mh; ++py)
         for (int px = 0; px < mw; ++px) {
             const MmTexel& k = mmc.t[std::size_t(py) * std::size_t(mw) + std::size_t(px)];
-            float r = k.r, g = k.g, b = k.b;
+            float r = k.r * backdrop->light, g = k.g * backdrop->light, b = k.b * backdrop->light;
             if (fogv && !mm_nearest_c) {
                 auto ff = [&](int x, int y) { return hud_minimap_fog_factor((*fogv)[std::size_t(y) * fwz + std::size_t(x)]); };
                 const float f = (ff(k.x0, k.y0) * (1.0f - k.ax) + ff(k.x1, k.y0) * k.ax) * (1.0f - k.ay) + (ff(k.x0, k.y1) * (1.0f - k.ax) + ff(k.x1, k.y1) * k.ax) * k.ay;
@@ -739,6 +739,7 @@ void paint_terrain(std::vector<std::uint8_t>& img, std::uint32_t out_w, std::uin
                     c[k] = (tx(x0i, y0i, k) * (1.0f - ax) + tx(x1i, y0i, k) * ax) * (1.0f - ay) + (tx(x0i, y1i, k) * (1.0f - ax) + tx(x1i, y1i, k) * ax) * ay;
                 r = c[0]; g = c[1]; b = c[2];
             }
+            r *= backdrop->light; g *= backdrop->light; b *= backdrop->light;
             if (have_fog && !mm_nearest) {
                 const float ux = fx * float(backdrop->fw) - 0.5f, uy = fy * float(backdrop->fh) - 0.5f;
                 const int x0i = std::max(0, std::min(backdrop->fw - 1, int(std::floor(ux)))), y0i = std::max(0, std::min(backdrop->fh - 1, int(std::floor(uy))));
@@ -1342,21 +1343,26 @@ struct HudPainter {
                 const std::uint8_t eg = content.error_style.set ? content.error_style.g : 130;
                 const std::uint8_t eb = content.error_style.set ? content.error_style.b : 130;
                 draw::set_forced_font_px(err_px_h);
-                const int etw = draw::text_w(m.text, 2);
-                int ex = err_rect.x0;
-                if (content.error_style.set && content.error_style.centred) {
-                    ex = err_rect.x0 + (err_rect.w() - etw) / 2;
-                    if (ex < err_rect.x0) ex = err_rect.x0;
+                for (std::size_t from = 0; from <= m.text.size();) {
+                    const std::size_t end = std::min(m.text.find("<n/>", from), m.text.size());
+                    const std::string line = m.text.substr(from, end - from);
+                    from = end + 4;
+                    const int etw = draw::text_w(line, 2);
+                    int ex = err_rect.x0;
+                    if (content.error_style.set && content.error_style.centred) {
+                        ex = err_rect.x0 + (err_rect.w() - etw) / 2;
+                        if (ex < err_rect.x0) ex = err_rect.x0;
+                    }
+                    if (!err_styled)
+                        fill_rect(img, out_w, out_h, ex - 4, a_err_y - 2,
+                                  ex + etw + 4, a_err_y + ui::kFontH * 2 + 2, 60, 12, 12, 0.65f * f);
+                    use_shadow(content.error_style);
+                    draw_text(img, out_w, out_h, ex, a_err_y, line, 2, dim(er, f), dim(eg, f),
+                              dim(eb, f), 0, 0, W, H);
+                    a_err_y += ui::kFontH * 2 + 6;
                 }
-                if (!err_styled)
-                    fill_rect(img, out_w, out_h, ex - 4, a_err_y - 2,
-                              ex + etw + 4, a_err_y + ui::kFontH * 2 + 2, 60, 12, 12, 0.65f * f);
-                use_shadow(content.error_style);
-                draw_text(img, out_w, out_h, ex, a_err_y, m.text, 2, dim(er, f), dim(eg, f),
-                          dim(eb, f), 0, 0, W, H);
                 use_shadow(HudMessageStyle{});
                 draw::set_forced_font_px(0);
-                a_err_y += ui::kFontH * 2 + 6;
                 ++err_drawn;
             } else if (authored_msgs && m.zone != MsgZone::Error) {
                 if (warn_cap > 0 && warn_drawn >= warn_cap) continue;

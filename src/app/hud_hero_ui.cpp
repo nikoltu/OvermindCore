@@ -143,7 +143,7 @@ void MeleeGame::hero_buttons_refresh(std::uint32_t view_w, std::uint32_t view_h)
     for (std::size_t i = 0; i < hud_heroes_.size(); ++i) {
         HudButton b;
         b.id = HudButtonId(int(HudButtonId::Hero0) + int(i));
-        b.rect = hero_button_rect(view_w, view_h, int(i));
+        b.rect = hero_button_rect(view_w - std::uint32_t(hud_.edges.right), view_h, int(i));
         if (pointer_.touch_on) b.hit = hero_button_touch_rect(view_w, view_h, b.rect);
         hud_buttons_.add(b);
     }

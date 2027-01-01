@@ -13,6 +13,7 @@ struct ClipLayer {
     uint32_t seq = 0;
     float time_ms = 0.0f;
     float weight = 0.0f;
+    int turns = 0;
 };
 using ClipLayers = std::vector<ClipLayer>;
 
@@ -83,6 +84,7 @@ struct LayerBurst {
     uint32_t seq = 0;
 };
 LayerBurst layer_burst(const formats::Model& model, const formats::M3Particle& p, const ClipLayers& layers, float life_ms);
+bool pose_holds(const formats::Model& model, std::uint32_t seq);
 bool sample_track(const formats::M3Track& track, float t, uint16_t interp, int comps, float* out);
 const formats::M3Track* find_track(const formats::Model& m, uint32_t seq, uint32_t anim_id);
 

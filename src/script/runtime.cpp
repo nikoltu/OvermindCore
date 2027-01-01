@@ -33,6 +33,22 @@ bool trigger_count_old() {
     return v;
 }
 
+bool gone_start_old() {
+    static const bool v = [] {
+        const char* e = std::getenv("OMC_TRIGGER_GONE_START_OLD");
+        return e && *e && *e != '0';
+    }();
+    return v;
+}
+
+bool execute_gone_old() {
+    static const bool v = [] {
+        const char* e = std::getenv("OMC_TRIGGER_EXECUTE_GONE_OLD");
+        return e && *e && *e != '0';
+    }();
+    return v;
+}
+
 constexpr std::int64_t kTimeReal = 1;
 constexpr std::int64_t kTimeAi = 2;
 constexpr std::int64_t kReleaseTicks = 10 * Vm::kTicksPerSecond;
@@ -57,6 +73,14 @@ bool script_lifetime_old() {
 bool trigger_rules_old() {
     static const bool v = [] {
         const char* e = std::getenv("OMC_TRIGGER_RULES_OLD");
+        return e && *e && *e != '0';
+    }();
+    return v;
+}
+
+bool catalog_writes_old() {
+    static const bool v = [] {
+        const char* e = std::getenv("OMC_CATALOG_WRITES_OLD");
         return e && *e && *e != '0';
     }();
     return v;
@@ -187,6 +211,14 @@ bool ScriptRuntime::on_thread_begin(Thread& t) {
     const Frame& f = t.frames.front();
     TriggerObj* tr = trigger(f.trigger);
     if (!tr || tr->function != f.fn) return true;
+    if (t.by_event && waits_for_dispatch()) {
+        if (t.event_batch != 0 && t.event_batch != opened_batch_) open_batch(t.event_batch);
+        if (!t.listed) return false;
+    }
+    if (t.by_event && (tr->destroyed || !tr->enabled) && !gone_start_old()) {
+        log("gone", tr->function_name);
+        return false;
+    }
     if (vm_.begun_threads() >= kMostLiveThreads) {
         if (!threads_logged_) log("limit", "too many live threads, not started: " + tr->function_name);
         threads_logged_ = true;
@@ -242,74 +274,6 @@ std::vector<std::uint32_t> ScriptRuntime::trigger_threads(std::int64_t trig) con
     return ids;
 }
 
-void ScriptRuntime::run_trigger_thread(std::int64_t trig, const EventContext& ev, bool test_conds) {
-    TriggerObj* tr = trigger(trig);
-    if (!tr || tr->function < 0) return;
-    if (!counts_at_start()) ++tr->eval_count;
-    const std::uint32_t id =
-        vm_.spawn(tr->function, {Value::of_bool(test_conds), Value::of_bool(true)}, ev, trig);
-    thread_trigger_[id] = trig;
-    log("run", tr->function_name);
-}
-
-bool ScriptRuntime::same_filter(const EventReg& a, const EventReg& b) const {
-    if (a.trigger != b.trigger || a.event != b.event || a.args.size() != b.args.size()) return false;
-    const Program& p = vm_.program();
-    const auto it = p.native_index.find("TriggerAddEvent" + a.event);
-    if (it == p.native_index.end()) return false;
-    const std::vector<int>& params = p.natives[std::size_t(it->second)].params;
-    for (std::size_t k = 1; k < a.args.size(); ++k) {
-        const Value &x = a.args[k], &y = b.args[k];
-        if (x.str() != y.str()) return false;
-        if (x.i == y.i) continue;
-        if (k >= params.size() || p.type(params[k]).kind != TypeKind::Handle) return false;
-        const UnitRefObj *ru = vm_.as<UnitRefObj>(x.i), *su = vm_.as<UnitRefObj>(y.i);
-        if (ru && su && ru->unit == su->unit && ru->variable == su->variable) continue;
-        const AbilCmdObj *rc = vm_.as<AbilCmdObj>(x.i), *sc = vm_.as<AbilCmdObj>(y.i);
-        if (rc && sc && rc->ability == sc->ability && rc->index == sc->index) continue;
-        return false;
-    }
-    return true;
-}
-
-bool ScriptRuntime::repeats_earlier(std::size_t index) const {
-    for (std::size_t k = 0; k < index; ++k)
-        if (same_filter(regs_[k], regs_[index])) return true;
-    return false;
-}
-
-void ScriptRuntime::move_to_end(std::int64_t trig) {
-    if (!vm_.trigger_rules()) return;
-    std::stable_partition(order_.begin(), order_.end(), [&](std::uint32_t k) { return regs_[k].trigger != trig; });
-}
-
-std::size_t ScriptRuntime::fire(const std::string& event, const std::function<bool(const EventReg&)>& match,
-                                const EventContext& ev) {
-    std::size_t n = 0;
-    const std::size_t count = order_.size();
-    for (std::size_t i = 0; i < count; ++i) {
-        const EventReg& listed = regs_[order_[i]];
-        if (listed.done || listed.event != event || (listed.repeat && vm_.trigger_rules())) continue;
-        const EventReg reg = listed;
-        TriggerObj* tr = trigger(reg.trigger);
-        if (!tr || tr->destroyed || !tr->enabled) continue;
-        if (match && !match(reg)) continue;
-        run_trigger_thread(reg.trigger, ev, true);
-        ++n;
-    }
-    return n;
-}
-
-bool ScriptRuntime::fire_registration(std::size_t index, const EventContext& ev) {
-    if (index >= regs_.size() || regs_[index].done) return false;
-    if (regs_[index].repeat && vm_.trigger_rules()) return false;
-    const std::int64_t trig = regs_[index].trigger;
-    TriggerObj* tr = trigger(trig);
-    if (!tr || tr->destroyed || !tr->enabled) return false;
-    run_trigger_thread(trig, ev, true);
-    return true;
-}
-
 bool ScriptRuntime::start(const std::string& entry) {
     if (started_) return false;
     started_ = true;
@@ -350,7 +314,7 @@ void ScriptRuntime::step_to(std::int64_t tick) {
                 }
             }
             TriggerObj* tr = trigger(trig);
-            if (tr && !tr->destroyed && tr->enabled) run_trigger_thread(trig, EventContext{}, true);
+            if (tr && !tr->destroyed && (tr->enabled || waits_for_dispatch())) run_trigger_thread(trig, EventContext{}, true, next_batch());
         }
         for (std::int64_t tid : timers_) {
             TimerObj* t = vm_.as<TimerObj>(tid);
@@ -578,7 +542,7 @@ void ScriptRuntime::bind_triggers() {
     };
     vm.bind("TriggerExecute", [this, child_event](NativeCall& c) {
         TriggerObj* t = trigger(c.i(0));
-        if (!t || t->function < 0 || !nesting_left()) return Value{};
+        if (!t || t->function < 0 || (t->destroyed && !execute_gone_old() && vm_.trigger_rules()) || !nesting_left()) return Value{};
         const bool own_thread = !c.b(2) || vm_.trigger_rules();
         const bool at_start = !trigger_count_old() && own_thread;
         if (!at_start) ++t->exec_count;
@@ -604,7 +568,7 @@ void ScriptRuntime::bind_triggers() {
     });
     vm.bind("TriggerEvaluate", [this, child_event](NativeCall& c) {
         TriggerObj* t = trigger(c.i(0));
-        if (!t || t->function < 0 || !nesting_left()) return Value::of_bool(false);
+        if (!t || t->function < 0 || (t->destroyed && !execute_gone_old() && vm_.trigger_rules()) || !nesting_left()) return Value::of_bool(false);
         ++t->eval_count;
         ++nested_;
         Value r;
@@ -894,7 +858,15 @@ void ScriptRuntime::bind_strings() {
         out.append(s, i, std::string::npos);
         return Value::of_string(out);
     });
-    vm.bind("TextWithColor", [](NativeCall& c) { return c.args[0]; });
+    vm.bind("TextWithColor", [](NativeCall& c) {
+        static const bool old = std::getenv("OMC_TEXT_COLOR_OLD") != nullptr;
+        const std::int64_t color = c.argc > 1 ? c.i(1) : 0;
+        if (old || color <= 0 || c.s(0).empty()) return c.args[0];
+        const auto part = [color](int shift) { return unsigned(((color >> shift) & 0x3fff) * 255 / 10000) & 0xffu; };
+        char open[24];
+        std::snprintf(open, sizeof open, "<c val=\"%02X%02X%02X\">", part(42), part(28), part(14));
+        return Value::of_string(open + c.s(0) + "</c>");
+    });
     vm.bind("StringSub", [](NativeCall& c) {
         const std::string& s = c.s(0);
         std::int64_t a = c.i(1), b = c.i(2);

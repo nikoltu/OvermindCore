@@ -8,6 +8,10 @@
 #include "omc/core/fixed.hpp"
 #include "omc/sim/types.hpp"
 
+namespace omc::app {
+struct MatchBytes;
+}
+
 namespace omc::sim {
 
 class World;
@@ -25,6 +29,7 @@ struct AbilitySpec {
 };
 
 class AbilitySystem {
+    friend struct app::MatchBytes;
 public:
     int32_t add(AbilitySpec spec) {
         specs_.push_back(spec);
@@ -37,6 +42,7 @@ public:
 
     Fixed cooldown_left(const World& world, std::uint32_t caster, int32_t ability) const;
     bool ready(const World& world, std::uint32_t caster, int32_t ability) const;
+    bool energy_short(const World& world, std::uint32_t caster, int32_t ability) const;
 
     static bool cost_at_order() {
         static const bool v = std::getenv("OMC_CAST_COST_AT_ORDER_OLD") != nullptr;
@@ -49,10 +55,10 @@ public:
     bool castable(const World& world, std::uint32_t caster, int32_t ability, std::uint32_t target) const;
 
     bool try_cast(World& world, std::uint32_t caster, int32_t ability, std::uint32_t target, bool queued = false,
-                  const CastCost* extra = nullptr);
+                  const CastCost* extra = nullptr, bool by_script = false);
 
     bool try_cast_point(World& world, std::uint32_t caster, int32_t ability, Fixed tx, Fixed ty, bool queued = false,
-                        const CastCost* extra = nullptr);
+                        const CastCost* extra = nullptr, bool by_script = false);
 
 private:
     static CastCost deferred_cost(const AbilitySpec& s, const CastCost* extra) {

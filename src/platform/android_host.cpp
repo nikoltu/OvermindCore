@@ -33,6 +33,7 @@ ANativeWindow* g_window = nullptr;
 std::atomic<bool> g_paused{true};
 bool g_quit = false;
 std::function<void()> g_surface_lost;
+std::function<void()> g_background;
 TouchGestures g_gestures;
 bool g_touch_on = false;
 std::atomic<bool> g_typing{false};
@@ -176,6 +177,7 @@ void on_cmd(android_app* app, int32_t cmd) {
         case APP_CMD_PAUSE:
             g_paused = true;
             release_input();
+            if (g_background) g_background();
             break;
         case APP_CMD_LOST_FOCUS: release_input(); break;
         case APP_CMD_DESTROY: g_quit = true; break;
@@ -344,6 +346,7 @@ void host_attach(android_app* app) {
     g_paused = true;
     g_quit = false;
     g_surface_lost = nullptr;
+    g_background = nullptr;
     g_gestures = TouchGestures();
     g_touch_on = false;
     g_px_per_mm = 0;
@@ -381,6 +384,7 @@ bool host_wait_for_surface() {
 bool host_quit_requested() { return g_quit; }
 bool host_paused() { return g_paused.load(); }
 void host_on_surface_lost(std::function<void()> fn) { g_surface_lost = std::move(fn); }
+void host_on_background(std::function<void()> fn) { g_background = std::move(fn); }
 
 void read_screen_cover(double now_ms) {
     static double at = -1.0e9;
@@ -391,6 +395,7 @@ void read_screen_cover(double now_ms) {
     if (w <= 0.0f || h <= 0.0f) return;
     const HostInsets in = host_safe_insets();
     set_screen_cover({float(in.left) / w, float(in.top) / h, float(in.right) / w, float(in.bottom) / h});
+    set_screen_corner(float(in.corner) / h);
     typing = g_typing.load();
     set_screen_keyboard(typing ? float(call_int("keyboardHeight", 0)) / h : 0.0f);
 }
@@ -403,6 +408,7 @@ TouchFrame host_touch_frame(double now_ms) {
     if (g_touch_on) {
         TouchBatch batch;
         batch.gestures = g_gestures.take_gestures();
+        batch.raw = g_gestures.take_raw();
         int w = 0, h = 0;
         host_window_size(w, h);
         batch.view_w = float(w);
@@ -468,9 +474,9 @@ HostInsets host_safe_insets() {
     if (env->ExceptionCheck()) {
         env->ExceptionClear();
     } else if (a) {
-        jint v[4] = {0, 0, 0, 0};
-        if (env->GetArrayLength(a) == 4) env->GetIntArrayRegion(a, 0, 4, v);
-        out = HostInsets{int(v[0]), int(v[1]), int(v[2]), int(v[3])};
+        jint v[5] = {0, 0, 0, 0, 0};
+        if (env->GetArrayLength(a) == 5) env->GetIntArrayRegion(a, 0, 5, v);
+        out = HostInsets{int(v[0]), int(v[1]), int(v[2]), int(v[3]), int(v[4])};
         env->DeleteLocalRef(a);
     }
     env->DeleteLocalRef(cls);

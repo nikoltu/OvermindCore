@@ -62,7 +62,7 @@ void RenderTargets::create_bloom_sets(const GpuContext& gpu, VkDescriptorSetLayo
     check(vkAllocateDescriptorSets(gpu.dev, &bldsa, bloom_set), "vkAllocateDescriptorSets(bloom)");
 }
 
-void RenderTargets::create_colour(const GpuContext& gpu, UploadQueue& uploads, const FrameSlots& slots, const SceneTargets* from) {
+void RenderTargets::create_colour(const GpuContext& gpu, UploadQueue& uploads, FrameSlots& slots, const SceneTargets* from) {
     color = from ? borrowed(from->color) : make_image(gpu.pd, gpu.dev, kHdr,
                            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
                            VK_IMAGE_ASPECT_COLOR_BIT, width, height);
@@ -93,7 +93,7 @@ void RenderTargets::create_colour(const GpuContext& gpu, UploadQueue& uploads, c
     }
 }
 
-void RenderTargets::create_depth(const GpuContext& gpu, UploadQueue& uploads, const FrameSlots& slots, const SceneTargets* from) {
+void RenderTargets::create_depth(const GpuContext& gpu, UploadQueue& uploads, FrameSlots& slots, const SceneTargets* from) {
     ldr = from ? borrowed(from->ldr) : make_image(gpu.pd, gpu.dev, ldr_format, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
                            VK_IMAGE_ASPECT_COLOR_BIT, width, height);
     depth = from ? borrowed(from->depth) : make_image(gpu.pd, gpu.dev, gpu.depth_format, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
@@ -257,7 +257,7 @@ void RenderTargets::lend(SceneTargets& shared) {
     give(color, shared.color);
 }
 
-void RenderTargets::create(const GpuContext& gpu, UploadQueue& uploads, const ScenePipelines& pipes, const FrameSlots& slots, SceneTargets* shared) {
+void RenderTargets::create(const GpuContext& gpu, UploadQueue& uploads, const ScenePipelines& pipes, FrameSlots& slots, SceneTargets* shared) {
     const GpuUseScope use(GpuUse::Targets);
     const SceneTargets* const from = shared && shared->filled() ? shared : nullptr;
     create_colour(gpu, uploads, slots, from);
@@ -268,6 +268,56 @@ void RenderTargets::create(const GpuContext& gpu, UploadQueue& uploads, const Sc
     if (!shared) return;
     if (!from) lend(*shared);
     generation = shared->generation;
+}
+
+void VolumeSums::fit(const GpuContext& gpu, FrameRing& frames, const ScenePipelines& pipes, std::uint32_t w, std::uint32_t h, std::size_t count) {
+    if (w != width || h != height) {
+        for (Sum& s : at) {
+            frames.keep(std::move(s.pool));
+            frames.keep(std::move(s.fb));
+            frames.keep(std::move(s.image));
+        }
+        at.clear();
+        width = w;
+        height = h;
+    }
+    while (at.size() < count) {
+        Sum s;
+        s.image = make_image(gpu.pd, gpu.dev, kVolumeSum, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT, w, h);
+        VkFramebufferCreateInfo fi = vk_init<VkFramebufferCreateInfo>(VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO);
+        fi.renderPass = pipes.volume_pass.get();
+        fi.attachmentCount = 1;
+        const VkImageView view = s.image.view.get();
+        fi.pAttachments = &view;
+        fi.width = w;
+        fi.height = h;
+        fi.layers = 1;
+        VkFramebuffer fb = VK_NULL_HANDLE;
+        check(vkCreateFramebuffer(gpu.dev, &fi, nullptr, &fb), "vkCreateFramebuffer(volume)");
+        s.fb = Unique<VkFramebuffer>(fb, [dev = gpu.dev](VkFramebuffer f) { vkDestroyFramebuffer(dev, f, nullptr); });
+        const VkDescriptorPoolSize one{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1};
+        VkDescriptorPoolCreateInfo pi = vk_init<VkDescriptorPoolCreateInfo>(VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO);
+        pi.maxSets = 1;
+        pi.poolSizeCount = 1;
+        pi.pPoolSizes = &one;
+        VkDescriptorPool pool = VK_NULL_HANDLE;
+        check(vkCreateDescriptorPool(gpu.dev, &pi, nullptr, &pool), "vkCreateDescriptorPool(volume)");
+        s.pool = Unique<VkDescriptorPool>(pool, [dev = gpu.dev](VkDescriptorPool p) { vkDestroyDescriptorPool(dev, p, nullptr); });
+        VkDescriptorSetAllocateInfo ai = vk_init<VkDescriptorSetAllocateInfo>(VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO);
+        ai.descriptorPool = pool;
+        ai.descriptorSetCount = 1;
+        const VkDescriptorSetLayout layout = pipes.volume_set.get();
+        ai.pSetLayouts = &layout;
+        check(vkAllocateDescriptorSets(gpu.dev, &ai, &s.set), "vkAllocateDescriptorSets(volume)");
+        const VkDescriptorImageInfo ii{gpu.clamp.get(), view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        VkWriteDescriptorSet wr = vk_init<VkWriteDescriptorSet>(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET);
+        wr.dstSet = s.set;
+        wr.descriptorCount = 1;
+        wr.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        wr.pImageInfo = &ii;
+        vkUpdateDescriptorSets(gpu.dev, 1, &wr, 0, nullptr);
+        at.push_back(std::move(s));
+    }
 }
 
 void SceneRenderer::ensure_targets() {

@@ -149,6 +149,8 @@ struct OrderRules {
     static bool root_site(const MatchContext& ctx, const CameraRig& camera, std::int32_t player, const std::string& abil, std::uint32_t id,
                           sim::Fixed& x, sim::Fixed& y);
 
+    sim::Fixed player_energy_cost(const MatchContext& ctx, std::int32_t player, const std::string& abil) const;
+    sim::Fixed unit_energy_cost(const MatchContext& ctx, const sim::Unit& unit, const std::string& abil) const;
     double player_abil_field(const MatchContext& ctx, std::int32_t player, const std::string& abil,
                              const std::string& field, double base) const;
     std::optional<data::Catalog::MorphSpec> player_morph_spec(const MatchContext& ctx, std::int32_t player,

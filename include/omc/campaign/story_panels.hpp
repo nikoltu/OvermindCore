@@ -34,7 +34,7 @@ enum class StoryNumber : std::uint8_t {
 
 enum class StoryList : std::uint8_t { Objectives, Rewards, Statistics, Count };
 
-enum class StoryExtra : std::uint8_t { Rank, MostPurchases, LastPoints, CloseOff, Count };
+enum class StoryExtra : std::uint8_t { Rank, MostPurchases, LastPoints, CloseOff, Scene, InTotal, Recent, Count };
 
 struct StoryLine {
     std::string text;
@@ -98,6 +98,7 @@ class StoryPanels {
     bool set_extra(std::int32_t id, StoryExtra field, std::int32_t value);
     std::int32_t extra(std::int32_t id, StoryExtra field, std::int32_t otherwise = 0) const;
     bool fresh(std::int32_t id) const;
+    bool recent(std::int32_t id) const { return extra(id, StoryExtra::Recent) != 0; }
     std::int32_t taken_in(std::int32_t level) const;
     bool full(std::int32_t level) const;
     bool asks(std::int32_t id) const;

@@ -1,6 +1,7 @@
 #include "actor_internal.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <set>
@@ -443,10 +444,29 @@ void ActorInstance::send_to_child(const ActorEventRule& r) {
         }
         break;
     }
-    if (!taken) ++dropped_verbs[r.verb + " -> " + r.target];
+    constexpr std::size_t kMost = 64;
+    if (!taken && r.verb.rfind("SoundSet", 0) == 0 && sounds_sent.size() < kMost && OMC_ENV_ONCE("OMC_NOISE_TARGET_OLD") == nullptr) sounds_sent.push_back(r);
+    else if (!taken) ++dropped_verbs[r.verb + " -> " + r.target];
+}
+
+bool ActorInstance::keep_ref(const ActorEventRule& r) {
+    static const bool old = std::getenv("OMC_EFFECT_REFS_OLD") != nullptr;
+    constexpr std::size_t kMost = 64;
+    const auto scoped = [](const std::string& s) { return s.compare(0, 9, "::global.") == 0 || s.compare(0, 8, "::scope.") == 0; };
+    const bool sets = (r.verb == "RefSet" || r.verb == "RefClear") && r.target.empty() && !r.args.empty() && scoped(r.args[0]);
+    if (old || (!sets && !scoped(r.target)) || refs_sent.size() >= kMost) return false;
+    refs_sent.push_back(r);
+    if (sets && r.args.size() > 1 && r.args[1] == "::LastCreated") refs_sent.back().args[1] = children.empty() ? last_made : children.back().name;
+    return true;
 }
 
 bool ActorInstance::route_rule(const ActorEventRule& r, std::size_t& done) {
+    if (r.verb == "Create" && !r.args.empty() && r.target.empty()) last_made = r.args[0];
+    if (keep_ref(r)) {
+        ++done;
+        ++rules_fired;
+        return true;
+    }
     if ((r.verb == "LookAtEngage" || r.verb == "LookAtDisengage" || r.verb == "LookAtStop") && !r.target.empty() &&
         OMC_ENV_ONCE("OMC_LOOKAT_OLD") == nullptr) {
         lookat_verb(r.target, r.verb);
@@ -481,6 +501,19 @@ bool ActorInstance::route_rule(const ActorEventRule& r, std::size_t& done) {
     return false;
 }
 
+static bool instant_bracket(const ActorEventRule& r, std::size_t first) {
+    static const bool kOld = std::getenv("OMC_INSTANT_BRACKET_OLD") != nullptr;
+    if (kOld) return false;
+    for (std::size_t i = first; i < r.args.size(); ++i)
+        if (("," + r.args[i] + ",").find(",Instant,") != std::string::npos) return true;
+    return false;
+}
+
+void ActorInstance::end_clip(const std::string& slot) {
+    for (AnimSlot& sl : slots)
+        if (model && sl.name == slot && sl.sequence >= 0 && std::size_t(sl.sequence) < model->sequences.size()) sl.time_ms = std::nextafter(float(model->sequences[std::size_t(sl.sequence)].length_ms()), 0.0f);
+}
+
 void ActorInstance::start_slot(const ActorEventRule& r, const ActorEvent& ev,
                                std::set<std::string>& bracket_started) {
     static const bool kBracketFirstOld = std::getenv("OMC_ATTACK_ELEVATION_OLD") != nullptr;
@@ -490,8 +523,10 @@ void ActorInstance::start_slot(const ActorEventRule& r, const ActorEvent& ev,
     if (r.args.size() < 2 || bare_group) {
         if (r.verb == "AnimGroupApply" && (r.args.size() == 1 || bare_group) && !r.args[0].empty()) {
             if (std::find(anim_groups.begin(), anim_groups.end(), r.args[0]) == anim_groups.end()) {
+                const std::vector<std::string> before = anim_groups;
                 anim_groups.push_back(r.args[0]);
                 for (int& c : cached_seq) c = -2;
+                regroup_loops(before);
             }
             return;
         }
@@ -536,6 +571,7 @@ void ActorInstance::start_slot(const ActorEventRule& r, const ActorEvent& ev,
                     for (AnimSlot& sl : slots)
                         if (sl.name == slot_name && sl.sequence >= 0 && std::size_t(sl.sequence) < model->sequences.size())
                             sl.time_ms = float(model->sequences[std::size_t(sl.sequence)].length_ms());
+    if (!morph_edge && r.verb == "AnimBracketStart" && instant_bracket(r, 4)) end_clip(slot_name);
     float open_rate = 1.0f, all_rate = 1.0f;
     if (host_owned && r.verb == "AnimBracketStart" && model && r.args.size() >= 7) {
         const std::string& kind = r.args[6];
@@ -603,13 +639,16 @@ void ActorInstance::stop_slot(const ActorEventRule& r) {
             }
             if (r.verb == "AnimGroupRemove")
                 if (auto git = std::find(anim_groups.begin(), anim_groups.end(), tgt); git != anim_groups.end()) {
+                    const std::vector<std::string> before = anim_groups;
                     anim_groups.erase(git);
                     for (int& c : cached_seq) c = -2;
+                    regroup_loops(before);
                 }
             return;
         }
     }
-    if (host_owned && r.verb == "AnimBracketStop") {
+    const bool at_once = r.verb == "AnimBracketStop" && instant_bracket(r, 1);
+    if (host_owned && r.verb == "AnimBracketStop" && !at_once) {
         bool deferred = false;
         for (AnimSlot& sl : slots)
             if ((sl.name == tgt || sl.group == tgt) && !sl.closing_phase && !sl.content_playing &&
@@ -631,8 +670,10 @@ void ActorInstance::stop_slot(const ActorEventRule& r) {
     }
     if (r.verb == "AnimGroupRemove")
         if (auto git = std::find(anim_groups.begin(), anim_groups.end(), tgt); git != anim_groups.end()) {
+            const std::vector<std::string> before = anim_groups;
             anim_groups.erase(git);
             for (int& c : cached_seq) c = -2;
+            regroup_loops(before);
         }
     std::vector<std::string> closing;
     float close_rate = 1.0f;
@@ -662,6 +703,7 @@ void ActorInstance::stop_slot(const ActorEventRule& r) {
                 sl.phase_rate = close_rate;
                 if (sl.sequence < 0) closed_now = true;
             }
+        if (at_once) end_clip(tgt);
     }
     if (host_owned && closed_now && r.verb == "AnimBracketStop") bracket_closed(tgt);
 }
@@ -864,6 +906,8 @@ void ActorInstance::pump(float dt_ms) {
             } else if (r.verb == "AnimSetTimeScale" && r.args.size() >= 2 && std::getenv("OMC_ANIM_TIME_SCALE_OLD") == nullptr) {
                 const float v = float(std::atof(r.args[1].c_str()));
                 if (v > 0.0f) anim_time_scales[r.args[0]] = v;
+            } else if (r.verb == "AnimSetCompletion" && r.args.size() >= 2 && std::getenv("OMC_ANIM_COMPLETION_OLD") == nullptr) {
+                complete_slot(r.args[0], float(std::atof(r.args[1].c_str())) / 100.0f);
             } else if (r.verb == "SetWalkAnimMoveSpeed" && !r.args.empty() && std::getenv("OMC_WALK_ANIM_VERB_OLD") == nullptr) {
                 const float v = float(std::atof(r.args[0].c_str()));
                 walk_anim_bus = v > 0.0f ? v : 0.0f;
@@ -874,6 +918,10 @@ void ActorInstance::pump(float dt_ms) {
                 if (bus_scale_set) bus_scale = 1.0f;
             } else if (host_owned && r.verb == "ModelSwap" && !r.args.empty()) {
                 if (bus_model_swap.empty()) bus_model_swap = r.args[0];
+            } else if (unit_body && r.verb == "TextureSelectBySlot" && !r.args.empty() && r.args[0] == "main" && OMC_ENV_ONCE("OMC_TEXTURE_SLOT_MESSAGE_OLD") == nullptr) {
+                slot_chosen = slot_seeded = true;
+                slot_wish.clear();
+                for (std::size_t k = 1; k < r.args.size(); ++k) slot_wish += r.args[k] + " ";
             } else if (unit_body && r.verb == "TextureSelectById") {
                 const std::string id = r.args.empty() || r.args[0] == "{}" ? std::string() : r.args[0];
                 textures_seeded = textures_seeded || id.empty();

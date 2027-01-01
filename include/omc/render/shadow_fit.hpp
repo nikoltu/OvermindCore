@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstdlib>
 
 #include "omc/render/mat4.hpp"
@@ -61,8 +62,9 @@ inline ShadowBox fit_shadow_ortho(const Vec3& aabb_min, const Vec3& aabb_max, co
         const Vec3 upv = normalize(cross(right, fwd));
         const float th = std::tan(cam.fovy * 0.5f);
         const float tw = th * aspect;
-        float cap = shadow_clip > 0.0f
-                        ? shadow_clip
+        const float clip = cam.shadow_clip > 0.0f ? cam.shadow_clip : shadow_clip;
+        float cap = clip > 0.0f
+                        ? clip
                         : std::sqrt(dot(sub(sc, cam.eye), sub(sc, cam.eye))) + sradius;
         if (cap < 1.0f) cap = 1.0f;
         float fxmn = 1e30f, fxmx = -1e30f, fymn = 1e30f, fymx = -1e30f;
@@ -128,5 +130,61 @@ inline ShadowBox fit_shadow_ortho(const Vec3& aabb_min, const Vec3& aabb_max, co
     out.zfar = -depth_zmn + pad;
     return out;
 }
+
+class HeldShadowBox {
+public:
+    static constexpr float kRoom = 0.06f, kDepthRoom = 0.25f, kWidest = 1.4f;
+
+    ShadowBox fit(const ShadowBox& want, const Vec3& dir, std::uint32_t dim) {
+        if (!dim || !(want.xmx > want.xmn) || !(want.ymx > want.ymn) || !(want.zfar > want.znear)) return want;
+        ShadowBox now = want;
+        now.eye = {0, 0, 0};
+        now.center = dir;
+        const Mat4 axes = look_at(now.eye, now.center, now.up);
+        const float x = axes.m[0] * want.eye.x + axes.m[4] * want.eye.y + axes.m[8] * want.eye.z;
+        const float y = axes.m[1] * want.eye.x + axes.m[5] * want.eye.y + axes.m[9] * want.eye.z;
+        const float z = axes.m[2] * want.eye.x + axes.m[6] * want.eye.y + axes.m[10] * want.eye.z;
+        now.xmn += x, now.xmx += x, now.ymn += y, now.ymx += y, now.znear -= z, now.zfar -= z;
+        const bool same = dim == dim_ && dir.x == dir_.x && dir.y == dir_.y && dir.z == dir_.z;
+        if (same && covers(now)) return held_;
+        ++steps_;
+        wide_ = size(now.xmx - now.xmn, same ? wide_ : 0.0f);
+        tall_ = size(now.ymx - now.ymn, same ? tall_ : 0.0f);
+        place(now.xmn, now.xmx, wide_, dim);
+        place(now.ymn, now.ymx, tall_, dim);
+        const float deep = (now.zfar - now.znear) * kDepthRoom;
+        now.znear -= deep;
+        now.zfar += deep;
+        held_ = now;
+        dir_ = dir;
+        dim_ = dim;
+        return held_;
+    }
+
+    std::uint32_t steps() const { return steps_; }
+
+private:
+    bool covers(const ShadowBox& b) const {
+        return b.xmn >= held_.xmn && b.xmx <= held_.xmx && b.ymn >= held_.ymn && b.ymx <= held_.ymx && b.znear >= held_.znear && b.zfar <= held_.zfar &&
+               held_.xmx - held_.xmn <= (b.xmx - b.xmn) * kWidest && held_.ymx - held_.ymn <= (b.ymx - b.ymn) * kWidest;
+    }
+
+    static float size(float want, float had) {
+        const float least = want * (1.0f + 2.0f * kRoom);
+        if (had >= least && had <= want * kWidest) return had;
+        return std::exp2(std::ceil(std::log2(least) * 8.0f) / 8.0f);
+    }
+
+    static void place(float& from, float& to, float size, std::uint32_t dim) {
+        const float texel = size / float(dim), start = (from + to - size) * 0.5f;
+        from = std::floor(start / texel) * texel;
+        to = from + size;
+    }
+
+    ShadowBox held_;
+    float wide_ = 0.0f, tall_ = 0.0f;
+    Vec3 dir_{0, 0, 0};
+    std::uint32_t dim_ = 0, steps_ = 0;
+};
 
 }

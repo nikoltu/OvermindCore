@@ -17,11 +17,17 @@ namespace {
 
 constexpr int kPlainHeight = 22;
 
+bool window_text_old() {
+    static const bool old = std::getenv("OMC_WINDOW_TEXT_OLD") != nullptr;
+    return old;
+}
+
 const char* shape_name(DialogImageShape s) {
     switch (s) {
         case DialogImageShape::NineSlice: return "NineSlice";
         case DialogImageShape::EndCap: return "EndCap";
         case DialogImageShape::Border: return "Border";
+        case DialogImageShape::Across: return "HorizontalBorder";
         default: return "";
     }
 }
@@ -47,8 +53,9 @@ bool tag_color(const std::string& tag, std::uint8_t* rgb) {
     return true;
 }
 
-std::vector<Letter> letters_of(const std::string& text, const std::uint8_t* base) {
+std::vector<Letter> letters_of(const std::string& text, const std::uint8_t* base, const ui::StyleSet* styles, bool capitals) {
     std::vector<Letter> out;
+    std::vector<bool> upper{capitals && !window_text_old()};
     std::vector<std::array<std::uint8_t, 3>> colors{{base[0], base[1], base[2]}};
     for (std::size_t i = 0; i < text.size(); ++i) {
         const std::size_t end = text[i] == '<' ? text.find('>', i) : std::string::npos;
@@ -56,13 +63,20 @@ std::vector<Letter> letters_of(const std::string& text, const std::uint8_t* base
             const std::string tag = text.substr(i, end - i + 1);
             std::array<std::uint8_t, 3> rgb = colors.back();
             if (tag == "<n/>" || tag == "<n />" || tag == "<N/>") out.push_back({'\n', 0, 0, 0});
-            else if (tag.rfind("<c ", 0) == 0) tag_color(tag, rgb.data()), colors.push_back(rgb);
-            else if (tag == "</c>" && colors.size() > 1) colors.pop_back();
+            else if (tag.rfind("<c ", 0) == 0) tag_color(tag, rgb.data()), colors.push_back(rgb), upper.push_back(upper.back());
+            else if (tag.rfind("<s val=\"", 0) == 0) {
+                const std::size_t from = tag.find('"') + 1, to = tag.find('"', from);
+                const ui::FontStyle named = styles && to != std::string::npos ? styles->resolve(tag.substr(from, to - from)) : ui::FontStyle{};
+                if (named.ok() && named.has_color) rgb = {named.r, named.g, named.b};
+                colors.push_back(rgb);
+                upper.push_back(named.ok() ? named.uppercase && !window_text_old() : upper.back());
+            } else if ((tag == "</c>" || tag == "</s>") && colors.size() > 1) colors.pop_back(), upper.pop_back();
             i = end;
             continue;
         }
         const auto& c = colors.back();
-        out.push_back({text[i], c[0], c[1], c[2]});
+        const bool small = upper.back() && text[i] >= 'a' && text[i] <= 'z';
+        out.push_back({small ? char(text[i] - 'a' + 'A') : text[i], c[0], c[1], c[2]});
     }
     return out;
 }
@@ -86,12 +100,26 @@ int width_of(const std::vector<Letter>& line, int sc) {
     return draw::text_w(s, sc);
 }
 
+std::string style_of_all(const std::string& text) {
+    static const bool old = std::getenv("OMC_TEXT_STYLE_SIZE_OLD") != nullptr;
+    const std::string open = "<s val=\"", close = "</s>";
+    if (old || text.rfind(open, 0) != 0) return {};
+    const std::size_t to = text.find('"', open.size()), end = text.find(close);
+    if (to == std::string::npos || (end != std::string::npos && end + close.size() != text.size())) return {};
+    return text.substr(open.size(), to - open.size());
+}
+
 struct Pen {
     ui::FontStyle style;
     FontUse restore;
     int sc = 1, step = 1;
     Pen(const UiPageHost& host, const UiWords& words, float scale) {
         style = host.styles ? host.styles->resolve(words.style.empty() ? host.text_style : words.style) : ui::FontStyle{};
+        const std::string all = host.styles ? style_of_all(words.text) : std::string{};
+        if (const ui::FontStyle named = all.empty() ? ui::FontStyle{} : host.styles->resolve(all); named.ok()) {
+            style.font = named.font;
+            style.height = named.height;
+        }
         const int em = std::max(6, int(std::lround(float(words.height > 0 ? words.height : style.ok() ? style.height : kPlainHeight) * scale)));
         if (host.font) draw::set_active_font(host.font(style.font));
         draw::set_forced_font_px(em);
@@ -103,9 +131,9 @@ struct Pen {
     }
 };
 
-std::vector<std::vector<Letter>> lines_of(const std::string& text, const std::uint8_t* base, int sc, bool wrap, int wide) {
+std::vector<std::vector<Letter>> lines_of(const std::string& text, const std::uint8_t* base, const ui::StyleSet* styles, bool capitals, int sc, bool wrap, int wide) {
     std::vector<std::vector<Letter>> lines(1);
-    for (const Letter& c : letters_of(text, base)) {
+    for (const Letter& c : letters_of(text, base, styles, capitals)) {
         if (c.c == '\n') {
             lines.emplace_back();
             continue;
@@ -127,8 +155,8 @@ std::vector<std::vector<Letter>> lines_of(const std::string& text, const std::ui
 
 void write(const UiPageHost& host, const UiWords& words, float scale, std::vector<std::uint8_t>& rgba, std::uint32_t w, std::uint32_t h, int x0, int y0,
            int x1, int y1, float alpha) {
-    const int bx0 = std::max(x0, 0), by0 = std::max(y0, 0), bx1 = std::min(x1, int(w)), by1 = std::min(y1, int(h));
-    if (bx1 <= bx0 || by1 <= by0) return;
+    const int bx0 = std::max(x0, 0), by0 = std::max(y0, 0), bx1 = std::min(x1, int(w));
+    if (bx1 <= bx0 || std::min(y1, int(h)) <= by0) return;
     const Pen pen(host, words, scale);
     const ui::FontStyle& style = pen.style;
     const int sc = pen.sc, step = pen.step;
@@ -136,9 +164,16 @@ void write(const UiPageHost& host, const UiWords& words, float scale, std::vecto
     if (style.ok() && style.has_color) base[0] = style.r, base[1] = style.g, base[2] = style.b;
     if (words.color.set) base[0] = words.color.r, base[1] = words.color.g, base[2] = words.color.b;
     if (words.off && style.has_disabled) base[0] = style.dr, base[1] = style.dg, base[2] = style.db;
-    else if (words.off) alpha *= 0.5f;
+    else if (words.off && !words.dull) alpha *= 0.5f;
 
-    const std::vector<std::vector<Letter>> lines = lines_of(words.text, base, sc, words.wrap, x1 - x0);
+    std::vector<std::vector<Letter>> lines = lines_of(words.text, base, host.styles, style.uppercase, sc, words.wrap, x1 - x0);
+    const int tall = int(lines.size()) * step;
+    const bool label = words.wrap && !words.tail && std::string(words.down) == "Top";
+    if (label && lines.size() > 1 && !window_text_old()) y1 = std::max(y1, y0 + tall);
+    const int by1 = std::min(y1, int(h));
+    if (words.off && words.dull)
+        for (std::vector<Letter>& line : lines)
+            for (Letter& l : line) l.r = l.g = l.b = std::uint8_t(0.75f * (0.3f * float(l.r) + 0.59f * float(l.g) + 0.11f * float(l.b)));
     std::vector<std::uint8_t> before;
     const std::size_t row = std::size_t(bx1 - bx0) * 4;
     if (alpha < 1.0f)
@@ -147,7 +182,6 @@ void write(const UiPageHost& host, const UiWords& words, float scale, std::vecto
             before.insert(before.end(), from, from + std::ptrdiff_t(row));
         }
     const std::string hj = style.hjustify.empty() ? words.across : style.hjustify, vj = style.vjustify.empty() ? words.down : style.vjustify;
-    const int tall = int(lines.size()) * step;
     int y = vj == "Middle" ? y0 + (y1 - y0 - tall) / 2 : vj == "Bottom" ? y1 - tall : y0;
     for (const std::vector<Letter>& line : lines) {
         const int wide = width_of(line, sc);
@@ -178,11 +212,24 @@ Rect place_rect(const Rect& in, DialogAnchor at, DialogAnchor own, float x, floa
     return {in.x + across(at) * in.w + x - across(own) * w, in.y + down(at) * in.h + y - down(own) * h, w, h};
 }
 
+Rect place_inside(const Rect& in, DialogAnchor at, float x, float y, float w, float h) {
+    static const bool old = std::getenv("OMC_ANCHOR_INSIDE_OLD") != nullptr;
+    const bool right = !old && int(at) % 3 == 2, low = !old && int(at) / 3 == 2;
+    return place_rect(in, at, at, right ? -x : x, low ? -y : y, w, h);
+}
+
+float script_canvas_scale(std::uint32_t view_w, std::uint32_t view_h) {
+    constexpr float kTall = 1200.0f, kWide = 1600.0f;
+    static const bool old = std::getenv("OMC_SCRIPT_CANVAS_OLD") != nullptr;
+    const float tall = std::max(1.0f, float(view_h)) / kTall;
+    return old || !view_w ? tall : std::min(tall, float(view_w) / kWide);
+}
+
 UiSize measure_words(const UiPageHost& host, const UiWords& words, float scale, float most_width) {
     const Pen pen(host, words, scale);
     const std::uint8_t base[3] = {};
     int wide = 0;
-    const auto lines = lines_of(words.text, base, pen.sc, words.wrap, int(most_width * scale));
+    const auto lines = lines_of(words.text, base, host.styles, pen.style.uppercase, pen.sc, words.wrap, int(most_width * scale));
     for (const auto& line : lines) wide = std::max(wide, width_of(line, pen.sc));
     return {float(wide + 2) / scale, float(int(lines.size()) * pen.step) / scale};
 }

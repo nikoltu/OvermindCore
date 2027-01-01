@@ -5,9 +5,11 @@
 #include <cstdlib>
 #include <ctime>
 #include <exception>
+#include <iterator>
 #include <system_error>
 #include <utility>
 
+#include "omc/app/campaign_shelf.hpp"
 #include "omc/app/mission_overlay.hpp"
 #include "omc/app/recording_list.hpp"
 #include "omc/casc/storage.hpp"
@@ -126,6 +128,31 @@ std::string ReplaySaves::newest_save() const {
     return best;
 }
 
+std::string ReplaySaves::start_save_of(const std::string& map_id, const std::string& failed) const {
+    if (saves_dir.empty() || map_id.empty()) return std::string();
+    std::error_code ec, none;
+    const fs::path lost = omc::platform::u8path(failed);
+    const fs::file_time_type limit = fs::last_write_time(lost, none);
+    std::vector<std::pair<std::string, fs::path>> starts;
+    for (fs::directory_iterator it(omc::platform::u8path(autosave_dir()), ec); !ec && it != fs::directory_iterator(); it.increment(ec)) {
+        const std::string name = omc::platform::u8string(it->path().stem());
+        std::error_code type;
+        if (!it->is_regular_file(type) || it->path().extension() != ".omcorders" || !stamp_name(name) || name.find("-start") == std::string::npos) continue;
+        if (fs::equivalent(it->path(), lost, type)) continue;
+        starts.emplace_back(name, it->path());
+    }
+    std::sort(starts.rbegin(), starts.rend());
+    std::string newest;
+    for (const auto& [name, path] : starts) {
+        const std::string file = omc::platform::u8string(path);
+        if (read_recording_head(file).map_id != map_id) continue;
+        std::error_code age;
+        if (none || (fs::last_write_time(path, age) <= limit && !age)) return file;
+        if (newest.empty()) newest = file;
+    }
+    return newest;
+}
+
 std::string ReplaySaves::new_file(const std::string& dir) {
     std::error_code ec;
     fs::create_directories(omc::platform::u8path(dir), ec);
@@ -145,16 +172,76 @@ std::string ReplaySaves::new_autosave(const char* moment) const {
     return path;
 }
 
-void ReplaySaves::trim_autosaves() {
+static bool autosave_rules_old() {
+    static const bool old = std::getenv("OMC_AUTOSAVE_ROOM_OLD") != nullptr;
+    return old;
+}
+
+static bool same_file(const fs::path& a, const std::string& b) {
+    std::error_code ec;
+    return !b.empty() && fs::equivalent(a, omc::platform::u8path(b), ec) && !ec;
+}
+
+void ReplaySaves::drop_parts() const {
+    if (autosave_rules_old()) return;
+    for (const std::string& dir : {autosave_dir(), saves_dir, replays_dir}) {
+        std::error_code ec, type;
+        std::vector<fs::path> parts;
+        if (!dir.empty())
+            for (fs::directory_iterator it(omc::platform::u8path(dir), ec); !ec && it != fs::directory_iterator(); it.increment(ec))
+                if (it->is_regular_file(type) && it->path().extension() == ".tmp" && it->path().stem().extension() == ".omcorders") parts.push_back(it->path());
+        for (const fs::path& part : parts) fs::remove(part, type);
+    }
+}
+
+void ReplaySaves::make_room(std::uintmax_t available, const std::string& left) const {
+    if (autosave_rules_old()) return;
+    std::error_code ec, none;
+    std::map<std::string, std::pair<fs::path, std::uintmax_t>> all;
+    std::uintmax_t largest = 0;
+    for (fs::directory_iterator it(omc::platform::u8path(autosave_dir()), ec); !ec && it != fs::directory_iterator(); it.increment(ec)) {
+        const std::string name = omc::platform::u8string(it->path().stem());
+        if (!it->is_regular_file(none) || it->path().extension() != ".omcorders" || !stamp_name(name)) continue;
+        const std::uintmax_t bytes = it->file_size(none);
+        if (none) continue;
+        largest = std::max(largest, bytes);
+        all[name] = {it->path(), bytes};
+    }
+    if (!all.empty()) all.erase(std::prev(all.end()));
+    for (const auto& [name, file] : all) {
+        if (available / 2 >= largest) return;
+        if (!same_file(file.first, left) && fs::remove(file.first, none)) available += file.second;
+    }
+}
+
+bool ReplaySaves::of_other_campaign(const std::string& path, const std::string& campaign) const {
+    const auto known = recording_meta.find(path);
+    const RecordingMeta m = known != recording_meta.end() ? known->second : read_recording_head(path);
+    return m.ok && m.mission && m.campaign != campaign;
+}
+
+void ReplaySaves::trim_autosaves(const std::string& left) {
+    drop_parts();
     const fs::path dir = omc::platform::u8path(autosave_dir());
     std::error_code ec;
     std::vector<std::pair<std::string, fs::path>> kept;
+    const bool shelf = !campaign_shelf_old();
+    const std::string campaign = shelf ? campaign_id_now() : std::string();
     for (fs::directory_iterator it(dir, ec); !ec && it != fs::directory_iterator(); it.increment(ec)) {
         std::error_code type;
         const std::string name = omc::platform::u8string(it->path().stem());
-        if (it->is_regular_file(type) && it->path().extension() == ".omcorders" && stamp_name(name)) kept.emplace_back(name, it->path());
+        if (it->is_regular_file(type) && it->path().extension() == ".omcorders" && stamp_name(name) && (autosave_rules_old() || !same_file(it->path(), left)) && (!shelf || !of_other_campaign(omc::platform::u8string(it->path()), campaign))) kept.emplace_back(name, it->path());
     }
     std::sort(kept.begin(), kept.end());
+    bool room_kept = false;
+    for (std::size_t i = kept.size(); i-- > 0;) {
+        if (kept[i].first.find("-room") == std::string::npos) continue;
+        if (room_kept) {
+            fs::remove(kept[i].second, ec);
+            kept.erase(kept.begin() + std::ptrdiff_t(i));
+        }
+        room_kept = true;
+    }
     for (std::size_t i = 0; i + kAutosavesKept < kept.size(); ++i) fs::remove(kept[i].second, ec);
     saves_scanned = false;
 }

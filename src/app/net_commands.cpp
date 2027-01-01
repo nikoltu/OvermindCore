@@ -77,6 +77,7 @@ Match::Localized MeleeGame::localize_command(std::int32_t player, TimedOrder& t)
 }
 
 bool MeleeGame::localize_train(std::int32_t player, TimedOrder& t) const {
+    const PlayerView view(ctx_, t.unit_id < world_.units().size() ? world_.units()[t.unit_id].player : -1);
     const std::string unit = t.command.proto.catalog_id;
     if (unit.empty() || t.unit_id >= world_.units().size()) return false;
     const sim::Unit& p = world_.units()[t.unit_id];
@@ -109,6 +110,7 @@ bool MeleeGame::localize_train(std::int32_t player, TimedOrder& t) const {
 }
 
 bool MeleeGame::localize_build(std::int32_t player, TimedOrder& t) const {
+    const PlayerView view(ctx_, t.unit_id < world_.units().size() ? world_.units()[t.unit_id].player : -1);
     const std::string unit = t.command.proto.catalog_id;
     if (unit.empty() || t.unit_id >= world_.units().size()) return false;
     const sim::Unit& w = world_.units()[t.unit_id];
@@ -137,6 +139,7 @@ bool MeleeGame::localize_build(std::int32_t player, TimedOrder& t) const {
 }
 
 bool MeleeGame::execute_charged_build(std::int32_t player, const TimedOrder& t) {
+    const PlayerView view(ctx_, t.unit_id < world_.units().size() ? world_.units()[t.unit_id].player : -1);
     const std::string unit = t.command.proto.catalog_id;
     const sim::Unit& w = world_.units()[t.unit_id];
     const std::int32_t owner = w.player;

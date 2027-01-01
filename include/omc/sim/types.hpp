@@ -5,50 +5,15 @@
 #include <utility>
 #include <vector>
 
-#include "omc/sim/effect_context.hpp"
 #include "omc/core/fixed.hpp"
+#include "omc/sim/cmd_error.hpp"
+#include "omc/sim/effect_context.hpp"
+#include "omc/sim/effect_extras.hpp"
 #include "omc/sim/nav.hpp"
+#include "omc/sim/unit_parts.hpp"
+#include "omc/sim/unit_script_state.hpp"
 
 namespace omc::sim {
-
-enum class CmdError : uint16_t {
-    None = 0,
-    NotEnoughMinerals,
-    NotEnoughVespene,
-    NotEnoughFood,
-    TechRequirementsNotMet,
-    CantBuildLocationBlocked,
-    CantBuildTooCloseToResources,
-    CantBuildTooFarFromCreepSource,
-    CantBuildTooFarFromBuildPowerSource,
-    CantBuildOnThat,
-    MustBuildRefineryFirst,
-    CantBuildTooCloseToCreepSource,
-    TargetIsTooClose,
-    NotEnoughEnergy,
-    Cooldown,
-};
-
-inline const char* cmd_error_key(CmdError e) {
-    switch (e) {
-        case CmdError::NotEnoughMinerals: return "e_cmdNotEnoughMinerals";
-        case CmdError::NotEnoughVespene: return "e_cmdNotEnoughVespene";
-        case CmdError::NotEnoughFood: return "e_cmdNotEnoughFood";
-        case CmdError::TechRequirementsNotMet: return "e_cmdBuildTechRequirementsNotMet";
-        case CmdError::CantBuildLocationBlocked: return "e_cmdCantBuildLocationBlocked";
-        case CmdError::CantBuildTooCloseToResources: return "e_cmdCantBuildTooCloseToResources";
-        case CmdError::CantBuildTooFarFromCreepSource: return "e_cmdCantBuildTooFarFromCreepSource";
-        case CmdError::CantBuildTooFarFromBuildPowerSource: return "e_cmdCantBuildTooFarFromBuildPowerSource";
-        case CmdError::CantBuildOnThat: return "e_cmdCantBuildOnThat";
-        case CmdError::MustBuildRefineryFirst: return "e_cmdMustBuildRefineryFirst";
-        case CmdError::CantBuildTooCloseToCreepSource: return "e_cmdCantBuildTooCloseToCreepSource";
-        case CmdError::NotEnoughEnergy: return "e_cmdNotEnoughEnergy";
-        case CmdError::Cooldown: return "e_cmdCooldown";
-        case CmdError::TargetIsTooClose:
-        case CmdError::None: break;
-    }
-    return "";
-}
 
 constexpr uint32_t kNoAbility = 0xFFFFFFFF;
 
@@ -122,15 +87,9 @@ inline constexpr std::uint8_t kAcquireSortDefault = 0;
 inline constexpr std::uint8_t kAcquireSortByAngle = 1;
 inline constexpr std::uint8_t kAcquireSortByDistanceFromTarget = 2;
 
+inline constexpr std::uint32_t kFilterShielded = 1u << 8;
 inline constexpr std::uint8_t kDamageKindSpell = 1, kDamageKindMelee = 2, kDamageKindRanged = 4, kDamageKindSplash = 8;
-inline constexpr const char* kDeathKindNames[] = {"Normal",     "Blast",      "Disintegrate", "Fire",    "Eviscerate",
-                                                  "Silentkill", "Squish",     "Electrocute",  "Eat",     "Remove",
-                                                  "Timeout",    "Salvage"};
-inline std::uint8_t death_code_of(const std::string& name) {
-    for (std::uint8_t i = 0; i < sizeof(kDeathKindNames) / sizeof(kDeathKindNames[0]); ++i)
-        if (name == kDeathKindNames[i]) return i;
-    return 0;
-}
+inline constexpr std::uint8_t kExcludeTarget = 1, kExcludeSource = 2, kExcludeCaster = 4;
 inline int race_code_of(const std::string& race) {
     if (race == "Terr") return 0;
     if (race == "Prot") return 1;
@@ -138,10 +97,6 @@ inline int race_code_of(const std::string& race) {
     if (race == "Neut") return 3;
     return -1;
 }
-inline const char* death_name_of(std::uint8_t code) {
-    return code < sizeof(kDeathKindNames) / sizeof(kDeathKindNames[0]) ? kDeathKindNames[code] : "Normal";
-}
-
 struct AbilityDef {
     EffectKind kind = EffectKind::Damage;
     Fixed amount;
@@ -158,7 +113,7 @@ struct AbilityDef {
     bool beh_suppress_attack = false;
     bool beh_invulnerable = false;
     bool beh_uncommandable = false, beh_untargetable = false;
-    bool beh_suppress_cloak = false, beh_benign = false, beh_passive = false, beh_summoned = false;
+    bool beh_suppress_cloak = false, beh_benign = false, beh_passive = false, beh_summoned = false, beh_stasis = false;
     bool beh_disable_abils = false;
     bool beh_disable_production = false, beh_disable_spawner = false;
     bool beh_disable_research = false;
@@ -187,6 +142,7 @@ struct AbilityDef {
     int32_t period_count = 0;
     std::uint8_t persist_affiliation = 0;
     bool persist_excludes_structure = false;
+    std::uint8_t persist_rocks = 0;
     int32_t spawn_proto = -1;
     int32_t spawn_count = 0;
     int32_t inject_stack_max = 0;
@@ -215,7 +171,7 @@ struct AbilityDef {
     std::uint8_t uninterruptible = 0;
     EffectRef cancel_effect_prep = kNoEffect;
     Fixed cooldown{};
-    std::uint32_t abil_tag = 0;
+    std::uint32_t abil_tag = 0, cooldown_tag = 0;
     std::uint32_t redirect_tag = 0;
     std::uint8_t redirect_order = 0xFF;
     Fixed passenger_life_cost{};
@@ -236,7 +192,7 @@ struct VitalGate {
     enum Which { Life, Energy, Shields } vital = Life;
     enum Cmp { LT, LE, GT, GE, EQ, NE } cmp = LT;
     Fixed value;
-    bool fraction = false;
+    bool fraction = false, on_caster = false;
 };
 
 struct ValidatorOp {
@@ -279,11 +235,13 @@ struct ValidatorOp {
     std::uint8_t order_target_which = 0;
     std::uint16_t point_kid = 0xFFFF, unit_kid = 0xFFFF;
     bool marker_count = false;
+    std::uint32_t marker_link = 0;
+    std::int8_t owner_need = -1;
 };
 
 enum class HealVital : uint8_t { Life, Shields };
 
-struct EffectNode {
+struct EffectNode : EffectExtras {
     EffectKind kind = EffectKind::Damage;
     Fixed amount, duration, energy_fraction, radius, period;
     Fixed heal_drain_factor;
@@ -296,7 +254,7 @@ struct EffectNode {
     bool beh_root = false, beh_stun = false;
     bool beh_suppress_attack = false, beh_invulnerable = false;
     bool beh_uncommandable = false, beh_untargetable = false;
-    bool beh_suppress_cloak = false, beh_benign = false, beh_passive = false, beh_summoned = false;
+    bool beh_suppress_cloak = false, beh_benign = false, beh_passive = false, beh_summoned = false, beh_stasis = false;
     bool beh_reveal = false;
     bool beh_no_draw = false;
     bool reveal_detect = false, reveal_follow = false;
@@ -334,8 +292,9 @@ struct EffectNode {
     bool persist_allies = false;
     std::uint8_t persist_affiliation = 0;
     bool persist_excludes_structure = false;
+    std::uint8_t persist_rocks = 0;
     bool persist_follow_source = false;
-    bool persist_channeled = false;
+    bool persist_channeled = false, persist_of_weapon = false, weapon_hold = false, reaches_shielded = false;
     Fixed persist_initial_delay{};
     Fixed area_ring_r[3] = {Fixed(), Fixed(), Fixed()};
     Fixed area_ring_frac[3] = {Fixed(), Fixed(), Fixed()};
@@ -419,9 +378,11 @@ struct EffectNode {
     EffectRef initial = kNoEffect, periodic = kNoEffect, expire = kNoEffect, impact = kNoEffect;
     EffectRef resp_handled = kNoEffect;
     EffectRef death_resp = kNoEffect;
+    EffectRef refresh = kNoEffect;
     std::uint16_t death_resp_off = 0;
     bool beh_off_constructing = false;
     bool beh_innate_full = false;
+    bool beh_checks_lost = false;
     bool beh_cloak = false;
     std::vector<std::uint16_t> periodic_validator_roots;
     bool beh_permanent = false;
@@ -471,6 +432,7 @@ struct EffectNode {
     bool beh_no_life_regen = false, beh_no_shield_regen = false, beh_no_energy_regen = false;
     Fixed beh_scan_bonus{};
     bool beh_resp_fatal = false;
+    std::int32_t beh_resp_chance = kAlways, beh_queue_count = 0, beh_queue_size = 0;
     bool turret_clear = false;
     bool persist_wait_first = false;
     bool persist_caster_point = false;
@@ -482,6 +444,9 @@ struct EffectNode {
     std::vector<std::uint32_t> search_include_frames{};
     bool spawn_transient = false;
     bool adds_marker = false;
+    std::int32_t marker_ticks = 0;
+    std::uint32_t marker_link = 0;
+    bool marks_ticks = false;
     bool dmg_weapon_amount = false;
     std::uint8_t mod_owner = 0;
     bool mod_mimic = false;
@@ -526,6 +491,13 @@ struct HashMark {
     uint64_t hash = 0;
 };
 
+struct Chase {
+    uint32_t target = kNoTarget, shunned = kNoTarget;
+    Fixed from_x{}, from_y{}, seen_x{}, seen_y{};
+    int32_t since = 0, until = 0;
+    bool walled = false;
+};
+
 struct Order {
     OrderType type = OrderType::Idle;
     Fixed tx{}, ty{};
@@ -539,13 +511,13 @@ struct Order {
     bool walk_in = false;
     bool evict = false;
     bool pay_due = false;
-    bool approach_braked = false;
+    bool approach_braked = false, insists = false, called = false;
     CastCost pay{};
     std::uint8_t phase = 0;
     Fixed phase_left{};
 };
 
-struct BehaviorInstance {
+struct BehaviorInstance : BehaviorExtras {
     uint16_t kind = 0;
     uint32_t src = 0;
     uint32_t present_src = 0;
@@ -562,7 +534,7 @@ struct BehaviorInstance {
     bool invulnerable = false;
     bool uncommandable = false;
     bool untargetable = false;
-    bool suppress_cloak = false, benign = false, passive = false, summoned = false;
+    bool suppress_cloak = false, benign = false, passive = false, summoned = false, stasis = false;
     bool disable_abils = false;
     bool reveal = false;
     bool no_draw = false;
@@ -610,13 +582,15 @@ struct BehaviorInstance {
     bool no_detect = false;
     Fixed ranged_range;
     std::uint32_t fx_frame_tag = 0;
+    std::uint32_t fx_marker = 0;
     Fixed fx_period{}, fx_timer{};
     std::uint32_t fx_caster = kNoTarget;
     int32_t fx_origin = -1;
     Fixed food, life_max;
     bool no_life_regen = false, no_shield_regen = false, no_energy_regen = false;
     Fixed scan_bonus{};
-    bool resp_fatal = false;
+    bool resp_fatal = false, resp_missed = false;
+    std::int32_t resp_chance = kAlways, queue_count = 0, queue_size = 0;
     EffectFrame rv_frames[2];
     bool innate = false;
     bool innate_full = false;
@@ -627,13 +601,14 @@ struct BehaviorInstance {
     EffectRef fx_death = kNoEffect;
     std::uint16_t death_off = 0;
     bool off_constructing = false;
+    bool checks_lost = false, switched_off = false, cargo_given = false;
 };
 
 bool innate_switched_off(const BehaviorInstance& b);
 bool innate_stats_old();
 
 inline bool behavior_live(const BehaviorInstance& b) {
-    return (b.permanent || b.timer.raw() > 0) && !(b.innate_full && b.disabled);
+    return (b.permanent || b.timer.raw() > 0) && !(b.innate_full && b.disabled) && !b.switched_off;
 }
 
 struct PersistentInstance {
@@ -647,10 +622,13 @@ struct PersistentInstance {
     bool allies = false;
     std::uint8_t affiliation = 0;
     bool excludes_structure = false;
+    std::uint8_t rocks = 0;
     std::uint32_t follow = 0xFFFFFFFFu;
     BehaviorInstance on_hit;
     EffectRef periodic = kNoEffect;
     std::vector<std::pair<Fixed, Fixed>> offsets;
+    bool offsets_repeat = false;
+    bool keeps_frames = false;
     Fixed face_x = Fixed::from_int(1), face_y;
     int32_t applied = 0;
     EffectRef expire = kNoEffect, final_effect = kNoEffect;
@@ -658,11 +636,11 @@ struct PersistentInstance {
     std::uint64_t present_id = 0;
     std::uint32_t present_tag = 0;
     EffectRef initial_deferred = kNoEffect;
-    Fixed expire_delay;
+    Fixed expire_delay; std::pair<Fixed, Fixed> initial_shift{}, expire_shift{};
     bool expire_done = false;
     std::uint32_t source = kNoTarget, target = kNoTarget;
     std::uint32_t missile = 0;
-    bool channeled = false;
+    bool channeled = false, of_weapon = false, weapon_hold = false;
     std::vector<ValidatorOp> pval;
     std::vector<std::uint16_t> pval_roots;
     EffectFrame frames[2];
@@ -671,6 +649,7 @@ struct PersistentInstance {
     std::uint32_t marker = 0;
     Fixed radius_bonus{};
     int32_t first_index = -1;
+    bool silent_end = false;
 };
 
 struct PendingEffect {
@@ -759,12 +738,17 @@ struct Unit {
     std::string catalog_id;
     std::string wpn_id, wpn2_id;
     std::string burrow_catalog_id;
-    std::vector<std::uint32_t> markers;
+    struct Mark {
+        std::uint32_t cast = 0;
+        std::int64_t until = 0;
+        std::uint32_t link = 0;
+    };
+    std::vector<Mark> markers;
     bool commandable = true;
     Fixed x, y;
     Fixed hp, hp_max, shields, armor;
     Fixed life_paid;
-    Fixed shields_max;
+    Fixed shields_max, shields_added;
     Fixed shield_regen_rate, shield_regen_delay;
     Fixed shield_since_hit, shield_last_total;
     Fixed shield_armor;
@@ -808,6 +792,7 @@ struct Unit {
     Fixed jump_range;
     Fixed jump_dh_min, jump_dh_max;
     bool walks_cliffs = false;
+    bool glides = false;
     bool crushes_ff = false;
     int32_t creep_radius = 0;
     bool has_toggle_creep = false;
@@ -825,8 +810,9 @@ struct Unit {
     bool creep_starts_grown = false;
     std::vector<std::pair<int16_t, int16_t>> footprint_offsets;
     Fixed footprint_cut;
+    Fixed footprint_inset;
     std::vector<uint32_t> footprint_cuts4;
-    bool requires_creep = false;
+    bool requires_creep = false, dead_print_done = false;
     std::vector<std::pair<int16_t, int16_t>> creep_check_offsets;
     std::vector<std::pair<int16_t, int16_t>> near_resources_offsets;
     std::vector<std::pair<int16_t, int16_t>> near_resources_check_offsets;
@@ -854,6 +840,10 @@ struct Unit {
     uint32_t barrier_beh_tag = 0;
     Fixed cooldown;
     Fixed cd_carry{};
+    bool split_fire = false;
+    Fixed wpn2_cooldown{};
+    std::uint32_t wpn_switched = 0;
+    FreeShot free_shot{};
     uint32_t target = kNoTarget;
     bool alive = true;
     std::vector<Order> orders;
@@ -873,6 +863,11 @@ struct Unit {
     bool is_gas = false;
     bool resource_raw = false;
     bool gathers_gas = false;
+    std::uint32_t resource_kind = 0;
+    std::uint32_t resource_buff = 0;
+    std::uint32_t gathers_kind = 0;
+    std::uint32_t carry_kind = 0;
+    std::uint32_t extract_from = kNoTarget;
     bool in_gas_structure = false;
     BuildVerb build_verb = BuildVerb::Committed;
     bool build_range_to_centre = false;
@@ -903,8 +898,10 @@ struct Unit {
 
     bool has_rally = false;
     Fixed rally_x, rally_y;
+    std::vector<Order> rally_path;
     bool dual_rally = false, has_worker_rally = false, rally_exempt = false;
     Fixed worker_rally_x, worker_rally_y;
+    std::vector<Order> worker_rally_path;
     uint32_t rally_abil_tag = 0;
 
     bool hold_fire = false;
@@ -997,8 +994,9 @@ struct Unit {
 
     Fixed warp_cd;
 
-    int32_t cargo_space = 0;
+    int32_t cargo_space = 0, cargo_count = 0;
     Fixed load_range{};
+    std::vector<std::pair<Fixed, Fixed>> board_ring;
     int32_t cargo_size = 0;
     Fixed unload_period, unload_initial_delay;
     int32_t max_cargo_size = 0;
@@ -1006,7 +1004,7 @@ struct Unit {
     int32_t unload_ring = -1;
     bool cargo_death = false;
     int32_t cargo_at_death = 0;
-    uint32_t transport_id = kNoTarget;
+    uint32_t transport_id = kNoTarget, cargo_ride = kNoTarget;
     bool player_hold = false;
     Fixed repair_time{};
     int32_t cost_minerals = 0, cost_gas = 0;
@@ -1026,13 +1024,13 @@ struct Unit {
     bool powered = false;
     bool power_managed = false;
     Fixed morph_heal_life_frac, morph_heal_shield_frac;
-    bool morph_pair = false;
-    bool morph_staged = false;
+    bool morph_pair = false, morph_staged = false;
     std::vector<MorphStep> morph_steps;
     Fixed morph_delay{};
-    bool morph_delay_loops = false;
+    bool morph_delay_loops = false, upgrades_named = false, upgrades_owed = false;
     std::vector<uint32_t> morph_beh_off{};
     uint32_t upgrades_folded = 0;
+    std::vector<std::string> upgrades_held;
 
     Fixed zone_x, zone_y, zone_radius;
 
@@ -1095,11 +1093,13 @@ struct Unit {
     bool cloaked = false;
     bool detector = false;
     bool prevent_defeat = false;
-    bool unselectable = false;
-    bool invulnerable_flag = false;
-    bool magazine_ammo = false;
+    bool destructible = false;
+    bool unselectable = false, no_aim = false;
+    bool invulnerable_flag = false, magazine_ammo = false;
     Fixed detect_range;
     Fixed cloak_drain;
+    bool cloak_free = false;
+    bool can_cloak() const { return cloak_free || cloak_drain.raw() > 0; }
     Fixed cloak_field_radius;
     bool field_cloaked = false;
     bool cloak_field_self = true;
@@ -1118,6 +1118,13 @@ struct Unit {
     bool loaded = false;
     bool hidden = false;
     bool script_paused = false;
+    std::uint16_t script_states = 0;
+    Fixed whole_life, lowered_life, whole_shields, lowered_shields;
+    std::vector<std::pair<std::uint8_t, Fixed>> script_values;
+    bool script_state(ScriptState s) const { return (script_states & s) != 0; }
+    bool no_target() const { return no_aim || script_state(kScriptUntargetable); }
+    bool no_select() const { return unselectable || script_state(kScriptUnselectable); }
+    Fixed supply_counted() const { return script_state(kScriptNoSupply) ? Fixed() : supply_uses; }
     bool burrowed = false;
     bool can_burrow_move = false;
     Order last_target_order{};
@@ -1125,15 +1132,35 @@ struct Unit {
     bool last_target_pending = false;
     Fixed burrow_speed{};
     bool can_burrow_attack = false;
+    static constexpr int kMaxBounce = 4;
+    struct WeaponArea {
+        Fixed splash_inner, splash_mid, splash_outer;
+        Fixed no_splash_radius;
+        Fixed splash_inner_frac = Fixed::from_int(1);
+        Fixed splash_mid_frac = Fixed::from_ratio(1, 2);
+        Fixed splash_outer_frac = Fixed::from_ratio(1, 4);
+        std::uint8_t splash_affiliation = 8 | 16;
+        std::uint8_t splash_planes = 1 | 2;
+        bool splash_excludes_structure = false;
+        bool splash_offset_by_radius = false;
+        bool splash_same_cliff = false;
+        int splash_line_count = 0;
+        Fixed splash_line_first, splash_line_step, splash_line_radius;
+        bool splash_line_from_source = false;
+        Fixed arc_radius[2];
+        Fixed arc_cos[2];
+        Fixed arc_frac[2];
+        int bounce_count = 0;
+        Fixed bounce_range;
+        Fixed bounce_amount[kMaxBounce] = {};
+    };
     struct BurrowWeapon {
         Fixed damage, period, range, min_range, damage_point, projectile_speed, backswing, bonus_amount, acquire;
         Fixed fire_arc{};
         Fixed random_delay_min{}, random_delay_max{};
         int32_t hits = 1;
         uint32_t target_filter = 3, bonus_attr = 0;
-        int splash_line_count = 0;
-        Fixed splash_line_first, splash_line_step, splash_line_radius;
-        bool splash_line_from_source = false;
+        WeaponArea area;
         std::string id;
         EffectRef side_fx = kNoEffect;
         bool whole_tree = false;
@@ -1157,11 +1184,9 @@ struct Unit {
         std::swap(wpn_hits, other.hits);
         std::swap(wpn_target_filter, other.target_filter);
         std::swap(wpn_bonus_attr, other.bonus_attr);
-        std::swap(splash_line_count, other.splash_line_count);
-        std::swap(splash_line_first, other.splash_line_first);
-        std::swap(splash_line_step, other.splash_line_step);
-        std::swap(splash_line_radius, other.splash_line_radius);
-        std::swap(splash_line_from_source, other.splash_line_from_source);
+        const WeaponArea mine = first_area();
+        set_first_area(other.area);
+        other.area = mine;
     }
 
     bool has_toggle_wpn = false;
@@ -1241,32 +1266,10 @@ struct Unit {
     Fixed arc_cos[2];
     Fixed arc_frac[2];
 
-    static constexpr int kMaxBounce = 4;
     int bounce_count = 0;
     Fixed bounce_range;
     Fixed bounce_amount[kMaxBounce] = {};
 
-    struct WeaponArea {
-        Fixed splash_inner, splash_mid, splash_outer;
-        Fixed no_splash_radius;
-        Fixed splash_inner_frac = Fixed::from_int(1);
-        Fixed splash_mid_frac = Fixed::from_ratio(1, 2);
-        Fixed splash_outer_frac = Fixed::from_ratio(1, 4);
-        std::uint8_t splash_affiliation = 8 | 16;
-        std::uint8_t splash_planes = 1 | 2;
-        bool splash_excludes_structure = false;
-        bool splash_offset_by_radius = false;
-        bool splash_same_cliff = false;
-        int splash_line_count = 0;
-        Fixed splash_line_first, splash_line_step, splash_line_radius;
-        bool splash_line_from_source = false;
-        Fixed arc_radius[2];
-        Fixed arc_cos[2];
-        Fixed arc_frac[2];
-        int bounce_count = 0;
-        Fixed bounce_range;
-        Fixed bounce_amount[kMaxBounce] = {};
-    };
     WeaponArea wpn2_area;
     WeaponArea first_area() const {
         WeaponArea a;
@@ -1343,8 +1346,8 @@ struct Unit {
     bool stop_slide = false;
     bool from_rest = false;
     Fixed fly_hdg;
-    bool fly_hdg_set = false;
-    bool moved_this_tick = false;
+    bool fly_hdg_set = false, moved_this_tick = false;
+    std::int32_t crawl_lag = 0, crawl_due = 0;
     Fixed stall_gx, stall_gy, stall_dist;
     std::uint16_t stall_ticks = 0;
     Fixed lone_best;
@@ -1377,6 +1380,7 @@ struct Unit {
     Fixed guard_x{}, guard_y{};
     bool guarding = false;
     bool guard_set = false;
+    Chase chase;
     int32_t reveal_to = -1;
     Fixed reveal_timer{};
     Fixed help_cd{};
@@ -1434,6 +1438,7 @@ struct Player {
     int last_combat_tick = 0;
     int32_t minerals = 50;
     int32_t gas = 0;
+    int32_t minerals_collected = 0, gas_collected = 0;
     int32_t team = -1;
     bool defeated = false;
 };
@@ -1456,6 +1461,8 @@ enum class CommandKind : uint8_t {
     RallyClear = 6,
     Research = 7,
 };
+
+constexpr int32_t kWorkerRallyRow = 2;
 
 struct Command {
     CommandKind kind = CommandKind::Train;
@@ -1499,6 +1506,7 @@ struct OrderSink {
     }
     virtual void on_stop(int tick, uint32_t id) = 0;
     virtual void on_command(int tick, uint32_t id, const Command& c) = 0;
+    virtual void on_queued_command(int tick, uint32_t id, const Command& c) { on_command(tick, id, c); }
     virtual void on_morph(int, uint32_t, const std::string&) {}
 };
 

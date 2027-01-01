@@ -10,6 +10,7 @@
 #include <system_error>
 #include <thread>
 
+#include "omc/app/setting_trouble.hpp"
 #include "omc/app/platform.hpp"
 #include "omc/core/client_identity.hpp"
 #include "omc/platform/file.hpp"
@@ -37,6 +38,7 @@ struct Store {
     fs::file_time_type stamp{};
     std::uintmax_t bytes = 0;
     std::chrono::steady_clock::time_point checked{};
+    bool started = false, started_empty = false;
     std::size_t reads = 0;
     std::size_t stats = 0;
 };
@@ -68,7 +70,7 @@ void stamp_file(Store& st, const fs::path& file) {
     st.checked = std::chrono::steady_clock::now();
 }
 
-void refresh(Store& st) {
+void read_again(Store& st) {
     if (cache_old()) {
         const std::string path = config_path();
         const fs::path file = omc::platform::u8path(path);
@@ -96,6 +98,12 @@ void refresh(Store& st) {
     st.present = present;
     st.stamp = stamp;
     st.bytes = bytes;
+}
+
+void refresh(Store& st) {
+    read_again(st);
+    if (!st.started) st.started_empty = st.kv.empty();
+    st.started = true;
 }
 
 bool write_out(Store& st) {
@@ -171,14 +179,24 @@ bool set_config(const std::string& key, const std::string& value) {
         st.kv[key] = value;
     }
     if (write_out(st)) return true;
+    std::uintmax_t bytes = 0;
+    for (const auto& [k, v] : st.kv) bytes += k.size() + v.size() + 2;
+    app::note_setting_unwritten(omc::platform::u8string(omc::platform::u8path(st.path).parent_path()), bytes);
     st.loaded = false;
     return false;
 }
 
 bool save_folder(const std::string& key, const std::string& folder, const char* done, std::string& note) {
     const bool ok = set_config(key, folder);
-    note = ok ? std::string(done) : "The folder could not be saved. The settings file cannot be written: " + config_path();
+    note = ok ? std::string(done) : app::setting_trouble("The folder could not be saved. The settings file cannot be written: " + config_path());
     return ok;
+}
+
+bool config_started_empty() {
+    Store& st = store();
+    std::lock_guard<std::mutex> lock(st.mutex);
+    refresh(st);
+    return st.started_empty;
 }
 
 std::size_t config_stat_count() {

@@ -200,9 +200,9 @@ void HudView::draw_single_slots(const MatchContext& ctx, HudPass& pass) {
             draw_queue_activity(ctx, pass);
             draw::set_forced_font_px(saved_px);
         }
-        draw_queue_slots(ctx, pass, border);
+        if (!pass.foreign) draw_queue_slots(ctx, pass, border);
         draw_equipment(ctx, pass);
-        draw_cargo(ctx, pass, border);
+        if (!pass.foreign) draw_cargo(ctx, pass, border);
     }
     pass.lap.lap("ov.single_panes");
 }

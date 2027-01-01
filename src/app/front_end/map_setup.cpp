@@ -4,7 +4,10 @@
 #include <cstdlib>
 #include <fstream>
 #include <iterator>
+#include <memory>
+#include <utility>
 
+#include "omc/app/menu_ahead.hpp"
 #include "omc/app/overlay_draw.hpp"
 #include "omc/formats/map_archive.hpp"
 #include "omc/platform/file.hpp"
@@ -101,31 +104,20 @@ const IconAtlas::Icon* MapSetup::preview(casc::Storage& store, int index) {
     auto it = preview_cache.find(e.path);
     if (it != preview_cache.end()) return it->second.ok() ? &it->second : nullptr;
     if (preview_failed == e.path) return nullptr;
-    IconAtlas::Icon icon;
-    try {
-        std::vector<std::uint8_t> bytes;
-        if (e.casc) bytes = store.read_by_name(e.path);
-        else {
-            std::ifstream in(omc::platform::u8path(e.path), std::ios::binary);
-            bytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
-        }
-        formats::Mpq arc = formats::Mpq::open(std::move(bytes));
-        if (arc.contains("Minimap.tga")) {
-            formats::TgaInfo ti;
-            std::vector<std::uint8_t> px = formats::decode_tga(arc.read_file("Minimap.tga"), ti);
-            if (ti.width && ti.height && px.size() == std::size_t(ti.width) * ti.height * 4) {
-                icon.w = ti.width;
-                icon.h = ti.height;
-                icon.rgba = std::move(px);
-            }
-        }
-        if (!icon.ok() && arc.contains("t3HeightMap")) {
+    if (ahead && ahead->on && !window_whole_old()) {
+        ahead->ask("preview|" + e.path, [this, e, &store](RetailGlue&) -> MenuAhead::Adopt {
+            auto got = std::make_shared<IconAtlas::Icon>();
             try {
-                const formats::LoadedMap lm = formats::load_map_terrain_from(arc);
-                minimap_from_terrain(lm, icon.w, icon.h, icon.rgba);
+                *got = read_preview(store, e);
             } catch (const std::exception&) {
             }
-        }
+            return [this, path = e.path, got] { preview_cache[path] = std::move(*got); };
+        });
+        return nullptr;
+    }
+    IconAtlas::Icon icon;
+    try {
+        icon = read_preview(store, e);
     } catch (const std::exception&) {
         preview_failed = e.path;
         return nullptr;
@@ -133,6 +125,34 @@ const IconAtlas::Icon* MapSetup::preview(casc::Storage& store, int index) {
     IconAtlas::Icon& slot = preview_cache[e.path];
     slot = std::move(icon);
     return slot.ok() ? &slot : nullptr;
+}
+
+IconAtlas::Icon MapSetup::read_preview(casc::Storage& store, const platform::MapEntry& e) {
+    IconAtlas::Icon icon;
+    std::vector<std::uint8_t> bytes;
+    if (e.casc) bytes = store.read_by_name(e.path);
+    else {
+        std::ifstream in(omc::platform::u8path(e.path), std::ios::binary);
+        bytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    }
+    formats::Mpq arc = formats::Mpq::open(std::move(bytes));
+    if (arc.contains("Minimap.tga")) {
+        formats::TgaInfo ti;
+        std::vector<std::uint8_t> px = formats::decode_tga(arc.read_file("Minimap.tga"), ti);
+        if (ti.width && ti.height && px.size() == std::size_t(ti.width) * ti.height * 4) {
+            icon.w = ti.width;
+            icon.h = ti.height;
+            icon.rgba = std::move(px);
+        }
+    }
+    if (!icon.ok() && arc.contains("t3HeightMap")) {
+        try {
+            const formats::LoadedMap lm = formats::load_map_terrain_from(arc);
+            minimap_from_terrain(lm, icon.w, icon.h, icon.rgba);
+        } catch (const std::exception&) {
+        }
+    }
+    return icon;
 }
 
 bool MapSetup::next_thumb() {
@@ -200,62 +220,73 @@ int MapSetup::first_real(casc::Storage& store) {
     return first;
 }
 
-std::string MapSetup::display_name(int index) {
-    if (index < 0 || index >= int(maps.size())) return std::string();
-    const platform::MapEntry& e = maps[std::size_t(index)];
-    if (e.path.empty() || e.casc) return e.name;
-    auto it = map_names.find(e.path);
-    if (it != map_names.end()) return it->second;
-    std::string name = e.name;
+void MapSetup::ask_first(casc::Storage& store) {
+    if (!ahead) return;
+    ahead->ask("first map", [this, list = maps, known = map_starts_cache, &store](RetailGlue&) -> MenuAhead::Adopt {
+        auto got = std::make_shared<std::map<std::string, int>>();
+        for (const platform::MapEntry& e : list) {
+            if (e.path.empty() || e.folder) continue;
+            const auto it = known.find(e.path);
+            const int n = it != known.end() ? it->second : read_starts(store, e);
+            if (it == known.end()) got->emplace(e.path, n);
+            if (n >= 2) break;
+        }
+        return [this, got] { map_starts_cache.merge(*got); };
+    }, false);
+}
+
+const MapSetup::Docs* MapSetup::docs(const platform::MapEntry& e) {
+    const auto it = map_docs.find(e.path);
+    if (it != map_docs.end()) return &it->second;
+    if (ahead && ahead->on && !window_whole_old()) {
+        ahead->ask("docs|" + e.path, [this, e](RetailGlue&) -> MenuAhead::Adopt {
+            auto got = std::make_shared<Docs>(read_docs(e));
+            return [this, path = e.path, got] { map_docs[path] = std::move(*got); };
+        });
+        return nullptr;
+    }
+    return &(map_docs[e.path] = read_docs(e));
+}
+
+MapSetup::Docs MapSetup::read_docs(const platform::MapEntry& e) {
+    Docs out;
     try {
         std::ifstream in(omc::platform::u8path(e.path), std::ios::binary);
         std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
         const formats::Mpq arc = formats::Mpq::open(std::move(bytes));
         for (const char* f : {"enUS.SC2Data\\LocalizedData\\GameStrings.txt", "enus.sc2data\\LocalizedData\\GameStrings.txt"}) {
             const std::vector<std::uint8_t> b = arc.read_file(f);
-            if (b.empty()) continue;
             const std::string text(b.begin(), b.end());
-            const std::size_t k = text.find("DocInfo/Name=");
-            if (k == std::string::npos) continue;
-            std::size_t a = k + 13, z = a;
-            while (z < text.size() && text[z] != 13 && text[z] != 10) ++z;
-            if (z > a) name = text.substr(a, z - a);
-            break;
+            const std::string head = "DocInfo/";
+            for (std::size_t k = text.find(head); k != std::string::npos; k = text.find(head, k + head.size())) {
+                const std::size_t a = k + head.size(), z = std::min(text.find_first_of("\r\n", a), text.size());
+                const std::size_t is = text.find('=', a);
+                if (is < z) out.emplace(text.substr(a, is - a), text.substr(is + 1, z - is - 1));
+            }
         }
     } catch (const std::exception&) {
     }
-    map_names[e.path] = name;
-    return name;
+    return out;
+}
+
+std::string MapSetup::display_name(int index) {
+    if (index < 0 || index >= int(maps.size())) return std::string();
+    const platform::MapEntry& e = maps[std::size_t(index)];
+    if (e.path.empty() || e.casc) return e.name;
+    const Docs* d = docs(e);
+    if (!d) return e.name;
+    const auto it = d->find("Name");
+    return it == d->end() || it->second.empty() ? e.name : it->second;
 }
 
 std::string MapSetup::doc_info(int index, const std::string& key) {
     if (index < 0 || index >= int(maps.size())) return std::string();
     const platform::MapEntry& e = maps[std::size_t(index)];
     if (e.path.empty() || e.casc) return std::string();
-    const std::string cache = e.path + "|" + key;
-    auto it = map_docs.find(cache);
-    if (it != map_docs.end()) return it->second;
-    std::string value;
-    try {
-        std::ifstream in(omc::platform::u8path(e.path), std::ios::binary);
-        std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-        const formats::Mpq arc = formats::Mpq::open(std::move(bytes));
-        const std::string needle = "DocInfo/" + key + "=";
-        for (const char* f : {"enUS.SC2Data\\LocalizedData\\GameStrings.txt", "enus.sc2data\\LocalizedData\\GameStrings.txt"}) {
-            const std::vector<std::uint8_t> b = arc.read_file(f);
-            if (b.empty()) continue;
-            const std::string text(b.begin(), b.end());
-            const std::size_t k = text.find(needle);
-            if (k == std::string::npos) continue;
-            std::size_t a = k + needle.size(), z = a;
-            while (z < text.size() && text[z] != 13 && text[z] != 10) ++z;
-            value = text.substr(a, z - a);
-            break;
-        }
-    } catch (const std::exception&) {
-    }
-    map_docs[cache] = value;
-    return value;
+    const Docs* d = docs(e);
+    if (!d) return std::string();
+    const auto it = d->find(key);
+    return it == d->end() ? std::string() : it->second;
 }
 
 int MapSetup::by_title(const std::string& title) const {

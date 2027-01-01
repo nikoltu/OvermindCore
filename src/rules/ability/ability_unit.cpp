@@ -2,15 +2,19 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
+#include <iterator>
 #include <map>
 #include <utility>
 
 #include "omc/rules/spawn.hpp"
+#include "omc/rules/weapon_switch.hpp"
 #include "omc/core/env_once.hpp"
 #include "omc/core/xml.hpp"
 #include "omc/data/behavior_layers.hpp"
 #include "omc/data/economy.hpp"
+#include "omc/sim/rule_access.hpp"
 #include "omc/sim/weapon.hpp"
 #include "omc/sim/world.hpp"
 
@@ -110,26 +114,279 @@ static double fold_field(const data::UpgradeCatalog& up, const std::vector<std::
     return data::fold_upgrade_field(up, researched, catalog, entry, field, base);
 }
 
-static void fold_unit_upgrades(const data::Catalog& cat, const data::UpgradeCatalog& up, const std::string& unit_name,
-                               const std::vector<std::string>& researched, sim::Unit& u);
+bool spell_damage_fields_old() { return OMC_ENV_ONCE("OMC_SPELL_DAMAGE_FIELDS_OLD") != nullptr; }
+bool spell_energy_fields_old() { return OMC_ENV_ONCE("OMC_SPELL_ENERGY_FIELDS_OLD") != nullptr; }
+bool upgrade_fields_old() { return OMC_ENV_ONCE("OMC_UPGRADE_FIELDS_OLD") != nullptr; }
 
-void apply_unit_upgrades(const data::Catalog& cat, const data::UpgradeCatalog& up,
-                         const std::string& unit_name, const std::vector<std::string>& researched,
-                         sim::Unit& u) {
-    if (researched.empty()) return;
-    const bool swapped = u.burrowed_wpn_on && !OMC_ENV_ONCE("OMC_BURROW_UPGRADE_OLD");
-    if (swapped) u.swap_burrow_weapon();
-    fold_unit_upgrades(cat, up, unit_name, researched, u);
-    if (swapped) u.swap_burrow_weapon();
-    fold_burrowed_weapon(cat, up, researched, u);
-    fold_toggled_weapon(cat, up, researched, u);
+namespace {
+
+template <class F>
+void each_write(const data::UpgradeCatalog& up, const std::vector<std::string>& researched, const char* catalog,
+                const std::string& entry, const char* field, F&& fn) {
+    for (const std::string& id : researched) {
+        if (!up.contains(id)) continue;
+        for (const data::UpgradeEffect& e : up.resolve(id))
+            if (e.catalog == catalog && e.entry == entry && e.field == field) fn(e);
+    }
+}
+
+std::size_t offset_slot(const data::UpgradeEffect& e) {
+    char* end = nullptr;
+    const unsigned long k = std::strtoul(e.field_index.c_str(), &end, 10);
+    return e.field_index.empty() || *end != '\0' || k > 254 ? 255 : std::size_t(k);
+}
+
+double apply_offset(const data::UpgradeEffect& e, int axis, double base) {
+    data::UpgradeEffect part = e;
+    const std::size_t comma = e.value.find(',');
+    if (axis == 0) part.value = e.value.substr(0, comma);
+    else if (comma == std::string::npos) return base;
+    else part.value = e.value.substr(comma + 1);
+    return part.apply(base);
+}
+
+void fold_splash_line(const data::Catalog& cat, const data::UpgradeCatalog& up, const std::string& weapon,
+                      const std::vector<std::string>& researched, int& count, Fixed& first, Fixed& step, bool from_source) {
+    if (count < 2) return;
+    const std::string eff = cat.weapon_effect_id(weapon);
+    std::vector<std::pair<double, double>> at;
+    for (const std::string& off : cat.array_links("CEffect", eff, "PeriodicOffsetArray")) {
+        if (off.empty()) continue;
+        const std::size_t comma = off.find(',');
+        at.emplace_back(std::strtod(off.c_str(), nullptr),
+                        comma == std::string::npos ? 0.0 : std::strtod(off.c_str() + comma + 1, nullptr));
+    }
+    if (at.size() > std::size_t(count) || at.size() < 2) return;
+    if (at.size() != std::size_t(count) && OMC_ENV_ONCE("OMC_OFFSET_PAIR_OLD")) return;
+    bool touched = false;
+    each_write(up, researched, "Effect", eff, "PeriodicOffsetArray", [&](const data::UpgradeEffect& e) {
+        const std::size_t k = offset_slot(e);
+        if (k >= 255) return;
+        if (k >= at.size()) at.resize(k + 1);
+        at[k] = {apply_offset(e, 0, at[k].first), apply_offset(e, 1, at[k].second)};
+        touched = true;
+    });
+    if (!touched) return;
+    double lo = 0.0, hi = 0.0;
+    for (std::size_t i = 0; i < at.size(); ++i) {
+        const double v = at[i].first != 0.0 ? at[i].first : at[i].second;
+        lo = i == 0 ? v : std::min(lo, v);
+        hi = i == 0 ? v : std::max(hi, v);
+    }
+    const double gap = (hi - lo) / double(at.size() - 1);
+    count = int(at.size());
+    first = Fixed::from_double(from_source ? std::min(std::fabs(lo), std::fabs(hi)) : lo);
+    step = Fixed::from_double(from_source ? std::fabs(gap) : gap);
+}
+
+void fold_cloak(const data::Catalog& cat, const data::UpgradeCatalog& up, const std::string& unit_name,
+                const std::vector<std::string>& researched, sim::Unit& u) {
+    for (const std::string& ab : cat.array_links("CUnit", unit_name, "AbilArray")) {
+        const std::vector<std::string> own = ab.empty() ? std::vector<std::string>() : cat.array_links("CAbil", ab, "BehaviorArray");
+        if (own.empty() || !cat.cloak_drain(own.front())) continue;
+        each_write(up, researched, "Abil", ab, "BehaviorArray", [&](const data::UpgradeEffect& e) {
+            if (e.op != data::UpgradeEffect::Op::Set || e.field_index != "0" || !cat.find("CBehavior", e.value)) return;
+            const auto drain = cat.cloak_drain(e.value);
+            u.cloak_drain = drain ? Fixed::from_double(*drain) : Fixed();
+            u.cloak_free = !drain;
+        });
+    }
+}
+
+void fold_unit_fields(const data::Catalog& cat, const data::UpgradeCatalog& up, const std::string& unit_name,
+                      const std::vector<std::string>& weapons, const std::vector<std::string>& researched, sim::Unit& u,
+                      const std::vector<std::string>& held) {
+    const auto fold = [&](const char* catalog, const std::string& entry, const char* name, Fixed& v) {
+        v = Fixed::from_double(data::fold_upgrade_field(up, researched, catalog, entry, name, v.to_double()));
+    };
+    fold("Unit", unit_name, "LifeRegenRate", u.life_regen);
+    fold("Unit", unit_name, "LifeRegenDelay", u.life_regen_delay);
+    if (const std::string ab = cat.transport_ability(unit_name); !ab.empty()) fold("Abil", ab, "UnloadPeriod", u.unload_period);
+    fold_cloak(cat, up, unit_name, researched, u);
+    if (!weapons.empty())
+        fold_splash_line(cat, up, weapons[0], held, u.splash_line_count, u.splash_line_first, u.splash_line_step,
+                         u.splash_line_from_source);
+    if (weapons.size() >= 2)
+        fold_splash_line(cat, up, weapons[1], held, u.wpn2_area.splash_line_count, u.wpn2_area.splash_line_first,
+                         u.wpn2_area.splash_line_step, u.wpn2_area.splash_line_from_source);
+}
+
+}
+
+Fixed fold_effect_upgrade(const data::UpgradeCatalog& up, const std::vector<std::string>& researched,
+                          const std::string& entry, std::uint8_t field, std::uint8_t index, Fixed base) {
+    if (field > sim::kFieldPeriodCount && upgrade_fields_old()) return base;
+    const double b = base.to_double();
+    double v = b;
+    const auto whole = [&](const char* catalog, const std::string& name) {
+        v = data::fold_upgrade_whole_field(up, researched, catalog, entry, name, b);
+    };
+    switch (field) {
+        case sim::kFieldAreaRadius: whole("Effect", "AreaArray[" + std::to_string(int(index)) + "].Radius"); break;
+        case sim::kFieldPeriodCount: whole("Effect", "PeriodCount"); break;
+        case sim::kFieldHealDrain: whole("Effect", "DrainVitalCostFactor"); break;
+        case sim::kFieldHealRate: whole("Effect", "RechargeVitalRate"); break;
+        case sim::kFieldAutocastRange: whole("Abil", "AutoCastRange"); break;
+        case sim::kFieldIncome:
+            if (!OMC_ENV_ONCE("OMC_INCOME_FIELD_OLD")) whole("Effect", index == 0 ? "Resources[Minerals]" : "Resources[Vespene]");
+            break;
+        case sim::kFieldDamage:
+            if (!spell_damage_fields_old()) whole("Effect", "Amount");
+            break;
+        case sim::kFieldDamageBonus:
+            if (spell_damage_fields_old()) break;
+            each_write(up, researched, "Effect", entry, "AttributeBonus", [&](const data::UpgradeEffect& e) {
+                if (filter_attr_bit(e.field_index) == std::uint32_t(1) << index) v = e.apply(v);
+            });
+            break;
+        case sim::kFieldOffsetX:
+        case sim::kFieldOffsetY:
+            each_write(up, researched, "Effect", entry, "PeriodicOffsetArray", [&](const data::UpgradeEffect& e) {
+                if (offset_slot(e) == index) v = apply_offset(e, field == sim::kFieldOffsetY ? 1 : 0, v);
+            });
+            break;
+        case sim::kFieldOffsetCount:
+            each_write(up, researched, "Effect", entry, "PeriodicOffsetArray", [&](const data::UpgradeEffect& e) {
+                if (const std::size_t k = offset_slot(e); k < 255) v = std::max(v, double(k + 1));
+            });
+            break;
+        default: break;
+    }
+    return v == b ? base : Fixed::from_double(v);
+}
+
+std::unordered_map<std::uint32_t, std::string> upgrade_field_entries(const data::UpgradeCatalog& up) {
+    std::unordered_map<std::uint32_t, std::string> out;
+    for (const std::string& id : up.ids())
+        for (const data::UpgradeEffect& e : up.resolve(id)) {
+            const bool range = e.catalog == "Abil" && e.field == "AutoCastRange" && !upgrade_fields_old();
+            if (!e.entry.empty() && (e.catalog == "Effect" || range)) out[behavior_id_hash(e.entry)] = e.entry;
+        }
+    return out;
+}
+
+Fixed fold_energy_cost(const data::UpgradeCatalog& up, const std::vector<std::string>& researched,
+                       const std::string& abil, Fixed base) {
+    if (upgrade_fields_old()) return base;
+    const double b = base.to_double();
+    double v = data::fold_upgrade_whole_field(up, researched, "Abil", abil, "Cost[0].Vital[Energy]", b);
+    v = data::fold_upgrade_whole_field(up, researched, "Abil", abil, "Cost.Vital[Energy]", v);
+    return v == b ? base : Fixed::from_double(v);
+}
+
+FoldSpan fold_span(const std::vector<std::string>& researched, const std::vector<std::string>* held) {
+    if (!held || held->size() <= researched.size() || std::none_of(held->begin(), held->end(), data::is_script_write)) return {{}, researched};
+    return {{held->begin(), held->end() - std::ptrdiff_t(researched.size())}, *held};
+}
+
+static bool rest_fields_old() { return OMC_ENV_ONCE("OMC_UPGRADE_REST_FIELDS_OLD") != nullptr; }
+
+static double fold_written(const data::UpgradeCatalog& up, const std::vector<std::string>& list, const char* catalog,
+                           const std::string& entry, const char* field, double base) {
+    for (const std::string& id : list)
+        if (up.contains(id) && (data::is_script_write(id) || !rest_fields_old()))
+            for (const data::UpgradeEffect& e : up.resolve(id))
+                if (e.catalog == catalog && e.entry == entry && e.field == field) base = e.apply(base);
+    return base;
+}
+
+double fold_period(const data::Catalog& cat, const data::UpgradeCatalog& up, const std::vector<std::string>& researched,
+                   const std::vector<std::string>& held, const std::string& weapon) {
+    const FoldSpan span = held.size() <= researched.size() || (rest_fields_old() && std::none_of(held.begin(), held.end(), data::is_script_write))
+                              ? FoldSpan{{}, researched}
+                              : FoldSpan{{held.begin(), held.end() - std::ptrdiff_t(researched.size())}, held};
+    const double seed = cat.scalar_num("CWeapon", weapon, "Period").value_or(0.8332);
+    const double was = fold_written(up, span.before, "Weapon", weapon, "Period", seed);
+    const double now = fold_written(up, span.all, "Weapon", weapon, "Period", seed);
+    return was > 0.0 && now > 0.0 ? now / was : 1.0;
+}
+
+bool write_touches(const data::UpgradeCatalog& up, const std::vector<std::string>& list, const char* catalog, const std::string& entry,
+                   const char* field) {
+    return std::any_of(list.begin(), list.end(), [&](const std::string& id) {
+        if (!data::is_script_write(id)) return false;
+        const data::UpgradeEffect& e = up.resolve(id).front();
+        return e.catalog == catalog && e.entry == entry && e.field == field;
+    });
+}
+
+bool set_written_period(const data::Catalog& cat, const data::UpgradeCatalog& up, const FoldSpan& span, const std::vector<std::string>& researched,
+                        const std::string& weapon, Fixed& period) {
+    if (!write_touches(up, researched, "Weapon", weapon, "Period") && !write_touches(up, researched, "Weapon", weapon, "RateMultiplier")) return false;
+    const double whole = fold_written(up, span.all, "Weapon", weapon, "Period", cat.scalar_num("CWeapon", weapon, "Period").value_or(0.8332));
+    double rate = cat.scalar_num("CWeapon", weapon, "RateMultiplier").value_or(1.0);
+    for (const std::string& id : span.all) {
+        if (!up.contains(id)) continue;
+        const data::UpgradeEffect* last = nullptr;
+        for (const data::UpgradeEffect& e : up.resolve(id))
+            if (e.catalog == "Weapon" && e.field == "RateMultiplier" && e.entry == weapon) last = &e;
+        if (last) rate = last->apply(rate);
+    }
+    if (whole <= 0.0 || rate <= 0.0) return false;
+    period = Fixed::from_double(whole) / Fixed::from_double(rate);
+    return true;
+}
+
+static double sight_bonus(const data::Catalog& cat, const data::UpgradeCatalog& up, const std::string& unit, const std::vector<std::string>& list) {
+    std::map<std::string, double> of;
+    for (const core::XmlNode& n : cat.resolved("CUnit", unit))
+        if (n.name == "SightBonus") of[n.attr_or("index", "")] = std::strtod(n.attr_or("value", "0").c_str(), nullptr);
+    double most = 0.0;
+    for (const auto& [index, base] : of) most = std::max(most, base);
+    const double had = most;
+    each_write(up, list, "Unit", unit, "SightBonus", [&](const data::UpgradeEffect& e) {
+        double& v = of[e.field_index];
+        v = e.apply(v);
+    });
+    most = 0.0;
+    for (const auto& [index, now] : of) most = std::max(most, now);
+    return most - had;
+}
+
+static void widen_sight(const data::Catalog& cat, const std::vector<std::string>& weapons, Fixed more, sim::Unit& u) {
+    const auto seen = [&] { return std::max(u.sight - Fixed::from_double(3.5), u.wpn_range); };
+    const Fixed was = seen();
+    u.sight = u.sight + more;
+    if (!weapons.empty() && cat.scalar_num("CWeapon", weapons[0], "MinScanRange").value_or(0.0) <= 0.0) u.acquire_range = u.acquire_range + seen() - was;
+}
+
+static void fold_written_fields(const data::UpgradeCatalog& up, const std::string& unit_name, const std::vector<std::string>& weapons,
+                                const std::vector<std::string>& researched, sim::Unit& u) {
+    if (rest_fields_old() && std::none_of(researched.begin(), researched.end(), data::is_script_write)) return;
+    const auto fold = [&](const char* catalog, const std::string& entry, const char* field, Fixed& v) {
+        const double was = v.to_double(), now = fold_written(up, researched, catalog, entry, field, was);
+        if (now != was) v = Fixed::from_double(now);
+    };
+    fold("Unit", unit_name, "Sight", u.sight);
+    if (u.shields_max.raw() > 0) {
+        fold("Unit", unit_name, "ShieldRegenRate", u.shield_regen_rate);
+        fold("Unit", unit_name, "ShieldRegenDelay", u.shield_regen_delay);
+    }
+    if (!weapons.empty()) fold("Weapon", weapons[0], "MinimumRange", u.wpn_min_range);
+    if (weapons.size() >= 2) fold("Weapon", weapons[1], "MinimumRange", u.wpn2_min_range);
 }
 
 static void fold_unit_upgrades(const data::Catalog& cat, const data::UpgradeCatalog& up, const std::string& unit_name,
-                               const std::vector<std::string>& researched, sim::Unit& u) {
-    std::vector<std::string> weapons;
-    for (const std::string& w : cat.equipped_weapons(unit_name))
-        if (cat.weapon_damage(w)) weapons.push_back(w);
+                               const std::vector<std::string>& researched, sim::Unit& u,
+                               const std::vector<std::string>& held);
+
+void apply_unit_upgrades(const data::Catalog& cat, const data::UpgradeCatalog& up,
+                         const std::string& unit_name, const std::vector<std::string>& researched,
+                         sim::Unit& u, const std::vector<std::string>* held) {
+    if (researched.empty()) return;
+    const bool swapped = u.burrowed_wpn_on && !OMC_ENV_ONCE("OMC_BURROW_UPGRADE_OLD");
+    if (swapped) u.swap_burrow_weapon();
+    fold_unit_upgrades(cat, up, unit_name, researched, u, held && !OMC_ENV_ONCE("OMC_OFFSET_PAIR_OLD") ? *held : researched);
+    if (swapped) u.swap_burrow_weapon();
+    fold_burrowed_weapon(cat, up, researched, u, held);
+    fold_toggled_weapon(cat, up, researched, u, held);
+}
+
+static void fold_unit_upgrades(const data::Catalog& cat, const data::UpgradeCatalog& up, const std::string& unit_name,
+                               const std::vector<std::string>& researched, sim::Unit& u,
+                               const std::vector<std::string>& held) {
+    const std::vector<std::string> weapons = carried_weapons(cat, unit_name, u);
+    const FoldSpan span = fold_span(researched, &held);
 
     auto fold_weapon = [&](const std::string& w, Fixed& dst) {
         auto eff = cat.weapon_damage_effect_id(w);
@@ -142,10 +399,19 @@ static void fold_unit_upgrades(const data::Catalog& cat, const data::UpgradeCata
     if (!weapons.empty()) fold_weapon(weapons[0], u.wpn_damage);
     if (weapons.size() >= 2) fold_weapon(weapons[1], u.wpn2_damage);
 
-    if (!weapons.empty())
-        fold_live_attribute_bonus(cat, up, weapons[0], researched, u.wpn_bonus_attr, u.wpn_bonus_amount);
-    if (weapons.size() >= 2)
-        fold_live_attribute_bonus(cat, up, weapons[1], researched, u.wpn2_bonus_attr, u.wpn2_bonus_amount);
+    const auto fold_bonus = [&](const std::string& w, std::uint32_t& bits, Fixed& amount) {
+        if (span.before.empty()) return fold_live_attribute_bonus(cat, up, w, researched, bits, amount);
+        std::uint32_t was_bits = 0, now_bits = 0;
+        Fixed was, now;
+        weapon_attribute_bonus(cat, w, was_bits, was, &up, &span.before);
+        weapon_attribute_bonus(cat, w, now_bits, now, &up, &span.all);
+        const auto eff = cat.weapon_damage_effect_id(w);
+        if (was_bits == now_bits && was == now && !(eff && write_touches(up, researched, "Effect", *eff, "AttributeBonus"))) return;
+        bits = now_bits;
+        amount = now;
+    };
+    if (!weapons.empty()) fold_bonus(weapons[0], u.wpn_bonus_attr, u.wpn_bonus_amount);
+    if (weapons.size() >= 2) fold_bonus(weapons[1], u.wpn2_bonus_attr, u.wpn2_bonus_amount);
 
     u.armor = Fixed::from_double(fold_field(up, researched, "Unit", unit_name, "LifeArmor",
                                             u.armor.to_double()));
@@ -162,8 +428,10 @@ static void fold_unit_upgrades(const data::Catalog& cat, const data::UpgradeCata
     const double base_life_max = u.hp_max.to_double();
     const double new_life_max = fold_field(up, researched, "Unit", unit_name, "LifeMax", base_life_max);
     if (new_life_max != base_life_max) {
+        const bool living = u.hp.raw() > 0;
         u.hp_max = Fixed::from_double(new_life_max);
         u.hp = u.hp + Fixed::from_double(new_life_max - base_life_max);
+        if (living && u.hp.raw() <= 0 && u.hp_max.raw() > 0) u.hp = std::min(u.hp_max, Fixed::from_int(1));
     }
     u.energy_max = Fixed::from_double(fold_field(up, researched, "Unit", unit_name, "EnergyMax",
                                                  u.energy_max.to_double()));
@@ -176,7 +444,7 @@ static void fold_unit_upgrades(const data::Catalog& cat, const data::UpgradeCata
     const double new_shields_max = fold_field(up, researched, "Unit", unit_name, "ShieldsMax", base_shields_max);
     if (new_shields_max != base_shields_max) {
         u.shields_max = Fixed::from_double(new_shields_max);
-        u.shields = u.shields + Fixed::from_double(new_shields_max - base_shields_max);
+        u.shields = std::max(Fixed(), u.shields + Fixed::from_double(new_shields_max - base_shields_max));
     }
     u.speed_mult_creep = Fixed::from_double(fold_field(up, researched, "Unit", unit_name, "SpeedMultiplierCreep",
                                                        u.speed_mult_creep.to_double()));
@@ -198,8 +466,20 @@ static void fold_unit_upgrades(const data::Catalog& cat, const data::UpgradeCata
             const data::Catalog::Entry* ae = ab.empty() ? nullptr : cat.find("CAbil", ab);
             if (!ae || ae->tag != "CAbilTransport") continue;
             u.cargo_space = int(std::lround(fold_field(up, researched, "Abil", ab, "TotalCargoSpace", double(u.cargo_space))));
+            if (u.cargo_count > 0) u.cargo_count = int(std::lround(fold_field(up, researched, "Abil", ab, "MaxCargoCount", double(u.cargo_count))));
             break;
         }
+    fold_written_fields(up, unit_name, weapons, researched, u);
+    if (!OMC_ENV_ONCE("OMC_SIGHT_BONUS_OLD") && u.sight.raw() > 0)
+        if (const double more = sight_bonus(cat, up, unit_name, span.all) - sight_bonus(cat, up, unit_name, span.before); more != 0.0)
+            widen_sight(cat, weapons, Fixed::from_double(more), u);
+    if (!weapons.empty()) {
+        sim::Unit::WeaponArea first = u.first_area();
+        widen_weapon_area(cat, up, weapons[0], held, first);
+        u.set_first_area(first);
+    }
+    if (weapons.size() >= 2) widen_weapon_area(cat, up, weapons[1], held, u.wpn2_area);
+    if (!upgrade_fields_old()) fold_unit_fields(cat, up, unit_name, weapons, researched, u, held);
     static const bool rate_last_wins = std::getenv("OMC_RATE_LAST_WINS") != nullptr;
     double rate[2] = {0.0, 0.0};
     if (rate_last_wins) {
@@ -217,16 +497,28 @@ static void fold_unit_upgrades(const data::Catalog& cat, const data::UpgradeCata
         for (std::size_t i = 0; i < 2 && i < weapons.size(); ++i) {
             const double seed = cat.scalar_num("CWeapon", weapons[i], "RateMultiplier").value_or(1.0);
             if (seed <= 0.0) continue;
-            double v = seed;
-            for (const std::string& upg : researched) {
-                if (!up.contains(upg)) continue;
-                const data::UpgradeEffect* last = nullptr;
-                for (const data::UpgradeEffect& e : up.resolve(upg))
-                    if (e.catalog == "Weapon" && e.field == "RateMultiplier" && e.entry == weapons[i]) last = &e;
-                if (last) v = last->apply(v);
-            }
-            rate[i] = v / seed;
+            const auto rate_after = [&](const std::vector<std::string>& list) {
+                double v = seed;
+                for (const std::string& upg : list) {
+                    if (!up.contains(upg)) continue;
+                    const data::UpgradeEffect* last = nullptr;
+                    for (const data::UpgradeEffect& e : up.resolve(upg))
+                        if (e.catalog == "Weapon" && e.field == "RateMultiplier" && e.entry == weapons[i]) last = &e;
+                    if (last) v = last->apply(v);
+                }
+                return v;
+            };
+            const double was = rate_after(span.before);
+            rate[i] = was > 0.0 ? rate_after(span.all) / was : 1.0;
         }
+    }
+    for (std::size_t i = 0; i < 2 && i < weapons.size(); ++i) {
+        Fixed& period = i == 0 ? u.wpn_period : u.wpn2_period;
+        if (!rate_last_wins && set_written_period(cat, up, span, researched, weapons[i], period)) {
+            rate[i] = 1.0;
+            continue;
+        }
+        if (const double slower = fold_period(cat, up, researched, held, weapons[i]); slower != 1.0) period = Fixed::from_double(period.to_double() * slower);
     }
     for (double& r : rate)
         if (rate_last_wins) r = r != 0.0 ? 1.0 + r : 1.0;
@@ -237,14 +529,30 @@ static void fold_unit_upgrades(const data::Catalog& cat, const data::UpgradeCata
 }
 
 static UpgradeRevert snapshot_revert(std::uint32_t id, const sim::Unit& u) {
-    return UpgradeRevert{id, u.wpn_damage, u.wpn2_damage, u.armor, u.speed, u.shield_armor,
+    UpgradeRevert r{id, u.wpn_damage, u.wpn2_damage, u.armor, u.speed, u.shield_armor,
                          u.hp_max, u.hp, u.energy_max, u.energy, u.wpn_range, u.wpn2_range,
                          u.wpn_period, u.wpn2_period, u.wpn_bonus_amount, u.shields_max, u.shields,
                          u.acquire_range, u.speed_mult_creep, u.burrow_speed, u.wpn_bonus_attr, u.accel, u.burrowed_wpn, u.toggle_wpn};
+    r.life_regen = u.life_regen;
+    r.life_regen_delay = u.life_regen_delay;
+    r.unload_period = u.unload_period;
+    r.cloak_drain = u.cloak_drain;
+    r.cloak_free = u.cloak_free;
+    r.area = u.first_area();
+    r.wpn2_area = u.wpn2_area;
+    r.rest = {u.sight, u.shield_regen_rate, u.shield_regen_delay, u.wpn_min_range, u.wpn2_min_range};
+    r.cargo = {u.cargo_space, u.cargo_count};
+    return r;
+}
+static bool line_differs(const sim::Unit::WeaponArea& a, const sim::Unit::WeaponArea& b) {
+    return a.splash_line_count != b.splash_line_count || a.splash_line_first != b.splash_line_first ||
+           a.splash_line_step != b.splash_line_step || a.splash_inner != b.splash_inner || a.splash_mid != b.splash_mid ||
+           a.splash_outer != b.splash_outer || a.splash_line_radius != b.splash_line_radius || a.arc_radius[0] != b.arc_radius[0] ||
+           a.arc_radius[1] != b.arc_radius[1];
 }
 static bool block_differs(const sim::Unit::BurrowWeapon& a, const sim::Unit::BurrowWeapon& b) {
     return a.damage != b.damage || a.period != b.period || a.range != b.range || a.acquire != b.acquire ||
-           a.bonus_attr != b.bonus_attr || a.bonus_amount != b.bonus_amount;
+           a.bonus_attr != b.bonus_attr || a.bonus_amount != b.bonus_amount || line_differs(a.area, b.area);
 }
 static bool revert_differs(const UpgradeRevert& r, const sim::Unit& u) {
     return r.wpn_damage != u.wpn_damage || r.wpn2_damage != u.wpn2_damage || r.armor != u.armor ||
@@ -256,7 +564,64 @@ static bool revert_differs(const UpgradeRevert& r, const sim::Unit& u) {
            r.shields_max != u.shields_max || r.shields != u.shields || r.acquire_range != u.acquire_range ||
            r.speed_mult_creep != u.speed_mult_creep || r.burrow_speed != u.burrow_speed ||
            r.accel != u.accel || block_differs(r.burrowed_wpn, u.burrowed_wpn) ||
-           block_differs(r.toggle_wpn, u.toggle_wpn);
+           block_differs(r.toggle_wpn, u.toggle_wpn) || r.life_regen != u.life_regen ||
+           r.life_regen_delay != u.life_regen_delay || r.unload_period != u.unload_period ||
+           r.cloak_drain != u.cloak_drain || r.cloak_free != u.cloak_free ||
+           line_differs(r.area, u.first_area()) || line_differs(r.wpn2_area, u.wpn2_area) ||
+           r.cargo != std::array<std::int32_t, 2>{u.cargo_space, u.cargo_count} ||
+           r.rest != std::array<Fixed, 5>{u.sight, u.shield_regen_rate, u.shield_regen_delay, u.wpn_min_range, u.wpn2_min_range};
+}
+
+static bool owner_writes_old() { return OMC_ENV_ONCE("OMC_OWNER_WRITES_OLD") != nullptr; }
+
+static std::vector<std::string> untaken_upgrades(const data::UpgradeCatalog& up, const std::vector<std::string>& list,
+                                                 std::vector<std::string>& held, std::vector<std::string> before = {}) {
+    std::vector<std::string> out;
+    const auto more_held = [&](const std::string& id) {
+        before.push_back(id);
+        return std::count(held.begin(), held.end(), id) >= std::count(before.begin(), before.end(), id);
+    };
+    const auto last_write = [&](const std::string& reference) {
+        for (std::size_t k = held.size(); k-- > 0;)
+            if (data::is_script_write(held[k]) && data::script_write_reference(held[k]) == reference) return k;
+        return held.size();
+    };
+    for (const std::string& id : list) {
+        const auto taken = std::find(held.begin(), held.end(), id);
+        if (data::is_script_write(id)) {
+            const std::string reference = data::script_write_reference(id);
+            for (std::size_t k; (k = last_write(reference)) < held.size();) held.erase(held.begin() + std::ptrdiff_t(k));
+        } else if (more_held(id) && taken != held.end()) {
+            if (!up.contains(id)) continue;
+            const std::size_t at = std::size_t(taken - held.begin());
+            std::vector<std::pair<std::string, std::string>> lost;
+            for (const data::UpgradeEffect& e : up.resolve(id)) {
+                const std::size_t k = last_write(e.reference);
+                if (k >= held.size() || k < at || !e.is_numeric()) continue;
+                if (std::none_of(lost.begin(), lost.end(), [&](const auto& l) { return l.first == e.reference; }))
+                    lost.emplace_back(e.reference, data::script_write_value(held[k]));
+            }
+            if (lost.empty()) continue;
+            held.erase(taken);
+            held.push_back(id);
+            for (const auto& [reference, value] : lost) {
+                data::UpgradeEffect start;
+                start.value = value;
+                double v = start.numeric_value();
+                for (std::size_t k = last_write(reference) + 1; k < held.size(); ++k)
+                    if (up.contains(held[k]))
+                        for (const data::UpgradeEffect& e : up.resolve(held[k]))
+                            if (e.reference == reference) v = e.apply(v);
+                char text[48];
+                std::snprintf(text, sizeof text, "%.12g", v);
+                out.push_back(data::script_write_id(0, reference, text));
+            }
+            continue;
+        }
+        held.push_back(id);
+        out.push_back(id);
+    }
+    return out;
 }
 
 std::size_t apply_upgrade_to_live(sim::World& w, const data::Catalog& cat,
@@ -267,15 +632,37 @@ std::size_t apply_upgrade_to_live(sim::World& w, const data::Catalog& cat,
     std::size_t pushed = 0;
     const std::vector<std::string>& list = w.researched(player);
     const auto at = std::find(list.begin(), list.end(), upgrade_id);
-    const std::uint32_t idx = at == list.end() ? 0xFFFFFFFFu : std::uint32_t(at - list.begin());
+    const std::uint32_t idx = at == list.end() ? 0xFFFFFFFFu : sim::RuleAccess::upgrade_place(w, player, std::size_t(at - list.begin()));
+    std::vector<std::string> held(list.begin(), at == list.end() ? at : at + 1);
+    if (at == list.end()) held.push_back(upgrade_id);
     for (std::uint32_t id = 0; units && id < w.units().size(); ++id) {
         sim::Unit& u = w.unit(id);
         if (!u.alive || u.player != player || u.catalog_id.empty()) continue;
+        std::vector<std::string> fresh = just;
+        std::vector<std::string> whole;
+        if (u.upgrades_named && !owner_writes_old()) {
+            whole = u.upgrades_held;
+            fresh = untaken_upgrades(up, just, u.upgrades_held);
+            whole.insert(whole.end(), fresh.begin(), fresh.end());
+            if (fresh.empty()) {
+                if (u.upgrades_folded == idx) u.upgrades_folded = idx + 1;
+                continue;
+            }
+        } else if (u.upgrades_named) {
+            if (std::find(u.upgrades_held.begin(), u.upgrades_held.end(), upgrade_id) != u.upgrades_held.end()) {
+                if (u.upgrades_folded == idx) u.upgrades_folded = idx + 1;
+                continue;
+            }
+            u.upgrades_held.push_back(upgrade_id);
+        }
         const UpgradeRevert pre = snapshot_revert(id, u);
-        apply_unit_upgrades(cat, up, u.catalog_id, just, u);
+        apply_unit_upgrades(cat, up, u.catalog_id, fresh, u, whole.empty() ? &held : &whole);
         if (u.upgrades_folded == idx) u.upgrades_folded = idx + 1;
-        if (revert && revert_differs(pre, u)) {
+        const std::shared_ptr<const sim::Unit> armed = switch_weapons(cat, up, held, u, &w);
+        if (armed) w.assign_weapon_side_fx(u);
+        if (revert && (armed || revert_differs(pre, u))) {
             revert->push_back(pre);
+            revert->back().armed = armed;
             ++pushed;
         }
     }
@@ -306,17 +693,57 @@ std::size_t apply_upgrade_to_live(sim::World& w, const data::Catalog& cat,
 bool fold_unit_lagging(const sim::World& w, const data::Catalog& cat, const data::UpgradeCatalog& up, sim::Unit& u) {
     if (!u.alive || u.player < 0 || u.catalog_id.empty()) return false;
     const std::vector<std::string>& list = w.researched(u.player);
-    if (u.upgrades_folded >= list.size()) return false;
-    const std::vector<std::string> rest(list.begin() + std::ptrdiff_t(u.upgrades_folded), list.end());
-    apply_unit_upgrades(cat, up, u.catalog_id, rest, u);
-    u.upgrades_folded = std::uint32_t(list.size());
+    const std::uint32_t level = sim::RuleAccess::upgrade_level(w, u.player);
+    if (u.upgrades_owed) {
+        std::vector<std::string>& held = u.upgrades_held;
+        const std::vector<std::string> done(list.begin(), list.begin() + std::ptrdiff_t(sim::RuleAccess::upgrades_below(w, u.player, u.upgrades_folded)));
+        const auto missing = [](const std::vector<std::string>& from, const std::vector<std::string>& in) {
+            std::vector<std::string> out;
+            std::vector<std::string> spare = in;
+            for (const std::string& id : from) {
+                const auto at = std::find(spare.begin(), spare.end(), id);
+                if (at == spare.end()) out.push_back(id);
+                else spare.erase(at);
+            }
+            return out;
+        };
+        const std::vector<std::string> owed = missing(held, done), more = missing(done, held);
+        held.insert(held.end(), more.begin(), more.end());
+        apply_unit_upgrades(cat, up, u.catalog_id, owed, u, &held);
+        u.upgrades_owed = false;
+    }
+    if (u.upgrades_folded >= level) return switch_weapons(cat, up, list, u, &w) != nullptr;
+    std::vector<std::string> rest(list.begin() + std::ptrdiff_t(sim::RuleAccess::upgrades_below(w, u.player, u.upgrades_folded)), list.end());
+    if (u.upgrades_named && !owner_writes_old()) {
+        std::vector<std::string> whole = u.upgrades_held;
+        rest = untaken_upgrades(up, rest, u.upgrades_held, {list.begin(), list.end() - std::ptrdiff_t(rest.size())});
+        whole.insert(whole.end(), rest.begin(), rest.end());
+        apply_unit_upgrades(cat, up, u.catalog_id, rest, u, &whole);
+        switch_weapons(cat, up, list, u, &w);
+        u.upgrades_folded = level;
+        return true;
+    }
+    if (u.upgrades_named) {
+        std::vector<std::string>& held = u.upgrades_held;
+        rest.erase(std::remove_if(rest.begin(), rest.end(), [&held](const std::string& id) { return std::find(held.begin(), held.end(), id) != held.end(); }),
+                   rest.end());
+        held.insert(held.end(), rest.begin(), rest.end());
+    }
+    apply_unit_upgrades(cat, up, u.catalog_id, rest, u, &list);
+    switch_weapons(cat, up, list, u, &w);
+    u.upgrades_folded = level;
     return true;
 }
 
 std::size_t fold_lagging_upgrades(sim::World& w, const data::Catalog& cat, const data::UpgradeCatalog& up) {
     std::size_t folded = 0;
     for (std::uint32_t id = 0; id < w.units().size(); ++id)
-        if (fold_unit_lagging(w, cat, up, w.unit(id))) ++folded;
+    {
+        const std::string first = w.units()[id].wpn_id, second = w.units()[id].wpn2_id;
+        if (!fold_unit_lagging(w, cat, up, w.unit(id))) continue;
+        ++folded;
+        if (w.units()[id].wpn_id != first || w.units()[id].wpn2_id != second) w.assign_weapon_side_fx(w.unit(id));
+    }
     return folded;
 }
 
@@ -326,6 +753,11 @@ void revert_live_upgrade(sim::World& w, std::vector<UpgradeRevert>& revert, std:
         revert.pop_back();
         if (r.unit_id >= w.units().size()) continue;
         sim::Unit& u = w.unit(r.unit_id);
+        if (r.armed) {
+            copy_weapons(*r.armed, u);
+            u.wpn_switched = r.armed->wpn_switched;
+            w.assign_weapon_side_fx(u);
+        }
         u.wpn_damage = r.wpn_damage;
         u.wpn2_damage = r.wpn2_damage;
         u.armor = r.armor;
@@ -350,6 +782,21 @@ void revert_live_upgrade(sim::World& w, std::vector<UpgradeRevert>& revert, std:
         u.accel = r.accel;
         u.burrowed_wpn = r.burrowed_wpn;
         u.toggle_wpn = r.toggle_wpn;
+        u.life_regen = r.life_regen;
+        u.life_regen_delay = r.life_regen_delay;
+        u.unload_period = r.unload_period;
+        u.cloak_drain = r.cloak_drain;
+        u.cloak_free = r.cloak_free;
+        u.set_first_area(r.area);
+        u.wpn2_area = r.wpn2_area;
+        u.sight = r.rest[0];
+        u.shield_regen_rate = r.rest[1];
+        u.shield_regen_delay = r.rest[2];
+        u.wpn_min_range = r.rest[3];
+        u.wpn2_min_range = r.rest[4];
+        if (OMC_ENV_ONCE("OMC_CARGO_REVERT_OLD")) continue;
+        u.cargo_space = r.cargo[0];
+        u.cargo_count = r.cargo[1];
     }
 }
 
@@ -459,6 +906,7 @@ sim::Unit make_unit_upgraded(const data::Catalog& cat, const data::UpgradeCatalo
                              const std::vector<std::string>& researched) {
     sim::Unit u = make_unit(cat, unit_id, player);
     apply_unit_upgrades(cat, up, unit_id, researched, u);
+    switch_weapons(cat, up, researched, u);
     return u;
 }
 

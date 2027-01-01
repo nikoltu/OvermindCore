@@ -15,9 +15,9 @@ int fog_body_state(int player, int state, bool type_hidden) {
 std::array<float, 3> unit_draw_scale(const data::Catalog* cat, const std::string& id) {
     if (!cat) return {1.0f, 1.0f, 1.0f};
     static const bool off = std::getenv("OMC_NO_MODEL_SCALE") != nullptr;
-    static const data::Catalog* cached_for = nullptr;
+    static std::uint64_t cached_for = 0;
     static std::unordered_map<std::string, std::array<float, 3>> cache;
-    if (cached_for != cat) { cache.clear(); cached_for = cat; }
+    if (cached_for != cat->data_stamp()) { cache.clear(); cached_for = cat->data_stamp(); }
     const auto it = cache.find(id);
     if (it != cache.end()) return it->second;
     std::array<float, 3> s = cat->unit_render_scale(data::unit_actor_id(*cat, id));
@@ -105,12 +105,16 @@ const std::array<IconAtlas::Icon, 9>& border_pieces(const std::string& key, cons
     return cache.emplace(key, std::move(pc)).first->second;
 }
 
-static std::array<int, 16> g_map_team_slot = {-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
+static std::array<std::atomic<int>, 16> g_map_team_slot = {-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
 void set_map_team_slots(const std::array<int, 16>& slots) {
-    g_map_team_slot = slots;
-    if (std::getenv("OMC_NO_MAP_TEAM_COLOR")) g_map_team_slot.fill(-1);
+    const bool none = std::getenv("OMC_NO_MAP_TEAM_COLOR") != nullptr;
+    for (std::size_t i = 0; i < slots.size(); ++i) g_map_team_slot[i] = none ? -1 : slots[i];
 }
-std::array<int, 16> map_team_slots() { return g_map_team_slot; }
+std::array<int, 16> map_team_slots() {
+    std::array<int, 16> out;
+    for (std::size_t i = 0; i < out.size(); ++i) out[i] = g_map_team_slot[i];
+    return out;
+}
 static int team_slot_of(int player) {
     if (player < 0) return 0;
     if (player < 16 && g_map_team_slot[std::size_t(player)] >= 0) return g_map_team_slot[std::size_t(player)];
@@ -118,6 +122,19 @@ static int team_slot_of(int player) {
 }
 
 AllianceTint g_alliance_tint;
+
+data::Catalog::OverrideColor blind_colour(SideColour side) {
+    static constexpr float kRgb[4][3] = {{20, 70, 240}, {20, 150, 240}, {255, 140, 20}, {120, 180, 240}};
+    data::Catalog::OverrideColor c;
+    for (std::size_t k = 0; k < 3; ++k) c.diffuse[k] = c.selected[k] = kRgb[std::size_t(side)][k] / 255.0f;
+    c.set = true;
+    return c;
+}
+
+std::array<int, 3> grid_colour(bool ok) {
+    if (player_options().color_blind) return ok ? std::array<int, 3>{20, 150, 240} : std::array<int, 3>{255, 140, 20};
+    return {ok ? 60 : 225, ok ? 215 : 60, 60};
+}
 
 static const data::Catalog::OverrideColor* alliance_override(const data::Catalog* cat, int player) {
     const AllianceTint& t = g_alliance_tint;
@@ -139,11 +156,11 @@ std::array<float, 4> team_colour_for(const data::Catalog* cat, int player, bool 
     if (player < 0 && !(cat && neutral_slot)) return {0, 0, 0, -1.0f};
     if (player < 0) selected = false;
     if (cat) {
-        static const data::Catalog* cached_for = nullptr;
+        static std::uint64_t cached_for = 0;
         static std::vector<data::TeamColor> palette;
-        if (cached_for != cat) {
+        if (cached_for != cat->data_stamp()) {
             palette = data::team_colors(*cat);
-            cached_for = cat;
+            cached_for = cat->data_stamp();
         }
         for (const data::TeamColor& tc : palette)
             if (tc.slot == team_slot_of(player)) {
@@ -158,11 +175,11 @@ std::array<float, 4> team_emissive_for(const data::Catalog* cat, int player) {
     static const bool kNoTeamEmissive = std::getenv("OMC_NO_TEAM_EMISSIVE") != nullptr;
     if (!cat || kNoTeamEmissive) return {0, 0, 0, -1.0f};
     if (const data::Catalog::OverrideColor* oc = alliance_override(cat, player)) return {oc->emissive[0], oc->emissive[1], oc->emissive[2], 1.0f};
-    static const data::Catalog* cached_for = nullptr;
+    static std::uint64_t cached_for = 0;
     static std::vector<data::TeamColor> palette;
-    if (cached_for != cat) {
+    if (cached_for != cat->data_stamp()) {
         palette = data::team_colors(*cat);
-        cached_for = cat;
+        cached_for = cat->data_stamp();
     }
     const int slot = team_slot_of(player);
     for (const data::TeamColor& tc : palette)
@@ -173,11 +190,11 @@ std::array<float, 4> team_emissive_for(const data::Catalog* cat, int player) {
 std::array<std::uint8_t, 3> minimap_attacked_rgb(const data::Catalog* cat, int player) {
     std::array<std::uint8_t, 3> out = {255, 0, 0};
     if (!cat) return out;
-    static const data::Catalog* cached_for = nullptr;
+    static std::uint64_t cached_for = 0;
     static std::vector<data::TeamColor> palette;
-    if (cached_for != cat) {
+    if (cached_for != cat->data_stamp()) {
         palette = data::team_colors(*cat);
-        cached_for = cat;
+        cached_for = cat->data_stamp();
     }
     static const bool kOldSlot = std::getenv("OMC_MINIMAP_FLASH_SLOT_OLD") != nullptr;
     const int slot = kOldSlot ? player + 1 : team_slot_of(player);
@@ -192,21 +209,6 @@ std::array<std::uint8_t, 3> minimap_attacked_rgb(const data::Catalog* cat, int p
 bool card_route_old() {
     static const bool v = std::getenv("OMC_CARD_ROUTE_OLD") != nullptr;
     return v;
-}
-
-bool is_repair_ability(const data::Catalog& cat, const std::string& abil) {
-    const data::Catalog::Entry* e = cat.find("CAbil", abil);
-    if (!e || e->tag != "CAbilEffectTarget") return false;
-    bool smart = false, autocast = false;
-    for (const core::XmlNode& n : cat.resolved("CAbil", abil)) {
-        if (n.name == "Effect" || n.name == "EffectArray") return false;
-        if (n.name == "Flags" || n.name == "FlagArray") {
-            const std::string idx = n.attr_or("index", "");
-            if (idx == "Smart") smart = n.attr_or("value", "") == "1";
-            if (idx == "AutoCast") autocast = n.attr_or("value", "") == "1";
-        }
-    }
-    return smart && autocast;
 }
 
 bool keep_layer_anims(formats::Model& mesh, const formats::Model& model, int seq) {

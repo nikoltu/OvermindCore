@@ -3,6 +3,10 @@
 #include <cstdint>
 #include <vector>
 
+namespace omc::app {
+struct MatchBytes;
+}
+
 namespace omc::sim {
 
 class World;
@@ -24,6 +28,7 @@ struct PlayerScore {
 };
 
 class ScoreKeeper {
+    friend struct app::MatchBytes;
 public:
     template <typename IsStructure>
     void observe(const World& world, IsStructure is_structure);

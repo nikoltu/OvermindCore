@@ -25,6 +25,7 @@
 #include "omc/render/gpu_prof.hpp"
 #include "omc/render/light_rig.hpp"
 #include "omc/render/scene.hpp"
+#include "omc/render/shadow_fit.hpp"
 #include "omc/render/vk_helpers.hpp"
 #include "omc/render/vk_raii.hpp"
 #include "mesh_build.hpp"
@@ -52,6 +53,7 @@ struct DecodedTexture;
 struct SceneTargets {
     Image color, copy, ldr, depth, depth_copy, bloom_a, bloom_b, bloom_c;
     std::uint64_t generation = 0;
+    int drawing = 0;
     std::chrono::steady_clock::time_point used{};
     bool filled() const { return color.img.get() != VK_NULL_HANDLE; }
     void clear();
@@ -60,10 +62,14 @@ struct SceneTargets {
 struct BlendedDraw;
 struct FrameRecord;
 struct TonemapPC;
+struct PixelShot;
+enum class PixelPass : std::uint8_t;
+enum class PixelBlend : std::uint32_t;
 
 class SceneRenderer {
 public:
     FramePoses& frame_poses() { return scratch_.poses; }
+    std::unordered_set<std::uint64_t>& particle_models() { return scratch_.particle_models; }
     struct ParticleVertex {
         float pos[3];
         float uv[2];
@@ -151,6 +157,8 @@ public:
     std::size_t cached_splats() const { return meshes_.splats.size(); }
     std::size_t cached_textures() const { return textures_.pictures.size() - textures_.free_slots.size(); }
     bool preload_model_textures(const formats::Model& m, std::size_t byte_budget);
+    bool upload_pictures(const formats::Model& m, std::size_t& bytes, PictureSlice& slice);
+    std::size_t upload_mesh(const formats::Model& m, std::uint64_t version);
 
     SceneRenderer(VkPhysicalDevice pd, VkDevice dev, VkQueue queue, uint32_t gfx_family,
                   uint32_t width, uint32_t height, VkFormat ldr_format,
@@ -177,6 +185,7 @@ public:
     uint32_t shadow_culled() const { return scratch_.shadow_culled; }
     static void apply_environment(Tunables& tun, const data::EnvLight& env);
     const Tunables& tunables() const { return tun_; }
+    void restore(const Tunables& kept) { tun_ = kept; }
 
     int resolve_texture(const formats::Model& m, int material, const char* usage, int def) { return textures_.resolve(gpu_, uploads_, m, material, usage, def); }
     int default_white() const { return textures_.white; }
@@ -196,6 +205,13 @@ public:
     Vec3 aabb_min() const { return scratch_.aabb_min; }
     Vec3 aabb_max() const { return scratch_.aabb_max; }
 
+    struct WindowPicture {
+        VkFramebuffer frame = VK_NULL_HANDLE;
+        VkImage image = VK_NULL_HANDLE;
+    };
+    Unique<VkFramebuffer> window_frame(VkImageView view, std::uint32_t w, std::uint32_t h) const;
+    void show_in(const WindowPicture& to) { window_ = to; }
+    VkImage light_image() const { return targets_.color.img.get(); }
     VkImage ldr_image() const { return targets_.ldr.img.get(); }
     VkFormat ldr_format() const { return targets_.ldr_format; }
     uint32_t width() const { return targets_.width; }
@@ -206,16 +222,19 @@ public:
 private:
     GpuContext gpu_;
     RenderTargets targets_;
+    VolumeSums volume_sums_;
     ScenePipelines pipes_;
 
     bool boxed_without_pose(const SceneInstance& inst);
     std::array<Vec3, 2> still_box(const SceneInstance& inst);
     std::array<Vec3, 2> rough_box(const SceneInstance& inst);
+    void find_lamps(const std::vector<const SceneInstance*>& lit);
     std::array<Vec3, 2> posed_box(const SceneInstance& inst);
     bool moves_past_box(const SceneInstance& inst) const;
     std::array<Vec3, 2> farthest_box(const SceneInstance& inst);
     std::array<Vec3, 2> moved_box(const SceneInstance& inst);
     void want_moved(const std::vector<const SceneInstance*>& live, const std::vector<std::size_t>& which);
+    float drawn_time(const SceneInstance& inst);
     void settle_boxes(const std::vector<const SceneInstance*>& live, const std::vector<std::size_t>& which);
     Tunables tun_;
 
@@ -224,12 +243,16 @@ private:
     void drop_unused(const std::vector<const SceneInstance*>& live);
 
     void sync_live_quality();
+    int texture_cut() const;
+    void follow_texture_level();
     void set_shadow_dim(uint32_t dim);
     void set_terrain_quality(std::uint8_t q);
 
     TextureCache textures_;
     MeshCache meshes_;
     ShadowMap shadow_, lamps_;
+    std::array<std::uint64_t, 4> lamp_holds_{};
+    HeldShadowBox shadow_box_;
     ShadowStill still_;
     FogTextures fog_;
     FrameSlots slots_;
@@ -250,8 +273,11 @@ private:
     void record_globals(FrameRecord& fr);
     void cull_instances(FrameRecord& fr);
     bool instance_shows(const FrameRecord& fr, std::size_t i, bool displacing);
-    void fill_draw_fx(FrameRecord& fr, std::size_t i, std::size_t d, const SceneMesh& mesh, bool ext_free);
+    void fill_draw_fx(const FrameRecord& fr, FxAsk& ask, FxPart& part, std::size_t d) const;
+    void take_fx_parts(FrameRecord& fr);
     void fill_fx_records(FrameRecord& fr);
+    void share_fx_rows(const std::vector<const SceneInstance*>& live);
+    void fill_light_lists(FrameRecord& fr);
     void upload_records(FrameRecord& fr);
     VkDescriptorSet old_bone_set(FrameRecord& fr, std::size_t& bidx, const std::vector<float>& flat);
     void upload_bones_old(FrameRecord& fr);
@@ -269,16 +295,33 @@ private:
     bool caster_still(const SceneInstance& inst);
     void draw_planned(const FrameRecord& fr, ShadowPass& pass, bool moving, bool still);
     void open_shadow(const FrameRecord& fr, VkFramebuffer to);
+    void open_shadow_part(const FrameRecord& fr, const VkRect2D& part);
+    VkRect2D caster_texels(const FrameRecord& fr, const ShadowPass& pass, const ShadowLater& l);
+    VkRect2D shadow_part(const FrameRecord& fr, ShadowPass& pass);
     StillPlan::Step plan_still(FrameRecord& fr, ShadowPass& pass);
     void record_shadow(FrameRecord& fr);
     void fit_lamp_map();
     void lamp_globals(FrameRecord& fr, const std::vector<FrameLight>& lights, std::size_t count);
     void record_lamp_shadows(FrameRecord& fr);
-    void begin_lit_pass(FrameRecord& fr);
+    void begin_lit_pass(FrameRecord& fr, const std::vector<std::size_t>& order);
+    void set_lit_state(FrameRecord& fr);
+    bool rows_stand(const SceneInstance& inst, SceneMesh& mesh);
+    bool commands_stand(const SceneInstance& inst, SceneMesh& mesh);
+    std::uint64_t kept_key(const FrameRecord& fr, std::size_t i, const SceneMesh& mesh);
+    void fill_draw_rows(FrameRecord& fr);
+    void plan_kept(FrameRecord& fr, const std::vector<std::size_t>& order);
+    void begin_part(const FrameRecord& fr, VkCommandBuffer cmd, bool again);
+    void open_part(FrameRecord& fr);
+    void close_part(FrameRecord& fr);
+    void end_parts(FrameRecord& fr);
+    void draw_kept(FrameRecord& fr, std::size_t i);
     void draw_opaque(FrameRecord& fr, std::size_t i);
+    const std::vector<std::size_t>& parts_from_front(const FrameRecord& fr, std::size_t i, const SceneMesh& mesh);
+    const std::vector<std::size_t>& things_from_front(const FrameRecord& fr, bool grouped);
     void bind_opaque(const FrameRecord& fr, std::size_t i);
     void draw_solid(FrameRecord& fr, std::size_t i, std::size_t d, const float mpc[4], VkPipeline want);
     void draw_cutouts(FrameRecord& fr);
+    void record_backdrop(FrameRecord& fr);
     void record_opaque(FrameRecord& fr);
     void record_ground(FrameRecord& fr);
     void copy_depth(const FrameRecord& fr);
@@ -286,12 +329,17 @@ private:
     void record_ssao(const FrameRecord& fr);
     void copy_colour(const FrameRecord& fr);
     void record_copies(FrameRecord& fr);
-    void copy_for_displacers(const FrameRecord& fr);
+    void copy_for_displacers(FrameRecord& fr);
+    void find_volumes(FrameRecord& fr);
+    void record_volumes(const FrameRecord& fr);
+    void push_volume(const FrameRecord& fr, std::size_t slot, std::size_t draw);
+    void draw_volume(const FrameRecord& fr, std::size_t inst, std::size_t draw);
     bool displaces(const FrameRecord& fr, const BlendedDraw& d);
     bool additive_light(const FrameRecord& fr, const BlendedDraw& d);
     void order_blended(FrameRecord& fr);
     void draw_blended(FrameRecord& fr, const BlendedDraw& bd, VkPipeline& bound, bool depth_only = false);
     bool depth_first_light(const FrameRecord& fr, const BlendedDraw& bd);
+    void draw_blended_list(FrameRecord& fr, bool backdrop);
     void record_blended(FrameRecord& fr);
     void post_view_constants(const FrameRecord& fr, TonemapPC& tm);
     void depth_for_reading(const FrameRecord& fr);
@@ -299,6 +347,11 @@ private:
     void draw_bloom_step(VkCommandBuffer cmd, const BloomStep& st);
     void record_bloom(const FrameRecord& fr, TonemapPC& tm);
     void record_tonemap(const FrameRecord& fr, const TonemapPC& tm);
+    WindowPicture window_;
+    void tap_mesh(const FrameRecord& fr, PixelPass pass, PixelBlend blend, std::size_t i, std::size_t d, const float* push);
+    void tap_surface(const FrameRecord& fr, PixelPass pass, PixelBlend blend, std::size_t i, std::size_t d, const float team[4], const float mat[4]);
+    void tap_particles(const FrameRecord& fr, std::size_t g, const float push[32]);
+    void record_pixel_ids(const FrameRecord& fr, PixelShot& shot);
 
     UploadQueue uploads_;
     FrameRing frames_;

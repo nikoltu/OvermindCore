@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 
+#include "omc/app/player_options.hpp"
 #include "omc/app/ui_hotkeys.hpp"
 #include "omc/data/catalog.hpp"
 
@@ -19,11 +20,21 @@ void MeleeGame::steal_control_groups(int keep) {
 }
 
 bool MeleeGame::hud_selection_on_button(const HudPress& p) {
+    if (p.id == HudButtonId::Portrait) {
+        float cx = 0.0f, cy = 0.0f;
+        if (p.left && selection_centre(cx, cy)) camera_.go_to(ctx_, cx, cy, player_options().smart_pan);
+        return p.left;
+    }
     const int i = int(p.id);
     if (i < int(HudButtonId::Group0) || i > int(HudButtonId::Group9)) return false;
     const int slot = i - int(HudButtonId::Group0);
     if (p.left) {
         const std::vector<std::uint32_t> g = groups_.recall(slot);
+        if (!touch_groups_old() && pointer_.touch_on && !selection_.empty() && (g.empty() || p.shift)) {
+            if (g.empty()) set_control_group(slot, selection_);
+            else groups_.append(slot, selection_);
+            return true;
+        }
         if (g.empty()) return false;
         set_selection(g);
         recall_double_tap(slot);

@@ -66,6 +66,7 @@ void HudView::draw_group_count(const MatchContext& ctx, HudPass& pass, const cha
 void HudView::draw_control_groups(const MatchContext& ctx, HudPass& pass) {
     group_buttons.clear();
     empty_group_tab = HudRect{0, 0, 0, 0};
+    empty_group_slot = 1;
     if (ctx.cfg.human_player < 0 || !ctx.store || !ctx.cat || !pass.console.authored || pass.presentation.hides(UiFrame::ControlGroups) ||
         !pass.console.authored->control_group.ok())
         return;
@@ -82,13 +83,19 @@ void HudView::draw_control_groups(const MatchContext& ctx, HudPass& pass) {
     for (int slot : order)
         if (!pass.groups.recall(slot).empty()) any_group = true;
     const bool bare_tab = !any_group && !OMC_ENV_ONCE("OMC_NO_EMPTY_GROUP_TAB");
+    const bool offer = !touch_groups_old() && pass.content.selection_owned > 0 && !OMC_ENV_ONCE("OMC_NO_EMPTY_GROUP_TAB");
+    if (offer)
+        for (int k = 9; k >= 0; --k)
+            if (pass.groups.recall(order[k]).empty()) empty_group_slot = order[k];
     for (int slot : order) {
         const std::vector<std::uint32_t> ids = pass.groups.recall(slot);
-        if (ids.empty() && bare_tab && slot == 1) {
+        if (ids.empty() && (bare_tab || offer) && slot == empty_group_slot && !(offer && empty_group_tab.w() > 0)) {
+            if (offer && bx + kGroupW > panel.x1 + 0.5f) break;
             const int rx0 = int(bx * sc + 0.5), ry0 = int(by * sc + 0.5), rx1 = int((bx + kGroupW) * sc + 0.5), ry1 = int((by + kGroupH) * sc + 0.5);
             if (have_normal) pen.icon(icons.get(*ctx.store, normal.c_str()), rx0, ry0, rx1, ry1);
             empty_group_tab = HudRect{rx0, ry0, rx1, ry1};
-            draw_group_index(ctx, pass, "1", bx, by);
+            draw_group_index(ctx, pass, std::to_string(slot).c_str(), bx, by);
+            if (offer) bx += step;
             continue;
         }
         if (ids.empty()) continue;
@@ -137,6 +144,9 @@ void HudView::draw_alerts(const MatchContext& ctx, HudPass& pass) {
             if (it->count > 1) item.text += " x" + std::to_string(it->count);
             item.icon = it->icon;
             item.ttl = it->ttl;
+            item.has_target = it->has_target;
+            item.tx = it->tx;
+            item.ty = it->ty;
             item.rect = {int(panel.x0 * sc + 0.5), int(iy * sc + 0.5), int(panel.x1 * sc + 0.5), int((iy + item_h) * sc + 0.5)};
             const float ix = panel.x0 + 10.0f, icy = iy + item_h * 0.5f;
             if (!item.icon.empty())

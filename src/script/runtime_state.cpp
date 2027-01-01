@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <cstdlib>
 
 #include "omc/script/runtime.hpp"
 
@@ -65,7 +66,17 @@ std::unordered_map<std::uint32_t, std::int64_t> read_ticks(StateReader& r) {
 
 }
 
+bool state_keeps_diaries() {
+    static const bool old = std::getenv("OMC_STATE_DIARY_OLD") != nullptr;
+    return old;
+}
+
 bool ScriptRuntime::write_state(StateWriter& w, std::string& error) const {
+    [[maybe_unused]] const auto& [
+        vm_, regs_, order_, triggers_, timers_, timeline_, external_, external_hits_, external_misses_, global_table_, local_tables_,
+        point_lookup_, object_roots_, thread_trigger_, queue_owner_, queue_owner_frames_, queue_paused_, queue_, last_timer_, rng_,
+        started_, speed_index_, real_waits_, nested_, last_batch_, opened_batch_, raised_tick_, raised_,
+        nesting_logged_, threads_logged_, ai_paused_, ai_held_, speed_request_, speed_locked_] = *this;
     if (!vm_.write_state(w, error)) return false;
     w.count(regs_.size());
     for (const EventReg& e : regs_) {
@@ -80,8 +91,12 @@ bool ScriptRuntime::write_state(StateWriter& w, std::string& error) const {
     }
     write_ids(w, triggers_);
     write_ids(w, timers_);
-    w.count(timeline_.size());
-    for (const TimelineEntry& e : timeline_) {
+    static const std::vector<TimelineEntry> nothing;
+    const std::vector<TimelineEntry>& diary = state_keeps_diaries() ? timeline_ : nothing;
+    const auto unbound = [](const TimelineEntry& e) { return e.kind == kUnboundLog; };
+    w.count(diary.size() - std::size_t(std::count_if(diary.begin(), diary.end(), unbound)));
+    for (const TimelineEntry& e : diary) {
+        if (unbound(e)) continue;
         w.i64(e.tick);
         w.text(e.kind);
         w.text(e.detail);
@@ -113,6 +128,10 @@ bool ScriptRuntime::write_state(StateWriter& w, std::string& error) const {
         w.i64(ai_held_);
         w.flag(nesting_logged_);
         w.flag(threads_logged_);
+    }
+    if (w.version() >= kCatalogRunVersion) {
+        w.u32(last_batch_);
+        w.u32(opened_batch_);
     }
     return true;
 }
@@ -178,6 +197,10 @@ bool ScriptRuntime::read_state(StateReader& r, State& s, std::string& error) con
         s.nesting_logged = r.flag();
         s.threads_logged = r.flag();
     }
+    if (r.version() >= kCatalogRunVersion) {
+        s.last_batch = r.u32();
+        s.opened_batch = r.u32();
+    }
 
     if (s.rng == 0 || s.speed_index < 0 || s.speed_index > 4 || s.speed_request < -1 || s.speed_request > 4) r.reject();
     const std::int64_t functions = std::int64_t(vm_.program().functions.size());
@@ -215,6 +238,10 @@ void ScriptRuntime::adopt(State&& s) {
     ai_paused_ = s.ai_paused;
     ai_held_ = s.ai_held;
     nesting_logged_ = s.nesting_logged;
+    last_batch_ = s.last_batch;
+    opened_batch_ = s.opened_batch;
+    raised_tick_ = -1;
+    raised_.clear();
     threads_logged_ = s.threads_logged;
 }
 

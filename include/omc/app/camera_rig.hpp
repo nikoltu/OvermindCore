@@ -32,6 +32,11 @@ struct CameraRig {
     bool user_scrolled = false;
     bool smooth_height = true;
     std::size_t town_camera_next = 0;
+    static constexpr float kGlideNear = 30.0f, kGlideSeconds = 0.35f;
+    struct Glide {
+        float x0 = 0.0f, y0 = 0.0f, x1 = 0.0f, y1 = 0.0f, at = 0.0f;
+    };
+    std::optional<Glide> glide;
 
     float map_w = 0, map_h = 0;
     float playable_x0 = -1.0f, playable_y0 = -1.0f, playable_x1 = -1.0f, playable_y1 = -1.0f;
@@ -64,6 +69,8 @@ struct CameraRig {
     void zoom(float wheel);
     void scroll(const MatchContext& ctx, const render::InputState& in, const Scroll& s, float dt_s);
     void turn(const MatchContext& ctx, const render::InputState& in, bool locked, bool touch, float dt_s);
+    void go_to(const MatchContext& ctx, float x, float y, bool smart);
+    void glide_on(const render::InputState& in, float dt_s);
     void hold_in_bounds();
     void settle_height(const MatchContext& ctx);
     void show_next_town(const MatchContext& ctx);

@@ -147,6 +147,8 @@ std::size_t stamp_map_doodads_placed(const data::Catalog& cat, formats::LoadedMa
 
 std::size_t stamp_map_doodads(const data::Catalog& cat, formats::LoadedMap& map);
 
+void raise_bridge_decks(const data::Catalog& cat, const formats::LoadedMap& map, std::vector<float>& cells, std::uint32_t w, std::uint32_t h, bool corners);
+
 std::size_t stamp_map_units(const data::Catalog& cat, formats::LoadedMap& map);
 
 }

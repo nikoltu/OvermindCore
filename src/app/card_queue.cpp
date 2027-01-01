@@ -91,7 +91,7 @@ bool MeleeGame::queue_card_ability(const std::string& abil, const std::string& c
         if (id >= world_.units().size()) continue;
         const sim::Unit& u = world_.unit(id);
         if (!u.alive || u.player != cfg_.human_player) continue;
-        const bool carries = verb == "cloak"    ? u.cloak_drain.raw() > 0
+        const bool carries = verb == "cloak"    ? u.can_cloak()
                              : verb == "weapon" ? u.has_toggle_wpn
                              : verb == "creep"  ? u.has_toggle_creep
                                                 : u.cargo_space > 0;

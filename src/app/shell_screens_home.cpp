@@ -86,7 +86,7 @@ HomeGlue home_glue_layout(Ui& ui, ShellCtx& ctx, RetailGlue& rg) {
     const float k = s->scale();
     const Rect col = px_rect(rg.px_rect(*s, land));
     const Rect tile = px_rect(rg.px_rect(*s, item));
-    const int foot = int(std::lround((RetailGlue::kRefH - 64.0f) * k));
+    const int foot = int(std::lround(float(ui.view_h()) - 64.0f * k));
     const int gap = int(std::lround(10.0f * k)), inset = int(std::lround(8.0f * k));
     const Rect widgets{col.x0 + inset, tile.y1 + gap, col.x1 - inset, foot};
     const int right_w = int(std::lround(1040.0f * k));
@@ -157,7 +157,7 @@ HomeSetup home_setup(ShellCtx& ctx) {
 void start_last_setup(ShellCtx& ctx) {
     if (!ctx.start_match("PlayNowButton")) {
         ctx.router.follow("PlayButton");
-        ctx.fx.toast(ctx.stored_map_label() + " is no longer available. Pick another map.", true);
+        ctx.fx.hint(ctx.stored_map_label() + " is no longer available. Pick another map.");
     }
 }
 

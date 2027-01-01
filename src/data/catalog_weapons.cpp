@@ -107,10 +107,22 @@ std::optional<Catalog::PointDefense> Catalog::point_defense_of(const std::string
     return std::nullopt;
 }
 
+static int repeated_strikes(const Catalog& cat, const std::string& effect) {
+    static const bool kOld = std::getenv("OMC_WEAPON_REPEAT_OLD") != nullptr;
+    if (kOld || cat.effect_subclass(effect) != "CreatePersistent" || !cat.array_links("CEffect", effect, "PeriodicOffsetArray").empty() ||
+        !cat.array_links("CEffect", effect, "PeriodicValidator").empty())
+        return 1;
+    const std::vector<std::string> strikes = cat.array_links("CEffect", effect, "PeriodicEffectArray");
+    if (strikes.size() != 1 || cat.effect_subclass(strikes.front()) != "Damage" || cat.array_links("CEffect", effect, "PeriodicPeriodArray").empty()) return 1;
+    for (const char* other : {"InitialEffect", "ExpireEffect", "FinalEffect"})
+        if (!cat.scalar("CEffect", effect, other).value_or("").empty()) return 1;
+    return std::max(1, int(cat.scalar_num("CEffect", effect, "PeriodCount").value_or(1)));
+}
+
 std::optional<int> Catalog::weapon_hit_count(const std::string& weapon_id) const {
     if (!find("CWeapon", weapon_id)) return std::nullopt;
-    if (auto d = scalar_num("CWeapon", weapon_id, "DisplayAttackCount"); d && *d > 0) return int(*d);
-    return 1;
+    if (auto d = scalar_num("CWeapon", weapon_id, "DisplayAttackCount"); d && *d > 1) return int(*d);
+    return repeated_strikes(*this, weapon_effect_id(weapon_id));
 }
 
 std::map<std::string, int>
@@ -282,7 +294,7 @@ std::optional<Catalog::InterceptorMagSpec> Catalog::interceptor_magazine_of(
         if (u && !u->empty()) { slot = info.attr_or("index", ""); break; }
     }
     if (slot.empty()) return std::nullopt;
-    std::string escort;
+    std::string escort, required;
     int count = 0;
     double build_time = 0;
     for (const XmlNode& info : nodes) {
@@ -291,12 +303,20 @@ std::optional<Catalog::InterceptorMagSpec> Catalog::interceptor_magazine_of(
         if (const std::string* c = info.attr("CountStart"); c && !c->empty()) count = std::atoi(c->c_str());
         if (const std::string* t = info.attr("Time"); t && !t->empty())
             build_time = std::strtod(t->c_str(), nullptr);
+        for (const XmlNode& b : info.children)
+            if (const std::string* r = b.name == "Button" ? b.attr("Requirements") : nullptr) required = *r;
     }
     if (escort.empty()) return std::nullopt;
     InterceptorMagSpec s;
     s.unit = escort;
     s.count = count;
-    s.count_max = int(scalar_num("CAbil", mag, "MaxCount").value_or(count));
+    s.count_max = int(scalar_num("CAbil", mag, "MaxCount").value_or(std::max(count, required.empty() ? 0 : requirement_ceiling(required))));
+    const std::string limit_ref = "Abil," + mag + ",InfoArray[" + slot + "].Button.Requirements";
+    for (const std::string& up : ids("CUpgrade"))
+        for (const XmlNode& n : resolved("CUpgrade", up)) {
+            if (n.name != "EffectArray" || n.attr_or("Reference", "") != limit_ref || n.attr_or("Operation", "Set") != "Set") continue;
+            if (const int most = requirement_ceiling(n.attr_or("Value", "")); most > 0) s.limit_upgrades.emplace_back(up, most);
+        }
     if (auto l = scalar_num("CAbil", mag, "Leash")) s.leash = *l;
     else if (const Entry* me = find("CAbil", mag))
         if (auto d = tag_default_scalar(me->tag, "Leash"); d && !d->empty()) s.leash = std::strtod(d->c_str(), nullptr);
@@ -304,6 +324,7 @@ std::optional<Catalog::InterceptorMagSpec> Catalog::interceptor_magazine_of(
     for (const std::string& wl : array_links("CUnit", unit_id, "WeaponArray"))
         if (!wl.empty()) {
             s.launch_range = scalar_num("CWeapon", wl, "Range").value_or(0);
+            s.launch_scan = scalar_num("CWeapon", wl, "MinScanRange").value_or(0);
             s.launch_weapon = wl;
             if (auto le = scalar("CWeapon", wl, "Effect"); le && !le->empty()) {
                 s.launch_periods = effect_launch_periods(*le);
@@ -447,6 +468,27 @@ std::vector<std::string> Catalog::equipped_weapons(const std::string& unit_id,
             if (!w.empty() && weapon_hidden(w) && (include_disabled || !weapon_disabled(w)))
                 out.push_back(w);
     return out;
+}
+
+std::vector<std::string> Catalog::equipped_weapons(const std::string& unit_id, const std::vector<WeaponSwitch>& active) const {
+    const auto listed = [&](std::vector<std::string> WeaponSwitch::* list, const std::string& w) {
+        for (const WeaponSwitch& s : active)
+            if (std::find((s.*list).begin(), (s.*list).end(), w) != (s.*list).end()) return true;
+        return false;
+    };
+    std::vector<std::string> out;
+    for (const std::string& w : array_links("CUnit", unit_id, "WeaponArray")) {
+        if (w.empty() || listed(&WeaponSwitch::disable, w)) continue;
+        if (listed(&WeaponSwitch::enable, w) || (!weapon_hidden(w) && !weapon_disabled(w))) out.push_back(w);
+    }
+    return out;
+}
+
+bool Catalog::weapon_links_cooldown(const std::string& id) const {
+    bool linked = scalar("CWeapon", id, "LinkedCooldown").value_or("1") != "0";
+    for (const core::XmlNode& c : resolved("CWeapon", id))
+        if (c.name == "Options" && c.attr_or("index", "") == "LinkedCooldown") linked = c.attr_or("value", "1") != "0";
+    return linked;
 }
 
 bool Catalog::hidden_sibling_covers_min_range(const std::string& unit_id, const std::string& weapon) const {

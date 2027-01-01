@@ -1,9 +1,11 @@
 #pragma once
 
+#include <cmath>
 #include <cstddef>
 #include <cstdlib>
 #include <string>
 
+#include "omc/rules/spawn.hpp"
 #include "omc/formats/map_archive.hpp"
 #include "omc/sim/types.hpp"
 #include "omc/sim/world.hpp"
@@ -26,7 +28,25 @@ inline bool placed_hidden_old() {
     return v;
 }
 
-inline bool placed_unit_spawns(const formats::PlacedUnit& pu) { return !pu.no_create || placed_no_create_old(); }
+inline bool placed_resources_old() {
+    static const bool v = [] {
+        const char* e = std::getenv("OMC_PLACED_RESOURCES_OLD");
+        return e && *e && *e != '0';
+    }();
+    return v;
+}
+
+inline bool placed_level_old() {
+    static const bool v = [] {
+        const char* e = std::getenv("OMC_PLACED_LEVEL_OLD");
+        return e && *e && *e != '0';
+    }();
+    return v;
+}
+
+inline bool placed_unit_spawns(const formats::PlacedUnit& pu) {
+    return (!pu.no_create || placed_no_create_old()) && !pu.absent;
+}
 
 template <typename StampFn>
 std::size_t spawn_placed_units(sim::World& world, const formats::PlacedObjects& objs, StampFn stamp,
@@ -48,6 +68,10 @@ std::size_t spawn_placed_units(sim::World& world, const formats::PlacedObjects& 
             u.player = pu.player;
             u.hp = u.hp_max = sim::Fixed::from_int(1);
             stamp(pu.unit_type, u);
+            if (!loose_facing_old() && (u.attributes & sim::kAttrStructure) == 0) {
+                u.facing = sim::Fixed::from_double(std::remainder(double(placed_facing(false, false, pu.rotation)), 6.283185307179586));
+                u.facing_random = false;
+            }
         }
         u.hidden = pu.hidden && !placed_hidden_old();
         world.add_unit(u);

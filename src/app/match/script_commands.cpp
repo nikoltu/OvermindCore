@@ -1,4 +1,5 @@
 #include "match_internal.hpp"
+#include "omc/sim/script_access.hpp"
 
 namespace omc::app {
 
@@ -10,6 +11,16 @@ bool carries_ability(const MatchContext& ctx, const sim::Unit& u, const std::str
     return false;
 }
 
+bool holds_behavior_of(const MatchContext& ctx, std::uint32_t id, const std::string& abil) {
+    static const bool kOld = std::getenv("OMC_SCRIPT_TOGGLE_HELD_OLD") != nullptr;
+    if (kOld) return false;
+    for (const std::string& beh : ctx.cat->array_links("CAbil", abil, "BehaviorArray")) {
+        const sim::HeldBehavior held = sim::ScriptAccess::behavior(ctx.world, id, behavior_id_hash(beh));
+        if (held.applied + held.innate > 0) return true;
+    }
+    return false;
+}
+
 bool abil_cost_old() {
     static const bool v = std::getenv("OMC_SCRIPT_ABIL_COST_OLD") != nullptr;
     return v;
@@ -17,9 +28,46 @@ bool abil_cost_old() {
 
 }
 
-std::optional<bool> ScriptOrders::toggle_cloak(const MatchContext& ctx, const ScriptCommand& order) {
+bool ScriptOrders::toggled_on(const MatchContext& ctx, std::uint32_t id, const std::string& abil) {
+    const sim::Unit& u = ctx.world.units()[id];
+    for (const std::string& beh : ctx.cat->array_links("CAbil", abil, "BehaviorArray")) {
+        if (beh.empty()) continue;
+        if (ctx.cat->cloak_drain(beh) ? u.cloaked : !ctx.cat->behavior_weapon_enable(beh).empty() && u.toggle_wpn_on) return true;
+        const sim::HeldBehavior held = sim::ScriptAccess::behavior(ctx.world, id, behavior_id_hash(beh));
+        if (held.applied + held.innate > 0) return true;
+    }
+    return false;
+}
+
+bool ScriptOrders::toggle_cooling(const MatchContext& ctx, std::uint32_t id, const std::string& abil) const {
+    const auto ready = toggle_ready.find(std::make_pair(id, abil));
+    return ready != toggle_ready.end() && ctx.world.tick() < ready->second;
+}
+
+float ScriptOrders::cooldown_shown(const MatchContext& ctx, const std::vector<std::uint32_t>& units, const std::string& abil,
+                                   const std::string& command) const {
+    static const bool kOld = std::getenv("OMC_TOGGLE_COOLDOWN_SHOWN_OLD") != nullptr;
+    if (kOld || !ctx.cat || command == "Off" || toggle_ready.empty()) return 0.0f;
+    const double whole = ability_cooldown_sec(*ctx.cat, abil).to_double() * double(sim::World::kTicksPerSecond);
+    float soonest = -1.0f;
+    for (const std::uint32_t id : units) {
+        if (id >= ctx.world.units().size() || !ctx.world.units()[id].alive || !carries_ability(ctx, ctx.world.units()[id], abil)) continue;
+        const auto ready = toggle_ready.find(std::make_pair(id, abil));
+        const int left = ready == toggle_ready.end() ? 0 : std::max(0, ready->second - int(ctx.world.tick()));
+        const float part = whole > 0.0 ? std::min(1.0f, float(double(left) / whole)) : 0.0f;
+        if (soonest < 0.0f || part < soonest) soonest = part;
+    }
+    return std::max(0.0f, soonest);
+}
+
+void ScriptOrders::cool_toggle(const MatchContext& ctx, std::uint32_t id, const std::string& abil) {
+    const std::int64_t whole = sim::Fixed::from_int(1).raw(), ticks = std::int64_t(ability_cooldown_sec(*ctx.cat, abil).raw()) * int(sim::World::kTicksPerSecond);
+    if (ticks > 0) toggle_ready[std::make_pair(id, abil)] = ctx.world.tick() + int((ticks + whole / 2) / whole);
+}
+
+std::optional<bool> ScriptOrders::toggle_cloak(const MatchContext& ctx, const OrderRules& rules, const ScriptCommand& order) {
     static const bool kScriptCloakOld = std::getenv("OMC_SCRIPT_CLOAK_OLD") != nullptr;
-    if (order.tag != "CAbilBehavior" || kScriptCloakOld || ctx.world.units()[order.unit].cloak_drain.raw() <= 0)
+    if (order.tag != "CAbilBehavior" || kScriptCloakOld || !ctx.world.units()[order.unit].can_cloak())
         return std::nullopt;
     const std::uint32_t id = order.unit;
     const std::string& abil = order.abil;
@@ -34,15 +82,17 @@ std::optional<bool> ScriptOrders::toggle_cloak(const MatchContext& ctx, const Sc
             return true;
         }
         if (w.cloaked) return true;
-        const sim::Fixed cost = ability_energy_cost(*ctx.cat, abil);
-        if (w.energy < cost || !ctx.world.set_cloak(id, true)) return false;
+        const sim::Fixed cost = rules.unit_energy_cost(ctx, w, abil);
+        static const bool kCoolOld = std::getenv("OMC_CLOAK_COOLDOWN_OLD") != nullptr;
+        if ((!kCoolOld && toggle_cooling(ctx, id, abil)) || w.energy < cost || !ctx.world.set_cloak(id, true)) return false;
         w.energy = w.energy - cost;
+        if (!kCoolOld) cool_toggle(ctx, id, abil);
         return true;
     }
     return std::nullopt;
 }
 
-std::optional<bool> ScriptOrders::toggle_behavior(const MatchContext& ctx, const ScriptCommand& order) {
+std::optional<bool> ScriptOrders::toggle_behavior(const MatchContext& ctx, const OrderRules& rules, const ScriptCommand& order) {
     static const bool kScriptBehaviorOld = std::getenv("OMC_SCRIPT_BEHAVIOR_TOGGLE_OLD") != nullptr;
     if (order.tag != "CAbilBehavior" || kScriptBehaviorOld || (order.cmd != 0 && order.cmd != 1)) return std::nullopt;
     const std::uint32_t id = order.unit;
@@ -53,6 +103,8 @@ std::optional<bool> ScriptOrders::toggle_behavior(const MatchContext& ctx, const
     if (!carries || u.constructing) return false;
     static const bool kToggleRulesOld = std::getenv("OMC_SCRIPT_TOGGLE_RULES_OLD") != nullptr;
     const auto toggle_key = std::make_pair(id, abil);
+    static const bool kExpiredOld = std::getenv("OMC_TOGGLE_EXPIRED_OLD") != nullptr;
+    if (!kExpiredOld && !toggled_on(ctx, id, abil)) toggled.erase(toggle_key);
     sim::Fixed toggle_cost;
     if (!kToggleRulesOld) {
         bool toggle_flag = false;
@@ -60,9 +112,9 @@ std::optional<bool> ScriptOrders::toggle_behavior(const MatchContext& ctx, const
             if ((n.name == "Flags" || n.name == "FlagArray") && n.attr_or("index", "") == "Toggle")
                 toggle_flag = n.attr_or("value", "") == "1";
         if (cmd == 1) {
-            if (!toggle_flag || !toggled.count(toggle_key)) return false;
+            if (!toggle_flag || (!toggled.count(toggle_key) && !holds_behavior_of(ctx, id, abil))) return false;
         } else if (!toggled.count(toggle_key)) {
-            toggle_cost = ability_energy_cost(*ctx.cat, abil);
+            toggle_cost = rules.unit_energy_cost(ctx, u, abil);
             if (u.energy < toggle_cost) return false;
             const auto ready = toggle_ready.find(toggle_key);
             if (ready != toggle_ready.end() && ctx.world.tick() < ready->second) return false;
@@ -78,6 +130,7 @@ std::optional<bool> ScriptOrders::toggle_behavior(const MatchContext& ctx, const
             if (ctx.world.add_script_behavior(id, ref)) any = true;
         } else {
             ctx.world.remove_script_behavior(id, ref);
+            sim::ScriptAccess::remove_innate(ctx.world, id, behavior_id_hash(beh));
             any = true;
         }
     }
@@ -153,7 +206,7 @@ std::optional<bool> ScriptOrders::train(const MatchContext& ctx, const OrderRule
     const std::int32_t payer = order.rules_old ? ctx.cfg.human_player : u.player;
     const double ft = OrderRules::folded_train_time(ctx, payer, abil, index, row->time);
     data::UnitCost c = data::unit_cost(*ctx.cat, row->unit);
-    if (!abil_cost_old()) {
+    if (!abil_cost_old() && !(order.tag == "CAbilTrain" && ctx.world.has_train_rows())) {
         c.minerals = std::max(0, c.minerals + row->minerals);
         c.gas = std::max(0, c.gas + row->gas);
     }
@@ -184,7 +237,8 @@ std::optional<bool> ScriptOrders::warp_in(const MatchContext& ctx, const ScriptC
     const sim::Fixed forming =
         row->time > 0 ? sim::Fixed::from_double(row->time / (rate > 0 ? rate : 1.0)) : sim::Fixed();
     const sim::Fixed charge = row->warp_charge > 0 ? sim::Fixed::from_double(row->warp_charge) : sim::Fixed();
-    return ctx.world.warp_train(id, proto, order.x, order.y, forming, charge, c.minerals, c.gas);
+    static const bool kFieldOld = std::getenv("OMC_SCRIPT_WARP_FIELD_OLD") != nullptr;
+    return ctx.world.warp_train(id, proto, order.x, order.y, forming, charge, c.minerals, c.gas, kFieldOld);
 }
 
 std::optional<bool> ScriptOrders::load(const MatchContext& ctx, const ScriptCommand& order) {
@@ -220,7 +274,7 @@ std::optional<bool> ScriptOrders::load(const MatchContext& ctx, const ScriptComm
         if (std::find(tr.load_exclude_types.begin(), tr.load_exclude_types.end(),
             cg.catalog_id) != tr.load_exclude_types.end())
             return false;
-        if (tr.cargo_space - ctx.world.cargo_used(tr.id) < cg.cargo_size) return false;
+        if (tr.cargo_space - ctx.world.cargo_used(tr.id) < cg.cargo_size || sim::cargo_places(ctx.world, tr.id) <= 0) return false;
     }
     if (u.speed.raw() > 0)
         return ctx.world.issue(id, sim::Order{sim::OrderType::Load, sim::Fixed(), sim::Fixed(), target}, order.queued,
@@ -299,18 +353,29 @@ std::optional<bool> ScriptOrders::harvest(const MatchContext& ctx, const ScriptC
 }
 
 std::optional<bool> ScriptOrders::cast(const MatchContext& ctx, const ScriptCommand& order) {
-    if (order.tag != "CAbilEffectTarget" && order.tag != "CAbilEffectInstant") return std::nullopt;
+    static const bool kPassOld = std::getenv("OMC_REDIRECT_ROADS_OLD") != nullptr;
+    const bool passed_on = !kPassOld && (order.tag == "CAbilRedirectInstant" || order.tag == "CAbilRedirectTarget");
+    if (!passed_on && order.tag != "CAbilEffectTarget" && order.tag != "CAbilEffectInstant") return std::nullopt;
+    if (passed_on && (order.cmd != 0 || ctx.world.cargo_used(order.unit) <= 0)) return false;
     static const bool kScriptChannelOld = std::getenv("OMC_SCRIPT_CHANNEL_OLD") != nullptr;
     if (order.cmd == 1 && !kScriptChannelOld) return ctx.world.cancel_channel(order.unit);
     if (!ctx.casts) return std::nullopt;
-    if (order.target < ctx.world.units().size())
-        return ctx.casts->cast_now(ctx.world, order.unit, order.abil, order.target, order.queued);
+    static const bool held = std::getenv("OMC_SCRIPT_CAST_HELD_OLD") == nullptr;
+    static const bool kAimOld = std::getenv("OMC_SCRIPT_AIM_OLD") != nullptr;
+    const AbilTargetMode aim = kAimOld ? AbilTargetMode::Unit : ability_target_mode(*ctx.cat, order.abil);
+    if (aim == AbilTargetMode::Instant) return ctx.casts->cast_now(ctx.world, order.unit, order.abil, order.unit, order.queued, held);
+    if (order.target < ctx.world.units().size()) {
+        if (ctx.casts->cast_now(ctx.world, order.unit, order.abil, order.target, order.queued, held)) return true;
+        const sim::Unit& t = ctx.world.units()[order.target];
+        return (aim == AbilTargetMode::Point || aim == AbilTargetMode::UnitOrPoint) && t.alive && ctx.casts->cast_now_point(ctx.world, order.unit, order.abil, t.x, t.y, order.queued, held);
+    }
     if (order.has_point)
-        return ctx.casts->cast_now_point(ctx.world, order.unit, order.abil, order.x, order.y, order.queued);
-    return ctx.casts->cast_now(ctx.world, order.unit, order.abil, order.unit, order.queued);
+        return ctx.casts->cast_now_point(ctx.world, order.unit, order.abil, order.x, order.y, order.queued, held);
+    return ctx.casts->cast_now(ctx.world, order.unit, order.abil, order.unit, order.queued, held);
 }
 
 bool ScriptOrders::build_fits(const MatchContext& ctx, const ScriptBuild& b) const {
+    const PlayerView view(ctx, ctx.world.units()[b.worker].player);
     const sim::Unit& w = ctx.world.units()[b.worker];
     sim::Unit proto = make_unit(*ctx.cat, b.unit, w.player);
     proto.speed = sim::Fixed();
@@ -327,6 +392,7 @@ bool ScriptOrders::start_build(const MatchContext& ctx, const OrderRules& rules,
     if (!ctx.cat || b.worker >= ctx.world.units().size()) return false;
     const sim::Unit& w = ctx.world.units()[b.worker];
     if (!w.alive) return false;
+    const PlayerView view(ctx, w.player);
     sim::Unit proto = make_unit(*ctx.cat, b.unit, w.player);
     proto.speed = sim::Fixed();
     const data::UnitCost c = data::build_charge(*ctx.cat, b.unit, w.catalog_id, b.abil);
@@ -363,6 +429,7 @@ void ScriptOrders::run_builds(const MatchContext& ctx, const OrderRules& rules) 
         }
         busy.push_back(b.worker);
         const sim::Unit& w = ctx.world.units()[b.worker];
+        const PlayerView view(ctx, w.player);
         const data::UnitCost c = data::build_charge(*ctx.cat, b.unit, w.catalog_id, b.abil);
         const sim::Player& pp = ctx.world.player(w.player);
         if (pp.minerals < c.minerals || pp.gas < c.gas) {

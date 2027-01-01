@@ -221,7 +221,7 @@ void HudView::draw_card(const MatchContext& ctx, HudPass& pass, const CommandCar
         cell.grey = pass.cell_art && !OMC_ENV_ONCE("OMC_DISABLED_CELL_DARK");
         cell.mark = marks[std::size_t(i)];
         cell.active = pass.cell_art && btn.state == ButtonState::Enabled && !btn.icon.empty() && !OMC_ENV_ONCE("OMC_NO_ACTIVE_ORDER_CELL") &&
-                      (order_shown(ctx, btn.icon) || order_armed(pass.armed, btn.ability));
+                      (order_shown(ctx, btn.icon) || order_armed(pass.armed, btn.ability) || (cell.mark.lit && std::fmod(ctx.clock_ms, 500.0) < 250.0));
         draw_cell_base(ctx, pass, btn, cell);
         if (btn.state != ButtonState::Empty && !btn.icon.empty()) {
             draw_cell_icon(ctx, pass, btn, cell);

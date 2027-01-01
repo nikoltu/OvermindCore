@@ -2,6 +2,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -91,12 +93,22 @@ struct ObjectiveLine {
 };
 
 bool mission_hud_old();
-std::vector<ObjectiveLine> objective_layout(const std::vector<MissionObjective>& rows, std::uint32_t view_h);
+struct PingText {
+    std::string text;
+    HudRect box;
+    int em = 0, pad = 0;
+};
+
+using MarkPlace = std::function<bool(const MissionMark& mark, int& x, int& y)>;
+std::optional<PingText> ping_text_at(const std::vector<MissionMark>& marks, const MarkPlace& place, float mouse_x, float mouse_y, std::uint32_t view_w,
+                                     std::uint32_t view_h);
+
+std::vector<ObjectiveLine> objective_layout(const std::vector<MissionObjective>& rows, std::uint32_t view_h, int left = 0);
 std::string objective_heading(const data::StringTable* strings, bool primary);
 void objectives_draw(std::vector<std::uint8_t>& out, std::uint32_t view_w, std::uint32_t view_h,
-                     const std::vector<MissionObjective>& rows, const data::StringTable* strings);
+                     const std::vector<MissionObjective>& rows, const data::StringTable* strings, int left = 0);
 
-HudRect mission_portrait_rect(std::uint32_t view_h);
+HudRect mission_portrait_rect(std::uint32_t view_h, int left = 0);
 HudRect mission_portrait_picture(std::uint32_t view_h, const HudRect& frame);
 HudRect mission_portrait_rect_above(std::uint32_t view_h, int caption_top);
 void mission_portrait_draw(std::vector<std::uint8_t>& out, std::uint32_t view_w, std::uint32_t view_h, const HudRect& r,

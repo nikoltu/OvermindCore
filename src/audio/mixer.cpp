@@ -21,12 +21,25 @@ bool voices_old() {
     return v && *v && *v != '0';
 }
 
+constexpr std::uint64_t kTrailSeconds = 2;
+constexpr double kUnheard = 1.0 / 131072.0;
+
+bool silent_old() {
+    const char* v = std::getenv("OMC_MIXER_SILENT_OLD");
+    return v && *v && *v != '0';
+}
+
 double clean_gain(float g) { return std::isfinite(g) && g > 0.0f ? static_cast<double>(g) : 0.0; }
 
 }
 
+HouseSound& house_sound() {
+    static HouseSound house;
+    return house;
+}
+
 Mixer::Mixer(std::uint32_t out_rate, int out_channels)
-    : out_rate_(out_rate), out_channels_(out_channels), edge_ms_(edges_old() ? 0 : kEdgeMs), keep_finished_(voices_old()) {
+    : out_rate_(out_rate), out_channels_(out_channels), edge_ms_(edges_old() ? 0 : kEdgeMs), keep_finished_(voices_old()), mix_unheard_(silent_old()) {
     if (out_rate_ == 0) throw std::runtime_error("audio::Mixer: out_rate must be non-zero");
     if (out_channels_ != 1 && out_channels_ != 2)
         throw std::runtime_error("audio::Mixer: out_channels must be 1 or 2");
@@ -66,6 +79,8 @@ void Mixer::replace_voice(int id, const Voice& v) {
     Slot* s = find(id);
     if (!s) return;
     s->voice = v;
+    for (Trail& t : trails_)
+        if (t.id == id) t.open = false;
     Edge e;
     e.gain = Ramp{static_cast<double>(v.gain), static_cast<double>(v.gain), 0, 0};
     if (v.cursor > 0.0) {
@@ -84,30 +99,103 @@ bool Mixer::is_quiet(int id) const {
     return !s || (!s->voice.active && !s->edge.releasing);
 }
 
+std::optional<double> Mixer::voice_seconds(int id, std::uint64_t frame) const {
+    const auto it = std::lower_bound(trails_.begin(), trails_.end(), id, [](const Trail& t, int want) { return t.id < want; });
+    if (it == trails_.end() || it->id != id) {
+        const Voice* v = voice(id);
+        const std::uint32_t rate = v ? (v->file_rate ? v->file_rate : v->src_rate) : 0;
+        if (rate) return v->cursor / double(rate);
+        return v && v->feed ? std::optional<double>(0.0) : std::nullopt;
+    }
+    const Stretch* part = &it->parts.front();
+    for (const Stretch& p : it->parts)
+        if (p.out <= frame) part = &p;
+    double cursor = part->cursor;
+    if (frame > part->out) cursor += part->step * double(std::min(frame - part->out, part->frames));
+    if (it->turn > 0.0) cursor = std::fmod(cursor, it->turn);
+    return cursor / it->rate;
+}
+
+bool Mixer::was_heard(int id) const {
+    const Slot* s = find(id);
+    return s && s->edge.heard;
+}
+
+std::optional<double> Mixer::seconds_left(int id) const {
+    const Voice* v = voice(id);
+    if (!v || !v->samples || !v->src_rate || v->loop) return std::nullopt;
+    return std::max(0.0, double(v->frame_count) - v->cursor) / (double(v->src_rate) * v->pitch);
+}
+
+void Mixer::trace(const Slot& slot, double cursor, double step, std::size_t at, std::size_t frames) {
+    if (frames == 0) return;
+    const Voice& v = slot.voice;
+    auto it = std::lower_bound(trails_.begin(), trails_.end(), slot.id, [](const Trail& t, int want) { return t.id < want; });
+    if (it == trails_.end() || it->id != slot.id) it = trails_.insert(it, Trail{slot.id, 0.0, 0.0, false, {}});
+    const std::uint64_t out = mixed_ + at;
+    it->rate = double(v.file_rate ? v.file_rate : v.src_rate);
+    it->turn = v.loop ? double(v.frame_count) : 0.0;
+    std::vector<Stretch>& parts = it->parts;
+    if (it->open && !parts.empty() && parts.back().step == step && parts.back().out + parts.back().frames == out) parts.back().frames += frames;
+    else parts.push_back(Stretch{out, frames, cursor, step});
+    it->open = true;
+}
+
+void Mixer::drop_trails() {
+    const std::uint64_t keep = std::uint64_t(out_rate_) * kTrailSeconds;
+    const auto old = [&](const Stretch& p) { return p.out + p.frames + keep < mixed_; };
+    trails_.erase(std::remove_if(trails_.begin(), trails_.end(),
+                                 [&](Trail& t) {
+                                     std::size_t gone = 0;
+                                     while (gone + 1 < t.parts.size() && old(t.parts[gone])) ++gone;
+                                     t.parts.erase(t.parts.begin(), t.parts.begin() + std::ptrdiff_t(gone));
+                                     return old(t.parts.back()) && !find(t.id);
+                                 }),
+                  trails_.end());
+}
+
+void Mixer::keep(int id) {
+    if (Slot* s = find(id)) s->voice.hold = true;
+}
+
 void Mixer::release(int id) {
     if (Slot* s = find(id)) s->voice.hold = false;
 }
 
-void Mixer::stop(int id) {
+void Mixer::stop(int id, std::uint32_t fade_ms, bool equal_power) {
     Slot* s = find(id);
-    if (!s || !s->voice.active) return;
-    s->voice.active = false;
+    if (!s) return;
     Edge& e = s->edge;
-    e.releasing = e.heard && edge_ms_ > 0;
-    e.level.go(0.0, e.releasing ? frames_of(edge_ms_) : 0);
+    const std::uint64_t frames = frames_of(std::max(fade_ms, edge_ms_));
+    if (!s->voice.active) {
+        if (e.releasing && e.level.left() > frames) e.level.go(0.0, frames, equal_power);
+        return;
+    }
+    s->voice.active = false;
+    e.releasing = e.heard && !e.stalled && frames > 0;
+    e.level.go(0.0, e.releasing ? frames : 0, equal_power);
 }
 
-void Mixer::start(int id) {
+void Mixer::stop_all(int keep_bus, std::uint32_t fade_ms, bool equal_power) {
+    for (const Slot& s : voices_)
+        if (keep_bus < 0 || s.voice.bus != keep_bus) stop(s.id, fade_ms, equal_power);
+}
+
+bool Mixer::any_sounding() const {
+    return std::any_of(voices_.begin(), voices_.end(), [](const Slot& s) { return s.voice.active || s.edge.releasing; });
+}
+
+void Mixer::start(int id, std::uint32_t fade_ms) {
     Slot* s = find(id);
     if (!s || s->voice.active) return;
     s->voice.active = true;
     Edge& e = s->edge;
     e.releasing = false;
     e.ended = false;
-    e.level.go(1.0, s->voice.cursor > 0.0 ? frames_of(edge_ms_) : 0);
+    e.level.go(1.0, s->voice.cursor > 0.0 ? frames_of(std::max(fade_ms, edge_ms_)) : 0);
 }
 
-void Mixer::set_voice_gain(int id, float gain, std::uint32_t fade_ms) {
+void Mixer::set_voice_gain(int id, float gain, std::uint32_t fade_ms, bool equal_power) {
     Slot* s = find(id);
     if (!s) return;
     Edge& e = s->edge;
@@ -115,7 +203,7 @@ void Mixer::set_voice_gain(int id, float gain, std::uint32_t fade_ms) {
     const std::uint64_t frames = frames_of(e.heard ? std::max(fade_ms, edge_ms_) : fade_ms);
     if (e.gain.to == next && e.gain.left() <= frames) return;
     s->voice.gain = static_cast<float>(next);
-    e.gain.go(next, frames);
+    e.gain.go(next, frames, equal_power);
 }
 
 int Mixer::bus(const std::string& name) {
@@ -168,6 +256,19 @@ float Mixer::bus_gain(int bus) const {
     return static_cast<float>(buses_[static_cast<std::size_t>(bus)].gain.to);
 }
 
+float Mixer::bus_loudness(int bus) const {
+    if (bus < 0 || bus >= static_cast<int>(buses_.size())) return 1.0f;
+    const Bus& b = buses_[static_cast<std::size_t>(bus)];
+    return b.paused ? 0.0f : static_cast<float>(b.gain.at(0) * b.level.at(0));
+}
+
+float Mixer::loudness(int id) const {
+    const Slot* s = find(id);
+    if (!s) return 0.0f;
+    const Ramp& own = s->edge.gain;
+    return static_cast<float>(std::max(own.at(0), own.to)) * bus_loudness(s->voice.bus);
+}
+
 bool Mixer::is_active(int id) const {
     const Slot* s = find(id);
     return s && s->voice.active;
@@ -193,6 +294,105 @@ void Mixer::set_bus_dry(int bus, bool dry) {
     if (bus >= 0 && bus < static_cast<int>(buses_.size())) buses_[static_cast<std::size_t>(bus)].dry = dry;
 }
 
+void Mixer::finish(Slot& slot, std::size_t at, double step) {
+    slot.voice.active = false;
+    Edge& e = slot.edge;
+    e.releasing = false;
+    e.ended = true;
+    e.end_at = at;
+    e.end_mix = mixed_;
+    e.rest = std::max(0.0, slot.voice.cursor - static_cast<double>(slot.voice.frame_count)) / step;
+}
+
+bool Mixer::ready(Slot& slot, std::size_t frames, std::size_t& first) {
+    Voice& v = slot.voice;
+    Edge& e = slot.edge;
+    if (v.feed && !v.samples) {
+        const PcmFeed::State state = v.feed->state.load();
+        if (state == PcmFeed::State::Failed) {
+            v.active = e.releasing = false;
+            e.ended = true;
+            stop(v.over, v.over_ms, true);
+            return false;
+        }
+        if (state == PcmFeed::State::Waiting) return false;
+        const PcmClip& clip = *v.feed->clip;
+        if (clip.empty()) return false;
+        v.samples = clip.samples.data();
+        v.frame_count = clip.frames();
+        v.channels = clip.channels;
+        v.src_rate = v.file_rate = clip.rate ? clip.rate : 44100;
+        if (v.feed->variant > 0 && v.feed->variant < v.variant_gain.size()) {
+            v.gain = v.variant_gain[v.feed->variant];
+            e.gain = Ramp{static_cast<double>(v.gain), static_cast<double>(v.gain), 0, 0};
+        }
+    }
+    if (v.samples == nullptr || v.frame_count == 0 || v.channels < 1) return false;
+    const double step = static_cast<double>(v.src_rate) / static_cast<double>(out_rate_) * v.pitch;
+    if (v.feed) {
+        const PcmFeed::State state = v.feed->state.load();
+        const std::size_t have = v.feed->ready.load();
+        if (state == PcmFeed::State::Whole) {
+            v.frame_count = std::min(v.frame_count, have);
+            v.feed.reset();
+        } else {
+            const double left = (static_cast<double>(have) - v.cursor) / step - 1.0;
+            const std::uint64_t edge = frames_of(edge_ms_);
+            const double needs = static_cast<double>(frames + edge);
+            if (have < v.frame_count && left < needs) {
+                if (e.stalled || !e.heard || left < static_cast<double>(edge) + 1.0) return false;
+                e.stalled = true;
+                e.level.go(0.0, edge);
+                return true;
+            }
+        }
+        if (e.stalled) {
+            e.stalled = false;
+            if (v.active) e.level.go(1.0, frames_of(edge_ms_));
+        }
+    } else if (e.stalled) {
+        e.stalled = false;
+        if (v.active) e.level.go(1.0, frames_of(edge_ms_));
+    }
+    if (v.after >= 0) {
+        const Slot* before = find(v.after);
+        if (before && before->voice.active) return false;
+        if (before && before->edge.ended && before->edge.end_mix == mixed_) {
+            first = std::min(before->edge.end_at, frames);
+            v.cursor += before->edge.rest * step;
+        }
+        v.after = -1;
+    }
+    if (!e.heard) {
+        if (const std::optional<double> left = v.over >= 0 && is_active(v.over) ? seconds_left(v.over) : std::nullopt) {
+            const std::uint32_t most = static_cast<std::uint32_t>(std::min(*left * 1000.0, 86400000.0));
+            v.over_ms = std::min(v.over_ms, most);
+            v.fade_in_ms = std::min(v.fade_in_ms, most);
+        }
+        if (v.fade_in_ms > 0) {
+            e.level = Ramp{0.0, 0.0, 0, 0};
+            e.level.go(1.0, frames_of(v.fade_in_ms), true);
+        }
+        stop(v.over, v.over_ms, true);
+        v.over = -1;
+    }
+    return true;
+}
+
+void Mixer::pass(Slot& slot, double step, std::size_t frames) {
+    Voice& v = slot.voice;
+    const double all = static_cast<double>(v.frame_count), began = v.cursor;
+    std::size_t done = frames;
+    if (!v.loop) {
+        const double left = std::ceil(std::max(0.0, all - v.cursor) / step);
+        if (left < static_cast<double>(frames)) done = static_cast<std::size_t>(left);
+    }
+    v.cursor += step * static_cast<double>(done);
+    if (v.loop) v.cursor = std::fmod(v.cursor, all);
+    trace(slot, began, step, 0, done);
+    if (done < frames) finish(slot, done, step);
+}
+
 void Mixer::mix(std::int16_t* out, std::size_t out_frames) {
     const int oc = out_channels_;
     std::vector<double> acc(out_frames * static_cast<std::size_t>(oc), 0.0);
@@ -203,10 +403,15 @@ void Mixer::mix(std::int16_t* out, std::size_t out_frames) {
     for (Slot& slot : voices_) {
         Voice& v = slot.voice;
         Edge& e = slot.edge;
-        if ((!v.active && !e.releasing) || v.samples == nullptr || v.frame_count == 0 || v.channels < 1)
-            continue;
+        if (!v.active && !e.releasing) continue;
+        std::size_t first = 0;
         const Bus* bus = v.bus >= 0 && v.bus < static_cast<int>(buses_.size()) ? &buses_[static_cast<std::size_t>(v.bus)] : nullptr;
         if (bus && bus->paused && bus->open.settled()) {
+            e.releasing = false;
+            e.gain.advance(out_frames);
+            continue;
+        }
+        if (!ready(slot, out_frames, first)) {
             e.releasing = false;
             e.gain.advance(out_frames);
             continue;
@@ -221,25 +426,29 @@ void Mixer::mix(std::int16_t* out, std::size_t out_frames) {
         const double step = static_cast<double>(v.src_rate) / static_cast<double>(out_rate_) * v.pitch;
         double g = gain_at(0);
         if (out_frames > 0) e.heard = true;
+        if (steady && g <= kUnheard && first == 0 && !e.stalled && !mix_unheard_) {
+            pass(slot, step, out_frames);
+            continue;
+        }
         const double pan = v.pan < -1.0f ? -1.0 : (v.pan > 1.0f ? 1.0 : static_cast<double>(v.pan));
         const double theta = (pan + 1.0) * 0.78539816339744831;
         const double gl = std::cos(theta) * 1.4142135623730951, gr = std::sin(theta) * 1.4142135623730951;
         const std::size_t fc = v.frame_count;
         const int sc = v.channels;
 
-        for (std::size_t f = 0; f < out_frames; ++f) {
+        const double began = v.cursor;
+        std::size_t done = 0;
+        for (std::size_t f = first; f < out_frames; ++f) {
             if (v.cursor >= static_cast<double>(fc)) {
                 if (v.loop) {
                     v.cursor = std::fmod(v.cursor, static_cast<double>(fc));
                 } else {
-                    v.active = false;
-                    e.releasing = false;
-                    e.ended = true;
+                    finish(slot, f, step);
                     break;
                 }
             }
             if (!steady) {
-                if (e.releasing && f >= e.level.left()) break;
+                if ((e.releasing || e.stalled) && f >= e.level.left()) break;
                 if (bus && bus->paused && f >= bus->open.left()) break;
                 g = gain_at(f);
             }
@@ -275,7 +484,9 @@ void Mixer::mix(std::int16_t* out, std::size_t out_frames) {
             }
 
             v.cursor += step;
+            ++done;
         }
+        trace(slot, began, step, first, done);
         e.level.advance(out_frames);
         e.gain.advance(out_frames);
         if (e.level.settled()) e.releasing = false;
@@ -291,7 +502,13 @@ void Mixer::mix(std::int16_t* out, std::size_t out_frames) {
         echo_.add(sent, acc, out_frames, oc);
     }
 
+    if (const double level = house_sound().level(); level != house_.to) house_.go(level, frames_of(kHouseMs));
+    if (!house_.settled() || house_.to != 1.0)
+        for (std::size_t i = 0; i < acc.size(); ++i) acc[i] *= house_.at(i / static_cast<std::size_t>(oc));
+    house_.advance(out_frames);
     for (std::size_t i = 0; i < acc.size(); ++i) out[i] = clamp_i16(acc[i]);
+    mixed_ += out_frames;
+    drop_trails();
 }
 
 namespace {

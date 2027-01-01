@@ -152,8 +152,9 @@ void HudView::minimap_colours(const MatchContext& ctx, HudPass& pass) const {
             }
             tc.set = true;
         }
-        if (pass.ui.minimap.alliance_colors && ctx.cfg.human_player >= 0 && std::size_t(ctx.cfg.human_player) < pass.content.player_colors.size()) {
-            const data::Catalog::OverrideColor own = ctx.cat->override_color("SelfMinimap");
+        if (g_alliance_tint.on && ctx.cfg.human_player >= 0 && std::size_t(ctx.cfg.human_player) < pass.content.player_colors.size()) {
+            const data::Catalog::OverrideColor own =
+                player_options().color_blind ? blind_colour(SideColour::Self) : ctx.cat->override_color("SelfMinimap");
             HudContent::MinimapTeamColor& tc = pass.content.player_colors[std::size_t(ctx.cfg.human_player)];
             for (int k = 0; k < 3 && own.set; ++k) {
                 tc.rgb[k] = std::uint8_t(own.diffuse[std::size_t(k)] * 255.0f + 0.5f);

@@ -1,14 +1,19 @@
 #include "omc/core/env_once.hpp"
 #include <cmath>
 #include "omc/rules/spawn.hpp"
+#include "omc/rules/weapon_switch.hpp"
 
 #include <cstdlib>
 
 #include <algorithm>
+#include <cstdio>
+#include <iterator>
 #include <map>
+#include <memory>
 #include <vector>
 
 #include "omc/rules/ability.hpp"
+#include "omc/rules/custom_resource.hpp"
 #include "omc/data/abil_charge.hpp"
 #include "omc/data/catalog.hpp"
 #include "omc/data/requirements.hpp"
@@ -63,7 +68,7 @@ static uint32_t attribute_bit(const std::string& name) {
     if (name == "Massive") return kAttrMassive;
     if (name == "Psionic") return kAttrPsionic;
     if (name == "Structure") return kAttrStructure;
-    return 0;
+    return app::rare_attr_bit(name);
 }
 
 static double fold_attribute_bonus(const data::UpgradeCatalog& up,
@@ -161,7 +166,7 @@ static void read_attributes(const data::Catalog& cat, const std::string& unit_id
         if (!idx) continue;
         const std::string val = n.attr_or("value", "1");
         const bool set = truthy(val);
-        if (*idx == "Heroic") { u.heroic = set; continue; }
+        if (*idx == "Heroic") u.heroic = set;
         if (set) u.attributes |= attribute_bit(*idx);
         else u.attributes &= ~attribute_bit(*idx);
     }
@@ -297,6 +302,54 @@ static sim::Unit::WeaponArea read_weapon_area(const data::Catalog& cat, const st
     return out;
 }
 
+bool stowed_area_old() { return OMC_ENV_ONCE("OMC_STOWED_AREA_OLD") != nullptr; }
+
+void widen_weapon_area(const data::Catalog& cat, const data::UpgradeCatalog& up, const std::string& weapon,
+                       const std::vector<std::string>& held, sim::Unit::WeaponArea& area) {
+    if (OMC_ENV_ONCE("OMC_WEAPON_RADIUS_OLD")) return;
+    const auto radius = [](const data::UpgradeEffect& e) {
+        const std::string& r = e.reference;
+        return e.catalog == "Effect" && r.find(",AreaArray[") != std::string::npos && r.size() > 8 && r.compare(r.size() - 8, 8, "].Radius") == 0;
+    };
+    std::string key;
+    for (const std::string& id : held) {
+        if (!up.contains(id)) continue;
+        const std::vector<data::UpgradeEffect>& all = up.resolve(id);
+        if (std::any_of(all.begin(), all.end(), radius)) key += id + '\x1f';
+    }
+    if (key.empty()) return;
+    std::shared_ptr<const data::Catalog>& slot = up.layer(cat, "radius\x1e" + key);
+    if (!slot) {
+        std::shared_ptr<data::Catalog> layer = data::Catalog::layer_over(cat);
+        for (const std::string& id : held) {
+            if (!up.contains(id)) continue;
+            for (const data::UpgradeEffect& e : up.resolve(id)) {
+                if (!radius(e)) continue;
+                const std::string path = e.reference.substr(e.reference.find(",AreaArray[") + 1);
+                char text[48];
+                std::snprintf(text, sizeof text, "%.9g", e.apply(std::strtod(layer->value_at("CEffect", e.entry, path).c_str(), nullptr)));
+                layer->write_over("CEffect", e.entry, path, text);
+            }
+        }
+        slot = std::move(layer);
+    }
+    const sim::Unit::WeaponArea now = read_weapon_area(*slot, weapon);
+    area.splash_inner = now.splash_inner;
+    area.splash_mid = now.splash_mid;
+    area.splash_outer = now.splash_outer;
+    area.splash_line_radius = now.splash_line_radius;
+    std::copy(std::begin(now.arc_radius), std::end(now.arc_radius), std::begin(area.arc_radius));
+}
+
+static bool hides(const data::Catalog& cat, const std::string& behavior) {
+    for (const core::XmlNode& n : cat.resolved("CBehavior", behavior)) {
+        if (n.name != "Modification") continue;
+        for (const core::XmlNode& c : n.children)
+            if (c.name == "StateFlags" && c.attr_or("index", "") == "Cloak" && c.attr_or("value", "1") != "0") return true;
+    }
+    return false;
+}
+
 static void set_body(const data::Catalog& cat, const std::string& unit_id, sim::Unit& u) {
     u.hp = field_or_class_default(cat, "CUnit", unit_id, "LifeMax");
     u.hp_max = u.hp;
@@ -311,6 +364,13 @@ static void set_body(const data::Catalog& cat, const std::string& unit_id, sim::
         if (abil.empty()) continue;
         if (auto d = cat.cloak_drain(abil)) { u.cloak_drain = Fixed::from_double(*d); break; }
     }
+    if (u.cloak_drain.raw() == 0 && !OMC_ENV_ONCE("OMC_CLOAK_OWN_NAME_OLD"))
+        for (const std::string& abil : cat.array_links("CUnit", unit_id, "AbilArray")) {
+            const data::Catalog::Entry* e = abil.empty() ? nullptr : cat.find("CAbil", abil);
+            if (!e || e->tag != "CAbilBehavior") continue;
+            for (const std::string& b : cat.array_links("CAbil", abil, "BehaviorArray"))
+                if (const auto d = hides(cat, b) ? cat.cloak_drain(b) : std::nullopt) u.cloak_drain = Fixed::from_double(*d);
+        }
     u.commandable = cat.unit_commandable(unit_id);
     {
         std::string rally = cat.unit_rally_ability(unit_id);
@@ -350,6 +410,7 @@ static void set_body(const data::Catalog& cat, const std::string& unit_id, sim::
     u.radius = Fixed::from_double(cat.unit_body_radius(unit_id, u.radius.to_double()));
     u.cargo_size = int(field(cat, "CUnit", unit_id, "CargoSize").round());
     u.cargo_space = cat.transport_capacity(unit_id);
+    if (!OMC_ENV_ONCE("OMC_CARGO_COUNT_OLD")) u.cargo_count = cat.transport_capacity(unit_id, "MaxCargoCount");
     u.hall_trained = cat.trained_by_spawner(unit_id);
     if (const double dr = cat.death_off_creep_radius(unit_id); dr >= 0) u.death_off_creep = Fixed::from_double(dr);
     if (const auto oc = cat.off_creep_decay(unit_id); oc.period > 0) {
@@ -426,6 +487,7 @@ static void set_charge_order(const data::Catalog& cat, const std::string& unit_i
 
 static void set_carrying(const data::Catalog& cat, const std::string& unit_id, sim::Unit& u) {
     u.load_range = Fixed::from_double(cat.transport_load_range(unit_id));
+    for (const auto& [x, y] : cat.unit_board_ring(unit_id)) u.board_ring.emplace_back(Fixed::from_double(x), Fixed::from_double(y));
     u.build_verb = worker_build_verb(cat, unit_id);
     {
         const data::Catalog::PeonBuildMode pm = cat.worker_build_mode(unit_id);
@@ -447,6 +509,8 @@ static void set_carrying(const data::Catalog& cat, const std::string& unit_id, s
     u.unload_initial_delay = Fixed::from_double(cat.transport_field(unit_id, "InitialUnloadDelay"));
     u.max_cargo_size = int32_t(cat.transport_field(unit_id, "MaxCargoSize"));
     u.player_hold = cat.transport_player_hold(unit_id);
+    static const bool kCargoLivesOld = std::getenv("OMC_CARGO_DEATH_OLD") != nullptr;
+    u.cargo_death = !kCargoLivesOld && u.cargo_space > 0 && cat.transport_flag(unit_id, "CargoDeath");
     if (u.cargo_space > 0 && !OMC_ENV_ONCE("OMC_ATTACK_RELAY_OLD"))
         for (const std::string& ab : cat.array_links("CUnit", unit_id, "AbilArray")) {
             const auto to = ab.empty() ? std::nullopt : cat.ability_redirect_target(ab);
@@ -460,6 +524,8 @@ static void set_senses_and_cost(const data::Catalog& cat, const std::string& uni
     u.vision_height = field(cat, "CUnit", unit_id, "VisionHeight");
     u.fly_height = field(cat, "CUnit", unit_id, "Height");
     u.death_reveal_radius = field(cat, "CUnit", unit_id, "DeathRevealRadius", Fixed::from_int(2));
+    static const bool kKillXpOld = std::getenv("OMC_KILL_XP_OLD") != nullptr;
+    if (!kKillXpOld) u.kill_xp = std::max<int64_t>(0, field(cat, "CUnit", unit_id, "KillXP").round());
     u.minimap_radius = field_or_class_default(cat, "CUnit", unit_id, "MinimapRadius", Fixed::from_double(0.5));
     u.target_priority = int(field(cat, "CUnit", unit_id, "AttackTargetPriority", Fixed()).round());
     u.life_regen = field(cat, "CUnit", unit_id, "LifeRegenRate");
@@ -505,6 +571,7 @@ static WeaponBasics weapon_basics(const data::Catalog& cat, const std::string& u
     uint32_t filter = 3;
     if (auto tf = cat.scalar("CWeapon", w, "TargetFilters"); tf && !tf->empty())
         filter = parse_target_filter(*tf);
+    if (app::weapon_reaches_shielded(cat, w)) filter |= sim::kFilterShielded;
     return {damage, period, range, min_range, filter};
 }
 
@@ -626,10 +693,13 @@ static void set_second_weapon(const data::Catalog& cat, const std::string& unit_
         u.wpn2_acquire_no_structure = parse_acquire_no_structure(*af2);
 }
 
-static void set_weapons(const data::Catalog& cat, const std::string& unit_id, sim::Unit& u, const std::string& forced_toggle) {
+static void set_weapons(const data::Catalog& cat, const std::string& unit_id, sim::Unit& u, const std::string& forced_toggle,
+                        const std::vector<std::string>* armed) {
     int filled = 0;
-    const std::string toggled_w = forced_toggle.empty() ? cat.unit_toggled_weapon(unit_id) : forced_toggle;
-    for (const std::string& w : cat.equipped_weapons(unit_id,  !toggled_w.empty())) {
+    const std::string toggled_w = armed ? std::string() : forced_toggle.empty() ? cat.unit_toggled_weapon(unit_id) : forced_toggle;
+    std::vector<std::string> born;
+    if (!armed && toggled_w.empty() && birth_weapons(cat, unit_id, born, u)) armed = &born;
+    for (const std::string& w : armed ? *armed : cat.equipped_weapons(unit_id,  !toggled_w.empty())) {
         auto dmg = cat.weapon_damage(w);
         if (!dmg) continue;
         const WeaponBasics basics = weapon_basics(cat, unit_id, w, *dmg);
@@ -650,7 +720,8 @@ static void set_weapons(const data::Catalog& cat, const std::string& unit_id, si
 }
 
 static sim::Unit make_unit_with(const data::Catalog& cat, const std::string& unit_id, int player, Fixed x, Fixed y,
-                                const std::string& forced_toggle, bool with_burrowed_form);
+                                const std::string& forced_toggle, bool with_burrowed_form,
+                                const std::vector<std::string>* armed = nullptr);
 
 static void set_burrowed_weapon(const data::Catalog& cat, const std::string& unit_id, sim::Unit& u) {
     if (const std::string bv = cat.burrowed_variant(unit_id); !bv.empty()) {
@@ -678,11 +749,12 @@ static void set_burrowed_weapon(const data::Catalog& cat, const std::string& uni
                 u.burrowed_wpn.hits = bu.wpn_hits;
                 u.burrowed_wpn.target_filter = bu.wpn_target_filter;
                 u.burrowed_wpn.bonus_attr = bu.wpn_bonus_attr;
-                u.burrowed_wpn.splash_line_count = bu.splash_line_count;
-                u.burrowed_wpn.splash_line_first = bu.splash_line_first;
-                u.burrowed_wpn.splash_line_step = bu.splash_line_step;
-                u.burrowed_wpn.splash_line_radius = bu.splash_line_radius;
-                u.burrowed_wpn.splash_line_from_source = bu.splash_line_from_source;
+                if (!stowed_area_old()) u.burrowed_wpn.area = bu.first_area();
+                u.burrowed_wpn.area.splash_line_count = bu.splash_line_count;
+                u.burrowed_wpn.area.splash_line_first = bu.splash_line_first;
+                u.burrowed_wpn.area.splash_line_step = bu.splash_line_step;
+                u.burrowed_wpn.area.splash_line_radius = bu.splash_line_radius;
+                u.burrowed_wpn.area.splash_line_from_source = bu.splash_line_from_source;
                 u.burrowed_wpn.id = bu.wpn_id;
                 u.burrow_catalog_id = bv;
             }
@@ -752,6 +824,8 @@ static void set_mover(const data::Catalog& cat, const std::string& unit_id, sim:
         }
     if (auto mv = cat.scalar("CUnit", unit_id, "Mover"); mv && !mv->empty())
         if (auto pm = cat.scalar("CMover", *mv, "PathMode"); pm && *pm == "Scaler") u.walks_cliffs = true;
+    static const bool kGlideOld = std::getenv("OMC_GROUND_GLIDE_OLD") != nullptr;
+    u.glides = !kGlideOld && !u.flying && u.speed.raw() > 0 && mover && *mover == "Fly";
     if ((u.attributes & sim::kAttrMassive) && !u.flying) u.crushes_ff = true;
 }
 
@@ -795,6 +869,9 @@ static void set_ground_shape(const data::Catalog& cat, const std::string& unit_i
         if (const double cut = cat.unit_footprint_corner_cut(unit_id); cut > 0)
             u.footprint_cut = Fixed::from_ratio_round(int32_t(cut * 16.0 + 0.5), 16);
         u.footprint_cuts4 = cat.unit_footprint_corner_cuts4(unit_id);
+        static const bool kInsetOld = std::getenv("OMC_FOOTPRINT_INSET_OLD") != nullptr;
+        if (const auto fp = cat.scalar("CUnit", unit_id, "Footprint"); fp && !kInsetOld)
+            u.footprint_inset = Fixed::from_ratio(int32_t(cat.footprint_inset(*fp) * 16.0), 16);
     }
     u.requires_creep = cat.requires_creep(unit_id);
     if (auto ccs = cat.creep_check_offsets(unit_id); !ccs.empty()) {
@@ -868,6 +945,7 @@ static void set_flags(const data::Catalog& cat, const std::string& unit_id, sim:
             u.load_block_behaviors.push_back(app::behavior_id_hash(b));
     }
     u.prevent_defeat = cat.unit_flag(unit_id, "PreventDefeat");
+    u.destructible = cat.unit_flag(unit_id, "Destructible") || unit_id.find("Destructible") != std::string::npos;
     if (!OMC_ENV_ONCE("OMC_NO_FLAG_CLOAK")) u.cloaked = cat.unit_flag(unit_id, "Cloaked");
 }
 
@@ -895,6 +973,8 @@ static void set_cloak_field(const data::Catalog& cat, const std::string& unit_id
 
 static void set_resources(const data::Catalog& cat, const std::string& unit_id, sim::Unit& u) {
     u.unselectable = cat.unit_flag(unit_id, "Unselectable");
+    static const bool kNoAimOld = std::getenv("OMC_UNTARGETABLE_FLAG_OLD") != nullptr;
+    u.no_aim = !kNoAimOld && cat.unit_flag(unit_id, "Untargetable") && !cat.hangar_fighter(unit_id);
     u.invulnerable_flag = cat.unit_flag(unit_id, "Invulnerable");
     u.magazine_ammo = cat.calldown_ammo_unit(unit_id);
     u.catalog_id = unit_id;
@@ -904,6 +984,7 @@ static void set_resources(const data::Catalog& cat, const std::string& unit_id, 
     if (const int content = cat.resource_content(unit_id); content > 0) u.resource_left = content;
     if (auto rt = cat.scalar("CUnit", unit_id, "ResourceType"); rt && *rt == "Vespene") u.is_gas = true;
     if (auto rs = cat.scalar("CUnit", unit_id, "ResourceState"); rs && *rs == "Raw") u.resource_raw = true;
+    set_custom_resource(cat, unit_id, u);
     if (u.resource_left > 0) {
         if (auto ideal = cat.resource_ideal_harvesters(unit_id)) u.miners_max = *ideal;
         else u.miners_max = u.is_gas ? 3 : 2;
@@ -969,7 +1050,8 @@ static void set_damage_behaviors(const data::Catalog& cat, const std::string& un
 }
 
 static sim::Unit make_unit_with(const data::Catalog& cat, const std::string& unit_id, int player, Fixed x, Fixed y,
-                                const std::string& forced_toggle, bool with_burrowed_form) {
+                                const std::string& forced_toggle, bool with_burrowed_form,
+                                const std::vector<std::string>* armed) {
     sim::Unit u;
     u.player = player;
     u.x = x;
@@ -979,7 +1061,7 @@ static sim::Unit make_unit_with(const data::Catalog& cat, const std::string& uni
     set_charge_order(cat, unit_id, u);
     set_carrying(cat, unit_id, u);
     set_senses_and_cost(cat, unit_id, u);
-    set_weapons(cat, unit_id, u, forced_toggle);
+    set_weapons(cat, unit_id, u, forced_toggle, armed);
     if (auto pd = cat.point_defense_of(unit_id)) {
         u.point_defense_radius = Fixed::from_double(pd->radius);
         u.point_defense_max = pd->max;
@@ -1000,6 +1082,10 @@ static sim::Unit make_unit_with(const data::Catalog& cat, const std::string& uni
 
 sim::Unit make_unit(const data::Catalog& cat, const std::string& unit_id, int player, Fixed x, Fixed y) {
     return make_unit_with(cat, unit_id, player, x, y, std::string(), true);
+}
+
+sim::Unit make_unit_armed(const data::Catalog& cat, const std::string& unit_id, int player, const std::vector<std::string>& weapons) {
+    return make_unit_with(cat, unit_id, player, Fixed(), Fixed(), std::string(), false, &weapons);
 }
 
 bool apply_wander_behavior(const data::Catalog& cat, sim::Unit& u, const std::string& beh) {

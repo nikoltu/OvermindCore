@@ -80,6 +80,14 @@ bool MissionScript::look_target(std::int64_t actor, LookTarget& out) {
         out.id = std::int64_t(a->point);
         return true;
     }
+    const auto stands = natives_.refs.places.find(a->created ? loose_host(a->created) : 0);
+    if (stands != natives_.refs.places.end()) {
+        out.kind = LookKind::Place;
+        out.x = stands->second[0];
+        out.y = stands->second[1];
+        out.z = stands->second[2] + (height_ ? height_(out.x, out.y) : 0.0);
+        return true;
+    }
     const auto at = doodad_pos_.find(a->doodad);
     if (a->doodad == 0 || at == doodad_pos_.end()) return false;
     out.kind = LookKind::Place;
@@ -113,7 +121,7 @@ void MissionScript::bind_look_natives() {
         const std::int64_t owner = actor_unit(actor);
         LookTarget target;
         if (!unit(owner) || name.empty() || !look_target(at, target)) {
-            rt_.log("look_unresolved", name);
+            rt_.log("look_unresolved", name + (unit(owner) ? " of " + unit_type(owner) + ", the thing to look at is unknown" : std::string(", the one who looks has no unit")));
             return Value{};
         }
         for (LookPart part : look_parts(name)) {
@@ -150,7 +158,7 @@ void MissionScript::bind_attach_native() {
         at[2] = ground;
         const std::string name = c.s(1);
         if (name.empty() || !attach_point_ || !attach_point_(std::uint32_t(c.i(0) - 1), name, at)) {
-            rt_.log("attach_unresolved", name);
+            rt_.log("attach_unresolved", name + " of " + u->catalog_id);
             return Value::of_handle(rt_.make_point(u->x.to_double(), u->y.to_double()));
         }
         const double below = height_ ? height_(at[0], at[1]) : 0.0;

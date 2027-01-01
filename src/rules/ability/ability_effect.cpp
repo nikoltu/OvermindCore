@@ -14,6 +14,7 @@
 #include "omc/data/economy.hpp"
 #include "omc/sim/fixed_math.hpp"
 #include "omc/sim/weapon.hpp"
+#include "omc/sim/world.hpp"
 
 namespace omc::app {
 
@@ -90,6 +91,7 @@ void fill_buff_fields(const data::Catalog::BehaviorBuff& bbv, sim::EffectNode& n
     n.beh_benign = bb->benign;
     n.beh_summoned = bb->summoned;
     n.beh_passive = bb->passive;
+    n.beh_stasis = bb->stasis;
     n.beh_life_armor = sim::Fixed::from_double(bb->life_armor_bonus);
     n.beh_shield_armor = sim::Fixed::from_double(bb->shield_armor_bonus);
     n.beh_ranged_range = sim::Fixed::from_double(bb->ranged_weapon_range_bonus);
@@ -116,12 +118,99 @@ bool growing_area(const AbilityBuild& t) {
     return false;
 }
 
-void mark_growing_area(AbilityBuild& t) {
-    if (!growing_area(t)) return;
+static bool mark_any_old() { return OMC_ENV_ONCE("OMC_MARK_ANY_EFFECT_OLD") != nullptr; }
+
+void read_marker_count(const data::Catalog& cat, const std::string& vid, sim::ValidatorOp& op) {
+    const std::string compare = cat.scalar("CValidator", vid, "Compare").value_or("");
+    op.marker_count = compare.empty() || (compare == "EQ" && !mark_any_old());
+    const std::string link = cat.scalar("CValidator", vid, "MarkerLink").value_or("");
+    if (!link.empty() && link.find("##id##") == std::string::npos && !mark_any_old()) op.marker_link = behavior_id_hash(link);
+}
+
+struct OwnMark {
+    std::string link;
+    std::int32_t ticks = 0;
+};
+
+static OwnMark own_mark(const data::Catalog& cat, const std::string& eff) {
+    static const bool kOld = std::getenv("OMC_CAST_MARK_OLD") != nullptr;
+    OwnMark out{"Effect/" + eff, 0};
+    double seconds = 0.0;
+    for (const core::XmlNode& f : cat.resolved("CEffect", eff)) {
+        if (f.name != "Marker") continue;
+        if (const std::string* v = f.attr("Link"); v && !v->empty()) out.link = *v;
+        if (const std::string* v = f.attr("Duration")) seconds = std::strtod(v->c_str(), nullptr);
+        for (const core::XmlNode& c : f.children)
+            if (const std::string* v = c.attr("value")) {
+                if (c.name == "Link") out.link = *v;
+                if (c.name == "Duration") seconds = std::strtod(v->c_str(), nullptr);
+            }
+    }
+    if (const std::size_t at = out.link.find("##id##"); at != std::string::npos) out.link.replace(at, 6, eff);
+    if (kOld || seconds <= 0.0) return out;
+    const int ticks = std::max(1, int(std::ceil(seconds * double(sim::World::kTicksPerSecond) - 1e-6)));
+    if (!mark_any_old()) out.ticks = ticks;
+    else
+        for (const std::string& vid : cat.array_links("CEffect", eff, "ValidatorArray")) {
+            const auto* ve = cat.find("CValidator", vid);
+            if (ve && ve->tag == "CValidatorUnitCompareMarkerCount" && cat.scalar("CValidator", vid, "MarkerLink").value_or(out.link) == out.link)
+                out.ticks = ticks;
+        }
+    return out;
+}
+
+static void take_own_mark(const data::Catalog& cat, const std::string& eff, sim::EffectNode& n) {
+    if (mark_any_old() && n.kind != sim::EffectKind::Damage) return;
+    const OwnMark mark = own_mark(cat, eff);
+    n.marker_ticks = mark.ticks;
+    if (mark_any_old()) return;
+    n.marker_link = behavior_id_hash(mark.link);
+    for (sim::ValidatorOp& op : n.validators)
+        if (op.marker_count && op.marker_link == 0) op.marker_link = n.marker_link;
+}
+
+static bool mark_asked(const AbilityBuild& t, std::uint32_t link) {
+    return std::any_of(t.tree.begin(), t.tree.end(), [link](const sim::EffectNode& n) {
+        return std::any_of(n.validators.begin(), n.validators.end(), [link](const sim::ValidatorOp& op) { return op.marker_count && op.marker_link == link; });
+    });
+}
+
+static bool mark_left(const AbilityBuild& t, std::uint32_t link) {
+    return std::any_of(t.tree.begin(), t.tree.end(), [link](const sim::EffectNode& n) { return n.marker_ticks > 0 && n.marker_link == link; });
+}
+
+bool timed_marks(const AbilityBuild& t) {
+    for (const sim::EffectNode& n : t.tree)
+        if (n.marker_ticks > 0 && (mark_any_old() || mark_asked(t, n.marker_link))) return true;
+    return false;
+}
+
+static void mark_by_link(AbilityBuild& t) {
     for (sim::EffectNode& n : t.tree) {
+        if (n.kind == sim::EffectKind::CreatePersistent) n.persist_marks = true;
+        n.marks_ticks = n.kind == sim::EffectKind::ApplyBehavior && n.periodic >= 0;
+        n.adds_marker = n.marker_ticks > 0 && mark_asked(t, n.marker_link);
+        for (sim::ValidatorOp& op : n.validators)
+            if (op.marker_count && mark_left(t, op.marker_link)) op.kind = sim::ValidatorOp::NoMarker;
+    }
+    const bool rest = std::any_of(t.tree.begin(), t.tree.end(), [](const sim::EffectNode& n) {
+        return std::any_of(n.validators.begin(), n.validators.end(), [](const sim::ValidatorOp& op) { return op.marker_count && op.kind != sim::ValidatorOp::NoMarker; });
+    });
+    if (rest) return;
+    t.tolerated.erase(std::remove_if(t.tolerated.begin(), t.tolerated.end(), [](const std::string& s) { return s.find("(marker count") != std::string::npos; }), t.tolerated.end());
+}
+
+void mark_growing_area(AbilityBuild& t) {
+    const bool grows = growing_area(t);
+    if (!grows && !timed_marks(t)) return;
+    if (!grows && !mark_any_old()) return mark_by_link(t);
+    for (sim::EffectNode& n : t.tree) {
+        if (grows) n.marker_ticks = 0;
+        else if (n.kind != sim::EffectKind::CreatePersistent && n.marker_ticks <= 0) continue;
         if (n.kind == sim::EffectKind::CreatePersistent) n.persist_marks = true;
         for (sim::ValidatorOp& op : n.validators) {
             if (!op.marker_count) continue;
+            op.marker_link = 0;
             op.kind = sim::ValidatorOp::NoMarker;
             if (n.kind == sim::EffectKind::Damage) n.adds_marker = true;
         }
@@ -139,6 +228,7 @@ int32_t build_effect_rec(const data::Catalog& cat, const TreeBuild& tb, const st
     if (idx >= 0) attach_validators(cat, tb, eff, b.tree[std::size_t(idx)], b.full_tree ? &b.unbuilt : nullptr);
     if (idx >= 0 && !eff.empty()) {
         sim::EffectNode& tn = b.tree[std::size_t(idx)];
+        if (tb.full_validators) take_own_mark(cat, eff, tn);
         if (tn.frame_tag == 0) tn.frame_tag = behavior_id_hash(eff);
         if (tn.fx_tag == 0 &&
             (!cat.actors_on("Effect", eff, "Start").empty() || !cat.actors_on("Effect", eff, "Stop").empty()))
@@ -168,6 +258,7 @@ int32_t build_effect_rec(const data::Catalog& cat, const TreeBuild& tb, const st
                         b.frame_refs.push_back(fn.ctx_frame);
                         continue;
                     }
+                    if (tb.ability_tree && impact_frame(fsub, f.name, fv, *fx, b.tree[std::size_t(idx)], b)) continue;
                     b.unbuilt.push_back("Frame " + f.name + " Effect=" + *fx + " on " + eff);
                 }
     if (const char* t = std::getenv("OMC_ABIL_TRACE"); t && *t && *t != '0')
@@ -193,7 +284,7 @@ static int32_t set_node(const data::Catalog& cat, const TreeBuild& tb, const std
     sim::EffectNode n;
     n.kind = sim::EffectKind::Set;
     n.children = kids;
-    if (!first_point) n.gates = parse_effect_vital_gates(cat, eff);
+    if (!first_point) n.gates = parse_effect_vital_gates(cat, eff, tb.outer_is_source);
     b.tree.push_back(std::move(n));
     return int32_t(b.tree.size()) - 1;
 }
@@ -281,7 +372,7 @@ static int32_t switch_node(const data::Catalog& cat, const TreeBuild& tb, const 
     return int32_t(b.tree.size()) - 1;
 }
 
-static int32_t teleport_node(const data::Catalog& cat, const std::string& eff, AbilityBuild& b) {
+static int32_t teleport_node(const data::Catalog& cat, const TreeBuild& tb, const std::string& eff, AbilityBuild& b, int depth) {
     auto cap_value = [&](const char* field) -> std::string {
         const auto& kids = cat.resolved("CEffect", eff);
         for (auto it = kids.rbegin(); it != kids.rend(); ++it) {
@@ -307,6 +398,17 @@ static int32_t teleport_node(const data::Catalog& cat, const std::string& eff, A
         if (auto r = cat.scalar_num("CEffect", eff, "PlacementRange"); r && *r > 0 && *r < 500)
             n.teleport_place_range = sim::Fixed::from_double(*r);
         n.teleport_clear_orders = cat.scalar_num("CEffect", eff, "ClearQueuedOrders").value_or(1) != 0;
+    }
+    if (const std::string then = cat.scalar("CEffect", eff, "TeleportEffect").value_or("");
+        !then.empty() && tb.reads_effect_fields() && b.full_tree && !teleport_effect_old()) {
+        const std::size_t gaps = b.unbuilt.size();
+        n.impact = build_effect_rec(cat, tb, then, b, depth + 1);
+        if (n.impact < 0 || b.unbuilt.size() != gaps) {
+            b.unbuilt.resize(gaps);
+            b.tolerated.push_back("TeleportEffect " + then + " on " + eff);
+            n.impact = sim::kNoEffect;
+        }
+        b.campaign_part = b.campaign_part || n.impact != sim::kNoEffect;
     }
     b.tree.push_back(std::move(n));
     return int32_t(b.tree.size()) - 1;
@@ -653,7 +755,7 @@ static int32_t remove_behavior_node(const data::Catalog& cat, const std::string&
     return int32_t(b.tree.size()) - 1;
 }
 
-static int32_t modify_cost_node(const data::Catalog& cat, const std::string& eff, AbilityBuild& b) {
+static int32_t modify_cost_node(const data::Catalog& cat, const TreeBuild& tb, const std::string& eff, AbilityBuild& b) {
     for (const core::XmlNode& f : cat.resolved("CEffect", eff)) {
         if (f.name != "Weapon" || f.attr_or("CooldownOperation", "") != "Set") continue;
         sim::EffectNode n;
@@ -665,7 +767,7 @@ static int32_t modify_cost_node(const data::Catalog& cat, const std::string& eff
             if (iu.name == "ImpactUnit")
                 if (const std::string* v = iu.attr("Value")) impact = *v;
         n.beh_on_caster = impact == "Source" || impact == "Caster";
-        n.gates = parse_effect_vital_gates(cat, eff);
+        n.gates = parse_effect_vital_gates(cat, eff, tb.outer_is_source);
         b.tree.push_back(std::move(n));
         return int32_t(b.tree.size()) - 1;
     }
@@ -684,6 +786,9 @@ static int32_t modify_cost_node(const data::Catalog& cat, const std::string& eff
             n.cd_abil_tag = behavior_id_hash(abil->substr(0, abil->find(',')));
             n.cd_op = f.attr_or("CooldownOperation", "Add") == "Set" ? 1 : 0;
             n.cd_time = sim::Fixed::from_double(std::strtod(f.attr_or("CooldownTimeUse", "0").c_str(), nullptr));
+            static const bool kRestockOld = std::getenv("OMC_MINE_RESTOCK_OLD") != nullptr;
+            if (const std::string use = f.attr_or("ChargeCountUse", ""); !kRestockOld && !use.empty())
+                n.charge_delta = -int32_t(std::lround(std::strtod(use.c_str(), nullptr)));
             n.beh_on_caster = impact == "Source" || impact == "Caster";
             b.tree.push_back(std::move(n));
             ops.push_back(int32_t(b.tree.size()) - 1);
@@ -727,6 +832,48 @@ static int32_t modify_cost_node(const data::Catalog& cat, const std::string& eff
         }
     }
     return -1;
+}
+
+static int32_t vital_change_node(const data::Catalog& cat, const TreeBuild& tb, const std::string& eff, const data::Catalog::VitalChange& vc, bool on_caster,
+                                 AbilityBuild& b) {
+    sim::EffectNode n;
+    n.kind = sim::EffectKind::ModifyVitals;
+    n.vit_life = sim::Fixed::from_double(vc.life);
+    n.vit_life_frac = sim::Fixed::from_double(vc.life_frac);
+    n.vit_shields = sim::Fixed::from_double(vc.shields);
+    n.vit_shields_frac = sim::Fixed::from_double(vc.shields_frac);
+    n.vit_energy = sim::Fixed::from_double(vc.energy);
+    n.vit_energy_frac = sim::Fixed::from_double(vc.energy_frac);
+    n.beh_on_caster = on_caster;
+    n.gates = parse_effect_vital_gates(cat, eff, tb.outer_is_source);
+    b.tree.push_back(std::move(n));
+    return int32_t(b.tree.size()) - 1;
+}
+
+static int32_t whole_vital_node(const data::Catalog& cat, const TreeBuild& tb, const std::string& eff, AbilityBuild& b) {
+    if (OMC_ENV_ONCE("OMC_VITAL_WHOLE_OLD")) return -1;
+    const auto vc = cat.effect_vital_change(eff);
+    if (!vc.any) return -1;
+    bool on_caster = which_unit(cat, "CEffect", eff).on_caster(), cost = false;
+    for (const core::XmlNode& f : cat.resolved("CEffect", eff)) {
+        if (f.name == "Weapon" || f.name == "SalvageFactor" || f.name == "ModifyFlags" || f.name == "ModifyTurret") return -1;
+        if (f.name == "Cost" && !f.attr_or("Abil", "").empty()) cost = true;
+        if (f.name == "ImpactUnit")
+            if (const std::string* v = f.attr("Value")) on_caster = WhichUnitRef{*v, {}}.on_caster();
+    }
+    const int vitals = int(vc.life != 0 || vc.life_frac != 0) + int(vc.shields != 0 || vc.shields_frac != 0) +
+                       int(vc.energy != 0 || vc.energy_frac != 0);
+    if (!on_caster && !cost && vitals < 2) return -1;
+    b.campaign_part = true;
+    const int32_t change = vital_change_node(cat, tb, eff, vc, on_caster, b);
+    if (!cost) return change;
+    const int32_t price = modify_cost_node(cat, tb, eff, b);
+    if (price < 0) return -1;
+    sim::EffectNode both;
+    both.kind = sim::EffectKind::Set;
+    both.children = {change, price};
+    b.tree.push_back(std::move(both));
+    return int32_t(b.tree.size()) - 1;
 }
 
 static int32_t modify_unit_node(const data::Catalog& cat, const TreeBuild& tb, const std::string& eff,
@@ -773,6 +920,8 @@ static int32_t modify_unit_node(const data::Catalog& cat, const TreeBuild& tb, c
             return int32_t(b.tree.size()) - 1;
         }
     }
+    if (tb.ability_tree)
+        if (const int32_t whole = whole_vital_node(cat, tb, eff, b); whole >= 0) return whole;
     if (auto f = cat.effect_energy_fraction(eff); f && *f > 0) {
         sim::EffectNode n;
         n.kind = sim::EffectKind::ModifyEnergy;
@@ -780,7 +929,7 @@ static int32_t modify_unit_node(const data::Catalog& cat, const TreeBuild& tb, c
         const auto own = cat.effect_vital_change(eff);
         n.vit_energy = sim::Fixed::from_double(own.energy);
         n.vit_energy_frac = sim::Fixed::from_double(own.energy_frac);
-        n.gates = parse_effect_vital_gates(cat, eff);
+        n.gates = parse_effect_vital_gates(cat, eff, tb.outer_is_source);
         b.tree.push_back(std::move(n));
         return int32_t(b.tree.size()) - 1;
     }
@@ -788,7 +937,7 @@ static int32_t modify_unit_node(const data::Catalog& cat, const TreeBuild& tb, c
         sim::EffectNode n;
         n.kind = sim::EffectKind::Heal;
         n.amount = sim::Fixed::from_double(*h);
-        n.gates = parse_effect_vital_gates(cat, eff);
+        n.gates = parse_effect_vital_gates(cat, eff, tb.outer_is_source);
         b.tree.push_back(std::move(n));
         return int32_t(b.tree.size()) - 1;
     }
@@ -796,7 +945,7 @@ static int32_t modify_unit_node(const data::Catalog& cat, const TreeBuild& tb, c
         sim::EffectNode n;
         n.kind = sim::EffectKind::DrainEnergy;
         n.amount = sim::Fixed::from_double(-*ec);
-        n.gates = parse_effect_vital_gates(cat, eff);
+        n.gates = parse_effect_vital_gates(cat, eff, tb.outer_is_source);
         b.tree.push_back(std::move(n));
         return int32_t(b.tree.size()) - 1;
     }
@@ -824,20 +973,8 @@ static int32_t modify_unit_node(const data::Catalog& cat, const TreeBuild& tb, c
             return int32_t(b.tree.size()) - 1;
         }
     }
-    if (const auto vc = cat.effect_vital_change(eff); vc.any) {
-        sim::EffectNode n;
-        n.kind = sim::EffectKind::ModifyVitals;
-        n.vit_life = sim::Fixed::from_double(vc.life);
-        n.vit_life_frac = sim::Fixed::from_double(vc.life_frac);
-        n.vit_shields = sim::Fixed::from_double(vc.shields);
-        n.vit_shields_frac = sim::Fixed::from_double(vc.shields_frac);
-        n.vit_energy = sim::Fixed::from_double(vc.energy);
-        n.vit_energy_frac = sim::Fixed::from_double(vc.energy_frac);
-        n.beh_on_caster = which_unit(cat, "CEffect", eff).on_caster();
-        n.gates = parse_effect_vital_gates(cat, eff);
-        b.tree.push_back(std::move(n));
-        return int32_t(b.tree.size()) - 1;
-    }
+    if (const auto vc = cat.effect_vital_change(eff); vc.any)
+        return vital_change_node(cat, tb, eff, vc, which_unit(cat, "CEffect", eff).on_caster(), b);
     {
         static const bool kLockOnOld = std::getenv("OMC_LOCK_ON_OLD") != nullptr;
         for (const core::XmlNode& f : cat.resolved("CEffect", eff)) {
@@ -855,7 +992,7 @@ static int32_t modify_unit_node(const data::Catalog& cat, const TreeBuild& tb, c
             return int32_t(b.tree.size()) - 1;
         }
     }
-    return modify_cost_node(cat, eff, b);
+    return modify_cost_node(cat, tb, eff, b);
 }
 
 namespace {
@@ -863,6 +1000,7 @@ namespace {
 int32_t build_effect_node(const data::Catalog& cat, const TreeBuild& tb, const std::string& eff, AbilityBuild& b,
                           int depth) {
     if (depth > 32 || eff.empty()) return -1;
+    if (depth > 0 && tb.ability_tree && effect_without_data(cat, eff)) return nothing_node(b);
     const std::string sub = cat.effect_subclass(eff);
 
     if (sub == "CreateUnit") return create_unit_node(cat, tb, eff, b, depth);
@@ -871,12 +1009,13 @@ int32_t build_effect_node(const data::Catalog& cat, const TreeBuild& tb, const s
     if (sub == "CreatePersistent") return create_persistent_node(cat, tb, eff, b, depth);
     if (sub == "Set") return set_node(cat, tb, eff, b, depth);
     if (sub == "Switch") return switch_node(cat, tb, eff, b, depth);
-    if (sub == "Teleport") return teleport_node(cat, eff, b);
+    if (sub == "Teleport") return teleport_node(cat, tb, eff, b, depth);
     if (sub == "ModifyPlayer") return modify_player_node(cat, eff, b);
     if (sub == "RandomPointInCircle") return random_point_in_circle_node(cat, tb, eff, b, depth);
     if (sub == "EnumTransport") return enum_transport_node(cat, tb, eff, b, depth);
     if (sub == "IssueOrder") return issue_order_node(cat, tb, eff, b, depth);
     if (sub == "CreateHealer") return create_healer_node(cat, tb, eff, b, depth);
+    if (sub == "ApplyForce" && tb.ability_tree) return apply_force_node(cat, eff, b);
     if (sub == "Damage") return damage_node(cat, tb, eff, b);
     if (sub == "ApplyBehavior") return apply_behavior_node(cat, tb, eff, b, depth);
     if (sub == "UseCalldown") return use_calldown_node(cat, tb, eff, b, depth);

@@ -1,3 +1,4 @@
+#include "omc/sim/effect_shares.hpp"
 #include "omc/sim/world.hpp"
 
 #include <algorithm>
@@ -52,18 +53,15 @@ int32_t World::winning_team() const {
     return found ? key : -1;
 }
 
-bool World::visible_to(int32_t player, const Unit& target) const {
-    if (script_revealed(player, target.x, target.y)) return true;
-    if (target.reveal_timer.raw() > 0 && target.reveal_to >= 0 && are_allied(target.reveal_to, player)) return true;
-    if (revealed_by_behavior(player, target)) return true;
-    if (scan_reveals(player, target.x, target.y, false)) return true;
+bool World::visible_to(int32_t player, const Unit& target, const Unit* first) const {
     auto sees = [&](const Unit& a) {
-        if (!a.alive || a.sight.raw() <= 0 || aboard_unseeing(a)) return false;
+        const Fixed sight = unit_sight(a, a.sight);
+        if (!a.alive || sight.raw() <= 0 || aboard_unseeing(a)) return false;
         const bool by_team = are_allied(a.player, player);
         const bool by_grant = a.vision_player >= 0 && are_allied(a.vision_player, player);
         if (!by_team && !by_grant) return false;
         const Fixed dx = target.x - a.x, dy = target.y - a.y;
-        if (dx * dx + dy * dy > sq(a.sight)) return false;
+        if (dx * dx + dy * dy > sq(sight)) return false;
         if (placement_.configured()) {
             const bool sees_over = a.flying || a.vision_height.raw() >= Fixed::from_int(15).raw();
             const std::uint8_t viewer_level =
@@ -74,6 +72,14 @@ bool World::visible_to(int32_t player, const Unit& target) const {
         }
         return true;
     };
+    if (first && first->sight.raw() > 0 && (!grid_live_ || grid_.contains(first->id))) {
+        const Fixed near = first->sight, dx = target.x - first->x, dy = target.y - first->y;
+        if (dx <= near && -dx <= near && dy <= near && -dy <= near && sees(*first)) return true;
+    }
+    if (script_revealed(player, target.x, target.y)) return true;
+    if (target.reveal_timer.raw() > 0 && target.reveal_to >= 0 && are_allied(target.reveal_to, player)) return true;
+    if (revealed_by_behavior(player, target)) return true;
+    if (scan_reveals(player, target.x, target.y, false)) return true;
     if (grid_live_) {
         if (grid_audit_) grid_audit();
         const Fixed half = grid_max_sight_ + Fixed::from_int(1);
@@ -105,6 +111,11 @@ const Player& World::player(int32_t p) const {
     return players_[p];
 }
 
+static bool repair_as_cast_old() {
+    static const bool old = std::getenv("OMC_REPAIR_ORDER_OLD") != nullptr;
+    return old;
+}
+
 Order World::smart_order(uint32_t actor, uint32_t target, Fixed tx, Fixed ty) const {
     if (target < units_.size() && units_[target].alive) {
         const Unit& t = units_[target];
@@ -122,20 +133,24 @@ Order World::smart_order(uint32_t actor, uint32_t target, Fixed tx, Fixed ty) co
             return o;
         }
         const int32_t ap = actor < units_.size() ? units_[actor].player : 0;
-        if (!are_allied(t.player, ap)) {
+        static const bool kUntouchableOld = std::getenv("OMC_SMART_UNTOUCHABLE_OLD") != nullptr;
+        const bool untouchable = !kUntouchableOld && (is_invulnerable(t) || (stance_any_ && stance(ap, t.player) == Stance::Passive));
+        if (!are_allied(t.player, ap) && !untouchable) {
             Order o;
             o.type = OrderType::Attack;
             o.target = target;
             return o;
         }
-        if (rules_.smart_board && !t.constructing && can_board(target, actor) && units_[actor].cargo_space <= 0) {
+        static const bool kCarrierOld = std::getenv("OMC_CARRIER_BOARDS_OLD") != nullptr;
+        if (rules_.smart_board && !t.constructing && can_board(target, actor) &&
+            (units_[actor].cargo_space <= 0 || (!kCarrierOld && !units_[actor].flying && cargo_used(actor) == 0))) {
             Order o;
             o.type = OrderType::Load;
             o.target = target;
             return o;
         }
         if (actor < units_.size() && units_[actor].is_worker && t.repair_time.raw() > 0 &&
-            (t.attributes & kAttrMechanical) && t.hp < t.hp_max) {
+            (!t.constructing || repair_as_cast_old()) && (t.attributes & kAttrMechanical) && t.hp < t.hp_max) {
             Order o;
             o.type = OrderType::Repair;
             o.target = target;
@@ -205,10 +220,45 @@ Fixed World::footprint_gap(const Unit& t, Fixed x, Fixed y) const {
     return isqrt(best2);
 }
 
+bool touches_body(const NavGrid& grid, const Unit& u, const Unit& t) {
+    if (!grid.configured()) return false;
+    const Fixed half = Fixed::from_raw(grid.cell_size().raw() / 2);
+    const Fixed touch = u.radius + Fixed::from_ratio(1, 8);
+    const auto outside = [&](Fixed at, Fixed low, Fixed high) { return at < low ? low - at : at > high ? at - high : Fixed(); };
+    const auto touched = [&](Fixed x0, Fixed y0, Fixed x1, Fixed y1) {
+        const Fixed ex = outside(u.x, x0 - half, x1 + half), ey = outside(u.y, y0 - half, y1 + half);
+        return ex * ex + ey * ey <= touch * touch;
+    };
+    if (t.footprint_offsets.empty()) {
+        if (t.radius.raw() <= 0) return false;
+        int cx0 = 0, cy0 = 0, cx1 = 0, cy1 = 0;
+        grid.to_cell(t.x - t.radius, t.y - t.radius, cx0, cy0);
+        grid.to_cell(t.x + t.radius, t.y + t.radius, cx1, cy1);
+        Fixed x0, y0, x1, y1;
+        grid.cell_center(cx0, cy0, x0, y0);
+        grid.cell_center(cx1, cy1, x1, y1);
+        return touched(x0, y0, x1, y1);
+    }
+    int ocx = 0, ocy = 0;
+    grid.to_cell(t.x, t.y, ocx, ocy);
+    for (const auto& [ox, oy] : t.footprint_offsets) {
+        Fixed cx, cy;
+        grid.cell_center(ocx + int(ox), ocy + int(oy), cx, cy);
+        if (touched(cx, cy, cx, cy)) return true;
+    }
+    return false;
+}
+
+bool within_reach(const NavGrid& grid, const Unit& u, const Unit& t, Fixed reach) {
+    static const bool kCirclesOnly = std::getenv("OMC_TOUCH_REACH_OLD") != nullptr;
+    if (const Fixed dx = t.x - u.x, dy = t.y - u.y; dx * dx + dy * dy <= reach * reach) return true;
+    return !kCirclesOnly && !u.flying && !t.flying && t.speed.raw() == 0 && ((t.attributes & kAttrStructure) != 0 || t.resource_left > 0 || t.is_gas) && touches_body(grid, u, t);
+}
+
 Fixed World::supply_used(int32_t p) const {
     Fixed s;
     for (const Unit& u : units_)
-        if (u.alive && u.player == p) s = s + u.supply_uses;
+        if (u.alive && u.player == p) s = s + u.supply_counted();
     return s + supply_reserved(p);
 }
 
@@ -284,7 +334,7 @@ int World::queued_count(uint32_t producer) const {
 
 bool World::is_channelling(uint32_t id) const {
     for (const PersistentInstance& p : effect_state_.persistents)
-        if (p.channeled && p.source == id && p.count > 0 && !p.expire_done) return true;
+        if (p.source == id && !p.weapon_hold && channel_runs(p)) return true;
     return false;
 }
 
@@ -309,7 +359,7 @@ bool World::repair_target_ok(uint32_t worker, uint32_t target) const {
     const Unit& w = units_[worker];
     const Unit& t = units_[target];
     return t.alive && w.is_worker && t.repair_time.raw() > 0 && (t.attributes & kAttrMechanical) && t.hp < t.hp_max &&
-           are_allied(t.player, w.player);
+           (!t.constructing || repair_as_cast_old()) && are_allied(t.player, w.player);
 }
 
 bool World::is_healing(std::uint32_t caster) const {

@@ -4,10 +4,12 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
 #include <map>
+#include <memory>
 #include <optional>
 #include <set>
 #include <string>
@@ -40,6 +42,8 @@ struct CatalogShare {
     CatalogShare(const CatalogShare&) = delete;
     CatalogShare& operator=(const CatalogShare&) = delete;
 };
+
+bool unload_card_old();
 
 class Catalog {
 public:
@@ -85,24 +89,34 @@ public:
     void load_missing_only(const casc::Storage& store, const std::vector<std::string>& roots);
 
     static std::vector<std::string> dependency_data_roots(const casc::Storage& store,
-                                                          const std::vector<std::string>& dependencies);
-    std::size_t load_dependencies(const casc::Storage& store, const std::vector<std::string>& dependencies);
+                                                          const std::vector<std::string>& dependencies,
+                                                          std::vector<std::string>* base_mods = nullptr);
+    const std::vector<std::string>& mission_roots() const { return mission_roots_; }
+    std::uint64_t data_stamp() const { return data_stamp_; }
+
+    static std::unique_ptr<Catalog> layer_over(const Catalog& base);
+    const Catalog* layered_on() const { return under_; }
+    void write_over(const std::string& family, const std::string& id, const std::string& path, const std::string& value);
+    std::string value_at(const std::string& family, const std::string& id, const std::string& path) const;
+    std::size_t load_dependencies(const casc::Storage& store, const std::vector<std::string>& dependencies, bool mission = false,
+                                  const std::string& map_folder = {});
     std::size_t unload_dependencies();
 
     void load_strings_text(const std::string& text) { strings_.load_text(text); }
 
     void load_ai_scripts(const casc::Storage& store);
     const std::string* ai_script(const std::string& path) const {
+        if (under_) return under_->ai_script(path);
         const auto it = ai_scripts_.find(path);
         return it == ai_scripts_.end() ? nullptr : &it->second;
     }
-    const StringTable& strings() const { return strings_; }
+    const StringTable& strings() const { return under_ ? under_->strings() : strings_; }
 
     void load_assets(const casc::Storage& store);
-    std::string resolve_asset(const std::string& ref) const { return assets_.resolve(ref); }
+    std::string resolve_asset(const std::string& ref) const { return under_ ? under_->resolve_asset(ref) : assets_.resolve(ref); }
     std::string resolve_asset(const std::string& ref, const std::string& race,
                               const std::string& skin = std::string()) const {
-        return assets_.resolve(ref, race, skin);
+        return under_ ? under_->resolve_asset(ref, race, skin) : assets_.resolve(ref, race, skin);
     }
 
     using ConsoleSkinModels = data::ConsoleSkinModels;
@@ -122,7 +136,7 @@ public:
     bool hotkey_grid() const { return hotkey_grid_; }
     void load_hotkeys(const casc::Storage& store, const std::vector<std::string>& roots);
     void load_hotkeys_text(const std::string& text) { hotkeys_.load_text(text); }
-    const StringTable& hotkeys() const { return hotkeys_; }
+    const StringTable& hotkeys() const { return under_ ? under_->hotkeys() : hotkeys_; }
     std::optional<std::string> unit_display_name(const std::string& unit_id) const;
     std::optional<std::string> button_tooltip(const std::string& button_id) const;
     std::optional<std::string> unit_life_armor_name(const std::string& unit_id) const;
@@ -177,7 +191,7 @@ public:
 
     std::string actor_unit_name(const std::string& actor_id, const std::string& family) const;
     const std::unordered_map<std::string, std::string>& consts() const {
-        return consts_;
+        return under_ ? under_->consts() : consts_;
     }
 
     using UnitStats = data::UnitStats;
@@ -235,6 +249,7 @@ public:
     std::pair<double, double> weapon_random_delay(const std::string& weapon_id) const;
 
     bool unit_has_worker_rally(const std::string& unit_id) const;
+    bool rally_command_serves_workers(const std::string& abil_id, const std::string& command) const;
 
     bool mover_placement_bit(const std::string& mover_id, const char* slot, const char* bit) const;
 
@@ -290,6 +305,7 @@ public:
     bool effect_search_offset_by_radius(const std::string& effect_id) const;
 
     bool effect_search_excludes_structure(const std::string& effect_id) const;
+    std::uint8_t effect_search_rocks(const std::string& effect_id) const;
 
     std::optional<double> effect_life_change(const std::string& effect_id) const {
         return effect_life_change(effect_id, 0);
@@ -355,6 +371,7 @@ public:
 
     using MorphSpec = data::MorphSpec;
     std::optional<MorphSpec> morph_spec(const std::string& abil_id) const;
+    std::vector<std::string> next_forms(const std::string& unit_id) const;
     using MorphFieldFold = std::function<double(const std::string& field, double base)>;
     std::optional<MorphSpec> morph_spec(const std::string& abil_id, const MorphFieldFold& fold) const;
 
@@ -401,6 +418,8 @@ public:
     using ActorSubscription = data::ActorSubscription;
     const std::vector<ActorSubscription>& actors_on(const std::string& head, const std::string& subject,
                                                     const std::string& sub) const;
+
+    std::vector<std::pair<std::string, const std::vector<ActorSubscription>*>> actors_by_mark() const;
 
     using MorphTransition = data::MorphTransition;
     std::optional<MorphTransition> morph_transition(const std::string& to_unit) const;
@@ -477,6 +496,7 @@ public:
     double footprint_shape_radius(const std::string& fp_id) const;
 
     double footprint_corner_cut(const std::string& fp_id) const;
+    double footprint_inset(const std::string& fp_id) const;
 
     std::vector<std::uint32_t> footprint_corner_cuts4(const std::string& fp_id) const;
 
@@ -484,6 +504,8 @@ public:
         const std::optional<std::string> fp = scalar("CUnit", unit_id, "Footprint");
         return fp ? footprint_corner_cuts4(*fp) : std::vector<std::uint32_t>{};
     }
+
+    std::vector<std::pair<double, double>> unit_board_ring(const std::string& unit_id) const;
 
     double unit_footprint_corner_cut(const std::string& unit_id) const {
         const std::optional<std::string> fp = scalar("CUnit", unit_id, "Footprint");
@@ -544,6 +566,7 @@ public:
     std::string liftoff_ability(const std::string& unit_id) const;
 
     std::string land_ability(const std::string& unit_id) const;
+    std::string landed_form(const std::string& unit_id) const;
 
     std::string liftoff_target(const std::string& unit_id) const;
 
@@ -575,6 +598,16 @@ public:
 
     std::vector<std::string> equipped_weapons(const std::string& unit_id,
                                               bool include_disabled = false) const;
+
+    struct WeaponSwitch {
+        std::string behavior;
+        std::string requirement;
+        std::vector<std::string> enable, disable;
+        bool conditional = false;
+    };
+    const std::vector<WeaponSwitch>& weapon_switches(const std::string& unit_id) const;
+    std::vector<std::string> equipped_weapons(const std::string& unit_id, const std::vector<WeaponSwitch>& active) const;
+    bool weapon_links_cooldown(const std::string& id) const;
 
     bool hidden_sibling_covers_min_range(const std::string& unit_id, const std::string& weapon) const;
 
@@ -642,6 +675,7 @@ public:
     const std::vector<double>& minimap_range_rings(const std::string& unit_id) const;
     std::optional<double> ability_range_ring(const std::string& abil_id) const;
     bool calldown_ammo_unit(const std::string& unit_id) const;
+    bool hangar_fighter(const std::string& unit_id) const;
     std::vector<TrainProduct> unit_train_products(const std::string& producer_id) const;
 
     std::vector<TrainProduct> unit_warp_products(const std::string& producer_id) const;
@@ -685,6 +719,7 @@ public:
     std::optional<double> resource_harvest_time(const std::string& unit_id) const;
 
     int resource_content(const std::string& unit_id) const;
+    std::string resource_carry_behavior(const std::string& unit_id) const;
 
     std::string resource_exhausted_alert(const std::string& unit_id) const;
 
@@ -693,14 +728,15 @@ public:
     using LoadRule = data::LoadRule;
     LoadRule transport_load_rule(const std::string& unit_id) const;
 
-    bool transport_player_hold(const std::string& unit_id) const;
+    bool transport_flag(const std::string& unit_id, const char* name) const;
+    bool transport_player_hold(const std::string& unit_id) const { return transport_flag(unit_id, "PlayerHold"); }
     bool transport_unload_targeted(const std::string& unit_id) const;
     double transport_field(const std::string& unit_id, const char* field) const;
     double transport_load_range(const std::string& unit_id) const;
     using TurretSpec = data::TurretSpec;
     std::optional<TurretSpec> turret(const std::string& turret_id) const;
     std::string weapon_turret(const std::string& unit_id, const std::string& weapon_id) const;
-    int transport_capacity(const std::string& unit_id) const;
+    int transport_capacity(const std::string& unit_id, const char* limit = "TotalCargoSpace") const;
 
     int unit_fog_visibility(const std::string& unit_id) const;
 
@@ -793,11 +829,13 @@ public:
     const std::vector<core::XmlNode>& singleton_fields(const std::string& family) const;
 
     const std::vector<core::XmlNode>* tag_default_nodes(const std::string& tag) const {
+        if (under_) return under_->tag_default_nodes(tag);
         auto it = tag_defaults_.find(tag);
         return it == tag_defaults_.end() ? nullptr : &it->second;
     }
     bool ability_disables_class(const std::string& abil, const std::string& cls) const;
     const std::vector<core::XmlNode>* tag_default_indexed_nodes(const std::string& tag) const {
+        if (under_) return under_->tag_default_indexed_nodes(tag);
         auto it = tag_default_indexed_.find(tag);
         return it == tag_default_indexed_.end() ? nullptr : &it->second;
     }
@@ -806,6 +844,7 @@ public:
     OffCreepDecay off_creep_decay(const std::string& unit_id) const;
     double death_off_creep_radius(const std::string& unit_id) const;
     bool requires_off_creep(const std::string& req) const;
+    int requirement_ceiling(const std::string& req) const;
     int unit_race_index(const std::string& unit_id) const;
     using HarvestSpec = data::HarvestSpec;
     HarvestSpec harvest_spec(const std::string& unit_id, const std::string& resource = "Minerals") const;
@@ -860,6 +899,11 @@ private:
     std::string sibling_actor_family(const std::string& family, const std::string& id) const;
     std::vector<std::string> load_skips_;
     void forget_derived();
+    std::optional<std::string> written_text(const std::string& button_id, const std::string& field) const;
+    const Catalog& ground() const { return under_ ? *under_ : *this; }
+    static std::uint64_t next_data_stamp();
+    std::uint64_t data_stamp_ = next_data_stamp();
+    const Catalog* under_ = nullptr;
     bool add_only_ = false;
     std::set<std::string> add_only_new_;
     std::vector<std::string> dependency_roots_loaded_;
@@ -873,6 +917,18 @@ private:
     std::unordered_map<std::string, std::vector<core::XmlNode>> tag_defaults_;
     std::unordered_map<std::string, std::vector<core::XmlNode>> tag_default_indexed_;
     StringTable strings_;
+    struct DataSet {
+        std::unordered_map<std::string, IdMap> families;
+        std::unordered_map<std::string, std::vector<std::string>> family_order;
+        std::unordered_map<std::string, std::string> consts;
+        std::unordered_map<std::string, std::vector<core::XmlNode>> singletons, tag_defaults, tag_default_indexed;
+        StringTable strings, hotkeys;
+    };
+    std::vector<std::string> mission_roots_;
+    std::shared_ptr<DataSet> melee_data_;
+    void swap_data(DataSet& other);
+    void fill_from(const DataSet& other);
+    void load_campaign_chain(const casc::Storage& store, const std::vector<std::string>& mods, const std::vector<std::string>& roots);
     StringTable hotkeys_;
     std::string hotkey_suffix_;
     bool hotkey_grid_ = false;
@@ -882,10 +938,14 @@ private:
     mutable std::unordered_map<std::string, core::XmlNodeList> resolved_cache_;
     mutable std::unordered_map<std::string, std::vector<core::XmlNode>> resolved_copies_;
     mutable std::unordered_map<std::string, std::string> burrowed_forms_;
+    mutable std::unordered_map<std::string, std::vector<WeaponSwitch>> weapon_switches_;
+    std::vector<WeaponSwitch> read_weapon_switches(const std::string& unit_id) const;
     mutable std::unordered_set<std::string> spawner_trained_;
     mutable bool spawner_trained_built_ = false;
     mutable std::unordered_set<std::string> calldown_ammo_;
     mutable bool calldown_ammo_built_ = false;
+    mutable std::unordered_set<std::string> hangar_fighters_;
+    mutable bool hangar_fighters_built_ = false;
     mutable std::unordered_set<std::string> power_field_links_;
     mutable bool power_field_links_built_ = false;
     mutable std::unordered_map<std::string, std::vector<RangeRing>> range_rings_;
@@ -926,6 +986,22 @@ private:
                                                 int depth) const;
     std::vector<std::string> switch_effects(const std::string& effect_id) const;
     static std::string expand_id(std::string v, const std::string& id);
+};
+
+template <class V>
+class DataCache {
+public:
+    std::unordered_map<std::string, V>& of(const Catalog& cat) {
+        if (stamp_ != cat.data_stamp()) {
+            held_.clear();
+            stamp_ = cat.data_stamp();
+        }
+        return held_;
+    }
+
+private:
+    std::uint64_t stamp_ = 0;
+    std::unordered_map<std::string, V> held_;
 };
 
 }

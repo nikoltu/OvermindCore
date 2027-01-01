@@ -62,6 +62,7 @@ FootprintRings doodad_footprint_rings(const data::Catalog& cat, const std::strin
     if (footprint_layers_blank(cat, fp) && std::getenv("OMC_FOOTPRINT_BLANK_LAYERS_OLD") == nullptr) return {};
     FootprintRings rings = cat.footprint_shape_rings(fp);
     if (!rings.empty()) return rings;
+    if (cat.footprint_has_layer(fp, "Pathing") && std::getenv("OMC_FOOTPRINT_EMPTY_PATH_OLD") == nullptr) return {};
     return footprint_cell_squares(cat.pathing_footprint_offsets(fp));
 }
 
@@ -105,6 +106,23 @@ std::size_t stamp_map_doodads_placed(const data::Catalog& cat, formats::LoadedMa
         map.placement = formats::build_terrain_map(map);
     }
     return stamped;
+}
+
+void raise_bridge_decks(const data::Catalog& cat, const formats::LoadedMap& map, std::vector<float>& cells, std::uint32_t w, std::uint32_t h, bool corners) {
+    if (cells.size() < std::size_t(w) * h || std::getenv("OMC_PAINTED_OPEN_OLD") != nullptr) return;
+    const int reach = corners ? 1 : 0;
+    for (const formats::PlacedDoodad& d : map.objects.doodads) {
+        if (d.no_footprint || !d.height_absolute) continue;
+        const std::optional<std::string> fp = cat.scalar("CActorDoodad", d.type, "Footprint");
+        if (!fp || fp->empty() || !footprint_boosts_cliff(cat, *fp)) continue;
+        for (const std::pair<int, int>& c : rasterize_footprint(footprint_cell_squares(cat.pathing_footprint_offsets(*fp)), d.x, d.y, 0.0))
+            for (int y = c.second; y <= c.second + reach; ++y)
+                for (int x = c.first; x <= c.first + reach; ++x) {
+                    if (x < 0 || y < 0 || x >= int(w) || y >= int(h)) continue;
+                    float& z = cells[std::size_t(y) * w + std::size_t(x)];
+                    z = std::max(z, d.z);
+                }
+    }
 }
 
 std::size_t stamp_map_doodads(const data::Catalog& cat, formats::LoadedMap& map) {

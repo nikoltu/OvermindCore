@@ -1,4 +1,5 @@
 #include "match_internal.hpp"
+#include "omc/sim/set_down.hpp"
 
 namespace omc::app {
 
@@ -42,13 +43,13 @@ struct GroundPen {
             put(cx + k, cy - (5 - std::abs(k)), r, g, b, 200);
         }
     }
-    void cell(const int q[4][2], int r, int g) const;
+    void cell(const int q[4][2], const std::array<int, 3>& c) const;
     bool cells(const std::vector<std::pair<int, int>>& at, float wx, float wy, bool per_cell) const;
-    void circle(float wx, float wy, float rad, int r, int g) const;
+    void circle(float wx, float wy, float rad, const std::array<int, 3>& c) const;
     void textured(const IconAtlas::Icon& ic, const int from[2], const int to[2], double seg_len, const int tint[3]) const;
 };
 
-void GroundPen::cell(const int q[4][2], int r, int g) const {
+void GroundPen::cell(const int q[4][2], const std::array<int, 3>& c) const {
     int miny = q[0][1], maxy = q[0][1];
     for (int k = 1; k < 4; ++k) {
         if (q[k][1] < miny) miny = q[k][1];
@@ -65,10 +66,10 @@ void GroundPen::cell(const int q[4][2], int r, int g) const {
             if (x < xs) xs = x;
             if (x > xe) xe = x;
         }
-        for (int x = xs; x <= xe; ++x) put(x, y, r, g, 60, 70);
+        for (int x = xs; x <= xe; ++x) put(x, y, c[0], c[1], c[2], 70);
     }
     for (int k = 0; k < 4; ++k)
-        line(q[k][0], q[k][1], q[(k + 1) % 4][0], q[(k + 1) % 4][1], r, g, 60, 255);
+        line(q[k][0], q[k][1], q[(k + 1) % 4][0], q[(k + 1) % 4][1], c[0], c[1], c[2], 255);
 }
 
 bool GroundPen::cells(const std::vector<std::pair<int, int>>& at, float wx, float wy, bool per_cell) const {
@@ -77,7 +78,6 @@ bool GroundPen::cells(const std::vector<std::pair<int, int>>& at, float wx, floa
     for (std::size_t ck = 0; ck < at.size(); ++ck) {
         const std::pair<int, int>& c = at[ck];
         const bool cell_green = per_cell ? pass.armed.ghost.cell_ok[ck] != 0 : pass.armed.site_ok;
-        const int cr = cell_green ? 60 : 225, cgr = cell_green ? 215 : 60;
         int q[4][2];
         bool ok = true;
         const float x0 = ox + float(c.first), y0 = oy + float(c.second);
@@ -85,22 +85,22 @@ bool GroundPen::cells(const std::vector<std::pair<int, int>>& at, float wx, floa
         for (int k = 0; k < 4 && ok; ++k)
             ok = project(corner[k][0], corner[k][1], q[k][0], q[k][1]);
         if (!ok) continue;
-        cell(q, cr, cgr);
+        cell(q, grid_colour(cell_green));
         drew = true;
     }
     return drew;
 }
 
-void GroundPen::circle(float wx, float wy, float rad, int r, int g) const {
+void GroundPen::circle(float wx, float wy, float rad, const std::array<int, 3>& c) const {
     int cx, cy, ex, ey;
     if (project(wx, wy, cx, cy) && project(wx + (rad > 0 ? rad : 1.0f), wy, ex, ey)) {
         int pr = std::abs(ex - cx);
         pr = pr < 8 ? 8 : (pr > 90 ? 90 : pr);
         for (int y = cy - pr; y <= cy + pr; ++y)
-            for (int x = cx - pr; x <= cx + pr; ++x) put(x, y, r, g, 60, 70);
+            for (int x = cx - pr; x <= cx + pr; ++x) put(x, y, c[0], c[1], c[2], 70);
         for (int t = 0; t < 2; ++t) {
-            for (int x = cx - pr; x <= cx + pr; ++x) { put(x, cy - pr + t, r, g, 60, 255); put(x, cy + pr - t, r, g, 60, 255); }
-            for (int y = cy - pr; y <= cy + pr; ++y) { put(cx - pr + t, y, r, g, 60, 255); put(cx + pr - t, y, r, g, 60, 255); }
+            for (int x = cx - pr; x <= cx + pr; ++x) { put(x, cy - pr + t, c[0], c[1], c[2], 255); put(x, cy + pr - t, c[0], c[1], c[2], 255); }
+            for (int y = cy - pr; y <= cy + pr; ++y) { put(cx - pr + t, y, c[0], c[1], c[2], 255); put(cx + pr - t, y, c[0], c[1], c[2], 255); }
         }
     }
 }
@@ -161,23 +161,25 @@ void draw_rallies(const GroundPen& pen, IconAtlas& icons) {
     for (std::uint32_t id : ctx.selection) {
         if (id >= ctx.world.units().size()) continue;
         const sim::Unit& u = ctx.world.unit(id);
-        if (!u.alive || u.player != ctx.cfg.human_player || !u.has_rally) continue;
-        int ux, uy, tx, ty;
-        if (!pen.project(float(u.x.to_double()), float(u.y.to_double()), ux, uy)) continue;
-        if (!pen.project(float(u.rally_x.to_double()), float(u.rally_y.to_double()), tx, ty))
-            continue;
-        int rr = 200, rg = 200, rb = 200;
-        const std::string ab = ctx.cat->unit_rally_ability(u.catalog_id);
-        if (!ab.empty())
-            if (auto col = ctx.cat->ability_rally_color(ab)) {
-                rr = (*col)[0]; rg = (*col)[1]; rb = (*col)[2];
-            }
-        const IconAtlas::Icon* wpl = (ctx.store && !OMC_ENV_ONCE("OMC_RALLY_LINE_PLAIN")) ? &icons.get(*ctx.store, "Assets/Textures/waypointline.dds") : nullptr;
-        const double seg_len = std::hypot(double(tx - ux), double(ty - uy));
-        const int from[2] = {ux, uy}, to[2] = {tx, ty}, tint[3] = {rr, rg, rb};
-        if (wpl && wpl->ok() && seg_len > 1.0) pen.textured(*wpl, from, to, seg_len, tint);
-        else pen.line(ux, uy, tx, ty, rr, rg, rb, 170);
-        if (OMC_ENV_ONCE("OMC_RALLY_LINE_PLAIN")) pen.marker(tx, ty, rr, rg, rb);
+        if (!u.alive || u.player != ctx.cfg.human_player) continue;
+        for (const sim::SetDown::Leg& leg : sim::SetDown::rally_legs(u)) {
+            int ux, uy, tx, ty;
+            if (!pen.project(float(leg.x0.to_double()), float(leg.y0.to_double()), ux, uy)) continue;
+            if (!pen.project(float(leg.x1.to_double()), float(leg.y1.to_double()), tx, ty))
+                continue;
+            int rr = 200, rg = 200, rb = 200;
+            const std::string ab = ctx.cat->unit_rally_ability(u.catalog_id);
+            if (!ab.empty())
+                if (auto col = ctx.cat->ability_rally_color(ab)) {
+                    rr = (*col)[0]; rg = (*col)[1]; rb = (*col)[2];
+                }
+            const IconAtlas::Icon* wpl = (ctx.store && !OMC_ENV_ONCE("OMC_RALLY_LINE_PLAIN")) ? &icons.get(*ctx.store, "Assets/Textures/waypointline.dds") : nullptr;
+            const double seg_len = std::hypot(double(tx - ux), double(ty - uy));
+            const int from[2] = {ux, uy}, to[2] = {tx, ty}, tint[3] = {rr, rg, rb};
+            if (wpl && wpl->ok() && seg_len > 1.0) pen.textured(*wpl, from, to, seg_len, tint);
+            else pen.line(ux, uy, tx, ty, rr, rg, rb, 170);
+            if (OMC_ENV_ONCE("OMC_RALLY_LINE_PLAIN")) pen.marker(tx, ty, rr, rg, rb);
+        }
     }
 }
 
@@ -243,7 +245,6 @@ void HudView::draw_placement(const MatchContext& ctx, HudPass& pass, const Contr
     const GroundPen pen{ctx, pass, ctrl};
     const float wx = armed.ghost.active ? armed.ghost.x : float(armed.site_x.to_double());
     const float wy = armed.ghost.active ? armed.ghost.y : float(armed.site_y.to_double());
-    const int r = armed.site_ok ? 60 : 225, g = armed.site_ok ? 215 : 60;
     std::vector<std::pair<int, int>> cells;
     if (ctx.cat && !armed.proto.catalog_id.empty() && !armed.ghost.active)
         cells = ctx.cat->unit_pathing_footprint_offsets(armed.proto.catalog_id);
@@ -254,7 +255,7 @@ void HudView::draw_placement(const MatchContext& ctx, HudPass& pass, const Contr
             cells.emplace_back(c.first - int(std::floor(wx)), c.second - int(std::floor(wy)));
     }
     if (!cells.empty() && pen.cells(cells, wx, wy, per_cell)) return;
-    pen.circle(wx, wy, float(armed.proto.radius.to_double()), r, g);
+    pen.circle(wx, wy, float(armed.proto.radius.to_double()), grid_colour(armed.site_ok));
 }
 
 void HudView::draw_paths_old(const MatchContext& ctx, HudPass& pass, const Control& ctrl) {

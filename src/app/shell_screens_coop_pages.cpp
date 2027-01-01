@@ -89,7 +89,7 @@ void retail_label(Ui& ui, ShellCtx& ctx, const Rect& r, const std::string& text,
     RetailGlue* rg = ctx.retail();
     std::vector<std::uint8_t>* out = ui.canvas();
     if (!rg || !out) return;
-    rg->draw_label(*out, ui.view_w(), ui.view_h(), r.x0, r.y0, r.x1, r.y1, text, style, scale * float(ui.view_h()) / RetailGlue::kRefH, ui::FrameLook{}, 1.0f);
+    rg->draw_label(*out, ui.view_w(), ui.view_h(), r.x0, r.y0, r.x1, r.y1, text, style, scale * RetailGlue::tall(ui.view_w(), ui.view_h()) / RetailGlue::kRefH, ui::FrameLook{}, 1.0f);
 }
 
 const char* unit_race_word(char r) { return r == 'T' ? "terran" : r == 'Z' ? "zerg" : "protoss"; }

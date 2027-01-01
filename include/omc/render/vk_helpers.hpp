@@ -12,6 +12,7 @@
 #include <utility>
 #include <vector>
 
+#include "omc/render/gpu_ledger.hpp"
 #include "omc/render/gpu_memory.hpp"
 #include "omc/render/gpu_name.hpp"
 #include "omc/render/vk_raii.hpp"
@@ -36,7 +37,32 @@ struct Buffer {
     Unique<VkBuffer> buf;
     Unique<VkDeviceMemory> mem;
     void* at = nullptr;
+    GpuNote note{};
 };
+
+inline GpuNote note_buffer(VkBufferUsageFlags usage, VkDeviceSize bytes) {
+    if (!gpu_table_on()) return {};
+    GpuThing t;
+    t.use = buffer_use(usage);
+    t.usage = usage;
+    t.bytes = bytes;
+    return gpu_note(std::move(t));
+}
+
+inline GpuNote note_picture(VkImageUsageFlags usage, VkFormat format, uint32_t w, uint32_t h, uint32_t mips, uint32_t layers, VkDeviceSize bytes) {
+    if (!gpu_table_on()) return {};
+    GpuThing t;
+    t.use = image_use(usage);
+    t.picture = true;
+    t.format = format;
+    t.usage = usage;
+    t.w = w;
+    t.h = h;
+    t.mips = mips;
+    t.layers = layers;
+    t.bytes = bytes;
+    return gpu_note(std::move(t));
+}
 
 template <class T>
 inline T vk_init(VkStructureType type) {
@@ -89,6 +115,7 @@ inline Buffer make_buffer(VkPhysicalDevice pd, VkDevice dev, VkDeviceSize size, 
         gpu_use_bytes(use) -= sz;
     });
     check(vkBindBufferMemory(dev, raw, rawmem, 0), "vkBindBufferMemory");
+    out.note = note_buffer(usage, req.size);
     if (src && size) {
         void* p = nullptr;
         check(vkMapMemory(dev, rawmem, 0, size, 0, &p), "vkMapMemory");
@@ -129,6 +156,7 @@ inline Buffer make_mapped_buffer(VkPhysicalDevice pd, VkDevice dev, VkDeviceSize
     out.mem = std::move(range.mem);
     out.at = range.at;
     check(vkBindBufferMemory(dev, raw, out.mem.get(), range.offset), "vkBindBufferMemory(mapped)");
+    out.note = note_buffer(usage, req.size);
     if (src && size) std::memcpy(out.at, src, size_t(size));
     return out;
 }
@@ -137,6 +165,7 @@ struct Image {
     Unique<VkImage> img;
     Unique<VkDeviceMemory> mem;
     Unique<VkImageView> view;
+    GpuNote note;
     Image() = default;
     Image(Image&&) noexcept = default;
     Image& operator=(Image&& o) noexcept {
@@ -147,6 +176,7 @@ struct Image {
             img = std::move(o.img);
             mem = std::move(o.mem);
             view = std::move(o.view);
+            note = std::move(o.note);
         }
         return *this;
     }
@@ -176,6 +206,7 @@ inline Image make_image(VkPhysicalDevice pd, VkDevice dev, VkFormat fmt, VkImage
           "vkAllocateMemory(image)");
     out.mem = std::move(range.mem);
     check(vkBindImageMemory(dev, raw, out.mem.get(), range.offset), "vkBindImageMemory");
+    out.note = note_picture(usage, fmt, w, h, mips, 1, req.size);
     VkImageViewCreateInfo vi{};
     vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
     vi.image = raw;
@@ -214,6 +245,7 @@ inline Image make_image_array(VkPhysicalDevice pd, VkDevice dev, VkFormat fmt,
           "vkAllocateMemory(image array)");
     out.mem = std::move(range.mem);
     check(vkBindImageMemory(dev, raw, out.mem.get(), range.offset), "vkBindImageMemory(array)");
+    out.note = note_picture(usage, fmt, w, h, mips, layers, req.size);
     VkImageViewCreateInfo vi{};
     vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
     vi.image = raw;

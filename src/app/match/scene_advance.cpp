@@ -1,13 +1,17 @@
 #include "match_internal.hpp"
 
+#include "omc/render/clip_clock.hpp"
+
 namespace omc::app {
 
 void MatchScene::advance_upgrade_flash(const MatchContext& ctx, std::size_t np, float dt_s) {
     if (upg_seen.size() != np) { upg_seen.assign(np, 0); upg_flash_s.assign(np, 0.0f);
-        for (std::size_t p = 0; p < np; ++p) upg_seen[p] = ctx.world.researched(int32_t(p)).size(); }
+        for (std::size_t p = 0; p < np; ++p) upg_seen[p] = sim::RuleAccess::upgrade_level(ctx.world, int32_t(p)); }
     for (std::size_t p = 0; p < np; ++p) {
-        const std::size_t n = ctx.world.researched(int32_t(p)).size();
-        if (n > upg_seen[p]) upg_flash_s[p] = 0.5f;
+        const std::vector<std::string>& done = ctx.world.researched(int32_t(p));
+        const std::size_t n = sim::RuleAccess::upgrade_level(ctx.world, int32_t(p));
+        for (std::size_t k = sim::RuleAccess::upgrades_below(ctx.world, int32_t(p), std::uint32_t(upg_seen[p])); k < done.size(); ++k)
+            if (!data::is_script_write(done[k])) upg_flash_s[p] = 0.5f;
         upg_seen[p] = n;
         if (upg_flash_s[p] > 0.0f) upg_flash_s[p] = std::max(0.0f, upg_flash_s[p] - dt_s);
     }
@@ -48,12 +52,12 @@ void MatchScene::advance_beams(const MatchContext& ctx, float dt_s) {
         };
         const bool lost = b.attacker >= ctx.world.units().size() || !ctx.world.units()[b.attacker].alive ||
                           (!b.point && (b.target >= ctx.world.units().size() || !ctx.world.units()[b.target].alive));
-        if (b.phase == 0 && b.time_ms >= len(0)) { b.phase = 1; b.time_ms = 0.0f; }
+        if (b.phase == 0 && b.time_ms >= len(0)) { b.phase = 1; b.time_ms = render::into_next_clip(b.time_ms, len(0)); }
         if (b.phase == 1) {
             const bool held_open = b.continuous || b.point;
             const bool close = held_open ? (lost || b.idle_ms > b.keep_ms) : (b.time_ms >= len(1));
-            if (close) { b.phase = 2; b.time_ms = 0.0f; }
-            else if (held_open && len(1) > 0.0f && b.time_ms >= len(1)) b.time_ms = std::fmod(b.time_ms, len(1));
+            if (close) { b.phase = 2; b.time_ms = held_open ? 0.0f : render::into_next_clip(b.time_ms, len(1)); b.turns = 0; }
+            else if (held_open) render::turn_clip(b.time_ms, len(1), b.turns);
         }
     }
     beams.erase(std::remove_if(beams.begin(), beams.end(), [](const BeamFx& b) {
@@ -72,8 +76,8 @@ void MatchScene::advance_effect_doodads(float fx_dt_ms) {
         d.time_ms += fx_dt_ms;
         const int sq = d.seq[d.phase];
         const float len = (d.model && sq >= 0) ? float(d.model->sequences[std::size_t(sq)].length_ms()) : 0.0f;
-        if (d.phase == 0 && d.time_ms >= len) { d.phase = 1; d.time_ms = 0.0f; }
-        else if (d.phase == 1 && len > 0.0f && d.time_ms >= len) d.time_ms = std::fmod(d.time_ms, len);
+        if (d.phase == 0 && d.time_ms >= len) { d.phase = 1; d.time_ms = render::into_next_clip(d.time_ms, len); }
+        else if (d.phase == 1) render::turn_clip(d.time_ms, len, d.turns);
         else if (d.phase == 2 && (sq < 0 || d.time_ms >= len)) d.phase = 3;
     }
     effect_doodads.erase(std::remove_if(effect_doodads.begin(), effect_doodads.end(),

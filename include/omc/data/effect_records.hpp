@@ -39,6 +39,7 @@ struct PersistentSpec {
     bool line_from_source = false;
     std::uint8_t affiliation = 0;
     bool excludes_structure = false;
+    std::uint8_t rocks = 0;
 };
 
 struct AirLift {

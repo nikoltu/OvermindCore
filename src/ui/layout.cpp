@@ -627,7 +627,7 @@ Rect solve_one(const Frame& f, const Rect& parent,
                 haveW = W > 0;
             }
             if (!haveH && !(haveT && haveB)) {
-                const int sh = real && g->style_height && *g->style_height ? (*g->style_height)(style) : 0;
+                const int sh = (real || !layout_line_old()) && g && g->style_height && *g->style_height ? (*g->style_height)(style) : 0;
                 H = sh > 0 ? float(sh) : float(kFontH);
                 haveH = H > 0;
             }
@@ -1094,6 +1094,11 @@ int measure_text(const std::string& text, int scale) {
     return int(text.size()) * (kFontW + 1) * scale;
 }
 
+bool layout_line_old() {
+    static const bool old = std::getenv("OMC_LAYOUT_LINE_OLD") != nullptr;
+    return old;
+}
+
 std::vector<SolvedFrame> solve_layout(const Frame& root, const Rect& canvas) {
     return solve_layout(root, canvas, TextResolver{});
 }
@@ -1233,7 +1238,10 @@ void collect_loops(const XmlNode& anim, std::vector<LoopTrack>& out) {
             continue;
         }
         for (const XmlNode& k : c.children)
-            if (k.name == "Key") tr.keys.push_back(LoopKey{attr_f(k, "time", 0.0f), attr_f(k, "value", 0.0f)});
+            if (k.name == "Key") {
+                tr.keys.push_back(LoopKey{attr_f(k, "time", 0.0f), attr_f(k, "value", 0.0f)});
+                read_curve_words(k, tr.keys.back());
+            }
         if (tr.keys.size() < 2 || tr.keys.back().t <= 0.0f) continue;
         out.push_back(std::move(tr));
     }
@@ -1275,11 +1283,16 @@ void collect_paint_props(const Frame& f, std::vector<PaintProps>& out, const std
 }
 }
 
+static bool render_type_old() {
+    static const bool old = std::getenv("OMC_RENDER_TYPE_OLD") != nullptr;
+    return old;
+}
+
 PaintProps paint_props_of(const Frame& f) {
     PaintProps p;
     std::vector<AnimClip> clips;
     std::string type_all;
-    bool layer_tint = false;
+    bool layer_tint = false, blur_off = false;
     bool have_layer[PaintProps::kLayers] = {false, false, false, false};
     for (const XmlNode& n : f.props) {
         const std::string val = n.attr_or("val", "");
@@ -1326,6 +1339,10 @@ PaintProps paint_props_of(const Frame& f) {
             } else {
                 p.alpha = float(std::atof(val.c_str())) / 255.0f;
             }
+        } else if (n.name == "BlurAmount") {
+            p.blur_amount = float(std::atof(val.c_str()));
+        } else if (n.name == "Blur") {
+            blur_off = val == "false" || val == "False" || val == "0";
         } else if (n.name == "DisabledAlpha") {
             p.disabled_alpha = float(std::atof(val.c_str())) / 255.0f;
         } else if (n.name == "BlendMode") {
@@ -1334,6 +1351,8 @@ PaintProps paint_props_of(const Frame& f) {
             p.style = val;
         } else if (n.name == "RenderPriority") {
             p.priority = std::atoi(val.c_str());
+        } else if (n.name == "RenderType" && !render_type_old()) {
+            p.underlay = val == "HDR";
         } else if (n.name == "Visible") {
             p.hidden = val_false(val);
         } else if (n.name == "AlphaLayer") {
@@ -1383,6 +1402,7 @@ PaintProps paint_props_of(const Frame& f) {
     if (layer_tint && !p.has_color && p.layer_count <= 1 && !p.layer[0].texture.empty()) p.has_color = true;
     if (!p.has_color) p.r = p.g = p.b = 255;
     if (!clips.empty()) p.clips = std::make_shared<const std::vector<AnimClip>>(std::move(clips));
+    p.blur = f.type == "BlurFrame" && !blur_off;
     return p;
 }
 
@@ -1413,6 +1433,14 @@ std::vector<SolvedFrame> solve_layout(const Frame& root, const Rect& canvas, con
         props->reserve(out.size());
         collect_paint_props(tree, *props);
         if (props->size() != out.size()) props->resize(out.size());
+        if (sizes_move(*props)) {
+            std::size_t at = 0;
+            const std::function<void(const Frame&)> rules = [&](const Frame& f) {
+                if (at < props->size()) (*props)[at++].size_rule = size_rule_of(f);
+                for (const Frame& c : f.children) rules(c);
+            };
+            rules(tree);
+        }
     }
     return out;
 }
@@ -1709,15 +1737,7 @@ float loop_value(const LoopTrack& track, double t_ms) {
     if (period <= 0.0) return track.keys.front().v;
     double t = std::fmod(t_ms / 1000.0, period);
     if (t < 0.0) t += period;
-    if (t <= track.keys.front().t) return track.keys.front().v;
-    for (std::size_t i = 1; i < track.keys.size(); ++i) {
-        const LoopKey& a = track.keys[i - 1];
-        const LoopKey& b = track.keys[i];
-        if (t > b.t) continue;
-        if (b.t <= a.t) return b.v;
-        return float(a.v + (b.v - a.v) * ((t - a.t) / (b.t - a.t)));
-    }
-    return track.keys.back().v;
+    return curve_value(track.keys, t, true);
 }
 
 bool layers_old() {
@@ -1738,7 +1758,7 @@ bool animate_loops(std::vector<SolvedFrame>& frames, std::vector<PaintProps>& pr
         for (const LoopTrack& tr : props[i].loops) {
             if (still && tr.kind != LoopKind::Fade) continue;
             const float v = still ? still_loop_value(tr.keys) : loop_value(tr, t_ms);
-            if (tr.kind == LoopKind::Fade) props[i].alpha = v / 255.0f;
+            if (tr.kind == LoopKind::Fade) props[i].alpha = std::clamp(v / 255.0f, 0.0f, 1.0f);
             else if (tr.kind == LoopKind::LayerU) props[i].layer[std::size_t(tr.layer)].u_off = v - tr.base;
             else if (tr.kind == LoopKind::X) frames[i].rect.x += v;
             else frames[i].rect.y += v;

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cstdlib>
 #include <functional>
 #include <string>
 #include <vector>
@@ -13,6 +14,16 @@ enum class MsgZone {
     Transmission,
     Alert,
 };
+
+inline MsgZone save_result_zone(bool saved) {
+    if (!saved) return MsgZone::Error;
+    static const bool old = std::getenv("OMC_SAVE_MESSAGE_OLD") != nullptr;
+    return old ? MsgZone::Alert : MsgZone::Transmission;
+}
+
+inline constexpr float kScriptMessageSeconds = 5.0f;
+
+MsgZone message_zone(int area);
 
 struct HudMessage {
     MsgZone zone;

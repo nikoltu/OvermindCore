@@ -15,6 +15,9 @@ enum UnitAttribute : std::uint32_t {
     kAttrMassive = 1u << 4,
     kAttrPsionic = 1u << 5,
     kAttrStructure = 1u << 6,
+    kAttrHeroic = 1u << 7,
+    kAttrRobotic = 1u << 8,
+    kAttrHover = 1u << 9,
 };
 
 enum CollideFlag : std::uint32_t {

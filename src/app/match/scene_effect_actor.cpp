@@ -364,12 +364,14 @@ void SceneEmitter::emit_effect_actor(const EffectActor& a) {
     }
     render::SceneInstance inst;
     inst.model = a.model;
+    inst.source_id = render::source_id(render::SourceKind::Actor, a.instance, a.unit, a.field_key, a.script_key, render::source_part(a.actor));
     inst.world = render::translation(p[0], p[1], p[2]) * render::rotation_z(fx_yaw) *
                  render::scaling(fx_scale[0], fx_scale[1], fx_scale[2]);
     if (sited) inst.world = frame.world(fx_scale);
     inst.seq = a.seq;
     inst.time_ms = a.time_ms;
     inst.alive_ms = a.age_ms;
+    inst.looped = a.inst.looped() ? 1 : 0;
     if (const render::AnimSlot* ts = a.inst.top_slot(); ts && ts->rate > 0.0f) inst.clip_rate = ts->rate;
     inst.team = team_colour_for(cat_, a.player, false);
     inst.team_emissive = team_emissive_for(cat_, a.player);
@@ -388,6 +390,7 @@ void SceneEmitter::emit_effect_actor(const EffectActor& a) {
     static const bool kHardpointOld = std::getenv("OMC_FX_HARDPOINT_TARGET_OLD") != nullptr;
     if (!kHardpointOld && cat_ && a.target < world_.units().size() && world_.units()[a.target].alive)
         aim_effect_actor(a, inst, p, fx_yaw, fx_scale, attached && !sited);
+    if (attached && !a.fade_id) scene_.note_part(a.unit, inst);
     if (!a.fade_id) scene.push_back(inst);
     if (a.script && !a.fade_id) ++script_actors_.point_drawn;
     static const bool kFxDecalOld = std::getenv("OMC_FX_DECAL_OLD") != nullptr;

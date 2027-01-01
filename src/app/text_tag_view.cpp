@@ -4,6 +4,8 @@
 #include <cstdio>
 #include <cstdlib>
 
+#include "omc/sim/effect_context.hpp"
+
 namespace omc::app {
 
 namespace {
@@ -12,6 +14,7 @@ constexpr float kCanvasHeight = 1200.0f;
 constexpr float kPadX = 12.0f, kPadY = 6.0f;
 constexpr const char* kAcross[] = {"Left", "Right", "Center"};
 constexpr const char* kDown[] = {"Top", "Bottom", "Middle"};
+constexpr float kWidthUnit = 0.5f;
 constexpr float kPart[] = {0.0f, 1.0f, 0.5f};
 
 int aligned(std::int32_t v) { return v >= 0 && v <= 1 ? int(v) : 2; }
@@ -20,7 +23,7 @@ int aligned(std::int32_t v) { return v >= 0 && v <= 1 ? int(v) : 2; }
 
 void draw_text_tags(const campaign::TextTags& tags, const TextTagHost& host, int player, double tick, std::vector<std::uint8_t>& rgba,
                     std::uint32_t view_w, std::uint32_t view_h,
-                    const std::map<std::int32_t, campaign::TextTagLook>* looks) {
+                    const std::map<std::int32_t, campaign::TextTagLook>* looks, std::vector<LabelBox>* boxes) {
     if (!host.to_screen || !view_h || rgba.size() < std::size_t(view_w) * view_h * 4) return;
     const float scale = float(view_h) / kCanvasHeight, canvas_w = float(view_w) / scale;
     UiPage page;
@@ -50,13 +53,21 @@ void draw_text_tags(const campaign::TextTags& tags, const TextTagHost& host, int
         w.height = t.size;
         w.wrap = look.max_size.x > 0;
         w.shadow = look.shadow;
-        UiSize size = measure_words(host.page, w, scale, w.wrap ? float(look.max_size.x) : canvas_w);
+        static const bool width_old = std::getenv("OMC_TAG_WIDTH_OLD") != nullptr;
+        const float widest = float(look.max_size.x) * (width_old ? 1.0f : float(t.size) * kWidthUnit);
+        UiSize size = measure_words(host.page, w, scale, w.wrap ? widest : canvas_w);
+        if (w.wrap && !width_old) size.w = widest;
         if (look.max_size.y > 0) size.h = std::min(size.h, float(look.max_size.y));
         const float cx = px / scale + float(sx), cy = py / scale + float(sy);
         const ui::Rect text{cx - size.w * kPart[aligned(look.align_h)], cy - size.h * kPart[aligned(look.align_v)], size.w, size.h};
-        const ui::Rect back{text.x - kPadX + float(look.background_offset.x), text.y - kPadY + float(look.background_offset.y),
-                            text.w + 2.0f * kPadX, text.h + 2.0f * kPadY};
+        const float pad_x = t.border_set ? float(t.border.x) : kPadX, pad_y = t.border_set ? float(t.border.y) : kPadY;
+        const ui::Rect back{text.x - pad_x + float(look.background_offset.x), text.y - pad_y + float(look.background_offset.y),
+                            text.w + 2.0f * pad_x, text.h + 2.0f * pad_y};
         if (back.x > canvas_w || back.y > kCanvasHeight || back.x + back.w < 0.0f || back.y + back.h < 0.0f) continue;
+        if (boxes) {
+            const ui::Rect& seen = t.background_shown ? back : text;
+            boxes->push_back({t.on_unit ? t.unit : sim::kNoTarget, seen.x / canvas_w, seen.y / kCanvasHeight, seen.w / canvas_w, seen.h / kCanvasHeight, id});
+        }
         if (t.background_shown && !t.background.ref.empty()) page.image(back, t.background, alpha, t.background_color, false);
         else if (t.background_shown && t.background_color.set) page.fill(back, t.background_color.r, t.background_color.g, t.background_color.b, alpha);
         if (!look.edge_image.empty()) {

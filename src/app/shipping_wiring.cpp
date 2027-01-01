@@ -7,12 +7,15 @@
 
 #include "omc/ai/micro.hpp"
 #include "omc/rules/ability.hpp"
+#include "omc/rules/custom_resource.hpp"
+#include "omc/rules/weapon_switch.hpp"
 #include "omc/app/melee_game.hpp"
 #include "omc/app/melee_research.hpp"
 #include "omc/data/catalog.hpp"
 #include "omc/data/production.hpp"
 #include "omc/data/requirements.hpp"
 #include "omc/render/offscreen.hpp"
+#include "omc/sim/script_access.hpp"
 
 #include <algorithm>
 #include <map>
@@ -119,6 +122,7 @@ void apply_shipping_wiring(MeleeGame& game, const data::Catalog& cat,
     game.enable_collapsible_debris(cat);
     game.enable_broodlings(cat);
     game.enable_interceptors(cat);
+    sim::ScriptAccess::give_placed_launchers(game.world());
     game.enable_novas(cat);
     game.enable_ai_casting_from_roster(cat);
     game.enable_ai_tech_gate(cat);
@@ -153,6 +157,8 @@ void apply_shipping_wiring(MeleeGame& game, const data::Catalog& cat,
         for (std::size_t i = 0; i < game.world().units().size(); ++i)
             game.world().apply_innate_behaviors(game.world().unit(std::uint32_t(i)));
     }
+    if (std::getenv("OMC_DEAD_FOOTPRINT_OLD") == nullptr) sim::DeadFootprints::set(game.world(), build_dead_footprints(cat));
+    sim::ScriptAccess::set_carry_behaviors(game.world(), build_carry_behaviors(cat, game.world()));
     if (std::getenv("OMC_STRIKE_SPACING_OLD") == nullptr) game.world().set_weapon_strikes(build_weapon_strikes(cat));
     if (std::getenv("OMC_WEAPON_DELAY_OLD") == nullptr) game.world().set_weapon_delays(build_weapon_delays(cat));
     if (std::getenv("OMC_WEAPON_SIDE_FX_OLD") == nullptr) game.world().set_weapon_side_fx(build_weapon_side_effects(cat, game.world()));
@@ -178,6 +184,7 @@ void apply_shipping_wiring(MeleeGame& game, const data::Catalog& cat,
             plans[p].tech_id = race_tech_building(r);
         }
         game.enable_research(cat, *up, std::move(names));
+        wire_weapon_switches(cat, *up, game.world());
         game.enable_ai_research(std::move(plans));
     }
 

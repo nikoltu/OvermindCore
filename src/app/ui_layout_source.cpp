@@ -1,16 +1,20 @@
 #include "omc/app/ui_layout_source.hpp"
 
 #include <atomic>
+#include <cstdio>
 #include <cstdlib>
 #include <exception>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <utility>
 #include <vector>
 
 #include "omc/casc/storage.hpp"
 #include "omc/core/par_rows.hpp"
+#include "omc/core/xml.hpp"
 #include "omc/data/catalog.hpp"
 #include "omc/ui/layout.hpp"
 
@@ -19,10 +23,41 @@ namespace omc::app {
 namespace {
 
 struct SetCache {
+    std::mutex lock;
     bool tried = false;
     std::unique_ptr<ui::LayoutSet> set;
 };
 
+}
+
+std::vector<std::string> layout_parts(const ui::Layout& layout, const std::string& file) {
+    std::vector<std::string> out;
+    const std::function<void(const ui::Frame&, const std::string&)> walk = [&](const ui::Frame& f, const std::string& at) {
+        const std::string path = at + "/" + f.name;
+        if (f.type == "BlurFrame" || f.type == "CutsceneFrame" || f.type == "FlashFrame") {
+            std::string line = f.type + " " + file + path;
+            for (const core::XmlNode& p : f.props) {
+                line += " " + p.name;
+                for (const auto& [name, value] : p.attrs) line += " " + name + "=" + value;
+                line += ";";
+            }
+            out.push_back(line);
+        }
+        for (const ui::Frame& c : f.children) walk(c, path);
+    };
+    for (const ui::Frame& f : layout.frames) walk(f, std::string());
+    return out;
+}
+
+static void trace_layout_parts(const ui::LayoutSet& set, const std::function<std::string(const std::string&)>& reader) {
+    static std::set<std::string> told;
+    for (const ui::LayoutSet::Doc& d : set.docs) {
+        try {
+            for (const std::string& line : layout_parts(reader ? ui::parse_layout(reader(d.path)) : d.layout, d.path))
+                if (told.insert(line).second) std::fprintf(stderr, "[layout part] %s\n", line.c_str());
+        } catch (const std::exception&) {
+        }
+    }
 }
 
 const ui::LayoutSet* layout_namespace(casc::Storage& store, const std::string& mod_prefix) {
@@ -32,9 +67,11 @@ const ui::LayoutSet* layout_namespace(casc::Storage& store, const std::string& m
 const ui::LayoutSet* layout_namespace(casc::Storage& store, const std::string& mod_prefix,
                                       const ui::ConstScope& scope, const LayoutTick& tick) {
     static std::mutex lock;
-    const std::lock_guard<std::mutex> held(lock);
     static std::map<std::pair<const casc::Storage*, std::string>, SetCache> cache;
+    std::unique_lock<std::mutex> list(lock);
     SetCache& c = cache[{&store, mod_prefix + "|" + scope.race + "|" + scope.skin}];
+    list.unlock();
+    const std::lock_guard<std::mutex> held(c.lock);
     if (c.tried) return c.set.get();
     c.tried = true;
     try {
@@ -76,6 +113,7 @@ const ui::LayoutSet* layout_namespace(casc::Storage& store, const std::string& m
         }
         if (set->doc_count() == 0) return nullptr;
         set->set_const_scope(scope);
+        if (std::getenv("OMC_LAYOUT_PARTS_TRACE")) trace_layout_parts(*set, set->reader);
         c.set = std::move(set);
     } catch (const std::exception&) {
         return nullptr;
@@ -104,7 +142,9 @@ const ui::StyleSet* style_namespace(casc::Storage& store) {
         bool tried = false;
         std::unique_ptr<ui::StyleSet> set;
     };
+    static std::mutex lock;
     static std::map<const casc::Storage*, StyleCache> cache;
+    const std::lock_guard<std::mutex> held(lock);
     StyleCache& c = cache[&store];
     if (c.tried) return c.set.get();
     c.tried = true;

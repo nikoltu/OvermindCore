@@ -1,4 +1,5 @@
 #include "match_internal.hpp"
+#include "omc/sim/script_access.hpp"
 
 namespace omc::app {
 
@@ -102,6 +103,20 @@ double OrderRules::player_abil_field(const MatchContext& ctx, std::int32_t playe
     return data::fold_upgrade_whole_field(*up, done, "Abil", abil, field, base);
 }
 
+sim::Fixed OrderRules::unit_energy_cost(const MatchContext& ctx, const sim::Unit& unit, const std::string& abil) const {
+    static const bool kOld = std::getenv("OMC_UNIT_ENERGY_COST_OLD") != nullptr;
+    const sim::Fixed cost = player_energy_cost(ctx, unit.player, abil);
+    return kOld ? cost : sim::behavior_scaled(unit, &sim::BehaviorExtras::energy_cost, cost);
+}
+
+sim::Fixed OrderRules::player_energy_cost(const MatchContext& ctx, std::int32_t player, const std::string& abil) const {
+    const sim::Fixed base = ability_energy_cost(*ctx.cat, abil);
+    const data::UpgradeCatalog* up = ctx.research ? ctx.research->upgrades() : nullptr;
+    const data::Catalog::Entry* e = ctx.cat->find("CAbil", abil);
+    if (!abil_upgrade_fold || !up || player < 0 || !e || (e->tag != "CAbilBehavior" && (spell_energy_fields_old() || e->tag.rfind("CAbilEffect", 0) != 0))) return base;
+    return fold_energy_cost(*up, ctx.world.researched(player), abil, base);
+}
+
 std::optional<data::Catalog::MorphSpec> OrderRules::player_morph_spec(const MatchContext& ctx, std::int32_t player,
                                                                       const std::string& abil) const {
     if (!ctx.cat) return std::nullopt;
@@ -176,11 +191,13 @@ bool OrderRules::start_burrow(const MatchContext& ctx, std::uint32_t id, bool do
     if (ability_off(ctx, id, abil)) return false;
     if (!timed_burrow) {
         burrow_last_target(ctx, id, down, abil);
+        sim::ScriptAccess::name_form(ctx.world, id, abil);
         return true;
     }
     const auto ms = abil.empty() ? std::nullopt : player_morph_spec(ctx, u.player, abil);
     if (!ms || ms->transient) {
         burrow_last_target(ctx, id, down, abil);
+        sim::ScriptAccess::name_form(ctx.world, id, abil);
         return true;
     }
     static const bool kLastTargetOld = std::getenv("OMC_LAST_TARGET_OLD") != nullptr;
@@ -192,6 +209,7 @@ bool OrderRules::start_burrow(const MatchContext& ctx, std::uint32_t id, bool do
         ? sim::Fixed::from_double(std::max(0.0, ms->random_delay_max)) : sim::Fixed();
     const bool started = ctx.world.begin_burrow(id, down, sim::Fixed::from_double(ms->stats_delay),
                                              sim::Fixed::from_double(ms->order_time), rd_min, rd_max);
+    if (started) sim::ScriptAccess::name_form(ctx.world, id, abil);
     if (started && keeps) ctx.world.unit(id).last_target_pending = true;
     static const bool kFormOld = std::getenv("OMC_BURROW_FORM_OLD") != nullptr;
     if (started && !kFormOld && ctx.world.is_burrowing(id)) {
@@ -240,6 +258,7 @@ bool OrderRules::start_depot(const MatchContext& ctx, std::uint32_t id, bool dow
 }
 
 bool OrderRules::start_morph(const MatchContext& ctx, std::uint32_t caster, const std::string& morph_abil) {
+    const PlayerView view(ctx, caster < ctx.world.units().size() ? ctx.world.units()[caster].player : -1);
     const sim::Unit& u = ctx.world.units()[caster];
     static const bool kNeutralMorphOld = std::getenv("OMC_SCRIPT_NEUTRAL_MORPH_OLD") != nullptr;
     const bool neutral = morph_as_player == kNeutralMorphCaster && !kNeutralMorphOld;
@@ -288,6 +307,7 @@ bool OrderRules::start_morph(const MatchContext& ctx, std::uint32_t caster, cons
     ctx.world.begin_morph(caster, proto, t, fin_tag, std::move(steps),
                        morph_extras(*ctx.cat, *ms, morph_start_delay, morph_behaviors_sim));
     if (!ctx.world.is_morphing(caster)) return false;
+    sim::ScriptAccess::name_form(ctx.world, caster, morph_abil);
     kept.morph_abil[caster] = morph_abil;
     kept.morph_paid[caster] = delta;
     hp.minerals -= delta.first;
@@ -297,6 +317,7 @@ bool OrderRules::start_morph(const MatchContext& ctx, std::uint32_t caster, cons
 
 bool OrderRules::morph_command_allowed(const MatchContext& ctx, std::uint32_t body,
                                        const std::string& morph_abil) const {
+    const PlayerView view(ctx, ctx.cfg.human_player);
     if (!ctx.cat || morph_abil.empty() || body >= ctx.world.units().size()) return false;
     const sim::Unit& u = ctx.world.units()[body];
     if (!u.alive || u.player != ctx.cfg.human_player || u.constructing || u.catalog_id.empty())
@@ -412,8 +433,10 @@ int OrderRules::run_morph_autocast(const MatchContext& ctx) {
                 for (const sim::BehaviorInstance& b : u.behaviors)
                     if (b.src == tag) blocked = true;
             if (blocked) continue;
-            if (!mc.requirement.empty() &&
-                !data::eval_requirement(*ctx.cat, mc.requirement, "Use", tech_state_of(ctx, u.player, id)))
+            const PlayerView view(ctx, u.player);
+            const std::string needs = ctx.cat->layered_on() ? ctx.cat->button_requirement(mc.abil, "Execute") : mc.requirement;
+            if (!needs.empty() &&
+                !data::eval_requirement(*ctx.cat, needs, "Use", tech_state_of(ctx, u.player, id)))
                 continue;
             morph_as_player = u.player;
             const bool ok = start_morph(ctx, id, mc.abil);
@@ -470,7 +493,9 @@ bool OrderRules::next_ready_walk(const MatchContext& ctx, std::uint32_t& id, Roo
         }
         const double dx = u.x.to_double() - ready.x.to_double(), dy = u.y.to_double() - ready.y.to_double();
         const double d2 = dx * dx + dy * dy;
-        if (d2 <= 0.01 || (!walking && d2 <= 1.0)) return true;
+        static const bool kRootCrowdOld = std::getenv("OMC_ROOT_CROWD_OLD") != nullptr;
+        const bool there = !kRootCrowdOld && u.arrived && u.arrive_x == ready.x && u.arrive_y == ready.y;
+        if (d2 <= 0.01 || (!walking && d2 <= (there ? 1.265625 : 1.0))) return true;
         if (!walking) {
             it = kept.root_walks.erase(it);
             continue;
@@ -494,8 +519,9 @@ int OrderRules::load_all_into(const MatchContext& ctx, std::uint32_t tid, double
         const Unit& t = ctx.world.unit(tid);
         if (!t.alive || t.player != player || t.cargo_space <= 0) return 0;
         int room = t.cargo_space - ctx.world.cargo_used(tid);
+        const int places = sim::cargo_places(ctx.world, tid);
         for (const Unit& u : ctx.world.units()) {
-            if (room <= 0) break;
+            if (room <= 0 || issued >= places) break;
             if (!u.alive || u.player != player || u.id == tid || u.loaded || u.cargo_size <= 0 ||
                 u.cargo_space > 0 || u.flying)
                 continue;

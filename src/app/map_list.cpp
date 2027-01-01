@@ -311,7 +311,7 @@ void ShellCtx::import_maps() {
     const std::string dir = imported_maps_dir(config_file());
     const MapImport r = omc::app::import_maps(from, dir);
     add_imported_maps(fe.setup_.maps, dir);
-    fx.toast(import_summary(r), r.added + r.known == 0);
+    r.added + r.known ? fx.toast(import_summary(r), false) : fx.warn(import_summary(r));
 }
 
 }

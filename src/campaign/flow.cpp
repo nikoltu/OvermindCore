@@ -1,5 +1,6 @@
 #include "omc/campaign/flow.hpp"
 
+#include "omc/campaign/conversation_state.hpp"
 #include "omc/core/install_ids.hpp"
 #include "omc/casc/storage.hpp"
 #include "omc/core/xml.hpp"
@@ -454,6 +455,27 @@ std::vector<std::string> param_names(const std::string& text, std::size_t open) 
     return out;
 }
 
+std::string planet_image(const std::vector<std::string>& scripts, const std::string& planet) {
+    const std::string fn = "_InitializePlanetDataSingle";
+    int slot = -1;
+    for (const std::string& t : scripts) {
+        const std::size_t p = t.find(fn + " (");
+        if (p == std::string::npos) continue;
+        const std::vector<std::string> params = param_names(t, t.find('(', p));
+        const auto it = std::find(params.begin(), params.end(), "lp_image");
+        if (it != params.end()) slot = int(it - params.begin());
+        break;
+    }
+    if (slot < 0) return {};
+    for (const std::string& t : scripts) {
+        const std::size_t p = t.find(fn + "(" + planet + ",");
+        if (p == std::string::npos) continue;
+        const std::vector<Expr> a = call_args(t, t.find('(', p), nullptr);
+        if (int(a.size()) > slot) return arg_value(a[std::size_t(slot)], scripts);
+    }
+    return {};
+}
+
 }
 
 std::vector<MissionInfo> mission_records(const std::vector<std::string>& scripts) {
@@ -477,6 +499,7 @@ std::vector<MissionInfo> mission_records(const std::vector<std::string>& scripts
               s_report = slot("lp_battleReportImage");
     if (s_map < 0) return out;
     Scripts sc(scripts);
+    std::map<std::string, std::string> said;
     for (const std::string& t : scripts) {
         std::size_t pos = 0;
         const std::string call = fn + "(";
@@ -497,10 +520,18 @@ std::vector<MissionInfo> mission_records(const std::vector<std::string>& scripts
             m.subtitle = val(s_sub);
             m.summary = val(s_sum);
             m.loading_image = val(s_load);
-            if (m.loading_image.empty() && s_loc >= 0 && a[std::size_t(s_loc)].k == 'v')
+            if (m.loading_image.empty() && s_loc >= 0 && a[std::size_t(s_loc)].k == 'v') {
                 m.loading_image = assigned_string(scripts, "PlanetImage[(" + a[std::size_t(s_loc)].s + ")]");
+                if (m.loading_image.empty() && !std::getenv("OMC_LOADING_PLANET_OLD")) m.loading_image = planet_image(scripts, a[std::size_t(s_loc)].s);
+            }
             m.defeat_image = val(s_defeat);
             m.report_image = val(s_report);
+            for (std::size_t k = 1; k < a.size(); ++k)
+                if (a[k].k == 's' || a[k].k == 'v') {
+                    const auto [at, fresh] = said.try_emplace(a[k].k + a[k].s);
+                    if (fresh) at->second = arg_value(a[k], scripts);
+                    if (!at->second.empty()) m.words.push_back(at->second);
+                }
             out.push_back(std::move(m));
         }
     }
@@ -587,6 +618,22 @@ CampaignFlow derive_flow(const std::string& name, const std::vector<std::string>
     return flow;
 }
 
+static ConversationStates stored_states(const casc::Storage& store, const std::string& root, const std::string& title_stem) {
+    ConversationStates out;
+    const std::size_t slash = root.rfind('/');
+    const std::string folder = slash == std::string::npos ? std::string() : root.substr(0, slash + 1);
+    std::vector<std::string> packages;
+    if (!title_stem.empty()) packages.push_back(folder + title_stem + app::install_ids::kCampaignExtension);
+    packages.push_back(root);
+    for (const std::string& p : packages) {
+        try {
+            out.add_catalog_xml(store.read_by_name(p + "/" + app::install_ids::kDataPackage + "/GameData/ConversationStateData.xml"));
+        } catch (const std::exception&) {
+        }
+    }
+    return out;
+}
+
 std::vector<CampaignFlow> load_campaign_flow(const casc::Storage& store) {
     std::vector<CampaignFlow> out;
     if (!store.has_mndx()) return out;
@@ -659,6 +706,7 @@ std::vector<CampaignFlow> load_campaign_flow(const casc::Storage& store) {
                 text.load(store.read_by_name(root + "/" + app::install_ids::kLocalePackage + "/LocalizedData/GameStrings.txt"));
             } catch (const std::exception&) {
             }
+            const ConversationStates states = stored_states(store, root, f.title_stem);
             const std::string family = f.title_stem.empty() ? stem : f.title_stem;
             auto image = [&](const std::string& v) -> std::string {
                 if (v.find('.') == std::string::npos) return {};
@@ -690,6 +738,7 @@ std::vector<CampaignFlow> load_campaign_flow(const casc::Storage& store) {
                 if (m.title.empty()) m.title = m.map_name;
                 m.subtitle = words(m.subtitle);
                 m.summary = words(m.summary);
+                m.reward = states.mission_reward(m.words);
                 m.loading_image = image(m.loading_image);
                 m.defeat_image = image(m.defeat_image);
                 m.report_image = image(m.report_image);

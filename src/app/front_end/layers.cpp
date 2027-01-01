@@ -9,7 +9,11 @@
 namespace omc::app {
 
 FrontEnd::~FrontEnd() {
+    load_.worker.settle();
+    recordings_.writer.wait();
+    keep_quit_victory();
     story_leave();
+    setup_.ahead = portraits_.ahead = nullptr;
     backdrop_.ahead.reset();
     if (draw::active_font() == &host_.overlay_font || draw::active_font() == &host_.overlay_font_ext || draw::active_font() == &host_.overlay_font_bold) draw::set_active_font(nullptr);
     backdrop_.stop();
@@ -33,21 +37,103 @@ bool FrontEnd::paint_layers(std::uint32_t view_w, std::uint32_t view_h) {
                       !shell::GlueSkin::switched_off() && !RetailGlue::switched_off() && !GlueBackdrop::switched_off() &&
                       omc::platform::display_control().trial_left_ms(omc::platform::display_clock_ms()) <= 0;
     if (!menu) {
+        backdrop_.shown.reset();
+        backdrop_.drop_coming();
         backdrop_.leave();
         return false;
     }
     if (!l.stop) l.stop = [this] { backdrop_.stop(); };
     ensure_overlay_font();
-    host_.ui_pager.enter(int(top) * 2 + int(lobby_.custom_lobby_open));
-    return backdrop_.paint(view_w, view_h, menu_painter());
+    backdrop_.next_path.clear();
+    const auto same = [](const ScreenRouter& a, const ScreenRouter& b) {
+        if (a.depth() != b.depth()) return false;
+        for (std::size_t i = 0; i < a.depth(); ++i)
+            if (a.at(i) != b.at(i)) return false;
+        return true;
+    };
+    const auto page_key = [this] { return int(router_.top()) * 2 + int(lobby_.custom_lobby_open); };
+    std::optional<ScreenRouter>& shown = backdrop_.shown;
+    std::optional<MenuBackdrop::Coming>& coming = backdrop_.coming;
+    const bool sized = l.on && l.w == view_w && l.h == view_h;
+    if (shown && !same(router_, *shown) && !(coming && same(router_, coming->router))) {
+        backdrop_.drop_coming();
+        if (sized && !window_whole_old() && !skirmish_ && !lobby_.net_match && !backdrop_.held && backdrop_.ahead_open(glue_clock_ms_) &&
+            MenuBackdrop::turns(shown->top(), router_.top()))
+            coming = MenuBackdrop::Coming{router_, glue_clock_ms_, lobby_.custom_lobby_open};
+    }
+    if (coming) {
+        const bool late = glue_clock_ms_ - coming->since_ms > MenuBackdrop::kLongestHoldMs;
+        const bool lobby_open = lobby_.custom_lobby_open, page_open = campaign_.page_open;
+        const shell::UiState ui = host_.ui;
+        const shell::ShellPager pager = host_.ui_pager;
+        router_ = coming->router;
+        lobby_.custom_lobby_open = coming->lobby_open;
+        host_.ui_pager.enter(page_key());
+        const bool open = !sized || late || backdrop_.ready(menu_painter());
+        host_.ui = ui;
+        host_.ui_pager = pager;
+        campaign_.page_open = page_open;
+        if (open) {
+            lobby_.custom_lobby_open = coming->lobby_open;
+            if (late) {
+                backdrop_.held = true;
+                backdrop_.held_ms = coming->since_ms;
+            }
+            backdrop_.drop_coming();
+        } else {
+            router_ = *shown;
+            lobby_.custom_lobby_open = lobby_open;
+        }
+    }
+    host_.ui_pager.enter(page_key());
+    const bool drawn = backdrop_.paint(view_w, view_h, menu_painter());
+    if (drawn && !backdrop_.held && !backdrop_.turning) shown = router_;
+    return drawn;
 }
 
 void FrontEnd::menu_ahead_frame(std::uint32_t view_w, std::uint32_t view_h) {
-    if (!backdrop_.warm_due(store_, retail_.get(), glue_clock_ms_)) return;
+    const bool due = backdrop_.warm_due(store_, retail_.get(), glue_clock_ms_);
+    setup_.ahead = portraits_.ahead = backdrop_.ahead.get();
+    const bool room = !window_whole_old() && campaign_.story_match && skirmish_ && router_.top() == ScreenId::InGame && view_w && view_h;
+    if (!room) {
+        backdrop_.room_warmed = false;
+    } else if (!backdrop_.room_warmed && backdrop_.open_ahead(store_, retail_.get())) {
+        backdrop_.room_warmed = true;
+        backdrop_.ahead->forget_next();
+        const RetailGlue::SkinScope skin(*retail_, "Terr");
+        retail_->warm(view_w, view_h, ahead_room_scenes());
+        backdrop_.room_seen = 0;
+    }
+    if (room && backdrop_.room_warmed) foresee_windows();
+    if (!due) return;
     const shell::ShellPage page = shell_page_now(view_w, view_h);
-    retail_->warm(page.zoomed() ? page.w : view_w, page.zoomed() ? page.h : view_h);
+    const std::uint32_t page_w = page.zoomed() ? page.w : view_w, page_h = page.zoomed() ? page.h : view_h;
+    if (window_whole_old()) {
+        retail_->warm(page_w, page_h);
+    } else {
+        for (const ScreenId id : MenuBackdrop::targets(router_.top(), backdrop_.layer_controls)) {
+            retail_->warm(page_w, page_h, ahead_scenes_of(id));
+            if (id == ScreenId::Challenges) ask_challenges(backdrop_.ahead.get(), campaign_, store_, false);
+        }
+    }
     ask_campaign_flows(false);
     ask_achievements(false);
+    if (!window_whole_old()) {
+        setup_.ask_first(store_);
+        if (!coll_loaded_)
+            backdrop_.ahead->ask("collection", [this, &store = store_](RetailGlue&) -> MenuAhead::Adopt {
+                auto got = std::make_shared<CollectionCatalog>();
+                try {
+                    got->load(store);
+                } catch (const std::exception&) {
+                }
+                return [this, got] {
+                    if (coll_loaded_) return;
+                    coll_loaded_ = true;
+                    coll_catalog_ = std::move(*got);
+                };
+            }, false);
+    }
     player_files(true);
 }
 
@@ -90,6 +176,20 @@ bool FrontEnd::ask_map_starts(int index) {
         const int n = MapSetup::read_starts(store, e);
         return [this, e, n] { setup_.map_starts_cache[e.path] = n; };
     });
+    return true;
+}
+
+bool ask_challenges(MenuAhead* ahead, CampaignFlow& flow, casc::Storage& store, bool wanted) {
+    if (window_whole_old() || flow.challenges_read || !ahead || (wanted && !ahead->on)) return false;
+    ahead->ask("challenges", [&flow, &store](RetailGlue&) -> MenuAhead::Adopt {
+        auto got = std::make_shared<CampaignFlow>();
+        got->read_challenges(store);
+        return [&flow, got] {
+            if (flow.challenges_read) return;
+            flow.challenges_read = true;
+            flow.challenges = std::move(got->challenges);
+        };
+    }, wanted);
     return true;
 }
 

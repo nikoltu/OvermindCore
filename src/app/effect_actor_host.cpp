@@ -5,11 +5,13 @@
 #include <cstdio>
 #include <cstdlib>
 #include <iterator>
+#include <sstream>
 
 #include "omc/rules/ability.hpp"
 #include "omc/data/actor_model.hpp"
 #include "omc/data/catalog.hpp"
 #include "omc/render/anim.hpp"
+#include "omc/render/clip_clock.hpp"
 #include "omc/render/quality.hpp"
 #include "omc/sim/world.hpp"
 
@@ -393,6 +395,10 @@ void EffectActorHost::deliver(const sim::World& w, const Edge& e, std::uint32_t 
                     a.inst.send(r.verb, r.args);
                     taken = true;
                 }
+            if (!taken && r.verb.rfind("SoundSet", 0) == 0 && unit_ok(w, unit) && OMC_ENV_ONCE("OMC_NOISE_TARGET_OLD") == nullptr) {
+                sounds_sent.emplace_back(unit, r);
+                taken = true;
+            }
             if (!taken) {
                 const std::string from = !from_actor.empty() ? from_actor : unit_ok(w, unit) ? w.units()[unit].catalog_id : std::string();
                 note_dropped(from, {{r.verb + " -> " + r.target, 1}});
@@ -411,6 +417,7 @@ void EffectActorHost::take_unit_looks(const sim::World& w, std::vector<render::A
     if (!cat_) return;
     for (std::size_t id = 0; id < units.size(); ++id) {
         render::ActorInstance& u = units[id];
+        if (!u.refs_sent.empty()) take_refs(u.refs_sent, 0, std::uint32_t(id));
         if (u.look_sends.empty()) continue;
         if (visuals_ && unit_ok(w, std::uint32_t(id))) {
             render::ActorInstance& bus = looks_[std::uint32_t(id)].bus;
@@ -419,6 +426,64 @@ void EffectActorHost::take_unit_looks(const sim::World& w, std::vector<render::A
         }
         u.look_sends.clear();
     }
+}
+
+static std::string ref_key(const std::string& name, std::uint32_t unit) { return name.compare(0, 8, "::scope.") == 0 ? name + "@" + std::to_string(unit) : name; }
+
+static std::string spoken(const render::ActorEventRule& r) {
+    std::string text = r.verb;
+    for (const std::string& a : r.args) text += " " + a;
+    return text;
+}
+
+void EffectActorHost::take_refs(std::vector<render::ActorEventRule>& sent, std::uint64_t serial, std::uint32_t unit) {
+    std::vector<render::ActorEventRule> all;
+    all.swap(sent);
+    for (const render::ActorEventRule& r : all) {
+        if (!r.target.empty()) {
+            if (!ref_send(r.target, unit, spoken(r))) note_dropped(r.target, {{r.verb, 1}});
+            continue;
+        }
+        const std::string key = ref_key(r.args[0], unit), what = r.args.size() > 1 ? r.args[1] : std::string();
+        RefTarget to;
+        if (r.verb == "RefSet") {
+            if (what == "::Self") to = {serial, unit};
+            else if (what == "::Host" || what == "::Main") to = {0, unit};
+            else
+                for (const EffectActor& a : actors_)
+                    if (!what.empty() && a.actor == what && a.unit == unit) to = {a.serial, unit};
+        }
+        if (to.serial || to.unit != sim::kNoTarget) refs_[key] = to;
+        else refs_.erase(key);
+    }
+}
+
+bool EffectActorHost::ref_send(const std::string& name, std::uint32_t unit, const std::string& message) {
+    const auto it = refs_.find(ref_key(name, unit));
+    std::istringstream in(message);
+    std::vector<std::string> words;
+    for (std::string w; in >> w;) words.push_back(w);
+    if (it == refs_.end() || words.empty()) return false;
+    const RefTarget to = it->second;
+    if (to.serial) {
+        for (EffectActor& a : actors_)
+            if (a.serial == to.serial) {
+                if (words[0] == "Destroy" && words.size() == 1) a.inst.self_destroyed = true;
+                else tell(a, words);
+                return true;
+            }
+        refs_.erase(it);
+        return false;
+    }
+    const std::vector<std::string> args(words.begin() + 1, words.end());
+    if (words[0].rfind("Anim", 0) == 0) {
+        if (unit_send_) unit_send_(to.unit, words[0], args);
+        return unit_send_ != nullptr;
+    }
+    render::ActorInstance& bus = looks_[to.unit].bus;
+    bus.host_owned = true;
+    bus.send(words[0], args);
+    return true;
 }
 
 void EffectActorHost::note_dropped(const std::string& actor, const std::map<std::string, std::size_t>& verbs) {
@@ -454,7 +519,7 @@ void EffectActorHost::sync_glazes() {
             g.time_ms += 1000.0f / float(sim::World::kTicksPerSecond);
             if (g.seq >= 0 && std::size_t(g.seq) < g.model->sequences.size()) {
                 const float len = float(g.model->sequences[std::size_t(g.seq)].length_ms());
-                if (len > 0.0f) g.time_ms = std::fmod(g.time_ms, len);
+                if (len > 0.0f) g.time_ms = float(render::clip_clock(double(g.time_ms), double(len)).at_ms);
             }
         }
 }
@@ -640,6 +705,7 @@ void EffectActorHost::create(const sim::World& w, const Edge& e, const std::stri
     a.inst.host_owned = true;
     a.inst.route_sends = visuals_ ? 1 : 0;
     a.inst.seed = std::uint64_t(created_total_ + 1);
+    a.serial = std::uint64_t(created_total_ + 1);
     resolve_model(a, "");
     {
         std::vector<render::ActorEventRule> rules = rules_of(actor, family);
@@ -673,8 +739,12 @@ void EffectActorHost::create(const sim::World& w, const Edge& e, const std::stri
     const std::uint32_t on = a.unit;
     if (const char* tr = std::getenv("OMC_FX_ACTOR_TRACE"); tr && fx_trace_match(tr, a.actor))
         std::fprintf(stderr, "[fxactor] tick %d create %s model %s on %s.%s unit %u seq %d at %.2f %.2f scale %.3f %.3f %.3f model %d\n", w.tick(), a.actor.c_str(), a.cmodel.c_str(), e.head.c_str(), e.subject.c_str(), unsigned(a.unit), a.inst.current_sequence(), double(a.x), double(a.y), double(a.scale[0]), double(a.scale[1]), double(a.scale[2]), a.model ? 1 : 0);
+    std::vector<render::ActorEventRule> refs = std::move(a.inst.refs_sent);
+    a.inst.refs_sent.clear();
+    const std::uint64_t serial = a.serial;
     actors_.push_back(std::move(a));
     if (!sends.empty()) deliver(w, e, on, from, from_model, std::move(sends));
+    take_refs(refs, serial, on);
 }
 
 void EffectActorHost::edge(const sim::World& w, const Edge& e) {
@@ -858,6 +928,7 @@ void EffectActorHost::create_field_actor(const sim::World& w, const sim::ForceFi
     a.y = float(ff.y.to_double());
     a.inst.host_owned = true;
     a.inst.seed = std::uint64_t(created_total_ + 1);
+    a.serial = std::uint64_t(created_total_ + 1);
     resolve_model(a, "");
     a.inst.bind_event_rules(rules_of(a.actor, "CActorUnit"));
     a.inst.raise("ActorCreation");
@@ -912,6 +983,7 @@ void EffectActorHost::step_fading(const sim::World& w, float dt_ms) {
 }
 
 void EffectActorHost::start_over(const sim::World& w) {
+    refs_.clear();
     actors_.clear();
     fading_.clear();
     held_.clear();
@@ -925,6 +997,17 @@ void EffectActorHost::start_over(const sim::World& w) {
     birth_seen_.clear();
     birth_primed_ = false;
     last_seq_ = w.presentation_events().empty() ? 0 : w.presentation_events().back().seq;
+}
+
+void EffectActorHost::clear_loose() {
+    fading_.clear();
+    reactions_.clear();
+    actors_.erase(std::remove_if(actors_.begin(), actors_.end(),
+                                 [](const EffectActor& a) {
+                                     const bool loose = a.stationary || a.dying || a.orphan_ms >= 0.0f || a.unit == sim::kNoTarget;
+                                     return loose && !a.script && !a.held && !a.from_field;
+                                 }),
+                  actors_.end());
 }
 
 void EffectActorHost::play_presentation(const sim::World& w) {
@@ -1140,11 +1223,13 @@ void EffectActorHost::advance_actor(const sim::World& w, EffectActor& a, float d
     }
     const int s0 = a.inst.current_sequence();
     const float t0 = a.inst.current_time();
-    a.inst.advance(dt_ms * a.anim_speed);
+    a.inst.advance(a.inst.first_step(dt_ms) * a.anim_speed);
     model_events(a, s0, t0);
+    if (a.script) a.inst.raise_model_events();
     std::vector<std::string> before;
     for (const render::ActorChild& c : a.inst.children) before.push_back(c.name);
     a.inst.pump(dt_ms);
+    take_refs(a.inst.refs_sent, a.serial, a.unit);
     for (const render::ActorChild& c : a.inst.children)
         if (std::find(before.begin(), before.end(), c.name) == before.end()) cue_sound_actor(c.name);
     if (a.inst.bus_scale_set)
@@ -1261,6 +1346,7 @@ std::uint64_t EffectActorHost::script_model_create(const std::string& cmodel) {
     a.player = -1;
     a.inst.host_owned = true;
     a.inst.seed = std::uint64_t(created_total_ + 1);
+    a.serial = std::uint64_t(created_total_ + 1);
     resolve_model(a, cmodel);
     a.inst.bind_event_rules(rules_of("TriggerModel", "CActorModel"));
     a.inst.raise("ActorCreation");
@@ -1269,6 +1355,48 @@ std::uint64_t EffectActorHost::script_model_create(const std::string& cmodel) {
     const std::uint64_t key = a.script_key;
     actors_.push_back(std::move(a));
     return key;
+}
+
+bool EffectActorHost::tell(EffectActor& a, const std::vector<std::string>& words) {
+    const std::string verb = words[0];
+    std::string rest;
+    for (std::size_t i = 1; i < words.size(); ++i) rest += (i > 1 ? " " : "") + words[i];
+    const std::vector<double> n = script_numbers(rest);
+    if (verb == "SetPositionH" && n.size() >= 3) {
+        a.x = float(n[0]);
+        a.y = float(n[1]);
+        a.z = float(n[2]);
+        return true;
+    }
+    if (verb == "SetPosition" && n.size() >= 3) {
+        a.x = float(n[0]);
+        a.y = float(n[1]);
+        a.z = float(n[2]);
+        return true;
+    }
+    if (verb == "SetHeight" && !n.empty()) {
+        a.z = float(n[0]);
+        return true;
+    }
+    if (verb == "SetRotation" && n.size() >= 2) {
+        a.yaw = float(std::atan2(n[1], n[0]));
+        a.yaw_set = true;
+        return true;
+    }
+    if (verb == "SetFacing" && !n.empty()) {
+        a.yaw = float(n[0] * 0.017453292519943295);
+        a.yaw_set = true;
+        return true;
+    }
+    std::vector<std::string> args;
+    for (std::size_t i = 1; i < words.size(); ++i) args.push_back(strip_script_braces(words[i]));
+    const std::size_t before = a.inst.unhandled_verbs;
+    a.inst.send(verb, args);
+    a.inst.pump(0.0f);
+    a.inst.told(verb);
+    if (a.inst.bus_scale_set)
+        for (int k = 0; k < 3; ++k) a.scale[k] = a.base_scale[k] * a.inst.bus_scale;
+    return a.inst.unhandled_verbs == before;
 }
 
 bool EffectActorHost::script_model_send(std::uint64_t key, const std::string& message) {
@@ -1284,44 +1412,7 @@ bool EffectActorHost::script_model_send(std::uint64_t key, const std::string& me
             at = e + 1;
         }
         if (words.empty()) return false;
-        const std::string verb = words[0];
-        std::string rest;
-        for (std::size_t i = 1; i < words.size(); ++i) rest += (i > 1 ? " " : "") + words[i];
-        const std::vector<double> n = script_numbers(rest);
-        if (verb == "SetPositionH" && n.size() >= 3) {
-            a.x = float(n[0]);
-            a.y = float(n[1]);
-            a.z = float(n[2]);
-            return true;
-        }
-        if (verb == "SetPosition" && n.size() >= 3) {
-            a.x = float(n[0]);
-            a.y = float(n[1]);
-            a.z = float(n[2]);
-            return true;
-        }
-        if (verb == "SetHeight" && !n.empty()) {
-            a.z = float(n[0]);
-            return true;
-        }
-        if (verb == "SetRotation" && n.size() >= 2) {
-            a.yaw = float(std::atan2(n[1], n[0]));
-            a.yaw_set = true;
-            return true;
-        }
-        if (verb == "SetFacing" && !n.empty()) {
-            a.yaw = float(n[0] * 0.017453292519943295);
-            a.yaw_set = true;
-            return true;
-        }
-        std::vector<std::string> args;
-        for (std::size_t i = 1; i < words.size(); ++i) args.push_back(strip_script_braces(words[i]));
-        const std::size_t before = a.inst.unhandled_verbs;
-        a.inst.send(verb, args);
-        a.inst.pump(0.0f);
-        if (a.inst.bus_scale_set)
-            for (int k = 0; k < 3; ++k) a.scale[k] = a.base_scale[k] * a.inst.bus_scale;
-        return a.inst.unhandled_verbs == before;
+        return tell(a, words);
     }
     return false;
 }

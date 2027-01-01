@@ -31,6 +31,7 @@ std::optional<sim::BehaviorInstance> morph_behavior_instance(const data::Catalog
     for (const std::string& w : bb->disabled_weapons) b.disabled_weapons.push_back(behavior_id_hash(w));
     b.benign = bb->benign;
     b.passive = bb->passive;
+    b.stasis = bb->stasis;
     return b;
 }
 

@@ -3,8 +3,8 @@
 namespace omc::app {
 
 void HudCatalogCache::bind(const data::Catalog& cat) {
-    if (cat_ == &cat) return;
-    cat_ = &cat;
+    if (stamp_ == cat.data_stamp()) return;
+    stamp_ = cat.data_stamp();
     units_.clear();
     colors_.reset();
     order_.reset();

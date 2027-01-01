@@ -252,7 +252,7 @@ const std::vector<Catalog::ActorSubscription>& Catalog::actors_on(const std::str
     if (!actors_on_built_) {
         actors_on_built_ = true;
         std::vector<std::string> fams;
-        for (const auto& [name, idmap] : families_)
+        for (const auto& [name, idmap] : ground().families_)
             if (name.rfind("CActor", 0) == 0) fams.push_back(name);
         std::sort(fams.begin(), fams.end());
         for (const std::string& fam : fams)
@@ -305,6 +305,14 @@ const std::vector<Catalog::ActorSubscription>& Catalog::actors_on(const std::str
     }
     auto it = actors_on_.find(head + "." + subject + "." + sub);
     return it == actors_on_.end() ? kNone : it->second;
+}
+
+std::vector<std::pair<std::string, const std::vector<Catalog::ActorSubscription>*>> Catalog::actors_by_mark() const {
+    actors_on("", "", "");
+    std::vector<std::pair<std::string, const std::vector<ActorSubscription>*>> out;
+    for (const auto& [mark, actors] : actors_on_) out.emplace_back(mark, &actors);
+    std::sort(out.begin(), out.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+    return out;
 }
 
 std::optional<Catalog::MorphTransition> Catalog::morph_transition(const std::string& to_unit) const {
@@ -782,7 +790,7 @@ std::optional<HallucinationLook> Catalog::hallucination_look() const {
     bool found = false;
     static const bool kFamOld = std::getenv("OMC_HALLUC_LOOK_OLD") != nullptr;
     std::vector<std::pair<std::string, std::string>> cands;
-    for (const auto& kv : families_)
+    for (const auto& kv : ground().families_)
         if (kFamOld ? kv.first == "CActor" : kv.first.rfind("CActor", 0) == 0)
             for (const auto& ent : kv.second) cands.emplace_back(kv.first, ent.first);
     std::sort(cands.begin(), cands.end());

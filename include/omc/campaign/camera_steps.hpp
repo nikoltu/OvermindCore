@@ -7,7 +7,9 @@
 
 namespace omc::campaign {
 
-enum class CameraStepKind : std::uint8_t { Apply, Save, Restore };
+double glide_part(double part, double slow);
+
+enum class CameraStepKind : std::uint8_t { Apply, Save, Restore, LookAt };
 
 struct CameraStep {
     CameraStepKind kind = CameraStepKind::Apply;
@@ -18,17 +20,18 @@ struct CameraStep {
     std::vector<std::pair<std::string, float>> values;
     double seconds = 0;
     double slow_part = 0;
+    std::int64_t tick = -1;
 };
 
 class CameraSteps {
 public:
-    void add(CameraStep step) {
-        constexpr std::size_t kKept = 64;
-        step.seq = ++seq_;
-        steps_.push_back(std::move(step));
-        if (steps_.size() > kKept) steps_.erase(steps_.begin());
-    }
+    void add(CameraStep step);
     const std::vector<CameraStep>& steps() const { return steps_; }
+    std::uint64_t last() const { return seq_; }
+    void take(std::vector<CameraStep> steps, std::uint64_t last) {
+        steps_ = std::move(steps);
+        seq_ = last;
+    }
 
 private:
     std::vector<CameraStep> steps_;

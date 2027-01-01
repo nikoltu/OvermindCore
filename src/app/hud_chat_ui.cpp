@@ -93,6 +93,10 @@ void MeleeGame::hud_chat_send(int player, ChatRecipient to, const std::string& t
 bool MeleeGame::hud_chat_keys(const render::InputState& in) {
     if (chat_old() || cfg_.human_player < 0 || !cat_ || cat_->hotkeys().empty()) return false;
     HudChatUi& c = hud_ui_.chat;
+    if (!mission_view_.presentation.hud_drawn()) {
+        c.open = false;
+        return false;
+    }
     const data::StringTable& hk = cat_->hotkeys();
     if (!c.open) {
         if (pause_menu_open_) return false;
@@ -116,6 +120,8 @@ bool MeleeGame::hud_chat_keys(const render::InputState& in) {
         return true;
     }
     for (const std::string& t : in.key_tokens)
+        if (t == "Backspace") pop_utf8(c.buffer);
+    for (const std::string& t : in.key_again)
         if (t == "Backspace") pop_utf8(c.buffer);
     if (ui_hotkey_fires(hk, "ChatRecipient", in)) {
         c.recipient = c.recipient == ChatRecipient::All && human_has_ally() ? ChatRecipient::Allies : ChatRecipient::All;

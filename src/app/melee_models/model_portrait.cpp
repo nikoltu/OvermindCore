@@ -1,7 +1,9 @@
 #include "melee_models_internal.hpp"
+#include "model_parts.hpp"
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -20,11 +22,16 @@
 #include "omc/data/catalog.hpp"
 #include "omc/formats/m3.hpp"
 #include "omc/render/anim.hpp"
+#include "omc/render/console_panel.hpp"
 #include "omc/render/quality.hpp"
 #include "omc/render/texture_decode.hpp"
 #include "omc/render/vertex_ao.hpp"
 
 namespace omc::app {
+
+static bool focus_ok(float focus, float start, float end, float amount) {
+    return focus > 0.0f && focus < 1000.0f && start >= 0.0f && end > start && end < 1000.0f && amount > 0.0f && amount <= 16.0f;
+}
 
 static void read_portrait_cam(const formats::M3& parsed, MeleeModels::Portrait& p, const std::string& camera = std::string()) {
     const formats::M3Section* cam = parsed.section_by_tag("CAM_");
@@ -36,14 +43,33 @@ static void read_portrait_cam(const formats::M3& parsed, MeleeModels::Portrait& 
         std::size_t next = parsed.index_offset > base ? std::size_t(parsed.index_offset) : parsed.data.size();
         for (const formats::M3Section& s : parsed.sections)
             if (std::size_t(s.offset) > base) next = std::min(next, std::size_t(s.offset));
-        const std::size_t stride = (next - base) / cam->count;
         const auto lower = [](std::string s) {
             for (char& c : s) c = char(std::tolower(static_cast<unsigned char>(c)));
             return s.substr(0, s.find(char(0)));
         };
+        const auto name_at = [&](std::size_t at) {
+            return at + 72 + sh <= parsed.data.size() ? lower(parsed.char_ref(parsed.read_ref(at + 4))) : std::string();
+        };
+        const auto named = [&](std::size_t step) {
+            for (std::size_t k = 0; k < cam->count; ++k) {
+                const std::string n = name_at(base + k * step);
+                if (n.empty() || !std::all_of(n.begin(), n.end(), [](unsigned char c) { return c >= 0x20 && c < 0x7f; })) return false;
+            }
+            return true;
+        };
+        static const bool stride_old = std::getenv("OMC_CAMERA_STRIDE_OLD") != nullptr;
+        constexpr std::size_t kAlign = 16;
+        const std::size_t whole = (next - base) / cam->count;
+        std::size_t stride = whole;
+        if (!stride_old)
+            for (std::size_t step = whole / 4 * 4; step + kAlign > whole && step >= 72 + sh; step -= 4)
+                if (named(step)) {
+                    stride = step;
+                    break;
+                }
         for (std::size_t k = 0; k < cam->count; ++k) {
             const std::size_t at = std::size_t(cam->offset) + k * stride;
-            if (at + 72 + sh <= parsed.data.size() && lower(parsed.char_ref(parsed.read_ref(at + 4))) == lower(camera)) {
+            if (name_at(at) == lower(camera)) {
                 base = at;
                 break;
             }
@@ -70,14 +96,46 @@ static void read_portrait_cam(const formats::M3& parsed, MeleeModels::Portrait& 
     p.cam_bone = int(bone);
     const bool dof_layout = cam->version == 3 || (sh != 0 && cam->version == 5);
     if (dof_layout && base + 172 + sh <= parsed.data.size()) {
+        constexpr std::size_t kFocusRefs[4] = {100, 120, 140, 160};
+        for (std::size_t k = 0; k < 4 && !portrait_dof_old(); ++k) {
+            formats::M3AnimRef& ref = p.dof_ref[k];
+            std::memcpy(&ref.interp, &parsed.data[base + kFocusRefs[k] + sh], 2);
+            std::memcpy(&ref.anim_flags, &parsed.data[base + kFocusRefs[k] + sh + 2], 2);
+            std::memcpy(&ref.anim_id, &parsed.data[base + kFocusRefs[k] + sh + 4], 4);
+            ref.init[0] = f32(kFocusRefs[k] + sh + 8);
+        }
         const float fd = f32(108 + sh), fs = f32(128 + sh), fe2 = f32(148 + sh), da = f32(168 + sh);
-        if (fd > 0.0f && fd < 1000.0f && fs >= 0.0f && fe2 > fs && fe2 < 1000.0f && da > 0.0f && da <= 16.0f) {
+        if (focus_ok(fd, fs, fe2, da)) {
             p.dof_focus = fd;
             p.dof_start = fs;
             p.dof_end = fe2;
             p.dof_amount = da;
         }
     }
+}
+
+MeleeModels::Focus MeleeModels::camera_focus(const Portrait& p, std::uint32_t seq, float time_ms) {
+    float v[4];
+    bool moves = false;
+    for (std::size_t k = 0; k < 4; ++k) {
+        moves = moves || p.dof_ref[k].anim_flags != 0;
+        v[k] = render::animated_scalar(p.model, seq, p.dof_ref[k], time_ms, p.dof_ref[k].init[0]);
+    }
+    if (!moves) return {p.dof_focus, p.dof_start, p.dof_end, p.dof_amount};
+    return focus_ok(v[0], v[1], v[2], v[3]) ? Focus{v[0], v[1], v[2], v[3]} : Focus{};
+}
+
+MeleeModels::Focus MeleeModels::portrait_focus(const Portrait& p, const std::string& sequence, float time_ms) {
+    const std::vector<formats::M3Sequence>& all = p.model.sequences;
+    if (all.empty()) return camera_focus(p, 0, 0.0f);
+    const auto named = [&all](const std::string& name) {
+        return std::find_if(all.begin(), all.end(), [&name](const formats::M3Sequence& s) { return s.name == name; });
+    };
+    auto at = sequence.empty() ? all.end() : named(sequence);
+    if (at == all.end()) at = named("Stand");
+    if (at == all.end()) at = all.begin();
+    const float len = float(at->length_ms());
+    return camera_focus(p, std::uint32_t(at - all.begin()), len > 1.0f && time_ms > 0.0f ? std::fmod(time_ms, len) : 0.0f);
 }
 
 float MeleeModels::story_fovy(const Portrait& p, std::uint32_t seq, float time_ms) {
@@ -100,22 +158,29 @@ const MeleeModels::Portrait* MeleeModels::scene_model(casc::Storage& store, cons
     std::string key = "scene_model:" + rel;
     for (const std::string& f : anim_files) key += "|" + f;
     if (auto it = portraits_.find(key); it != portraits_.end()) return it->second.ok ? &it->second : nullptr;
+    std::string asked = "scene|" + path;
+    for (const std::string& f : anim_files) asked += "|" + f;
+    if (given_up(asked)) return nullptr;
     Portrait p;
     std::vector<const char*> roots(std::begin(kStoryAssetRoots), std::end(kStoryAssetRoots));
     roots.insert(roots.end(), std::begin(kAssetRoots), std::end(kAssetRoots));
+    const auto names = [&](const std::string& file) {
+        std::vector<std::string> out;
+        for (const char* root : roots) out.push_back(std::string(root) + file);
+        return out;
+    };
+    if (ModelAttempt* a = ModelAttempt::now()) {
+        a->need(store, names(rel), ModelAttempt::Until::Read);
+        for (const std::string& f : anim_files) a->need(store, names(slashed(f)), ModelAttempt::Until::Read);
+        a->hold();
+    }
     const auto parse = [&](const std::string& file, formats::Model& out, Portrait* camera) {
-        for (const char* root : roots) {
-            try {
-                formats::M3 parsed = formats::M3::parse(store.read_by_name(std::string(root) + file));
-                if (camera) read_portrait_cam(parsed, *camera);
-                out = parsed.decode_model();
-                return true;
-            } catch (const std::exception&) {
-            }
-        }
+        for (const std::string& name : names(file))
+            if (read_model(store, name, out, [&](const formats::M3& parsed) { if (camera) read_portrait_cam(parsed, *camera); })) return true;
         return false;
     };
     if (parse(rel, p.model, &p)) {
+        p.model.file_key = formats::model_file_key(rel);
         bind_story_textures(store, p.model);
         for (const std::string& f : anim_files) {
             formats::Model anims;
@@ -148,10 +213,16 @@ const MeleeModels::Portrait* MeleeModels::cutscene_model(casc::Storage& store, c
     return &it->second;
 }
 
+static bool camera_only_old() {
+    static const bool old = std::getenv("OMC_CAMERA_ONLY_MODEL_OLD") != nullptr;
+    return old;
+}
+
 const MeleeModels::Portrait* MeleeModels::camera_model(casc::Storage& store, const std::string& model_id, const std::string& light_id, const std::string& camera) {
     if (model_id.empty()) return nullptr;
     const std::string key = "camera_model:" + model_id + "|" + light_id + (camera.empty() ? std::string() : "|" + camera);
     if (auto it = portraits_.find(key); it != portraits_.end()) return it->second.ok ? &it->second : nullptr;
+    if (given_up("camera|" + model_id + "|" + light_id + "|" + camera)) return nullptr;
     Portrait p;
     bool story = false;
     data::Catalog& cat = model_catalog(store, model_id, story);
@@ -198,13 +269,14 @@ const MeleeModels::Portrait* MeleeModels::camera_model(casc::Storage& store, con
         }
     static const bool kGlueStoryOld = std::getenv("OMC_GLUE_STORY_MODEL_OLD") != nullptr;
     if ((!path || path->empty()) && !kGlueStoryOld && model_id.rfind("Glue", 0) == 0 && model_id.size() > 4) {
-        if (!glue_story_ready_) {
+        const std::vector<std::string> roots = {"campaigns/liberty.sc2campaign/base.sc2data", "campaigns/swarm.sc2campaign/base.sc2data",
+                                                "campaigns/void.sc2campaign/base.sc2data", "campaigns/voidstory.sc2campaign/base.sc2data",
+                                                "campaigns/swarmstory.sc2campaign/base.sc2data", "campaigns/libertystory.sc2campaign/base.sc2data"};
+        if (!glue_story_ready_ && !story_catalog_apart(store, roots, true)) {
             glue_story_ready_ = true;
             glue_story_catalog_ = std::make_unique<data::Catalog>();
             try {
-                glue_story_catalog_->load_campaign(store, {"campaigns/liberty.sc2campaign/base.sc2data", "campaigns/swarm.sc2campaign/base.sc2data",
-                                                           "campaigns/void.sc2campaign/base.sc2data", "campaigns/voidstory.sc2campaign/base.sc2data",
-                                                           "campaigns/swarmstory.sc2campaign/base.sc2data", "campaigns/libertystory.sc2campaign/base.sc2data"});
+                glue_story_catalog_->load_campaign(store, roots);
             } catch (const std::exception&) {
             }
         }
@@ -237,13 +309,18 @@ const MeleeModels::Portrait* MeleeModels::camera_model(casc::Storage& store, con
             if (c == '\\') c = '/';
         std::vector<const char*> roots(std::begin(kAssetRoots), std::end(kAssetRoots));
         if (story || !p.story_alias.empty() || !story_portrait_old()) roots.insert(roots.end(), std::begin(kStoryAssetRoots), std::end(kStoryAssetRoots));
+        if (ModelAttempt* a = ModelAttempt::now()) {
+            std::vector<std::string> names;
+            for (const char* root : roots) names.push_back(std::string(root) + rel);
+            a->need(store, names, ModelAttempt::Until::Shown);
+            if (story || p.story_alias.empty()) a->need_anims(store, cat, model_id, true);
+            a->hold();
+        }
         for (std::size_t r = 0; r < roots.size(); ++r) {
             const char* root = roots[r];
             try {
-                formats::M3 parsed = formats::M3::parse(store.read_by_name(std::string(root) + rel));
-                read_portrait_cam(parsed, p, camera);
-                p.model = parsed.decode_model();
-                if (p.model.vertex_count) {
+                if (!read_model(store, std::string(root) + rel, p.model, [&](const formats::M3& parsed) { read_portrait_cam(parsed, p, camera); })) continue;
+                if (p.model.vertex_count || (p.cam_bone >= 0 && !camera.empty() && !camera_only_old())) {
                     p.path = std::string(root) + rel;
                     if (story || (p.story_alias.empty() && r >= std::size(kAssetRoots))) finish_story_portrait(store, cat, model_id, p.model);
                     p.ok = p.cam_bone >= 0;
@@ -257,6 +334,7 @@ const MeleeModels::Portrait* MeleeModels::camera_model(casc::Storage& store, con
             }
         }
     }
+    if (ModelAttempt* a = ModelAttempt::now()) a->forget();
     Portrait& slot = portraits_[key];
     slot = std::move(p);
     return slot.ok ? &slot : nullptr;
@@ -273,6 +351,13 @@ const MeleeModels::Portrait* MeleeModels::portrait(casc::Storage& store, const s
     if (!story && !std::getenv("OMC_MODEL_DECODE_SYNC") && portrait_source(store, unit_id, src_id, src_rel)) {
         const std::string& expand_id = src_id;
         const std::string& rel = src_rel;
+        if (ModelAttempt* a = ModelAttempt::now()) {
+            std::vector<std::string> names;
+            for (const char* root : kAssetRoots) names.push_back(std::string(root) + rel);
+            a->need(store, names, ModelAttempt::Until::Shown);
+            if (!kAnimsOld) a->need_anims(store, cat, expand_id, true);
+            a->hold();
+        }
         render::DecodedTexture pre;
         if (render::TextureDecodePool* pool = render::TextureDecodePool::existing())
             if (std::optional<render::DecodedTexture> d = pool->take("m3por:" + unit_id); d && d->ok && d->m3 && d->model) pre = std::move(*d);
@@ -281,9 +366,12 @@ const MeleeModels::Portrait* MeleeModels::portrait(casc::Storage& store, const s
             ++ri;
             if (pre.ok && ri < pre.pick) continue;
             try {
-                formats::M3 parsed = pre.ok && ri == pre.pick ? std::move(*pre.m3) : formats::M3::parse(store.read_by_name(std::string(root) + rel));
-                read_portrait_cam(parsed, p);
-                p.model = pre.ok && ri == pre.pick ? std::move(*pre.model) : parsed.decode_model();
+                if (pre.ok && ri == pre.pick) {
+                    read_portrait_cam(*pre.m3, p);
+                    p.model = std::move(*pre.model);
+                } else if (!read_model(store, std::string(root) + rel, p.model, [&](const formats::M3& parsed) { read_portrait_cam(parsed, p); })) {
+                    continue;
+                }
                 if (p.model.vertex_count) {
                     p.path = std::string(root) + rel;
                     p.ok = true;
@@ -321,11 +409,16 @@ const MeleeModels::Portrait* MeleeModels::portrait(casc::Storage& store, const s
             if (c == '\\') c = '/';
         std::vector<const char*> roots(std::begin(kAssetRoots), std::end(kAssetRoots));
         if (story) roots.insert(roots.end(), std::begin(kStoryAssetRoots), std::end(kStoryAssetRoots));
+        if (ModelAttempt* a = ModelAttempt::now()) {
+            std::vector<std::string> names;
+            for (const char* root : roots) names.push_back(std::string(root) + rel);
+            a->need(store, names, ModelAttempt::Until::Shown);
+            if (story || !kAnimsOld) a->need_anims(store, cat, expand_id, true);
+            a->hold();
+        }
         for (const char* root : roots) {
             try {
-                formats::M3 parsed = formats::M3::parse(store.read_by_name(std::string(root) + rel));
-                read_portrait_cam(parsed, p);
-                p.model = parsed.decode_model();
+                if (!read_model(store, std::string(root) + rel, p.model, [&](const formats::M3& parsed) { read_portrait_cam(parsed, p); })) continue;
                 if (p.model.vertex_count) {
                     p.path = std::string(root) + rel;
                     p.ok = true;
@@ -346,13 +439,13 @@ const MeleeModels::Portrait* MeleeModels::portrait(casc::Storage& store, const s
     return slot.ok ? &slot : nullptr;
 }
 
-const MeleeModels::Portrait* MeleeModels::speaker_portrait(casc::Storage& store, const std::string& unit_id, const std::string& model_id) {
+const MeleeModels::Portrait* MeleeModels::speaker_portrait(casc::Storage& store, const std::string& unit_id, const std::string& model_id, const std::string& camera) {
     const auto plain = [&]() -> const Portrait* {
-        const Portrait* p = model_id.empty() ? nullptr : camera_model(store, model_id, model_id);
+        const Portrait* p = model_id.empty() ? nullptr : camera_model(store, model_id, model_id, camera);
         return p || unit_id.empty() ? p : portrait(store, unit_id);
     };
     if (story_portrait_old()) return plain();
-    const std::string key = "speaker:" + unit_id + "|" + model_id;
+    const std::string key = "speaker:" + unit_id + "|" + model_id + (camera.empty() ? std::string() : "|" + camera);
     if (auto it = portraits_.find(key); it != portraits_.end()) return it->second.ok ? &it->second : nullptr;
     std::string id = model_id;
     if (id.empty() && unit_id.compare(0, 2, "SM") == 0) {
@@ -377,12 +470,19 @@ const MeleeModels::Portrait* MeleeModels::speaker_portrait(casc::Storage& store,
         for (std::size_t at; (at = pm->find("##unitName##")) != std::string::npos;) pm->replace(at, 12, unit_id);
         id = *pm;
     }
-    const Portrait* base = id.empty() ? nullptr : camera_model(store, id, id);
+    const Portrait* base = id.empty() ? nullptr : camera_model(store, id, id, camera);
     if (!base) return plain();
-    Portrait p = *base;
-    p.znear = std::max(p.znear, 0.01f);
     bool story = false;
     data::Catalog& cat = model_catalog(store, id, story);
+    std::unique_ptr<Portrait> own;
+    if (ModelAttempt* a = ModelAttempt::now()) {
+        a->need_copy(*base);
+        a->need_anims(store, cat, id, true);
+        a->hold();
+        own = a->take_copy();
+    }
+    Portrait p = own ? std::move(*own) : *base;
+    p.znear = std::max(p.znear, 0.01f);
     bind_story_textures(store, p.model);
     graft_required_anims(store, cat, id, p.model, true, true);
     Portrait& slot = portraits_[key];

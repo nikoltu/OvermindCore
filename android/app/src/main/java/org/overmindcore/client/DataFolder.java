@@ -131,7 +131,7 @@ final class DataFolder {
         for (Map.Entry<Integer, Long> n : needed.entrySet()) {
             Long size = archives.get(n.getKey());
             if (size == null) return missing(root, archive(n.getKey()));
-            if (size < n.getValue()) return new Result(State.DAMAGED, root, archive(n.getKey()), version, bytes);
+            if (size < n.getValue() && !lastOneCut(tables.values(), dir, archives, n.getKey())) return new Result(State.DAMAGED, root, archive(n.getKey()), version, bytes);
         }
         return new Result(State.COMPLETE, root, "", version, bytes);
     }
@@ -166,7 +166,8 @@ final class DataFolder {
         int last = Math.max(have.isEmpty() ? 0 : have.lastKey(), needed.isEmpty() ? 0 : needed.lastKey());
         for (int i = 0; i <= last; ++i) {
             Long size = have.get(i);
-            if (size == null || size == 0 || size < needed.getOrDefault(i, 0L)) out.add(archive(i));
+            if (size == null || size == 0) out.add(archive(i));
+            else if (size < needed.getOrDefault(i, 0L) && !lastOneCut(tables.values(), dir, have, i)) out.add(archive(i));
         }
         return out;
     }
@@ -191,7 +192,33 @@ final class DataFolder {
         }
     }
 
+    private static boolean lastOneCut(Iterable<String> tables, File dir, TreeMap<Integer, Long> archives, int archive) {
+        if (archive != archives.lastKey()) return false;
+        final long size = archives.get(archive);
+        final int[] cut = {0};
+        final long[] start = {0};
+        try {
+            for (String name : tables)
+                eachEntry(Files.readAllBytes(new File(dir, name).toPath()), (at, from, length) -> {
+                    if (at != archive || from + length <= size) return;
+                    ++cut[0];
+                    start[0] = from;
+                });
+        } catch (IOException | RuntimeException e) {
+            return false;
+        }
+        return cut[0] == 1 && start[0] < size;
+    }
+
+    interface Entry {
+        void at(int archive, long from, long length);
+    }
+
     static void readTable(byte[] raw, Map<Integer, Long> needed) {
+        eachEntry(raw, (archive, from, length) -> needed.merge(archive, from + length, Math::max));
+    }
+
+    private static void eachEntry(byte[] raw, Entry entries) {
         ByteBuffer b = ByteBuffer.wrap(raw).order(ByteOrder.LITTLE_ENDIAN);
         int at = (8 + b.getInt(0) + 15) & ~15;
         int sizeBytes = b.get(12) & 0xff, offsetBytes = b.get(13) & 0xff, keyBytes = b.get(14) & 0xff, bits = b.get(15) & 0xff;
@@ -205,10 +232,7 @@ final class DataFolder {
             for (int i = 0; i < offsetBytes; ++i) packed = packed << 8 | (raw[at + keyBytes + i] & 0xff);
             long size = b.getInt(at + keyBytes + offsetBytes) & 0xffffffffL;
             if (size == 0) continue;
-            int archive = (int) (packed >>> bits);
-            long last = (packed & ((1L << bits) - 1)) + size;
-            Long old = needed.get(archive);
-            if (old == null || old < last) needed.put(archive, last);
+            entries.at((int) (packed >>> bits), packed & ((1L << bits) - 1), size);
         }
     }
 

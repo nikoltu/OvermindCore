@@ -1,4 +1,6 @@
 #include "match_internal.hpp"
+#include "omc/app/cast_refusal.hpp"
+#include "omc/rules/command_gate.hpp"
 
 namespace omc::app {
 
@@ -169,7 +171,7 @@ bool MeleeGame::human_cast_target(const std::string& abil_id, std::uint32_t targ
                 spawn_effect_doodads(abil_id, world_.units()[target_id].x, world_.units()[target_id].y,
                                      world_.units()[caster].player);
         }
-        return cast > 0;
+        return cast > 0 || report_cast_refusal(world_, cat_, cfg_.human_player, selection_, abil_id, {target_id, false, {}, {}});
     }
     const sim::Unit& t = world_.units()[target_id];
     for (std::uint32_t caster : best_unit_target_casters(abil_id, t.x, t.y)) {
@@ -180,7 +182,7 @@ bool MeleeGame::human_cast_target(const std::string& abil_id, std::uint32_t targ
                                  world_.units()[caster].player);
         return true;
     }
-    return false;
+    return report_cast_refusal(world_, cat_, cfg_.human_player, selection_, abil_id, {target_id, false, {}, {}});
 }
 
 int MeleeGame::human_cast_instant(const std::string& abil_id) {
@@ -195,6 +197,8 @@ int MeleeGame::human_cast_instant(const std::string& abil_id) {
         const bool ok = act(a);
         return action_count_ >= 0 ? action_count_ : (ok ? 1 : 0);
     }
+    if (const data::Catalog::Entry* ce = cat_ ? cat_->find("CAbil", abil_id) : nullptr; ce && ce->tag == "CAbilSpecialize" && !std::getenv("OMC_MINE_RESTOCK_OLD"))
+        return restock_selection(abil_id);
     const bool best_unit = ability_best_unit(abil_id);
     if (order_rules_.group_self_cast && cat_ && cast_policy_ && group_cast_cell_) {
         std::vector<std::pair<std::uint32_t, std::string>> cell = group_cell_casters(abil_id);
@@ -292,7 +296,7 @@ bool MeleeGame::human_cast_point(const std::string& abil_id, sim::Fixed px, sim:
             spawn_effect_doodads(abil_id, px, py, world_.units()[caster].player);
             cue_ability_placeholder(caster, abil_id, px, py);
         }
-        return cast > 0;
+        return cast > 0 || report_cast_refusal(world_, cat_, cfg_.human_player, selection_, abil_id, {sim::kNoTarget, true, px, py});
     }
     for (std::uint32_t caster : best_unit_target_casters(abil_id, px, py)) {
         if (!cast_policy_->cast_now_point(world_, caster, abil_id, px, py, cast_queue_now(abil_id))) continue;
@@ -300,7 +304,7 @@ bool MeleeGame::human_cast_point(const std::string& abil_id, sim::Fixed px, sim:
         cue_ability_placeholder(caster, abil_id, px, py);
         return true;
     }
-    return false;
+    return report_cast_refusal(world_, cat_, cfg_.human_player, selection_, abil_id, {sim::kNoTarget, true, px, py});
 }
 
 void MeleeGame::spawn_effect_doodads(const std::string& abil_id, sim::Fixed px, sim::Fixed py, int player) {
@@ -350,6 +354,7 @@ void MeleeGame::spawn_effect_doodads(const std::string& abil_id, sim::Fixed px, 
     MatchScene::EffectDoodad d;
     d.model = m;
     d.model_id = model_id;
+    d.blend_ms = model_blend_ms(*cat_, model_id);
     const char* names[3] = {"Birth", "Stand", "Death"};
     for (int k = 0; k < 3; ++k) d.seq[k] = render::select_sequence(*m, {names[k]}, 0);
     d.phase = d.seq[0] >= 0 ? 0 : 1;
@@ -358,6 +363,7 @@ void MeleeGame::spawn_effect_doodads(const std::string& abil_id, sim::Fixed px, 
     d.z = ground_z_at(d.x, d.y);
     d.yaw = 1.5707963f;
     d.player = player;
+    d.serial = ++scene_.fx_serial;
     int standing = 0;
     for (const MatchScene::EffectDoodad& o : scene_.effect_doodads)
         if (o.player == player && o.model_id == model_id && o.phase < 2) ++standing;
@@ -405,7 +411,7 @@ bool MeleeGame::human_burrow(std::uint32_t id, bool down) {
 
 bool MeleeGame::human_depot(std::uint32_t id, bool down) {
     if (!cat_ || id >= world_.units().size()) return false;
-    if (route_action()) {
+    if (route_action() && world_.units()[id].player == cfg_.human_player) {
         ClientAction a;
         a.kind = ActionKind::Depot;
         a.units = {id};
@@ -465,24 +471,47 @@ bool MeleeGame::human_toggle_cloak(const std::string& abil_id, const std::string
     if (route_action()) return act(ClientAction{ActionKind::ToggleCloak, selection_, abil_id, command});
 
     const bool engage = command != "Off";
-    const sim::Fixed cost = ability_energy_cost(*cat_, abil_id);
+    static const bool kCoolOld = std::getenv("OMC_CLOAK_COOLDOWN_OLD") != nullptr;
 
     bool any = false;
     if (cfg_.human_player < 0) return false;
     for (std::uint32_t id : selection_) {
         if (id >= world_.units().size()) continue;
         sim::Unit& u = world_.unit(id);
-        if (!u.alive || u.player != cfg_.human_player || u.cloak_drain.raw() <= 0) continue;
+        if (!u.alive || u.player != cfg_.human_player || !u.can_cloak()) continue;
         if (engage) {
             if (u.cloaked) continue;
-            if (u.energy < cost) continue;
+            const sim::Fixed cost = order_rules_.unit_energy_cost(ctx_, u, abil_id);
+            if (u.energy < cost || (!kCoolOld && script_orders_.toggle_cooling(ctx_, id, abil_id))) continue;
             if (!world_.set_cloak(id, true)) continue;
             u.energy = u.energy - cost;
+            if (!kCoolOld) script_orders_.cool_toggle(ctx_, id, abil_id);
         } else {
             if (!u.cloaked) continue;
             world_.set_cloak(id, false);
         }
         any = true;
+    }
+    return any;
+}
+
+bool MeleeGame::toggle_plain_behavior(const std::string& abil_id, const std::string& command) {
+    static const bool kOld = std::getenv("OMC_CARD_BEHAVIOR_TOGGLE_OLD") != nullptr;
+    const data::Catalog::Entry* e = cat_->find("CAbil", abil_id);
+    if (kOld || !e || e->tag != "CAbilBehavior" || (command != "On" && command != "Off")) return false;
+    const std::vector<std::string> laid = cat_->array_links("CAbil", abil_id, "BehaviorArray");
+    if (laid.empty() || std::any_of(laid.begin(), laid.end(), [&](const std::string& b) {
+            return cat_->cloak_drain(b) || (!b.empty() && cat_->scalar("CBehavior", b, "Grown"));
+        }))
+        return false;
+    if (route_action()) return act(ClientAction{ActionKind::ToggleWeapon, selection_, abil_id, command});
+    const bool on = command == "On";
+    bool any = false;
+    for (const std::uint32_t id : selection_) {
+        if (id >= world_.units().size() || !world_.units()[id].alive || world_.units()[id].player != cfg_.human_player) continue;
+        if (ability_off(id, abil_id) || (on && !script_command_open(id, abil_id, command))) continue;
+        const ScriptOrders::ScriptCommand order{id, abil_id, e->tag, on ? 0 : 1, sim::kNoTarget, false, {}, {}, false, false, false};
+        any = script_orders_.toggle_behavior(ctx_, order_rules_, order).value_or(false) || any;
     }
     return any;
 }
@@ -496,11 +525,10 @@ bool MeleeGame::human_toggle_weapon(const std::string& abil_id, const std::strin
             enables_weapon = true;
             break;
         }
-    if (!enables_weapon) return false;
+    if (!enables_weapon) return toggle_plain_behavior(abil_id, command);
     if (route_action()) return act(ClientAction{ActionKind::ToggleWeapon, selection_, abil_id, command});
 
     const bool engage = command != "Off";
-    const sim::Fixed cost = ability_energy_cost(*cat_, abil_id);
 
     bool any = false;
     for (std::uint32_t id : selection_) {
@@ -509,6 +537,7 @@ bool MeleeGame::human_toggle_weapon(const std::string& abil_id, const std::strin
         if (!u.alive || u.player != cfg_.human_player || !u.has_toggle_wpn) continue;
         if (engage) {
             if (u.toggle_wpn_on) continue;
+            const sim::Fixed cost = order_rules_.unit_energy_cost(ctx_, u, abil_id);
             if (u.energy < cost) continue;
             if (!world_.set_weapon_toggle(id, true)) continue;
             u.energy = u.energy - cost;
@@ -624,6 +653,11 @@ void MeleeGame::run_deferred(std::uint32_t id, const std::string& cmd) {
         else if (arg == "up") human_burrow(id, false);
     } else if (verb == "depot") {
         human_depot(id, arg == "down");
+    } else if (verb == "scriptmorph") {
+        std::vector<sim::Order> rest;
+        rest.swap(world_.unit(id).orders);
+        script_morph_order(id, arg, false);
+        world_.resume_orders(id, std::move(rest));
     } else if (verb == "hold") {
         world_.issue(id, sim::Order{sim::OrderType::HoldPosition});
     } else {
@@ -696,15 +730,44 @@ bool MeleeGame::human_merge() {
 }
 
 void MeleeGame::wire_cast_folds() {
+    mission_view_.hooks.book_ability = [this](std::uint32_t id, const std::string& abil) {
+        if (cast_policy_ && id < world_.units().size()) cast_policy_->book(world_, world_.units()[id].catalog_id, abil);
+    };
     if (!cast_policy_) return;
+    if (OMC_ENV_ONCE("OMC_ABILITY_GAP_LIST")) cast_policy_->list_gaps();
     order_rules_.gate_tech = GateTech{};
     cast_policy_->set_button_gate([this](std::uint32_t caster, const std::string& req) {
         if (!cat_ || caster >= world_.units().size()) return true;
+        const PlayerView view(ctx_, world_.units()[caster].player);
         const auto passes = [&](const data::TechState& st) {
             return data::eval_requirement(*cat_, req, "Use", st) && !data::requirement_hidden(*cat_, req, st);
         };
         if (const std::uint64_t epoch = cast_policy_->gate_epoch()) return passes(order_rules_.gate_tech_state(ctx_, epoch, caster));
         return passes(tech_state_of(world_.units()[caster].player, caster));
+    });
+    static const bool kCommandOld = std::getenv("OMC_CAST_COMMAND_GATE_OLD") != nullptr;
+    static const bool kForbiddenOld = std::getenv("OMC_SCRIPT_FORBIDDEN_OLD") != nullptr;
+    if (!kCommandOld)
+        cast_policy_->set_command_gate([this](std::uint32_t caster, const std::string& abil, const std::string& command) {
+            if (script_orders_.depth > 0 && !kForbiddenOld) return true;
+            return caster >= world_.units().size() || rules::command_allowed(world_, world_.units()[caster].player, abil, command);
+        });
+    static const bool kGroundOld = std::getenv("OMC_CAST_GROUND_EFFECT_OLD") != nullptr;
+    if (!kGroundOld)
+        cast_policy_->set_cast_listener([this](std::uint32_t caster, const std::string& abil, sim::Fixed x, sim::Fixed y) {
+            const std::int32_t owner = world_.units()[caster].player;
+            if (cfg_.human_player >= 0 && !world_.are_allied(owner, cfg_.human_player) && !world_.point_visible_to(cfg_.human_player, x, y)) return;
+            spawn_effect_doodads(abil, x, y, owner);
+            if (owner == cfg_.human_player) cue_ability_placeholder(caster, abil, x, y);
+        });
+    cast_policy_->set_toggle_caster([this](std::uint32_t caster, const std::string& abil) {
+        if (ctx_.match.is_human(world_.units()[caster].player) || ScriptOrders::toggled_on(ctx_, caster, abil)) return false;
+        return script_ability_order(caster, abil, 0, sim::kNoTarget, false, {}, {}, false);
+    });
+    cast_policy_->set_button_reader([this](std::uint32_t caster, const std::string& abil, const std::string& command, const std::string& req) {
+        if (!cat_ || caster >= world_.units().size()) return req;
+        const PlayerView view(ctx_, world_.units()[caster].player);
+        return cat_->layered_on() ? cat_->button_requirement(abil, command) : req;
     });
     cast_policy_->set_cooldown_fold([this](std::int32_t player, const std::string& abil, sim::Fixed base) {
         const double b = base.to_double();
@@ -725,13 +788,28 @@ void MeleeGame::wire_cast_folds() {
     if (!OMC_ENV_ONCE("OMC_AUTOCAST_FIRST_OLD"))
         world_.set_autocast_first([this](std::uint32_t id) {
             return cast_policy_ && (!replay_drive_ || replay_.exact_now) && id < world_.units().size() &&
-                   ctx_.match.is_human(world_.units()[id].player) && cast_policy_->autocast_due(world_, id);
+                   ctx_.match.autocasts(world_.units()[id].player) && cast_policy_->autocast_due(world_, id);
         });
+    world_.set_autocast_holds([this](std::uint32_t id) {
+        return cast_policy_ && (!replay_drive_ || replay_.exact_now) && id < world_.units().size() &&
+               ctx_.match.autocasts(world_.units()[id].player) && cast_policy_->autocast_holds(world_, id);
+    });
     world_.set_cast_cooldown_fold([this](const sim::Unit& u, std::int32_t ability, sim::Fixed base) {
         if (!cast_policy_) return base;
         const std::string& abil = cast_policy_->abil_of_effect(ability);
         return abil.empty() ? base : cast_policy_->player_cooldown(world_, u.id, abil, base);
     });
+    cast_policy_->set_upgrades(ctx_.research ? ctx_.research->upgrades() : nullptr);
+    sim::RuleAccess::set_cast_variant(world_, [this](const sim::Unit& u, std::int32_t ability) {
+        return cast_policy_ ? cast_policy_->cast_variant(world_, u, ability) : ability;
+    });
+    if (!spell_energy_fields_old())
+        sim::RuleAccess::set_cast_energy_fold(world_, [this](const sim::Unit& u, std::int32_t ability, sim::Fixed base) {
+            const data::UpgradeCatalog* up = ctx_.research ? ctx_.research->upgrades() : nullptr;
+            if (!cast_policy_ || !up) return base;
+            const std::string& abil = cast_policy_->abil_of_effect(ability);
+            return abil.empty() ? base : fold_energy_cost(*up, world_.researched(u.player), abil, base);
+        });
 }
 
 bool MeleeGame::human_siege_defender(std::uint32_t caster, sim::Fixed cx, sim::Fixed cy) {

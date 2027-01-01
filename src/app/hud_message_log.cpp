@@ -335,7 +335,7 @@ bool MeleeGame::message_log_input(const render::InputState& in) {
 }
 
 void MeleeGame::message_log_draw(std::uint32_t view_w, std::uint32_t view_h, std::vector<std::uint8_t>& out) {
-    if (!hud_ui_.menu.message_log_open) return;
+    if (shell_covers_menu_ || !hud_ui_.menu.message_log_open) return;
     if (!help_glue_ && ui_store_) help_glue_ = std::make_unique<RetailGlue>(*ui_store_);
     MatchLogTexts texts;
     texts.title = chat_text("UI/MessageLog");

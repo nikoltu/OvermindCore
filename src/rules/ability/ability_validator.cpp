@@ -53,12 +53,20 @@ static std::optional<sim::VitalGate> parse_vital_validator(const data::Catalog& 
     return g;
 }
 
-std::vector<sim::VitalGate> parse_effect_vital_gates(const data::Catalog& cat,
-                                                     const std::string& eff) {
+static bool vital_gate_unit_old() { return OMC_ENV_ONCE("OMC_VITAL_GATE_UNIT_OLD"); }
+
+static bool vital_on_target(const data::Catalog& cat, const std::string& vid, bool outer_is_source) {
+    if (vital_gate_unit_old()) return true;
+    const WhichUnitRef who = which_unit(cat, "CValidator", vid);
+    return who.effect.empty() && !who.on_caster(outer_is_source);
+}
+
+std::vector<sim::VitalGate> parse_effect_vital_gates(const data::Catalog& cat, const std::string& eff,
+                                                     bool outer_is_source) {
     std::vector<sim::VitalGate> gates;
     if (eff.empty()) return gates;
     for (const std::string& vid : cat.array_links("CEffect", eff, "ValidatorArray"))
-        if (auto g = parse_vital_validator(cat, vid)) gates.push_back(*g);
+        if (auto g = parse_vital_validator(cat, vid); g && vital_on_target(cat, vid, outer_is_source)) gates.push_back(*g);
     return gates;
 }
 static void parse_autocast_validators(const data::Catalog& cat, const std::string& vid, AbilityBuild& b,
@@ -99,8 +107,13 @@ static void parse_autocast_validators(const data::Catalog& cat, const std::strin
 
 void parse_ability_validators(const data::Catalog& cat, const std::string& eff,
                               AbilityBuild& b) {
-    auto gates = parse_effect_vital_gates(cat, eff);
-    b.vital_gates.insert(b.vital_gates.end(), gates.begin(), gates.end());
+    for (const std::string& vid : cat.array_links("CEffect", eff, "ValidatorArray")) {
+        auto g = parse_vital_validator(cat, vid);
+        if (!g) continue;
+        const WhichUnitRef who = which_unit(cat, "CValidator", vid);
+        g->on_caster = !vital_gate_unit_old() && who.effect.empty() && who.on_caster();
+        if (vital_gate_unit_old() || who.effect.empty()) b.vital_gates.push_back(*g);
+    }
 }
 void parse_ability_autocast_validators(const data::Catalog& cat, const std::string& abil_id, AbilityBuild& b) {
     for (const std::string& vid : cat.array_links("CAbil", abil_id, "AutoCastValidatorArray"))
@@ -311,6 +324,15 @@ static bool validate_compare_field(const data::Catalog& cat, const std::string& 
         } else {
             op.field = 2;
         }
+    } else if (tag == "CValidatorUnitCompareChargeUsed") {
+        std::string abil;
+        for (const char* field : {"Charge", "ChargeLink", "Ability", "AbilLink"})
+            if (abil.empty()) abil = cat.scalar("CValidator", vid, field).value_or("");
+        if (abil.rfind("Abil/", 0) == 0) abil.erase(0, 5);
+        abil = abil.substr(0, abil.find(','));
+        if (abil.empty()) return false;
+        op.field = 7;
+        op.abil_tag = behavior_id_hash(abil);
     } else {
         const std::string abil = cat.scalar("CValidator", vid, "Ability").value_or("");
         if (abil.empty()) return false;
@@ -610,14 +632,26 @@ static bool validate_order_target_range(const data::Catalog& cat, const std::str
     return true;
 }
 
-int compile_validator(const data::Catalog& cat, const TreeBuild& tb, const std::string& vid, std::vector<sim::ValidatorOp>& ops,
+static bool names_own_kind(const data::Catalog& cat, const std::string& vid) {
+    if (cat.scalar("CValidator", vid, "Type") || cat.scalar("CValidator", vid, "Negate").value_or("0") != "1") return false;
+    bool kind = false, owner = false;
+    for (const std::string& c : cat.array_links("CValidator", vid, "CombineArray")) {
+        const data::Catalog::Entry* e = cat.find("CValidator", c);
+        if (!e) return false;
+        if (e->tag == "CValidatorUnitFilters") owner = owner || cat.scalar("CValidator", c, "Filters").value_or("") == "-;Ally,Neutral,Enemy";
+        else kind = kind || e->tag == "CValidatorCombine" || e->tag == "CValidatorUnitType";
+    }
+    return kind && owner;
+}
+
+static int compile_op(const data::Catalog& cat, const TreeBuild& tb, const std::string& vid, std::vector<sim::ValidatorOp>& ops,
                       int depth, bool inverted, bool strict, bool skip_dash) {
     if (vid.empty() || depth > 8) return -1;
     const data::Catalog::Entry* ve = cat.find("CValidator", vid);
     if (!ve) return -1;
     sim::ValidatorOp op;
     op.negate = cat.scalar("CValidator", vid, "Negate").value_or("0") == "1";
-    op.on_caster = which_unit(cat, "CValidator", vid).on_caster();
+    op.on_caster = which_unit(cat, "CValidator", vid).on_caster(tb.outer_is_source);
     static const bool kBlindOld = std::getenv("OMC_BLIND_EFFECTS_OLD") != nullptr;
     static const bool kValidatorExtOld = std::getenv("OMC_VALIDATOR_EXT_OLD") != nullptr;
     if (!kBlindOld && which_unit(cat, "CValidator", vid).value == "Source") op.on_source = true;
@@ -652,8 +686,8 @@ int compile_validator(const data::Catalog& cat, const TreeBuild& tb, const std::
         }
     }
     if (tag == "CValidatorCombine") {
-        op.kind = validator_field(cat, vid, tag, "Type", "Or") == "And" ? sim::ValidatorOp::And
-                                                                         : sim::ValidatorOp::Or;
+        op.kind = names_own_kind(cat, vid) || validator_field(cat, vid, tag, "Type", "Or") == "And" ? sim::ValidatorOp::And
+                                                                                                    : sim::ValidatorOp::Or;
         const bool inv = inverted != op.negate;
         const bool may_drop = (op.kind == sim::ValidatorOp::And) != inv;
         for (const std::string& c : cat.array_links("CValidator", vid, "CombineArray")) {
@@ -678,7 +712,8 @@ int compile_validator(const data::Catalog& cat, const TreeBuild& tb, const std::
     } else if (tag == "CValidatorLocationCompareRange") {
         if (!validate_compare_range(cat, vid, tag, op)) return -1;
     } else if (tag == "CValidatorUnitCompareCargo" || tag == "CValidatorUnitCompareResourceContents" ||
-               tag == "CValidatorUnitCompareField" || tag == "CValidatorUnitCompareCooldown") {
+               tag == "CValidatorUnitCompareField" || tag == "CValidatorUnitCompareCooldown" ||
+               (tag == "CValidatorUnitCompareChargeUsed" && !std::getenv("OMC_MINE_RESTOCK_OLD"))) {
         if (!validate_compare_field(cat, vid, tag, op)) return -1;
     } else if (tag == "CValidatorUnitMover") {
         const std::string mv = cat.scalar("CValidator", vid, "Value").value_or("");
@@ -694,7 +729,7 @@ int compile_validator(const data::Catalog& cat, const TreeBuild& tb, const std::
         op.kind = sim::ValidatorOp::NoMarker;
     } else if (tb.full_validators && tag == "CValidatorUnitCompareMarkerCount" && !cat.scalar("CValidator", vid, "Value")) {
         op.kind = sim::ValidatorOp::Filters;
-        op.marker_count = !cat.scalar("CValidator", vid, "Compare");
+        read_marker_count(cat, vid, op);
         if (tb.full_tolerated) tb.full_tolerated->push_back("Validator " + vid + " (marker count, always passes)");
     } else if (tag == "CValidatorLocationEnumArea") {
         if (!validate_enum_area(cat, tb, vid, tag, ops, depth, strict, skip_dash, op)) return -1;
@@ -753,12 +788,23 @@ int compile_validator(const data::Catalog& cat, const TreeBuild& tb, const std::
     } else if (!kValidatorExtOld && tag == "CValidatorUnitInWeaponRange") {
         op.kind = sim::ValidatorOp::InWeaponRange;
         const std::string wu = which_unit(cat, "CValidator", vid).value;
-        op.on_caster = wu.empty() || which_unit(cat, "CValidator", vid).on_caster();
+        op.on_caster = wu.empty() || which_unit(cat, "CValidator", vid).on_caster(tb.outer_is_source);
     } else {
         return -1;
     }
     ops.push_back(std::move(op));
     return int(ops.size()) - 1;
+}
+
+int compile_validator(const data::Catalog& cat, const TreeBuild& tb, const std::string& vid, std::vector<sim::ValidatorOp>& ops,
+                      int depth, bool inverted, bool strict, bool skip_dash) {
+    const std::size_t noted = tb.uncompiled ? tb.uncompiled->size() : 0;
+    const int r = compile_op(cat, tb, vid, ops, depth, inverted, strict, skip_dash);
+    if (r < 0 && tb.uncompiled && !vid.empty() && tb.uncompiled->size() == noted) {
+        const data::Catalog::Entry* ve = cat.find("CValidator", vid);
+        tb.uncompiled->push_back(vid + " (" + (ve ? ve->tag : std::string("not in the catalog")) + ")");
+    }
+    return r;
 }
 
 namespace {
@@ -788,7 +834,7 @@ void attach_validators(const data::Catalog& cat, const TreeBuild& tb, const std:
         unbuilt ? effect_validator_ids(cat, eff) : cat.array_links("CEffect", eff, "ValidatorArray");
     for (const std::string& vid : ids) {
         const data::Catalog::Entry* ve = cat.find("CValidator", vid);
-        if (ve && ve->tag == "CValidatorUnitCompareVital" && !n.gates.empty()) continue;
+        if (ve && ve->tag == "CValidatorUnitCompareVital" && !n.gates.empty() && vital_on_target(cat, vid, tb.outer_is_source)) continue;
         const int r = compile_validator(cat, tb, vid, n.validators, 0, false, unbuilt != nullptr);
         if (r >= 0) n.validator_roots.push_back(std::uint16_t(r));
         else if (unbuilt && ve) unbuilt->push_back("Validator " + vid + " (" + ve->tag + ") on " + eff);
@@ -800,11 +846,12 @@ int compile_unit_validator(const data::Catalog& cat, const std::string& vid, std
 }
 
 void compile_autocast_validators(const data::Catalog& cat, const std::string& abil_id, std::vector<sim::ValidatorOp>& ops,
-                                 std::vector<std::uint16_t>& roots) {
+                                 std::vector<std::uint16_t>& roots, std::vector<std::string>* uncompiled) {
     const bool full = !OMC_ENV_ONCE("OMC_AUTOCAST_LOADED_OLD");
     TreeBuild tb;
     tb.full_validators = full;
     tb.autocast_validators = full;
+    tb.uncompiled = uncompiled;
     for (const std::string& vid : cat.array_links("CAbil", abil_id, "AutoCastValidatorArray")) {
         const int r = compile_validator(cat, tb, vid, ops, 0, false);
         if (r >= 0) roots.push_back(std::uint16_t(r));

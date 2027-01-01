@@ -1,5 +1,7 @@
 #include "scene_emitter.hpp"
 
+#include "omc/render/clip_clock.hpp"
+
 #include "omc/campaign/unit_films.hpp"
 #include "omc/formats/film_name.hpp"
 #include "omc/render/attach_pose.hpp"
@@ -139,7 +141,8 @@ void SceneEmitter::unit_flames(UnitFrame& uf) {
         std::size_t(bseq) < fm->sequences.size()) ? float(fm->sequences[std::size_t(bseq)].length_ms()) : 0.0f;
     const float slen = (sseq >= 0 &&
         std::size_t(sseq) < fm->sequences.size()) ? float(fm->sequences[std::size_t(sseq)].length_ms()) : 0.0f;
-    const float t = float(clock_ms_ - bit->second.start_ms);
+    const double burnt = clock_ms_ - bit->second.start_ms;
+    const float t = float(burnt);
     render::HostPose host;
     host.model = m;
     host.seq = inst.seq;
@@ -149,10 +152,16 @@ void SceneEmitter::unit_flames(UnitFrame& uf) {
         if (!render::point_transform(host, ai, att)) continue;
         render::SceneInstance fl;
         fl.model = fm;
+        fl.source_id = render::source_id(render::SourceKind::Flame, uf.u.id, ai);
         const render::Mat4 hw = inst.world * att;
         fl.world = render::translation(hw.m[12], hw.m[13], hw.m[14]);
-        if (t < blen && bseq >= 0) { fl.seq = bseq; fl.time_ms = t; }
-        else { fl.seq = sseq >= 0 ? sseq : bseq; fl.time_ms = slen > 0.0f ? std::fmod(t - blen, slen) : 0.0f; }
+        if (t < blen && bseq >= 0) {
+            fl.seq = bseq;
+            render::show_clip(fl, render::ClipClock{burnt, burnt, 0});
+        } else {
+            fl.seq = sseq >= 0 ? sseq : bseq;
+            render::show_clip(fl, render::clip_clock(burnt - double(blen), double(slen)), double(blen));
+        }
         fl.team = {0, 0, 0, -1.0f};
         uf.burn_flames.push_back(fl);
     }
@@ -219,6 +228,7 @@ static const float kCloakUvPerStrength = 0.002f;
 void SceneEmitter::unit_effect(UnitFrame& uf) {
     const Unit& u = uf.u;
     render::SceneInstance& inst = uf.inst;
+    inst.source_id = render::source_id(render::SourceKind::Unit, u.id);
     inst.trail_id = u.id + 1;
     inst.trail_time_s = float(clock_ms_ * 0.001);
     if (uf.cloak_fx) {
@@ -276,11 +286,11 @@ void SceneEmitter::unit_morph_show(UnitFrame& uf) {
             if (elapsed >= show->delay_s) {
                 inst.model = show->model;
                 inst.seq = show->seq;
-                inst.time_ms = float(std::min(double(show->len_ms), (elapsed - show->delay_s) * 1000.0));
                 const double run_ms = (elapsed - show->delay_s) * 1000.0;
+                render::show_clip(inst, render::ClipClock{run_ms, std::min(double(show->len_ms), run_ms), 0});
                 if (show->stand_seq >= 0 && show->stand_ms > 0.0f && run_ms > double(show->len_ms)) {
                     inst.seq = show->stand_seq;
-                    inst.time_ms = float(std::fmod(run_ms - double(show->len_ms), double(show->stand_ms)));
+                    render::show_clip(inst, render::clip_clock(run_ms - double(show->len_ms), double(show->stand_ms)), double(show->len_ms));
                 }
                 inst.blend_seq = -1;
                 inst.blend_weight = 0.0f;
@@ -288,6 +298,15 @@ void SceneEmitter::unit_morph_show(UnitFrame& uf) {
                 inst.global_layers.clear();
             }
         }
+}
+
+static void seed_slot(render::ActorInstance& a) {
+    for (const render::ActorEventRule& r : a.event_rules) {
+        if (r.verb != "TextureSelectBySlot" || r.head != "ActorCreation" || !r.filters.empty() || r.args.empty() || r.args[0] != "main") continue;
+        a.slot_chosen = true;
+        a.slot_wish.clear();
+        for (std::size_t i = 1; i < r.args.size(); ++i) a.slot_wish += r.args[i] + " ";
+    }
 }
 
 static void seed_textures(render::ActorInstance& a, const std::vector<std::string>& researched) {
@@ -307,10 +326,24 @@ static std::vector<MeleeModels::TexturePick> texture_picks(render::ActorInstance
     std::vector<MeleeModels::TexturePick> picks;
     for (const campaign::UnitTexture& t : room.textures)
         if (t.unit == std::int64_t(u.id) + 1 && formats::film_file(t.file) && video::film_layer(body, t.slot).empty()) picks.push_back({std::string(), t.slot, t.file});
+    if (const auto own = room.placed_looks.find(std::int64_t(u.id) + 1); own != room.placed_looks.end() && !own->second.second.empty())
+        picks.push_back({own->second.second, std::string(), std::string()});
     if (!a) return picks;
     if (!a->textures_seeded && u.player >= 0) seed_textures(*a, world.researched(u.player));
     for (const std::string& id : a->texture_picks) picks.push_back({id, std::string(), std::string()});
     return picks;
+}
+
+const formats::Model* SceneEmitter::dressed(render::ActorInstance& actor, const Unit& u, const formats::Model& body) {
+    if (!actor.slot_seeded) {
+        actor.slot_seeded = true;
+        seed_slot(actor);
+    }
+    const auto& placed = mission_view_.hooks.room.placed_looks;
+    const auto own = placed.find(std::int64_t(u.id) + 1);
+    const std::string look = own == placed.end() ? std::string() : own->second.first;
+    if (!actor.slot_chosen && look.empty()) return &body;
+    return models_->dressed_model(*ctx_.store, body, u.catalog_id, look.empty() ? actor.slot_wish : actor.slot_wish + "; RequireAll " + look, u.id * 2654435761u >> 16);
 }
 
 void SceneEmitter::emit_unit_body(UnitFrame& uf) {
@@ -319,13 +352,15 @@ void SceneEmitter::emit_unit_body(UnitFrame& uf) {
     static const bool kTexturesOld = std::getenv("OMC_TEXTURE_SELECT_OLD") != nullptr;
     if (!kTexturesOld && inst.model && models_ && ctx_.store) {
         render::ActorInstance* actor = u.id < scene_.driver.actors.size() ? &scene_.driver.actors[u.id] : nullptr;
+        static const bool kSlotOld = std::getenv("OMC_TEXTURE_SLOT_OLD") != nullptr;
+        if (!kSlotOld && actor) inst.model = dressed(*actor, u, *inst.model);
         const std::vector<MeleeModels::TexturePick> picks = texture_picks(actor, world_, mission_view_.hooks.room, u, *inst.model);
-        if (!picks.empty()) inst.model = models_->textured_model(*ctx_.store, *inst.model, picks);
+        if (!picks.empty()) inst.model = models_->textured_model(*ctx_.store, *inst.model, picks, u.catalog_id);
     }
     if (inst.model && !uf.cloak_enemy) {
         if (scene_.pick_pose.size() <= u.id) scene_.pick_pose.resize(std::size_t(u.id) + 1);
         scene_.pick_pose[u.id] = MatchScene::PickPose{inst.model, inst.world, inst.seq, inst.time_ms,
-            scene_.pick_frame};
+            scene_.pick_frame, inst.tint, inst.opacity};
     }
     uf.fx_look = scene_.fx_host.look(u.id);
     uf.fx_hidden = uf.fx_look && ((uf.fx_look->bus.bus_opacity_set && uf.fx_look->bus.bus_opacity <= 0.0f) ||

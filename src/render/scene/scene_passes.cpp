@@ -145,9 +145,15 @@ void ScenePipelines::create_shadow_pass(const GpuContext& gpu) {
     VkRenderPass rawShadowPass = VK_NULL_HANDLE;
     check(vkCreateRenderPass(gpu.dev, &srpi, nullptr, &rawShadowPass), "vkCreateRenderPass(shadow)");
     shadow_pass = Unique<VkRenderPass>(rawShadowPass, [dev = gpu.dev](VkRenderPass p) { vkDestroyRenderPass(dev, p, nullptr); });
+    satt.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+    satt.initialLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+    srpi.dependencyCount = 2;
+    VkRenderPass more = VK_NULL_HANDLE;
+    check(vkCreateRenderPass(gpu.dev, &srpi, nullptr, &more), "vkCreateRenderPass(shadow, kept)");
+    shadow_pass_more = Unique<VkRenderPass>(more, [dev = gpu.dev](VkRenderPass p) { vkDestroyRenderPass(dev, p, nullptr); });
 }
 
-void ScenePipelines::create_tonemap_pass(const GpuContext& gpu, VkFormat ldr_format) {
+Unique<VkRenderPass> ScenePipelines::make_tonemap_pass(const GpuContext& gpu, VkFormat ldr_format, VkImageLayout left) {
     VkAttachmentDescription tmatt{};
     tmatt.format = ldr_format;
     tmatt.samples = VK_SAMPLE_COUNT_1_BIT;
@@ -156,7 +162,7 @@ void ScenePipelines::create_tonemap_pass(const GpuContext& gpu, VkFormat ldr_for
     tmatt.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
     tmatt.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
     tmatt.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    tmatt.finalLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    tmatt.finalLayout = left;
     VkAttachmentReference tmref{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
     VkSubpassDescription tmsubp{};
     tmsubp.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
@@ -186,7 +192,17 @@ void ScenePipelines::create_tonemap_pass(const GpuContext& gpu, VkFormat ldr_for
     tmrpi.pDependencies = tm_deps;
     VkRenderPass rawTmPass = VK_NULL_HANDLE;
     check(vkCreateRenderPass(gpu.dev, &tmrpi, nullptr, &rawTmPass), "vkCreateRenderPass(tonemap)");
-    tm_pass = Unique<VkRenderPass>(rawTmPass, [dev = gpu.dev](VkRenderPass p) { vkDestroyRenderPass(dev, p, nullptr); });
+    return Unique<VkRenderPass>(rawTmPass, [dev = gpu.dev](VkRenderPass p) { vkDestroyRenderPass(dev, p, nullptr); });
+}
+
+bool ScenePipelines::shows_in_window() {
+    return !std::getenv("OMC_WINDOW_COPY_OLD") && !std::getenv("OMC_TONEMAP_SYNC_OLD") && entry_deps() == 2;
+}
+
+void ScenePipelines::create_tonemap_pass(const GpuContext& gpu, VkFormat ldr_format, bool rooms_too) {
+    tm_pass = make_tonemap_pass(gpu, ldr_format);
+    if (shows_in_window()) tm_pass_window = make_tonemap_pass(gpu, ldr_format, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    if (rooms_too && shared->shares() && ldr_format != kRoomFormat && !std::getenv("OMC_PIPELINE_ROOM_OLD")) tm_pass_rooms = make_tonemap_pass(gpu, kRoomFormat);
 }
 
 void ScenePipelines::create_ao_pass(const GpuContext& gpu) {

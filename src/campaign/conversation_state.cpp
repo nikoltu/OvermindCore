@@ -1,6 +1,7 @@
 #include "omc/campaign/conversation_state.hpp"
 #include "omc/core/xml.hpp"
 
+#include <cmath>
 #include <cstdlib>
 
 namespace omc::campaign {
@@ -142,6 +143,32 @@ const ConversationStateDef* ConversationStates::resolve(const std::string& id, i
 }
 
 const ConversationStateDef* ConversationStates::state(const std::string& id) const { return resolve(id, 0); }
+
+int ConversationStates::mission_reward(const std::vector<std::string>& words) const {
+    const auto credits = [](const ConversationIndex* x) {
+        if (x && !x->removed)
+            for (const auto& [id, thousands] : x->value)
+                if (id == "Reward" && thousands > 0.0 && thousands < 1e6) return int(std::lround(thousands * 1000.0));
+        return 0;
+    };
+    for (const std::string& w : words)
+        if (const int n = credits(index(w))) return n;
+    for (const std::string& w : words) {
+        int found = 0, places = 0;
+        for (const auto& kv : raw_)
+            if (const int n = w.empty() ? 0 : credits(index(kv.first + "|" + w))) {
+                found = n;
+                ++places;
+            }
+        for (std::size_t i = 1, n = index_count(w); i <= n; ++i)
+            if (const int c = credits(index(index_key(w, int(i))))) {
+                found = c;
+                ++places;
+            }
+        if (places == 1) return found;
+    }
+    return 0;
+}
 
 const ConversationIndex* ConversationStates::index(const std::string& state_index) const {
     const std::size_t bar = state_index.find('|');

@@ -70,6 +70,9 @@ struct EventReg {
     bool repeat = false;
 };
 
+inline constexpr const char* kUnboundLog = "unbound";
+bool state_keeps_diaries();
+
 struct TimelineEntry {
     std::int64_t tick = 0;
     std::string kind;
@@ -162,7 +165,10 @@ class ScriptRuntime {
     bool same_filter(const EventReg& a, const EventReg& b) const;
     bool repeats_earlier(std::size_t index) const;
     void move_to_end(std::int64_t trig);
-    void run_trigger_thread(std::int64_t trig, const EventContext& ev, bool test_conds);
+    void run_trigger_thread(std::int64_t trig, const EventContext& ev, bool test_conds, std::uint32_t batch = 0);
+    bool waits_for_dispatch() const;
+    std::uint32_t next_batch();
+    void open_batch(std::uint32_t batch);
     bool counts_at_start() const;
     bool on_thread_begin(Thread& t);
     bool nesting_left();
@@ -200,6 +206,18 @@ class ScriptRuntime {
     void rescale_real_time(int old_index, int new_index);
     void hold_ai_time();
     int nested_ = 0;
+    std::uint32_t last_batch_ = 0;
+    std::uint32_t opened_batch_ = 0;
+    struct Raised {
+        std::string event;
+        std::int64_t unit = 0, where = 0, extent = 0;
+        std::uint32_t batch = 0;
+        std::vector<std::pair<std::int64_t, bool>> started;
+    };
+    std::int64_t raised_tick_ = -1;
+    std::vector<Raised> raised_;
+    Raised& raised(const EventReg& reg, const EventContext& ev);
+    static bool any_filter(const EventReg& reg);
     bool nesting_logged_ = false;
     bool threads_logged_ = false;
     bool ai_paused_ = false;
@@ -234,6 +252,8 @@ struct ScriptRuntime::State {
     bool ai_paused = false;
     std::int64_t ai_held = 0;
     bool nesting_logged = false;
+    std::uint32_t last_batch = 0;
+    std::uint32_t opened_batch = 0;
     bool threads_logged = false;
 };
 

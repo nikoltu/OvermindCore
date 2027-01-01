@@ -18,8 +18,29 @@ void MissionScript::bind_unit_natives() {
         if (!g || !o) return Value::of_bool(false);
         const std::vector<std::int64_t> units = g->units;
         const OrderObj order = *o;
+        const bool relative = order.kind == 3 && !relative_point_old(rt_.vm());
+        std::int64_t count = 0, mx = 0, my = 0;
+        for (std::int64_t h : units)
+            if (const sim::Unit* u = relative ? unit(h) : nullptr; u && u->alive) {
+                ++count;
+                mx += u->x.raw();
+                my += u->y.raw();
+            }
         bool all = true;
-        for (std::int64_t h : units) all = issue_unit_order(h, order, int(c.i(2))) && all;
+        std::vector<std::int64_t> targets;
+        for (std::int64_t t : order.targets)
+            if (const sim::Unit* u = unit(t); u && u->alive) targets.push_back(t);
+        std::size_t turn = 0;
+        for (std::int64_t h : units) {
+            OrderObj own = order;
+            const sim::Unit* u = unit(h);
+            if (u && u->alive && !targets.empty()) own.target = targets[turn++ % targets.size()];
+            if (u && u->alive && count) {
+                own.x += sim::Fixed::from_raw(u->x.raw() - mx / count).to_double();
+                own.y += sim::Fixed::from_raw(u->y.raw() - my / count).to_double();
+            }
+            all = issue_unit_order(h, own, int(c.i(2)), units.size() == 1) && all;
+        }
         return Value::of_bool(all);
     });
     vm.bind_since(script::kRunVersion, "UnitSetInfoText", [this](NativeCall& c) {

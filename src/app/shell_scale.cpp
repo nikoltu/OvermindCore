@@ -191,6 +191,13 @@ bool ShellPager::measured(const ShellPage& page, const UiState& st, const std::v
 }
 
 void ShellPager::clamp(const ShellPage& page) {
+    static const bool keep_old = std::getenv("OMC_PAGE_KEEP_OLD") != nullptr;
+    if (!keep_old && sized_h_ && page.w && page.h && (sized_w_ != page.w || sized_h_ != page.h)) {
+        x_ *= float(page.w) / float(sized_w_);
+        y_ *= float(page.h) / float(sized_h_);
+    }
+    sized_w_ = page.w;
+    sized_h_ = page.h;
     float lo = 0.0f, hi = 0.0f;
     sideways(page, lo, hi);
     if (hi < lo) {
@@ -286,7 +293,8 @@ void ShellPager::snap(const UiState& st, float x, float y, float mm_per_px) {
     if (!(mm_per_px > 0.0f) || !st.open_dropdown.empty()) return;
     for (const Control& c : controls_)
         if (!c.region && c.rect.hit(x, y)) return;
-    const float want = kTouchRowMm / mm_per_px;
+    static const bool old = std::getenv("OMC_TOUCH_LEAST_OLD") != nullptr;
+    const float want = kTouchRowMm / mm_per_px, least = old ? 0.0f : kTouchLeastMm / mm_per_px;
     float best = 0.0f;
     const Control* hit = nullptr;
     for (const Control& c : st.order) {
@@ -296,7 +304,8 @@ void ShellPager::snap(const UiState& st, float x, float y, float mm_per_px) {
             continue;
         }
         const float dx = outside(x, float(c.rect.x0), float(c.rect.x1 - 1)), dy = outside(y, float(c.rect.y0), float(c.rect.y1 - 1));
-        if (dx > std::max(0.0f, want - float(c.rect.w())) * 0.5f || dy > std::max(0.0f, want - float(c.rect.h())) * 0.5f) continue;
+        const auto far = [&](int size) { return std::max({0.0f, (want - float(size)) * 0.5f, least - float(size)}); };
+        if (dx > far(c.rect.w()) || dy > far(c.rect.h())) continue;
         const float d = std::hypot(dx, dy);
         if (hit && d >= best) continue;
         hit = &c;

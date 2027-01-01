@@ -31,6 +31,15 @@ inline float screen_keyboard() { return screen_keyboard_ref().load(); }
 
 inline void set_screen_keyboard(float part) { screen_keyboard_ref().store(part > 0.0f && part < 0.9f ? part : 0.0f); }
 
+inline std::atomic<float>& screen_corner_ref() {
+    static std::atomic<float> part{0.0f};
+    return part;
+}
+
+inline float screen_corner() { return screen_corner_ref().load(); }
+
+inline void set_screen_corner(float part) { screen_corner_ref().store(part > 0.0f && part < 0.2f ? part : 0.0f); }
+
 struct ScreenCover {
     float left = 0.0f, top = 0.0f, right = 0.0f, bottom = 0.0f;
 };

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <unordered_map>
@@ -34,7 +35,7 @@ public:
 private:
     void bind(const data::Catalog& cat);
 
-    const data::Catalog* cat_ = nullptr;
+    std::uint64_t stamp_ = 0;
     std::unordered_map<std::string, HudUnitFacts> units_;
     std::unordered_map<std::string, bool> autocast_;
     std::optional<data::MinimapColors> colors_;

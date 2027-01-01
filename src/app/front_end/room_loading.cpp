@@ -77,10 +77,23 @@ std::optional<campaign::MissionInfo> room_loading_page(const casc::Storage& stor
 
 campaign::MissionInfo next_loading_page(campaign::MissionInfo page, const campaign::MissionScript::Transition& script,
                                         const campaign::LoadingLayout& layout) {
+    const bool pictured = !script.loading_image.empty() && !campaign::native_switch("OMC_LOADING_PLANET_OLD") &&
+                          !campaign::native_switch("OMC_LOADING_HEADING_OLD");
+    if (pictured) {
+        campaign::MissionInfo own;
+        own.map_path = page.map_path;
+        page = std::move(own);
+    }
     if (page.loading_image.empty()) {
         page.loading_image = script.loading_image;
         for (char& c : page.loading_image)
             if (c == '\\') c = '/';
+    }
+    const bool headed = !(script.loading_title.empty() && script.loading_subtitle.empty()) && !campaign::native_switch("OMC_LOADING_HEADING_OLD");
+    if (headed) {
+        page.title = script.loading_title;
+        page.subtitle = script.loading_subtitle;
+        page.summary = page.loading_text.text = script.loading_body;
     }
     if (page.title.empty()) page.title = script.loading_title;
     if (page.subtitle.empty()) page.subtitle = script.loading_subtitle;
@@ -89,7 +102,7 @@ campaign::MissionInfo next_loading_page(campaign::MissionInfo page, const campai
     if (layout.placed) {
         campaign::LoadingText& t = page.loading_text;
         if (!script.loading_body.empty()) t.text = script.loading_body;
-        else if (t.text.empty()) t.text = page.summary;
+        else if (t.text.empty() && !headed) t.text = page.summary;
         t.anchor = layout.anchor;
         t.x = layout.x;
         t.y = layout.y;

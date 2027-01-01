@@ -1,6 +1,32 @@
 #include "match_internal.hpp"
+#include "omc/app/match_bytes.hpp"
 
 namespace omc::app {
+
+std::vector<ScriptActors::Said> ScriptActors::said_to_the_living(const MatchContext& ctx) const {
+    std::vector<Said> out;
+    for (const Said& one : said)
+        if (one.to != Said::To::Unit || (one.id < ctx.world.units().size() && ctx.world.units()[std::size_t(one.id)].alive)) out.push_back(one);
+    return out;
+}
+
+void ScriptActors::keep(const MatchContext& ctx, Said one) {
+    if (!MatchBytes::on()) return;
+    if (said.size() >= said_limit) {
+        said = said_to_the_living(ctx);
+        said_limit = std::max(said_limit, said.size() * 2);
+    }
+    said.push_back(std::move(one));
+}
+
+void ScriptActors::say_again(const MatchContext& ctx, MatchScene& scene, const std::vector<Said>& all) {
+    for (const Said& one : all) switch (one.to) {
+        case Said::To::Unit: message(ctx, std::uint32_t(one.id), one.actor, one.text); break;
+        case Said::To::NewPoint: point_create(ctx, scene, one.actor); break;
+        case Said::To::Point: point_send(ctx, scene, one.id, one.text); break;
+        case Said::To::Doodads: doodad_message(ctx, scene, one.doodads, one.text); break;
+    }
+}
 
 bool ScriptActors::message(const MatchContext& ctx, std::uint32_t id, const std::string& actor,
                            const std::string& message) {
@@ -13,7 +39,8 @@ bool ScriptActors::message(const MatchContext& ctx, std::uint32_t id, const std:
         const std::size_t e = message.find(' ', at);
         std::string w = message.substr(at, e == std::string::npos ? std::string::npos : e - at);
         static const bool kBracesOld = std::getenv("OMC_SCRIPT_ATTACH_BRACES_OLD") != nullptr;
-        if (!kBracesOld && w.find('{') != std::string::npos) {
+        static const bool kEndOld = std::getenv("OMC_SCRIPT_BRACE_END_OLD") != nullptr;
+        if (!kBracesOld && w.find_first_of(kEndOld ? "{" : "{}") != std::string::npos) {
             std::string t;
             for (char c : w)
                 if (c != '{' && c != '}') t.push_back(c);
@@ -25,6 +52,7 @@ bool ScriptActors::message(const MatchContext& ctx, std::uint32_t id, const std:
     }
     if (m.words.empty()) return false;
     if (m.words[0] == "RefSet") return !actor.empty();
+    keep(ctx, {Said::To::Unit, id, actor, message, {}});
     pending.push_back(std::move(m));
     return true;
 }
@@ -46,6 +74,7 @@ bool ScriptActors::type_anims(const MatchContext& ctx, MatchScene& scene, const 
             for (int& c : a.cached_seq) c = -2;
             for (render::AnimSlot& sl : a.slots)
                 if (sl.sequence >= 0) sl.sequence = render::select_sequence(*m, sl.props, a.seed);
+            a.late_clips();
             a.reset_blend();
         }
     }
@@ -55,6 +84,11 @@ bool ScriptActors::type_anims(const MatchContext& ctx, MatchScene& scene, const 
 void ScriptActors::reset_type_anims(const MatchContext& ctx) {
     anim_types.clear();
     if (ctx.models) ctx.models->clear_type_anims();
+}
+
+static bool hosted_birth_old() {
+    static const bool old = std::getenv("OMC_HOSTED_BIRTH_OLD") != nullptr;
+    return old;
 }
 
 void ScriptActors::flush_messages(const MatchContext& ctx, MatchScene& scene) {
@@ -95,7 +129,9 @@ void ScriptActors::flush_messages(const MatchContext& ctx, MatchScene& scene) {
                             ch.rig->has_oneshot = false;
                             ch.rig->host_owned = true;
                             ch.addition = true;
+                            ch.own_scale = true;
                             ch.site = kSiteOld && !args.empty() ? args[0] : site;
+                            if (!hosted_birth_old()) ch.rig->send("AnimBracketStart", {"BSD", "Birth", "Stand", "Death"});
                         }
             ++messages_applied;
             continue;
@@ -110,7 +146,14 @@ void ScriptActors::flush_messages(const MatchContext& ctx, MatchScene& scene) {
             reached = true;
             if (verb == "SetScale" || verb == "SetOpacity" ||
                 verb == "SetVisibility") attach_keys.insert({m.unit, ch.name});
-            if (verb == "Destroy" || (verb == "AnimBracketStop" && !args.empty() && args[0] == "BSD")) {
+            const bool stop = verb == "AnimBracketStop" && !args.empty() && args[0] == "BSD";
+            if (stop && ch.own_scale && ch.rig && !hosted_birth_old()) {
+                ch.rig->send(verb, args);
+                ch.ending = true;
+                ++ci;
+                continue;
+            }
+            if (verb == "Destroy" || stop) {
                 a.children.erase(a.children.begin() + long(ci));
                 continue;
             }
@@ -153,12 +196,14 @@ std::uint64_t ScriptActors::point_create(const MatchContext& ctx, MatchScene& sc
     ScriptPoint p;
     p.model = model;
     points.push_back(std::move(p));
+    keep(ctx, {Said::To::NewPoint, 0, model, {}, {}});
     flush_points(ctx, scene);
     return std::uint64_t(points.size());
 }
 
-bool ScriptActors::point_send(MatchScene& scene, std::uint64_t id, const std::string& message) {
+bool ScriptActors::point_send(const MatchContext& ctx, MatchScene& scene, std::uint64_t id, const std::string& message) {
     if (id == 0 || id > points.size()) return false;
+    keep(ctx, {Said::To::Point, id, {}, message, {}});
     ScriptPoint& p = points[std::size_t(id - 1)];
     if (p.host == 0) {
         p.pending.push_back(message);
@@ -198,6 +243,7 @@ void ScriptActors::flush_points(const MatchContext& ctx, MatchScene& scene) {
 std::size_t ScriptActors::doodad_message(const MatchContext& ctx, MatchScene& scene, const std::vector<int>& ids,
                                          const std::string& message) {
     if (ids.empty()) return 0;
+    keep(ctx, {Said::To::Doodads, 0, {}, message, ids});
     if (!scene.fx_host.bound() || !scene.doodads || !ctx.models || !ctx.store) {
         doodad_pending.emplace_back(ids, message);
         return ids.size();
@@ -242,6 +288,7 @@ std::size_t ScriptActors::apply_doodad_message(const MatchContext& ctx, MatchSce
         const std::size_t before = sd.inst.unhandled_verbs;
         sd.inst.send(verb, args);
         sd.inst.pump(0.0f);
+        sd.inst.told(verb);
         if (!sd.inst.bus_model_swap.empty() && sd.inst.bus_model_swap != sd.swapped_name) {
             sd.swapped_name = sd.inst.bus_model_swap;
             sd.swapped = ctx.models->cmodel(*ctx.store, sd.swapped_name);
@@ -258,7 +305,8 @@ std::size_t ScriptActors::apply_doodad_message(const MatchContext& ctx, MatchSce
 void ScriptActors::advance_doodads(float fx_dt_ms) {
     for (auto sdk = doodads.begin(); sdk != doodads.end();) {
         ScriptActors::ScriptDoodad& sd = sdk->second;
-        sd.inst.advance(fx_dt_ms);
+        sd.inst.advance(sd.inst.first_step(fx_dt_ms));
+        sd.inst.raise_model_events();
         sd.inst.pump(fx_dt_ms);
         if (!sd.inst.top_slot() && !sd.inst.bus_visible_set && !sd.inst.bus_opacity_set && sd.swapped_name.empty() &&
             sd.inst.queued.empty())

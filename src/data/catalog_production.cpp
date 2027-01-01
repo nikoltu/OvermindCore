@@ -69,8 +69,9 @@ bool Catalog::unit_can_build_addon(const std::string& unit_id) const {
 
 bool Catalog::structure_requires_vespene(const std::string& unit_id) const {
     if (unit_id.empty()) return false;
-    auto fam = families_.find("CAbil");
-    if (fam == families_.end()) return false;
+    const auto& all = ground().families_;
+    auto fam = all.find("CAbil");
+    if (fam == all.end()) return false;
     for (const auto& [abil_id, entry] : fam->second) {
         if (entry.tag != "CAbilBuild") continue;
         for (const core::XmlNode& n : resolved("CAbil", abil_id)) {
@@ -102,6 +103,7 @@ std::vector<Catalog::AbilInfoRow> Catalog::ability_info_rows(const std::string& 
     const bool is_warp = e->tag == "CAbilWarpTrain";
     std::vector<AbilInfoRow> out;
     std::unordered_map<std::string, std::size_t> at;
+    std::vector<std::vector<std::string>> units;
     for (const core::XmlNode& info : resolved("CAbil", abil_id)) {
         if (info.name != "InfoArray" && !(is_merge && info.name == "Info")) continue;
         const std::string index = info.attr_or("index", "");
@@ -111,29 +113,33 @@ std::vector<Catalog::AbilInfoRow> Catalog::ability_info_rows(const std::string& 
             out.push_back(AbilInfoRow{});
             out.back().index = index;
             it = at.find(index);
+            units.emplace_back();
         }
         AbilInfoRow& r = out[it->second];
+        std::vector<std::string>& named = units[it->second];
 
         if (const std::string* u = info.attr("Unit")) {
             r.unit = *u;
             r.unit_written = true;
             r.unit_count = 1;
+            named = {*u};
         } else {
-            int n = 0;
-            std::string first;
             bool any = false;
             for (const core::XmlNode& ch : info.children) {
                 if (ch.name != "Unit") continue;
+                const std::string* place = layered_on() ? ch.attr("index") : nullptr;
+                if (!place && !any) named.clear();
                 any = true;
-                const std::string v = ch.attr_or("value", "");
-                if (v.empty()) continue;
-                if (first.empty()) first = v;
-                ++n;
+                const std::size_t k = place ? std::min<std::size_t>(std::strtoul(place->c_str(), nullptr, 10), 63) : named.size();
+                if (k >= named.size()) named.resize(k + 1);
+                named[k] = ch.attr_or("value", "");
             }
             if (any) {
-                r.unit = first;
+                const auto filled = [](const std::string& v) { return !v.empty(); };
+                const auto first = std::find_if(named.begin(), named.end(), filled);
+                r.unit = first == named.end() ? std::string() : *first;
                 r.unit_written = true;
-                r.unit_count = n > 1 ? n : 1;
+                r.unit_count = std::max(1, int(std::count_if(named.begin(), named.end(), filled)));
             }
         }
         if (const std::string* u = info.attr("Upgrade")) {
@@ -149,10 +155,16 @@ std::vector<Catalog::AbilInfoRow> Catalog::ability_info_rows(const std::string& 
                 break;
             }
         }
+        if (const std::string* fx = info.attr("Effect")) r.effect = *fx;
+        if (const std::string* at = info.attr("Location")) r.location = *at;
         if (const std::string t = info.attr_or("Time", ""); !t.empty()) r.time = authored_seconds(t.c_str());
         for (const core::XmlNode& ch : info.children) {
             if (ch.name == "Time") {
                 if (const std::string* v = ch.attr("value")) r.time = authored_seconds(v->c_str());
+            } else if (ch.name == "Location") {
+                if (const std::string* v = ch.attr("value")) r.location = *v;
+            } else if (ch.name == "Effect") {
+                if (const std::string* v = ch.attr("value")) r.effect = *v;
             } else if (ch.name == "Resource") {
                 const std::string idx = ch.attr_or("index", "");
                 const std::string val = ch.attr_or("value", "");
@@ -214,6 +226,11 @@ std::vector<TrainProduct> Catalog::unit_train_products(const std::string& produc
         p.unit = row->unit;
         p.time = row->time;
         p.requirement = button_requirement(b.ability, b.command);
+        p.row_minerals = row->minerals;
+        p.row_gas = row->gas;
+        p.count = row->unit_count;
+        p.effect = row->effect;
+        p.location = row->location;
         out.push_back(std::move(p));
     }
     return out;

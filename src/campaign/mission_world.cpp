@@ -4,13 +4,21 @@
 #include <cstdlib>
 #include <map>
 #include <memory>
+#include <sstream>
 #include <string>
 
 #include "omc/rules/ability.hpp"
+#include "omc/rules/addon_kind.hpp"
+#include "omc/rules/command_gate.hpp"
 #include "omc/rules/spawn.hpp"
 #include "omc/campaign/mission_script.hpp"
+#include "omc/campaign/room_noises.hpp"
+#include "omc/campaign/script_sounds.hpp"
+#include "omc/core/install_ids.hpp"
 #include "omc/data/catalog.hpp"
 #include "omc/script/script_math.hpp"
+#include "omc/sim/custom_resource.hpp"
+#include "omc/sim/script_access.hpp"
 #include "omc/sim/weapon.hpp"
 #include "omc/sim/world.hpp"
 
@@ -37,7 +45,12 @@ double pct(sim::Fixed v, sim::Fixed m) { return m.raw() > 0 ? v.to_double() * 10
 
 }
 
-static double unit_prop(const sim::Unit& u, std::int64_t prop) {
+bool MissionScript::unit_values_old() const {
+    static const bool kOld = env_on("OMC_SCRIPT_UNIT_VALUES_OLD");
+    return kOld || rt_.vm().first_run_version();
+}
+
+static double unit_prop(const sim::Unit& u, std::int64_t prop, bool old) {
     double v = 0;
     switch (prop) {
         case 0: case 38: v = u.hp.to_double(); break;
@@ -52,6 +65,8 @@ static double unit_prop(const sim::Unit& u, std::int64_t prop) {
         case 9: case 45: v = pct(u.shields, u.shields_max); break;
         case 10: v = u.shields_max.to_double(); break;
         case 11: v = u.shield_regen_rate.to_double(); break;
+        case 12: v = old ? 0.0 : u.supply_uses.to_double(); break;
+        case 13: v = old ? 0.0 : u.supply_provides.to_double(); break;
         case 14: v = double(u.kills); break;
         case 15: v = (u.hp + u.shields).to_double(); break;
         case 16: v = pct(u.hp + u.shields, u.hp_max + u.shields_max); break;
@@ -89,6 +104,34 @@ int& MissionScript::behavior_count(std::int64_t handle, const std::string& name)
     return behaviors_.emplace(key, seed).first->second;
 }
 
+bool MissionScript::cloaked_by(const sim::Unit& u, const std::string& name) const {
+    if (!u.cloaked || !cat_ || !cat_->cloak_drain(name)) return false;
+    for (const std::string& ab : cat_->array_links("CUnit", u.catalog_id, "AbilArray")) {
+        const std::vector<std::string> on = cat_->array_links("CAbil", ab, "BehaviorArray");
+        if (std::find(on.begin(), on.end(), name) != on.end()) return true;
+    }
+    return false;
+}
+
+std::int64_t MissionScript::held_behavior(std::int64_t handle, const std::string& name) {
+    const sim::Unit* u = unit(handle);
+    if (!u || name.empty() || unit_values_old()) return behavior_count(handle, name);
+    const auto it = behaviors_.find(std::make_pair(handle, name));
+    const std::vector<std::string>& d = default_behaviors(unit_type(handle));
+    const int script = it != behaviors_.end() ? it->second : std::find(d.begin(), d.end(), name) != d.end() ? 1 : 0;
+    const bool taken_off = it != behaviors_.end() && script <= 0;
+    const sim::HeldBehavior h = sim::ScriptAccess::behavior(world_, std::uint32_t(handle - 1), app::behavior_id_hash(name));
+    const int held = h.applied + (taken_off ? 0 : h.innate);
+    if (held > 0) return std::max(held, h.max_stack > 0 ? std::min(script, h.max_stack) : script);
+    if (cloaked_by(*u, name)) return 1;
+    if (cat_ && u->carrying > 0 && u->carry_kind == 0 && u->carry_source < world_.units().size() &&
+        cat_->resource_carry_behavior(world_.units()[u->carry_source].catalog_id) == name)
+        return 1;
+    const auto ref = beh_refs_.find(name);
+    const bool built = h.built || (ref != beh_refs_.end() && ref->second >= 0);
+    return built ? 0 : script;
+}
+
 bool MissionScript::carries_ability(const sim::Unit& u, const std::string& lower_name) const {
     const std::string var = u.burrowed ? cat_->burrowed_variant(u.catalog_id) : std::string();
     const std::string lifted = u.flying ? cat_->liftoff_target(u.catalog_id) : std::string();
@@ -103,45 +146,86 @@ bool MissionScript::carries_ability(const sim::Unit& u, const std::string& lower
 bool MissionScript::give_ability_order(std::uint32_t id, const std::string& abil, int cmd, std::uint32_t target, bool has_point,
                                        double x, double y, bool queued) {
     if (!ability_order_) return false;
-    const std::size_t taps = world_.tap_orders_of(id);
+    const std::size_t taps = world_.tap_orders_of(id), forms = sim::ScriptAccess::forms_begun(world_, id);
     if (!ability_order_(id, abil, cmd, target, has_point, x, y, queued)) return false;
-    if (!ability_orders_held_ && world_.tap_orders_of(id) == taps)
+    const bool told_later = natives_.watching && !sim::morph_stages_old() && sim::ScriptAccess::forms_begun(world_, id) != forms;
+    if (!ability_orders_held_ && !told_later && world_.tap_orders_of(id) == taps)
         fire_ability_event(unit_handle(id), abil, cmd, -3, target != sim::kNoTarget ? unit_handle(target) : 0);
     return true;
 }
 
-bool MissionScript::issue_unit_order(std::int64_t handle, const OrderObj& order, int queue) {
+static bool hangar_autocast(sim::World& world, const data::Catalog* cat, std::uint32_t id, const std::string& abil, bool on) {
+    static const bool old = env_on("OMC_SCRIPT_HANGAR_AUTO_OLD");
+    const data::Catalog::Entry* e = old || !cat ? nullptr : cat->find("CAbil", abil);
+    return e && e->tag == "CAbilArmMagazine" && !cat->calldown_magazine(abil) && world.set_hangar_auto_build(id, on, true);
+}
+
+template <class Rule>
+static Rule autocast_rule(const data::Catalog& cat, const std::string& ability) {
+    Rule ac;
+    ac.ability = ability;
+    ac.range = cat.ability_autocast(ability).range;
+    const app::AutoCastFilter f = app::parse_autocast_filter(cat, ability);
+    ac.req_attr = f.req_attr;
+    ac.exc_attr = f.exc_attr;
+    ac.req_plane = f.req_plane;
+    ac.exc_plane = f.exc_plane;
+    ac.visible = f.visible;
+    for (const std::string& v : cat.array_links("CAbil", ability, "AutoCastValidatorArray")) {
+        const data::Catalog::Entry* ve = cat.find("CValidator", v);
+        if (ve && ve->tag == "CValidatorUnitType" && cat.scalar("CValidator", v, "Find").value_or("1") == "0")
+            if (auto t = cat.scalar("CValidator", v, "Value"); t && !t->empty()) ac.not_types.push_back(*t);
+    }
+    return ac;
+}
+
+namespace {
+
+std::string refused_order_text(const sim::World& world, std::uint32_t id, const sim::Unit& u, const OrderObj& o, double tx, double ty) {
+    const sim::Fixed x = sim::Fixed::from_double(tx), y = sim::Fixed::from_double(ty);
+    std::string out = o.ability + "," + std::to_string(o.cmd) + " " + u.catalog_id + " p" + std::to_string(u.player);
+    if (u.burrowed) out += " burrowed";
+    if (world.is_burrowing(id)) out += " burrowing";
+    if (o.ability.find("CrawlerRoot") != std::string::npos)
+        out += " at " + std::to_string(tx) + "," + std::to_string(ty) + " creep " + std::to_string(int(world.creep().is_creep(x, y)));
+    if (o.kind == 1)
+        out += " power " + std::to_string(world.power_level_at(x, y, u.player)) + " bank " +
+               (u.player >= 0 ? std::to_string(world.player(u.player).minerals) : std::string("none"));
+    return out;
+}
+
+}
+
+bool MissionScript::carry_out_order(std::int64_t handle, const OrderObj& order, int queue, bool lone) {
+    static const bool kLoneOld = env_on("OMC_SCRIPT_LONE_MOVE_OLD");
     sim::Unit* su = unit(handle);
     const OrderObj* o = &order;
     if (!su || !su->alive) return false;
     const std::uint32_t id = std::uint32_t(handle - 1);
     if (o->autocast >= 0) {
+        if (!rt_.vm().first_run_version() && hangar_autocast(world_, cat_, id, o->ability, o->autocast != 0))
+            return ++wstats_.autocasts_set > 0;
         if (!cat_ || !cat_->ability_autocast(o->ability).offered) {
             ++wstats_.autocasts_refused;
             rt_.log("autocast_refused", o->ability);
             return false;
         }
         if (o->autocast) {
-            Autocast& ac = autocast_[id];
-            ac = Autocast{};
-            ac.ability = o->ability;
-            ac.range = cat_->ability_autocast(o->ability).range;
-            const app::AutoCastFilter f = app::parse_autocast_filter(*cat_, o->ability);
-            ac.req_attr = f.req_attr;
-            ac.exc_attr = f.exc_attr;
-            ac.req_plane = f.req_plane;
-            ac.exc_plane = f.exc_plane;
-            ac.visible = f.visible;
-            for (const std::string& v : cat_->array_links("CAbil", o->ability, "AutoCastValidatorArray")) {
-                const data::Catalog::Entry* ve = cat_->find("CValidator", v);
-                if (ve && ve->tag == "CValidatorUnitType" && cat_->scalar("CValidator", v, "Find").value_or("1") == "0")
-                    if (auto t = cat_->scalar("CValidator", v, "Value"); t && !t->empty()) ac.not_types.push_back(*t);
-            }
-        } else
+            autocast_[id] = autocast_rule<Autocast>(*cat_, o->ability);
+            static const bool kCardOld = env_on("OMC_MISSION_AUTOCAST_OLD");
+            if (card_autocast_ && !kCardOld) card_autocast_(id, o->ability, true);
+        } else {
             autocast_.erase(id);
+            if (card_autocast_) card_autocast_(id, o->ability, false);
+        }
         ++wstats_.autocasts_set;
         return true;
     }
+    if (queue == 0) sim::ScriptAccess::drop_hangar_switch(world_, id);
+    const auto note_order = [&](std::string what) {
+        ++wstats_.orders_issued;
+        if (ordered_.size() < 4096) ordered_.push_back({handle, su->x.to_double(), su->y.to_double(), rt_.vm().now(), std::move(what)});
+    };
     const std::string a = lower(o->ability);
     static const bool rules_switch = env_on("OMC_SCRIPT_ORDER_RULES_OLD");
     const bool rules_old = rules_switch || rt_.vm().first_run_version();
@@ -162,6 +246,7 @@ bool MissionScript::issue_unit_order(std::int64_t handle, const OrderObj& order,
     if (a.empty() && o->kind != 0 && !env_on("OMC_SCRIPT_SMART_ORDER_OLD")) {
         sim::Order sm = world_.smart_order(id, tu ? std::uint32_t(o->target - 1) : sim::kNoTarget, sim::Fixed::from_double(tx),
                                            sim::Fixed::from_double(ty));
+        sm.lone = !kLoneOld && lone && sm.type == sim::OrderType::Move;
         bool ok = false;
         if (queue == 2) {
             su->orders.insert(su->orders.begin(), sm);
@@ -170,14 +255,13 @@ bool MissionScript::issue_unit_order(std::int64_t handle, const OrderObj& order,
             ok = world_.issue(id, sm, queue == 1, true, !env_on("OMC_SCRIPT_BEHAVIOR_APPLY_OLD"));
         }
         if (ok) {
-            ++wstats_.orders_issued;
-            if (ordered_.size() < 4096)
-                ordered_.push_back({handle, su->x.to_double(), su->y.to_double(), rt_.vm().now(), std::string("smart,0")});
+            note_order("smart,0");
         }
         return taken(ok);
     }
     if (a == "stop") {
-        world_.stop(id);
+        static const bool queued_stop_old = env_on("OMC_SCRIPT_QUEUED_STOP_OLD"), held_stop_old = env_on("OMC_SCRIPT_STOP_HELD_OLD");
+        if (queue != 1 || queued_stop_old || su->orders.empty()) world_.stop(id, !held_stop_old && !rt_.vm().first_run_version());
         ++wstats_.orders_issued;
         return taken(true);
     }
@@ -186,7 +270,10 @@ bool MissionScript::issue_unit_order(std::int64_t handle, const OrderObj& order,
             case 1: so.type = sim::OrderType::Patrol; break;
             case 2: so.type = sim::OrderType::HoldPosition; break;
             case 3: so.type = sim::OrderType::AttackMove; break;
-            default: so.type = sim::OrderType::Move; break;
+            default:
+                so.type = sim::OrderType::Move;
+                if (static const bool turn_old = env_on("OMC_SCRIPT_TURN_ORDER_OLD"); o->cmd == 4 && !turn_old) so.phase = sim::kTurnInPlace;
+                break;
         }
     } else if (a == "attack") {
         so.type = tu ? sim::OrderType::Attack : sim::OrderType::AttackMove;
@@ -206,23 +293,23 @@ bool MissionScript::issue_unit_order(std::int64_t handle, const OrderObj& order,
     }
     if (!mapped && ability_order_ && !env_on("OMC_SCRIPT_ABIL_ORDER_OLD")) {
         const std::uint32_t tid = tu ? std::uint32_t(o->target - 1) : sim::kNoTarget;
+        if (!tu && app::ability_target_mode(*cat_, o->ability) == app::AbilTargetMode::Unit)
+            if (const data::Catalog::Entry* e = cat_->find("CAbil", o->ability); e && e->tag == "CAbilEffectTarget")
+                note_unsupported("order without its target unit: " + su->catalog_id + " " + o->ability + " " + natives_.mission);
+        static const bool kFrontOld = env_on("OMC_SCRIPT_CAST_FRONT_OLD");
+        const std::vector<sim::Order> after = queue == 2 && !kFrontOld ? su->orders : std::vector<sim::Order>{};
         const bool done = give_ability_order(id, o->ability, int(o->cmd), tid, o->kind == 1 || o->kind == 3, tx, ty, queue == 1);
         su = unit(handle);
+        if (done && !after.empty() && su->orders.size() == 1 && su->orders.front().type == sim::OrderType::Cast)
+            su->orders.insert(su->orders.end(), after.begin(), after.end());
         if (done) {
-            ++wstats_.orders_issued;
             ++wstats_.ability_orders;
-            if (ordered_.size() < 4096)
-                ordered_.push_back({handle, su->x.to_double(), su->y.to_double(), rt_.vm().now(),
-                                    o->ability + "," + std::to_string(o->cmd)});
+            note_order(o->ability + "," + std::to_string(o->cmd));
             return taken(true);
         }
+        if (natives_.thinking.in_thought()) return false;
         ++wstats_.ability_orders_refused;
-        rt_.log("order_ability_refused", o->ability + "," + std::to_string(o->cmd) + " " + su->catalog_id + " p" + std::to_string(su->player) +
-                                             (su->burrowed ? " burrowed" : "") + (world_.is_burrowing(id) ? " burrowing" : "") +
-                                             (o->ability.find("CrawlerRoot") != std::string::npos
-                                                  ? " at " + std::to_string(tx) + "," + std::to_string(ty) + " creep " +
-                                                        std::to_string(int(world_.creep().is_creep(sim::Fixed::from_double(tx), sim::Fixed::from_double(ty))))
-                                                  : std::string()));
+        rt_.log("order_ability_refused", refused_order_text(world_, id, *su, *o, tx, ty));
     }
     if (!mapped || (o->kind == 0 && so.type != sim::OrderType::HoldPosition && so.type != sim::OrderType::Unload)) {
         ++wstats_.orders_unmapped;
@@ -240,6 +327,8 @@ bool MissionScript::issue_unit_order(std::int64_t handle, const OrderObj& order,
         so.tx = su->x;
         so.ty = su->y;
     }
+    if (so.type == sim::OrderType::Unload && o->cmd == 1 && !unload_command_old() && !rt_.vm().first_run_version()) so.target = id;
+    so.lone = !kLoneOld && lone && so.type == sim::OrderType::Move && so.phase == 0 && !tu;
     if (so.type == sim::OrderType::Patrol) world_.start_patrol(id, so, queue == 1 && !rules_old);
     bool ok = false;
     if (queue == 2) {
@@ -249,11 +338,9 @@ bool MissionScript::issue_unit_order(std::int64_t handle, const OrderObj& order,
         static const bool kTriggerOrderOld = env_on("OMC_SCRIPT_BEHAVIOR_APPLY_OLD");
         ok = world_.issue(id, so, queue == 1, true, !kTriggerOrderOld);
     }
+    if (ok && queue == 0 && so.type == sim::OrderType::Unload) note_unload(id, int(o->cmd));
     if (ok) {
-        ++wstats_.orders_issued;
-        if (ordered_.size() < 4096)
-            ordered_.push_back({handle, su->x.to_double(), su->y.to_double(), rt_.vm().now(),
-                                o->ability + "," + std::to_string(o->cmd)});
+        note_order(o->ability + "," + std::to_string(o->cmd));
     }
     return taken(ok);
 }
@@ -350,7 +437,7 @@ void MissionScript::bind_player_properties() {
             const auto it = supply_limits_.find(wp);
             const std::int64_t lim = apply(it == supply_limits_.end() ? 200 : it->second);
             supply_limits_[wp] = lim;
-            world_.set_supply_ceiling(wp, sim::Fixed::from_int(std::int32_t(lim)));
+            if (world_.supply_ceiling(wp).raw() >= 0) world_.set_supply_ceiling(wp, sim::Fixed::from_int(std::int32_t(lim)));
         } else if (prop == 11 && !env_on("OMC_PLAYER_HANDICAP_OLD")) {
             const auto it = handicap_.find(wp);
             const std::int64_t h = std::max<std::int64_t>(1, apply(it == handicap_.end() ? 100 : it->second));
@@ -389,9 +476,47 @@ void MissionScript::bind_player_properties() {
                 const auto it = handicap_.find(wp);
                 return Value::of_int(it == handicap_.end() ? 100 : it->second);
             }
-            default: return Value::of_int(0);
+            default: break;
         }
+        static const bool collected_old = env_on("OMC_SCRIPT_COLLECTED_OLD");
+        if (!collected_old && prop == script_const("c_playerPropMineralsCollected", -1)) return Value::of_int(pl.minerals_collected);
+        if (!collected_old && prop == script_const("c_playerPropVespeneCollected", -1)) return Value::of_int(pl.gas_collected);
+        return Value::of_int(0);
     });
+}
+
+void MissionScript::leave_no_fly_zones(sim::Unit& u) const {
+    if (no_fly_.empty() || u.radius.raw() <= 0) return;
+    const sim::Fixed body = u.inner_radius.raw() > 0 ? u.inner_radius : u.radius;
+    auto free = [&](sim::Fixed x, sim::Fixed y) {
+        for (const auto& [zx, zy, r] : no_fly_) {
+            const std::int64_t dx = (x - zx).raw(), dy = (y - zy).raw(), reach = (r + body).raw();
+            if (dx * dx + dy * dy < reach * reach) return false;
+        }
+        return true;
+    };
+    if (free(u.x, u.y)) return;
+    constexpr int kRing = 24;
+    int best = kRing * kRing + 1, bi = 0, bj = 0;
+    for (int i = -kRing; i <= kRing; ++i)
+        for (int j = -kRing; j <= kRing; ++j)
+            if (const int d = i * i + j * j; d < best && free(u.x + u.radius * sim::Fixed::from_int(i), u.y + u.radius * sim::Fixed::from_int(j))) {
+                best = d;
+                bi = i;
+                bj = j;
+            }
+    u.x = u.x + u.radius * sim::Fixed::from_int(bi);
+    u.y = u.y + u.radius * sim::Fixed::from_int(bj);
+}
+
+static double making_time(const data::Catalog& cat, const std::string& type) {
+    for (const std::string& ability : cat.ids("CAbil")) {
+        const data::Catalog::Entry* e = cat.find("CAbil", ability);
+        if (!e || e->tag != "CAbilBuild") continue;
+        for (const auto& row : cat.ability_info_rows(ability))
+            if (row.unit == type && row.time > 0) return row.time;
+    }
+    return 0;
 }
 
 void MissionScript::bind_unit_creation() {
@@ -411,7 +536,14 @@ void MissionScript::bind_unit_creation() {
                     burrowed = true;
                 }
         }
+        const std::string landed = cat_ && !lofted_type_old() ? cat_->landed_form(type) : std::string();
+        if (!landed.empty()) base = landed;
         std::vector<std::int64_t> made;
+        const app::PlayerCatalogScope view(natives_.player_catalogs, cat_, world_, world_player(player));
+        constexpr std::int64_t kUnderConstruction = 1;
+        static const bool complete_old = env_on("OMC_SCRIPT_CREATE_BUILDING_OLD");
+        const double making = cat_ && !complete_old && (c.i(2) & kUnderConstruction) ? making_time(*cat_, base) : 0.0;
+        if (!OrderRefusals::off() && (c.i(2) & ~std::int64_t(making > 0 ? 3 : 2)) != 0) order_refusals_.note_flag(type, c.i(2));
         for (std::int64_t k = 0; k < c.i(0) && k < 500; ++k) {
             const sim::Fixed x = sim::Fixed::from_double(p ? p->x : 0.0);
             const sim::Fixed y = sim::Fixed::from_double(p ? p->y : 0.0);
@@ -424,6 +556,7 @@ void MissionScript::bind_unit_creation() {
                 } catch (const std::exception&) {
                 }
             }
+            if (from_data && !landed.empty()) u.flying = true;
             if (from_data && burrowed) {
                 u.burrowed = true;
                 u.cloaked = cat_->unit_flag(type, "Cloaked");
@@ -435,7 +568,11 @@ void MissionScript::bind_unit_creation() {
             }
             u.player = world_player(player);
             u.alive = true;
-            u.facing = sim::Fixed::from_double(facing * kPi / 180.0);
+            u.facing = sim::Fixed::from_double((env_on("OMC_SCRIPT_CREATE_FACING_OLD") ? facing : std::remainder(facing, 360.0)) * kPi / 180.0);
+            if (!env_on("OMC_SCRIPT_CREATE_FACING_OLD")) u.facing_random = false;
+            constexpr std::int64_t kAnyPlace = 2;
+            if (from_data && (c.i(2) & kAnyPlace) == 0 && (u.flying || u.glides) && !env_on("OMC_SCRIPT_PLACE_OLD")) leave_no_fly_zones(u);
+            if (from_data && (c.i(2) & kAnyPlace) == 0 && !rt_.vm().first_run_version()) take_ground(world_, u);
             const std::uint32_t id = world_.add_unit(u);
             if (types_.size() <= id) types_.resize(id + 1);
             if (alive_.size() <= id) alive_.resize(id + 1, 0);
@@ -444,7 +581,14 @@ void MissionScript::bind_unit_creation() {
             made.push_back(unit_handle(id));
             ++created_;
             if (from_data) ++wstats_.units_from_data;
+            if (from_data && !rt_.vm().first_run_version()) {
+                sim::ScriptAccess::hold_ground(world_, id);
+                app::join_created_addon(*cat_, world_, id);
+            }
+            if (from_data && making > 0)
+                world_.start_construction(id, sim::Fixed::from_double(making), std::max(sim::Fixed::from_raw(u.hp_max.raw() / 10), sim::Fixed::from_int(1)));
         }
+        if (!env_on("OMC_HANDICAP_BIRTH_OLD")) scan_handicap();
         rt_.log("unit_create", std::to_string(made.size()) + "x" + type + " p" + std::to_string(player));
         last_created_ = made.empty() ? 0 : made.front();
         last_created_group_ = new_group(made);
@@ -452,11 +596,14 @@ void MissionScript::bind_unit_creation() {
     });
 }
 
+static constexpr std::int64_t kPropHeight = 19;
+
 void MissionScript::bind_unit_properties() {
     script::Vm& vm = rt_.vm();
     vm.bind("UnitGetPropertyFixed", [this](NativeCall& c) {
         sim::Unit* u = unit(c.i(0));
-        return Value::of_fixed(u ? unit_prop(*u, c.i(1)) : 0.0);
+        if (u && c.i(1) == kPropHeight && room_rules_) return Value::of_fixed(height_of(c.i(0)));
+        return Value::of_fixed(u ? unit_prop(*u, c.i(1), unit_values_old()) : 0.0);
     });
     vm.bind("UnitTypeGetProperty", [this](NativeCall& c) {
         const std::string type = c.s(0);
@@ -471,7 +618,7 @@ void MissionScript::bind_unit_properties() {
             }
             it = type_protos_.emplace(type, std::move(proto)).first;
         }
-        return Value::of_fixed(unit_prop(it->second, c.i(1)));
+        return Value::of_fixed(unit_prop(it->second, c.i(1), unit_values_old()));
     });
     if (!env_on("OMC_SCRIPT_TYPE_COST_OLD"))
         vm.bind("UnitTypeGetCost", [this](NativeCall& c) {
@@ -491,31 +638,63 @@ void MissionScript::bind_unit_properties() {
             const std::int64_t m = it->second.cost_minerals, g = it->second.cost_gas;
             return Value::of_int(kind == 0 ? m : kind == 1 ? g : kind == 4 ? m + g : 0);
         });
-    vm.bind("UnitSetPropertyFixed", [this](NativeCall& c) {
+    const auto write_most = [this](sim::Unit& u, double value, bool shields) {
+        sim::Fixed& most = shields ? u.shields_max : u.hp_max;
+        sim::Fixed& now = shields ? u.shields : u.hp;
+        const bool known = u.id < handicap_seen_.size() && u.whole_life.raw() != 0;
+        most = sim::Fixed::from_double(std::max(0.0, value));
+        if (known && !env_on("OMC_HANDICAP_BIRTH_OLD")) {
+            HandicapSeen& s = handicap_seen_[u.id];
+            const auto it = handicap_.find(u.player);
+            (shields ? s.base_sh : s.base_hp) = most;
+            if (it != handicap_.end()) most = sim::Fixed::from_raw(std::int32_t(std::int64_t(most.raw()) * it->second / 100));
+            (shields ? s.set_sh : s.set_hp) = most;
+            (shields ? u.whole_shields : u.whole_life) = shields ? s.base_sh : s.base_hp;
+            (shields ? u.lowered_shields : u.lowered_life) = most;
+        }
+        sim::ScriptAccess::set_value(u, shields ? sim::kScriptShieldsMax : sim::kScriptLifeMax, most);
+        if (now > most && (!shields || !env_on("OMC_HANDICAP_BIRTH_OLD"))) now = most;
+    };
+    vm.bind("UnitSetPropertyFixed", [this, write_most](NativeCall& c) {
         sim::Unit* u = unit(c.i(0));
         if (!u) return Value{};
         const double v = c.f(2);
         auto clampv = [](double x, sim::Fixed m) {
             return sim::Fixed::from_double(std::clamp(x, 0.0, std::max(0.0, m.to_double())));
         };
+        const auto rate = [this, v, u](sim::Fixed& to, sim::ScriptValue which) {
+            if (!unit_values_old()) sim::ScriptAccess::set_value(*u, which, to = sim::Fixed::from_double(v));
+        };
         switch (c.i(1)) {
+            case 3: rate(u->life_regen, sim::kScriptLifeRegen); break;
+            case 7: rate(u->energy_regen, sim::kScriptEnergyRegen); break;
+            case 11: rate(u->shield_regen_rate, sim::kScriptShieldRegen); break;
             case 0: case 38:
                 u->hp = clampv(v, u->hp_max);
-                if (u->hp.raw() <= 0) u->alive = false;
+                if (u->hp.raw() <= 0) {
+                    if (u->alive) sim::ScriptAccess::note_death(world_, *u);
+                    u->alive = false;
+                }
                 break;
             case 1: u->hp = clampv(u->hp_max.to_double() * v / 100.0, u->hp_max); break;
-            case 2:
-                u->hp_max = sim::Fixed::from_double(std::max(0.0, v));
-                if (u->hp > u->hp_max) u->hp = u->hp_max;
-                break;
+            case 2: write_most(*u, v, false); break;
             case 4: case 39: u->energy = clampv(v, u->energy_max); break;
             case 5: u->energy = clampv(u->energy_max.to_double() * v / 100.0, u->energy_max); break;
-            case 6: u->energy_max = sim::Fixed::from_double(std::max(0.0, v)); break;
+            case 6:
+                u->energy_max = sim::Fixed::from_double(std::max(0.0, v));
+                sim::ScriptAccess::set_value(*u, sim::kScriptEnergyMax, u->energy_max);
+                break;
             case 8: case 40: u->shields = clampv(v, u->shields_max); break;
             case 9: u->shields = clampv(u->shields_max.to_double() * v / 100.0, u->shields_max); break;
-            case 10: u->shields_max = sim::Fixed::from_double(std::max(0.0, v)); break;
+            case 10: write_most(*u, v, true); break;
             case 14: u->kills = std::int32_t(v); break;
-            case 20: case 41: u->speed = sim::Fixed::from_double(std::max(0.0, v)); break;
+            case kPropHeight:
+                if (room_rules_) set_height(c.i(0), v, 0.0);
+                break;
+            case 20: case 41:
+                u->speed = sim::Fixed::from_double(std::max(0.0, v));
+                sim::ScriptAccess::set_value(*u, sim::kScriptSpeed, u->speed);
+                break;
             case 22: u->resource_left = std::int32_t(v); break;
             default: break;
         }
@@ -525,40 +704,49 @@ void MissionScript::bind_unit_properties() {
 
 void MissionScript::bind_unit_behaviors() {
     script::Vm& vm = rt_.vm();
-    vm.bind("UnitHasBehavior", [this](NativeCall& c) { return Value::of_bool(behavior_count(c.i(0), c.s(1)) > 0); });
-    vm.bind("UnitHasBehavior2", [this](NativeCall& c) { return Value::of_bool(behavior_count(c.i(0), c.s(1)) > 0); });
-    vm.bind("UnitBehaviorCount", [this](NativeCall& c) { return Value::of_int(behavior_count(c.i(0), c.s(1))); });
+    vm.bind("UnitHasBehavior", [this](NativeCall& c) { return Value::of_bool(held_behavior(c.i(0), c.s(1)) > 0); });
+    vm.bind("UnitHasBehavior2", [this](NativeCall& c) { return Value::of_bool(held_behavior(c.i(0), c.s(1)) > 0); });
+    vm.bind("UnitBehaviorCount", [this](NativeCall& c) { return Value::of_int(held_behavior(c.i(0), c.s(1))); });
     static const bool kBehApplyOld = env_on("OMC_SCRIPT_BEHAVIOR_APPLY_OLD");
     auto beh_ref = [this](const std::string& name) {
         auto it = beh_refs_.find(name);
         if (it == beh_refs_.end()) it = beh_refs_.emplace(name, app::behavior_effect(*cat_, world_, name)).first;
         return it->second;
     };
-    auto add_beh = [this, beh_ref](NativeCall& c) {
+    auto add_beh = [this, beh_ref](NativeCall& c, bool by_unit) {
         sim::Unit* u = unit(c.i(0));
         if (!u) return Value{};
         const std::string name = c.s(1);
+        if (held_behavior(c.i(0), name) <= 0) behavior_count(c.i(0), name) = 0;
         behavior_count(c.i(0), name) += std::max<int>(1, int(c.i(3)));
         ++wstats_.behaviors_added;
         if (kBehApplyOld || !cat_) return Value{};
         const std::uint32_t id = std::uint32_t(c.i(0) - 1);
-        if (world_.add_script_behavior(id, beh_ref(name))) ++wstats_.behaviors_applied;
+        if (world_.add_script_behavior(id, beh_ref(name))) {
+            ++wstats_.behaviors_applied;
+            const sim::Unit* caster = by_unit ? unit(c.i(2)) : nullptr;
+            if (!rt_.vm().first_run_version() && (caster || !by_unit))
+                sim::ScriptAccess::credit_behavior(world_, id, beh_ref(name), caster ? caster->id : sim::kNoTarget,
+                                                   caster ? caster->player : world_player(int(c.i(2))));
+        }
         if (app::apply_wander_behavior(*cat_, world_.unit(id), name)) ++wstats_.wanders_started;
         const std::string w = cat_->behavior_weapon_enable(name);
         if (!w.empty() && app::arm_enabled_weapon(*cat_, world_.unit(id), w, world_.unit_refold()) && world_.set_weapon_toggle(id, true, false))
             ++wstats_.weapons_enabled;
         return Value{};
     };
-    vm.bind("UnitBehaviorAdd", add_beh);
-    vm.bind("UnitBehaviorAddPlayer", add_beh);
+    vm.bind("UnitBehaviorAdd", [add_beh](NativeCall& c) { return add_beh(c, true); });
+    vm.bind("UnitBehaviorAddPlayer", [add_beh](NativeCall& c) { return add_beh(c, false); });
     auto remove_beh = [this, beh_ref](NativeCall& c, std::size_t count_arg) {
         const std::string name = c.s(1);
         int& n = behavior_count(c.i(0), name);
         const std::int64_t k = c.i(int(count_arg));
         n = k < 0 ? 0 : std::max<int>(0, n - int(std::max<std::int64_t>(1, k)));
+        if (const auto bar = room_.bars.find(c.i(0)); n <= 0 && bar != room_.bars.end() && bar->second.behavior == name) room_.bars.erase(bar);
         if (n > 0 || kBehApplyOld || !cat_ || !unit(c.i(0))) return Value{};
         const std::uint32_t id = std::uint32_t(c.i(0) - 1);
-        if (world_.remove_script_behavior(id, beh_ref(name)) > 0) ++wstats_.behaviors_removed;
+        const int innate = rt_.vm().first_run_version() ? 0 : sim::ScriptAccess::remove_innate(world_, id, app::behavior_id_hash(name));
+        if (world_.remove_script_behavior(id, beh_ref(name)) + innate > 0) ++wstats_.behaviors_removed;
         if (!cat_->behavior_weapon_enable(name).empty() && world_.unit(id).has_toggle_wpn) world_.set_weapon_toggle(id, false);
         if (const data::Catalog::Entry* we = cat_->find("CBehavior", name); we && we->tag == "CBehaviorWander")
             world_.unit(id).wander_range = sim::Fixed();
@@ -640,6 +828,7 @@ void MissionScript::bind_orders() {
         const script::PointObj* p = rt_.vm().as<script::PointObj>(c.i(1));
         if (o && p) {
             o->kind = 1;
+            o->targets.clear();
             o->x = p->x;
             o->y = p->y;
         }
@@ -649,6 +838,7 @@ void MissionScript::bind_orders() {
         if (OrderObj* o = rt_.vm().as<OrderObj>(c.i(0))) {
             o->kind = 2;
             o->target = c.i(1);
+            o->targets.clear();
         }
         return Value{};
     });
@@ -671,6 +861,7 @@ void MissionScript::bind_unit_orders() {
         const bool basic = a == "move" || a == "attack" || a == "stop";
         const data::Catalog::Entry* ae = cat_ && !basic ? cat_->find("CAbil", c.s(1)) : nullptr;
         const std::string tag = ae ? ae->tag : std::string();
+        static const bool cast_old = env_on("OMC_SCRIPT_ORDER_CAST_OLD");
         bool unknown = false;
         for (const sim::Order& o : u->orders) {
             const bool mv = o.type == sim::OrderType::Move || o.type == sim::OrderType::Patrol ||
@@ -681,7 +872,9 @@ void MissionScript::bind_unit_orders() {
                                  (o.type == sim::OrderType::Repair && tag == "CAbilRepair") ||
                                  ((o.type == sim::OrderType::Load || o.type == sim::OrderType::Unload) && tag == "CAbilTransport");
             if (by_type && carries_ability(*u, a)) return Value::of_bool(true);
-            if (!basic && o.type != sim::OrderType::Idle && !mv && !at) unknown = true;
+            const std::string cast = o.type == sim::OrderType::Cast && !cast_old ? lower(order_ability(*u, o)) : std::string();
+            if (!cast.empty() && cast == a) return Value::of_bool(true);
+            if (!basic && o.type != sim::OrderType::Idle && !mv && !at && cast.empty()) unknown = true;
         }
         if (!basic && (unknown || world_.queue_count(std::uint32_t(c.i(0) - 1)) > 0))
             note_unsupported("UnitOrderHasAbil " + c.s(1) + " answered false");
@@ -699,7 +892,13 @@ void MissionScript::bind_unit_orders() {
         const bool basic = a == "move" || a == "attack" || a == "stop";
         if (cat_ && !a.empty() && cat_->find("CUnit", u->catalog_id)) {
             if (!carries_ability(*u, a)) return Value::of_bool(false);
-            if (!basic) note_unsupported("UnitOrderIsValid " + o->ability + " cost, cooldown and target rules");
+            static const bool always = env_on("OMC_ORDER_VALID_OLD");
+            if (!basic && !always && o->autocast < 0) {
+                const std::uint32_t id = u->id;
+                if (ability_booker_ && cat_->find("CAbil", o->ability)) ability_booker_(id, o->ability);
+                if (order_refusals_.lacks(id, o->ability, int(o->cmd))) return Value::of_bool(false);
+            }
+            if (!basic) note_unsupported("UnitOrderIsValid " + o->ability + (always || !order_refusals_.knows_lacks() ? " cost, cooldown and target rules" : " target rules"));
             return Value::of_bool(true);
         }
         if (!basic) note_unsupported("UnitOrderIsValid " + (a.empty() ? std::string("-") : o->ability) + " answered false");
@@ -733,8 +932,87 @@ void MissionScript::tell_actor(std::int64_t unit, const std::string& name, const
     rt_.log("actor_message_dropped", (name.empty() ? std::string("::Main") : name) + " " + msg + (this->unit(unit)->alive ? "" : " (dead unit)"));
 }
 
+static bool loose_old() { return native_switch("OMC_LOOSE_ACTORS_OLD"); }
+
+static std::int64_t noise_host(const ActorObj& a) {
+    if (a.unit > 0 || a.doodad) return a.unit > 0 ? a.unit : -std::int64_t(a.doodad);
+    return a.created && !a.point && !a.region && !loose_old() ? loose_host(a.created) : 0;
+}
+
+static std::string scope_key(const std::string& name, std::int64_t unit) { return name + "@" + std::to_string(unit); }
+
+static bool place_loose(ActorRefs& refs, ScriptSounds* sounds, const ActorObj& a, const std::string& message) {
+    const std::int64_t host = noise_host(a);
+    if (host > kLooseHost) return false;
+    std::string words = message;
+    for (char& c : words)
+        if (c == ',' || c == '{' || c == '}') c = ' ';
+    std::istringstream in(words);
+    std::string verb;
+    in >> verb;
+    std::vector<double> n;
+    for (double v = 0.0; in >> v;) n.push_back(v);
+    if (verb == "SetHeight" && n.size() == 1) {
+        const auto at = refs.places.find(host);
+        if (at == refs.places.end()) return false;
+        at->second[2] = n[0];
+        return true;
+    }
+    if ((verb != "SetPosition" && verb != "SetPositionH") || n.size() < 2) return false;
+    refs.places[host] = {n[0], n[1], n.size() > 2 ? n[2] : 0.0};
+    if (sounds) sounds->place_noise(host, sim::Fixed::from_double(n[0]), sim::Fixed::from_double(n[1]));
+    return true;
+}
+
+static bool follow_ref(const ActorRefs& refs, ActorObj& a) {
+    if (a.unit || a.point || a.doodad || a.region || a.created) return false;
+    const ActorRef* ref = refs.find(a.name);
+    if (!ref) return false;
+    a.name = ref->actor;
+    a.point = ref->point;
+    a.unit = std::max<std::int64_t>(ref->host, 0);
+    const bool loose = ref->host <= kLooseHost;
+    a.doodad = loose ? 0 : int(std::max<std::int64_t>(-ref->host, 0));
+    a.main = a.unit > 0 && a.name.empty();
+    a.created = loose ? loose_host(ref->host) : a.unit > 0 && !a.main ? 1 : 0;
+    return true;
+}
+
+static ActorRef ref_to(const ActorObj& a) {
+    ActorRef to;
+    to.host = noise_host(a);
+    to.point = a.point;
+    if (!a.main && !a.scope && (a.unit <= 0 || a.created)) to.actor = a.name;
+    return to;
+}
+
+static bool set_ref(ActorRefs& refs, const ActorObj* a, const ActorObj* last, const std::string& message) {
+    std::istringstream words(message);
+    std::string verb, scoped, what;
+    words >> verb >> scoped >> what;
+    const std::string name = scope_actor(scoped) && a && a->unit > 0 && !loose_old() ? scope_key(scoped, a->unit) : global_actor(scoped);
+    if ((verb != "RefSet" && verb != "RefClear") || name.empty()) return false;
+    ActorRef to;
+    if (verb == "RefSet") {
+        if (what == "::Self" && a) to = ref_to(*a);
+        else if (what == "::Host" && a && a->unit > 0 && !a->main) to.host = a->unit;
+        else if (what == "::LastCreated" && last) to = ref_to(*last);
+        else if (!what.empty() && what.compare(0, 2, "::") != 0 && a && a->unit > 0) to = {a->unit, what, 0};
+        if (!to.set()) return false;
+    }
+    refs.names[name] = to;
+    return true;
+}
+
 void MissionScript::bind_actors() {
     script::Vm& vm = rt_.vm();
+    const auto named_actor = [this](const std::string& name) {
+        const Value v = new_actor(name, 0, false, false);
+        if (global_actor(name).empty() || global_refs_old()) return v;
+        start_room_noises(false);
+        if (ActorObj* a = rt_.vm().as<ActorObj>(v.i)) follow_ref(natives_.refs, *a);
+        return v;
+    };
     const bool actor_old = env_on("OMC_SCRIPT_ACTOR_OLD");
     auto deliver = [this, actor_old](std::int64_t unit, const std::string& name, const std::string& msg) {
         if (!actor_old) tell_actor(unit, name, msg);
@@ -757,26 +1035,48 @@ void MissionScript::bind_actors() {
         const Value v = new_actor(name, u, false, false);
         if (ActorObj* a = rt_.vm().as<ActorObj>(v.i)) a->created = v.i;
         last_actor_ = v.i;
+        if (!hosted_model && !loose_old() && !global_refs_old() && cat_ && name != "SiteHosted") {
+            const std::int64_t host = u > 0 ? u : loose_host(v.i);
+            BirthLog told;
+            bear_one({cat_, u > 0 ? nullptr : heard_.get(), room_.whole_map, false}, natives_.refs, {host, name, {}, {}, 0.0, false}, told);
+            for (const auto& [kind, text] : told) rt_.log(kind, text);
+        }
         if (name == "SiteHosted") last_site_ = c.s(2);
         if (u > 0 && name != "SiteHosted")
             deliver(u, name, hosted_model ? "CreateModel " + (last_site_.empty() ? std::string("Ref_Origin") : last_site_) : std::string("Create"));
         return v;
     });
-    vm.bind("ActorFrom", [this](NativeCall& c) {
+    vm.bind("ActorFrom", [this, named_actor](NativeCall& c) {
         if (c.s(0) == "::LastCreated" && last_actor_ != 0) {
             ++wstats_.actor_calls;
             return Value::of_handle(last_actor_);
         }
-        return new_actor(c.s(0), 0, false, false);
+        return named_actor(c.s(0));
     });
-    vm.bind("ActorFromScope", [this](NativeCall& c) {
+    const auto from_scope = [this, named_actor](NativeCall& c) {
         const std::string n = c.s(1);
-        return new_actor(n, actor_unit(c.i(0)), n == "::Main", false);
-    });
-    vm.bind("ActorFromActor", [this](NativeCall& c) {
-        const std::string n = c.s(1);
-        return new_actor(n, actor_unit(c.i(0)), n == "::Main", false);
-    });
+        const std::int64_t u = actor_unit(c.i(0));
+        if (!loose_old() && n == "::LastCreated" && last_actor_ != 0) {
+            ++wstats_.actor_calls;
+            return Value::of_handle(last_actor_);
+        }
+        if (!loose_old() && !global_actor(n).empty()) return named_actor(n);
+        if (loose_old() || !scope_actor(n) || !unit(u)) return new_actor(n, u, n == "::Main", false);
+        ActorRef to{u, n, 0};
+        const auto set = natives_.refs.names.find(scope_key(n, u));
+        if (set != natives_.refs.names.end()) to = set->second;
+        else if (std::string child; cat_ && scoped_child(*cat_, unit_type(u), n, child)) to.actor = child;
+        const Value v = new_actor(to.actor, std::max<std::int64_t>(to.host, 0), to.host > 0 && to.actor.empty(), false);
+        if (ActorObj* a = rt_.vm().as<ActorObj>(v.i)) {
+            a->point = to.point;
+            if (to.host <= kLooseHost) a->created = loose_host(to.host);
+            else if (to.host > 0 && !a->main) a->created = v.i;
+            else if (to.host < 0) a->doodad = int(-to.host);
+        }
+        return v;
+    };
+    vm.bind("ActorFromScope", from_scope);
+    vm.bind("ActorFromActor", from_scope);
     vm.bind("ActorScopeFromUnit", [this](NativeCall& c) { return new_actor("unit#" + std::to_string(c.i(0)), c.i(0), false, true); });
     vm.bind("ActorScopeFrom", [this](NativeCall& c) {
         if (c.s(0) == "::LastCreated" && last_actor_ != 0) {
@@ -799,6 +1099,20 @@ void MissionScript::bind_actor_messages() {
         const std::size_t sp = msg.find(' ');
         ++actor_msgs_[msg.substr(0, sp)];
         const ActorObj* a = rt_.vm().as<ActorObj>(h);
+        ActorObj found;
+        if (a && !global_refs_old()) {
+            found = *a;
+            if (follow_ref(natives_.refs, found)) a = &found;
+            if (set_ref(natives_.refs, a, rt_.vm().as<ActorObj>(last_actor_), msg)) return Value{};
+            const std::int64_t host = noise_host(*a);
+            if (place_loose(natives_.refs, heard_.get(), *a, msg)) return Value{};
+            const auto placed = a->name.compare(0, 7, "doodad#") == 0 ? doodads_.find(a->doodad) : doodads_.end();
+            const std::string& actor = placed == doodads_.end() ? a->name : placed->second;
+            if (heard_ && host && heard_->has_noise(host, actor)) {
+                if (!heard_->tell_noise(host, actor, msg)) note_unsupported("room noise " + msg);
+                return Value{};
+            }
+        }
         if (a && a->point != 0 && point_send_) {
             ++wstats_.point_messages_sent;
             point_send_(a->point, msg);
@@ -810,6 +1124,10 @@ void MissionScript::bind_actor_messages() {
             return Value{};
         }
         if (a && tell_portrait(a->name, msg)) return Value{};
+        if (a && !loose_old() && !a->unit && !global_actor(a->name).empty() && actor_message_ && actor_message_(sim::kNoTarget, a->name, msg)) {
+            ++wstats_.actor_messages_applied;
+            return Value{};
+        }
         if (a && a->unit <= 0 && a->point == 0 && a->doodad == 0 && !a->region && !a->name.empty() && !a->main && !a->scope) {
             ++wstats_.named_actor_unresolved;
             rt_.log("actor_unresolved", a->name + " " + msg);
@@ -841,6 +1159,8 @@ void MissionScript::bind_actor_messages() {
         const ActorObj* a = rt_.vm().as<ActorObj>(c.i(0));
         const RegionObj* r = a && a->region ? rt_.vm().as<RegionObj>(a->region) : nullptr;
         const std::string filters = c.s(3);
+        if (r && r->entire_map && doodad_message_ && c.s(2) == std::string("Signal ") + app::install_ids::kEventSoundStop && !env_on("OMC_EVENT_SOUND_STOP_OLD"))
+            doodad_message_({}, c.s(2));
         if (!r || !doodad_message_ || doodad_old || (!filters.empty() && filters != "Doodad")) return Value{};
         std::vector<std::string> contains;
         const std::string terms = c.s(4);
@@ -873,6 +1193,10 @@ void MissionScript::bind_actor_messages() {
         ++wstats_.actor_calls;
         const ActorObj* a = rt_.vm().as<ActorObj>(c.i(0));
         if (a && a->point != 0 && point_send_) point_send_(a->point, "Destroy");
+        if (a && a->unit <= 0 && a->created && !loose_old()) {
+            if (heard_) heard_->tell_noise(noise_host(*a), a->name, "Destroy");
+            natives_.refs.places.erase(noise_host(*a));
+        }
         if (a && a->created && a->unit > 0 && a->name != "SiteHosted") deliver(a->unit, a->name, "Destroy");
         return Value{};
     });
@@ -885,7 +1209,9 @@ void MissionScript::bind_unit_event_values() {
     vm.bind("EventUnitTargetUnit", [](NativeCall& c) { return Value::of_handle(c.th.ev.target); });
     vm.bind("EventUnitOrder", [](NativeCall& c) { return Value::of_handle(c.th.ev.order); });
     vm.bind("EventUnitDamageAmount", [](NativeCall& c) { return Value::of_fixed(c.th.ev.amount); });
-    vm.bind("EventUnitDamageAttempted", [](NativeCall& c) { return Value::of_fixed(c.th.ev.amount); });
+    vm.bind("EventUnitDamageAttempted", [this](NativeCall& c) {
+        return Value::of_fixed(damage_events() && c.th.ev.property >= 0 ? sim::Fixed::from_raw(c.th.ev.property).to_double() : c.th.ev.amount);
+    });
     vm.bind("EventUnitDamageSourceUnit", [](NativeCall& c) { return Value::of_handle(c.th.ev.other_unit); });
     vm.bind("EventUnitCargo", [](NativeCall& c) { return Value::of_handle(c.th.ev.other_unit); });
     vm.bind("EventUnitDamageSourcePlayer", [](NativeCall& c) { return Value::of_int(c.th.ev.source_player); });
@@ -917,253 +1243,6 @@ void MissionScript::bind_world() {
     bind_unit_event_values();
     bind_waves();
     bind_revealers();
-}
-
-Value MissionScript::send_wave(NativeCall& c) {
-    ++waves_sent_;
-    const int player = int(c.i(0));
-    WaveSetup setup = wave_setup_[player];
-    wave_setup_.erase(player);
-    const int dd = difficulty_ + 1;
-    std::map<std::string, int> need;
-    for (const WaveAdd& a : wave_adds_)
-        if (a.difficulty == dd && a.count > 0) need[a.type] += a.count;
-    wave_adds_.clear();
-
-    Wave w;
-    w.player = player;
-    w.tick = rt_.vm().now();
-    auto usable = [this, player](std::uint32_t i) {
-        const sim::Unit& u = world_.units()[i];
-        return u.alive && script_player(u.player) == player && !u.hidden && !u.loaded && u.speed.raw() > 0 &&
-               !in_wave_.count(unit_handle(i)) && !natives_.script_controlled.count(unit_handle(i));
-    };
-    for (std::int64_t h : setup.use_units)
-        if (h > 0 && std::size_t(h - 1) < world_.units().size() && usable(std::uint32_t(h - 1))) {
-            w.units.push_back(h);
-            in_wave_.insert(h);
-        }
-    const bool train = !env_on("OMC_WAVE_TRAIN_OLD") && cat_ && c.i(1) > 0;
-    std::map<std::string, int> left;
-    for (auto& [type, n] : need) {
-        int got = 0;
-        for (std::uint32_t i = 0; i < world_.units().size() && got < n; ++i) {
-            if (!usable(i)) continue;
-            const bool match = (i < types_.size() && types_[i] == type) || world_.units()[i].catalog_id == type;
-            if (!match) continue;
-            w.units.push_back(unit_handle(i));
-            in_wave_.insert(unit_handle(i));
-            ++got;
-        }
-        if (n > got && train) {
-            const int queued = train_for_wave(player, type, n - got);
-            if (queued > 0) left[type] = queued;
-            wstats_.wave_missing += std::size_t(n - got - queued);
-            if (n - got - queued > 0) rt_.log("wave_missing", type + " p" + std::to_string(player) + " x" + std::to_string(n - got - queued));
-        } else {
-            wstats_.wave_missing += std::size_t(n - got);
-            if (n - got > 0) rt_.log("wave_missing", type + " p" + std::to_string(player) + " x" + std::to_string(n - got));
-        }
-    }
-
-    if (setup.target_kind == 1) {
-        w.has_target = true;
-        w.tx = setup.tx;
-        w.ty = setup.ty;
-    } else if (setup.target_kind == 2) {
-        if (sim::Unit* t = unit(setup.target_unit); t && t->alive) {
-            w.has_target = true;
-            w.tx = t->x.to_double();
-            w.ty = t->y.to_double();
-        }
-    } else if (setup.target_kind == 3) {
-        auto is_target = [&](int p) {
-            if (p <= 0 || p == player || world_.are_allied(world_player(p), world_player(player))) return false;
-            if (setup.target_players.empty()) return true;
-            return std::find(setup.target_players.begin(), setup.target_players.end(), p) != setup.target_players.end();
-        };
-        const sim::Unit* pick = nullptr;
-        for (const sim::Unit& u : world_.units()) {
-            if (!u.alive || u.hidden || !is_target(script_player(u.player))) continue;
-            if (u.attributes & sim::kAttrStructure) {
-                pick = &u;
-                break;
-            }
-            if (!pick) pick = &u;
-        }
-        if (pick) {
-            w.has_target = true;
-            w.tx = pick->x.to_double();
-            w.ty = pick->y.to_double();
-        }
-    }
-
-    std::vector<std::pair<double, double>> legs = setup.waypoints;
-    if (w.has_target) legs.push_back({w.tx, w.ty});
-    if (!left.empty()) {
-        int queued = 0;
-        for (const auto& [type, n] : left) queued += n;
-        rt_.log("wave", "player " + std::to_string(player) + " gathers " + std::to_string(w.units.size()) + " units, trains " +
-                            std::to_string(queued) + " for up to " + std::to_string(c.i(1)) + " s");
-        pending_waves_.push_back({std::move(w), std::move(legs), std::move(left),
-                                  rt_.vm().now() + c.i(1) * script::Vm::kTicksPerSecond});
-    } else {
-        rt_.log("wave", "player " + std::to_string(player) + " units " + std::to_string(w.units.size()) +
-                            (w.has_target ? " target" : " no target") + " in " + std::to_string(c.i(1)) + " s");
-        dispatch_wave(std::move(w), legs);
-    }
-    if (c.b(2)) c.wait_ticks(std::max<std::int64_t>(1, c.i(1) * script::Vm::kTicksPerSecond));
-    return Value::of_int(std::int64_t(waves_sent_));
-}
-
-void MissionScript::bind_waves() {
-    if (env_on("OMC_ATTACK_WAVE_OLD")) return;
-    script::Vm& vm = rt_.vm();
-    vm.bind("AIAttackWaveAddUnits", [this](NativeCall& c) {
-        wave_adds_.push_back({int(c.i(0)), int(c.i(1)), c.s(2)});
-        return Value{};
-    });
-    vm.bind("AIAttackWaveAddWaypoint", [this](NativeCall& c) {
-        if (const script::PointObj* p = rt_.vm().as<script::PointObj>(c.i(1)))
-            wave_setup_[int(c.i(0))].waypoints.push_back({p->x, p->y});
-        return Value{};
-    });
-    vm.bind("AIAttackWaveClearWaypoints", [this](NativeCall& c) {
-        wave_setup_[int(c.i(0))].waypoints.clear();
-        return Value{};
-    });
-    vm.bind("AIAttackWaveSetTargetPoint", [this](NativeCall& c) {
-        if (const script::PointObj* p = rt_.vm().as<script::PointObj>(c.i(1))) {
-            WaveSetup& s = wave_setup_[int(c.i(0))];
-            s.target_kind = 1;
-            s.tx = p->x;
-            s.ty = p->y;
-        }
-        return Value{};
-    });
-    auto target_unit = [this](NativeCall& c) {
-        WaveSetup& s = wave_setup_[int(c.i(0))];
-        s.target_kind = 2;
-        s.target_unit = c.i(1);
-        return Value{};
-    };
-    vm.bind("AIAttackWaveSetTargetUnit", target_unit);
-    vm.bind("AIAttackWaveSetTargetUnitPoint", target_unit);
-    vm.bind("AIAttackWaveSetTargetUnitGroup", [this](NativeCall& c) {
-        const script::UnitGroupObj* g = rt_.vm().as<script::UnitGroupObj>(c.i(1));
-        WaveSetup& s = wave_setup_[int(c.i(0))];
-        s.target_kind = 2;
-        s.target_unit = g && !g->units.empty() ? g->units.front() : 0;
-        return Value{};
-    });
-    vm.bind("AIAttackWaveSetTargetPlayer", [this](NativeCall& c) {
-        const script::PlayerGroupObj* g = rt_.vm().as<script::PlayerGroupObj>(c.i(1));
-        WaveSetup& s = wave_setup_[int(c.i(0))];
-        s.target_kind = 3;
-        s.target_players = g ? g->players : std::vector<int>{};
-        return Value{};
-    });
-    auto melee = [this](NativeCall& c) {
-        WaveSetup& s = wave_setup_[int(c.i(0))];
-        s.target_kind = 3;
-        s.target_players.clear();
-        return Value{};
-    };
-    for (const char* n : {"AIAttackWaveSetTargetMelee", "AIAttackWaveSetTargetMeleeHarass",
-                          "AIAttackWaveSetTargetMeleeDefend"})
-        vm.bind(n, melee);
-    vm.bind("AIAttackWaveUseUnit", [this](NativeCall& c) {
-        wave_setup_[int(c.i(0))].use_units.push_back(c.i(1));
-        return Value{};
-    });
-    vm.bind("AIAttackWaveUseGroup", [this](NativeCall& c) {
-        if (const script::UnitGroupObj* g = rt_.vm().as<script::UnitGroupObj>(c.i(1)))
-            for (std::int64_t h : g->units) wave_setup_[int(c.i(0))].use_units.push_back(h);
-        return Value{};
-    });
-    for (const char* n : {"AIAttackWaveSetGatherPoint", "AIAttackWaveSetKeepAlive", "AIAttackWaveSetGatherEarlyNoReplace",
-                          "AIAttackWaveCancel"})
-        vm.bind(n, [](NativeCall&) { return Value{}; });
-
-    vm.bind("AIAttackWaveSend", [this](NativeCall& c) { return send_wave(c); });
-}
-
-void MissionScript::dispatch_wave(Wave w, const std::vector<std::pair<double, double>>& legs) {
-    if (!w.units.empty()) {
-        ++wstats_.waves_formed;
-        wstats_.wave_units += w.units.size();
-    }
-    for (std::int64_t h : w.units) {
-        bool first = true;
-        for (const auto& [x, y] : legs) {
-            sim::Order o;
-            o.type = sim::OrderType::AttackMove;
-            o.tx = sim::Fixed::from_double(x);
-            o.ty = sim::Fixed::from_double(y);
-            static const bool kWaveTriggerOld = env_on("OMC_SCRIPT_BEHAVIOR_APPLY_OLD");
-            world_.issue(std::uint32_t(h - 1), o, !first, true, !kWaveTriggerOld);
-            first = false;
-        }
-        if (!legs.empty() && ordered_.size() < 4096) {
-            const sim::Unit& u = world_.units()[std::size_t(h - 1)];
-            ordered_.push_back({h, u.x.to_double(), u.y.to_double(), rt_.vm().now(), "wave"});
-        }
-    }
-    waves_.push_back(std::move(w));
-}
-
-int MissionScript::train_for_wave(int player, const std::string& type, int n) {
-    if (!cat_ || n <= 0) return 0;
-    const int wp = world_player(player);
-    struct Producer {
-        std::uint32_t id;
-        int minerals, gas;
-        double time;
-    };
-    std::vector<Producer> producers;
-    for (std::uint32_t i = 0; i < world_.units().size(); ++i) {
-        const sim::Unit& u = world_.units()[i];
-        if (!u.alive || u.player != wp || u.constructing || !(u.attributes & sim::kAttrStructure)) continue;
-        bool found = false;
-        for (const data::Catalog::TrainProduct& p : cat_->unit_train_products(u.catalog_id)) {
-            if (p.unit != type) continue;
-            const auto row = cat_->ability_info_row(p.ability, p.command);
-            producers.push_back({i, row ? row->minerals : 0, row ? row->gas : 0, row && row->time > 0 ? row->time : p.time});
-            found = true;
-            break;
-        }
-        static const bool kWaveLarvaOld = env_on("OMC_WAVE_LARVA_OLD");
-        if (!found && !kWaveLarvaOld && u.spawner_proto >= 0)
-            for (const data::Catalog::TrainProduct& p : cat_->unit_train_products("Larva")) {
-                if (p.unit != type) continue;
-                const auto row = cat_->ability_info_row(p.ability, p.command);
-                producers.push_back({i, row ? row->minerals : 0, row ? row->gas : 0, row && row->time > 0 ? row->time : p.time});
-                break;
-            }
-    }
-    if (producers.empty()) return 0;
-    auto it = type_protos_.find(type);
-    if (it == type_protos_.end()) {
-        sim::Unit proto;
-        try {
-            proto = app::make_unit(*cat_, type, 0);
-        } catch (const std::exception&) {
-            return 0;
-        }
-        it = type_protos_.emplace(type, std::move(proto)).first;
-    }
-    sim::Unit proto = it->second;
-    proto.player = wp;
-    int queued = 0;
-    for (int k = 0; k < n; ++k) {
-        const Producer* best = nullptr;
-        for (const Producer& p : producers)
-            if (!best || world_.queue_count(p.id) < world_.queue_count(best->id)) best = &p;
-        if (!best || !world_.queue_train(best->id, proto, best->minerals, best->gas, sim::Fixed::from_double(best->time))) break;
-        ++queued;
-    }
-    wstats_.wave_trained += std::size_t(queued);
-    return queued;
 }
 
 void MissionScript::enable_placed_larvae() {
@@ -1273,12 +1352,17 @@ void MissionScript::scan_autocast() {
         }
         const Autocast& ac = it->second;
         const sim::Unit& u = all[id];
-        ++it;
+        const RepairScan repair = scan_repair(id, ac);
+        it = repair == RepairScan::OnCard ? autocast_.erase(it) : std::next(it);
+        if (repair != RepairScan::Other) continue;
         if (!u.burrowed || u.hidden || u.loaded || world_.is_burrowing(id)) continue;
         const std::string variant = cat_->burrowed_variant(u.catalog_id);
         if (ac.ability != cat_->unburrow_ability(u.catalog_id) && (variant.empty() || ac.ability != cat_->unburrow_ability(variant)))
             continue;
         const double ux = u.x.to_double(), uy = u.y.to_double();
+        const sim::Fixed own = sim::Fixed::from_double(ac.range);
+        const sim::Fixed grown = world_.effect_field(u.player, app::behavior_id_hash(ac.ability), sim::kFieldAutocastRange, 0, own);
+        const double range = grown == own ? ac.range : grown.to_double();
         bool found = false;
         for (const sim::Unit& o : all) {
             if (!o.alive || o.hidden || o.loaded || o.id == u.id) continue;
@@ -1286,7 +1370,7 @@ void MissionScript::scan_autocast() {
             if ((o.attributes & ac.req_attr) != ac.req_attr || (o.attributes & ac.exc_attr) != 0) continue;
             const std::uint8_t plane = o.flying ? 2 : 1;
             if ((ac.req_plane != 0 && (ac.req_plane & plane) == 0) || (ac.exc_plane & plane) != 0) continue;
-            const double reach = ac.range + u.radius.to_double() + o.radius.to_double();
+            const double reach = range + u.radius.to_double() + o.radius.to_double();
             const double dx = o.x.to_double() - ux, dy = o.y.to_double() - uy;
             if (dx * dx + dy * dy > reach * reach) continue;
             if (ac.visible) {
@@ -1308,41 +1392,6 @@ void MissionScript::scan_autocast() {
             ++wstats_.autocasts_fired;
             rt_.log("autocast_fired", ac.ability);
         }
-    }
-}
-
-void MissionScript::step_waves() {
-    if (pending_waves_.empty()) return;
-    if (natives_.ai_time_paused) {
-        for (PendingWave& p : pending_waves_) ++p.deadline;
-        return;
-    }
-    const std::int64_t now = rt_.vm().now();
-    for (std::size_t k = 0; k < pending_waves_.size();) {
-        PendingWave& pw = pending_waves_[k];
-        const int player = pw.w.player;
-        for (auto& [type, n] : pw.need) {
-            for (std::uint32_t i = 0; i < world_.units().size() && n > 0; ++i) {
-                const sim::Unit& u = world_.units()[i];
-                if (!u.alive || script_player(u.player) != player || u.hidden || u.loaded || u.speed.raw() <= 0 || u.catalog_id != type ||
-                    in_wave_.count(unit_handle(i)) || natives_.script_controlled.count(unit_handle(i)))
-                    continue;
-                pw.w.units.push_back(unit_handle(i));
-                in_wave_.insert(unit_handle(i));
-                --n;
-            }
-        }
-        int left = 0;
-        for (const auto& [type, n] : pw.need) left += n;
-        if (left > 0 && now < pw.deadline) {
-            ++k;
-            continue;
-        }
-        wstats_.wave_missing += std::size_t(left);
-        rt_.log("wave", "player " + std::to_string(player) + " units " + std::to_string(pw.w.units.size()) +
-                            (pw.w.has_target ? " target" : " no target") + " after gathering, " + std::to_string(left) + " missing");
-        dispatch_wave(std::move(pw.w), pw.legs);
-        pending_waves_.erase(pending_waves_.begin() + std::ptrdiff_t(k));
     }
 }
 
@@ -1420,7 +1469,10 @@ void MissionScript::bind_revealers() {
             return Value{};
         });
         vm.bind("TechTreeRestrictionsEnable", [this](NativeCall& c) {
-            world_.set_restrictions_enabled(world_player(int(c.i(0))), c.b(1));
+            const int player = world_player(int(c.i(0)));
+            if (cat_ && c.b(1)) rules::hold_back_marked_commands(world_, *cat_, player);
+            world_.set_restrictions_enabled(player, c.b(1));
+            if (c.b(1)) open_suppressed(player);
             return Value{};
         });
         vm.bind("TechTreeRestrictionsEnabled", [this](NativeCall& c) {

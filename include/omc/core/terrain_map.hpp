@@ -14,6 +14,7 @@ enum TerrainFlag : std::uint8_t {
     kWater = 1u << 2,
     kRamp = 1u << 3,
     kBlocker = 1u << 4,
+    kUnderBody = 1u << 5,
 };
 
 class TerrainMap {
@@ -113,6 +114,7 @@ public:
     }
 
 private:
+    friend struct StateBytes;
     size_t idx(int cx, int cy) const { return size_t(cy) * size_t(w_) + size_t(cx); }
 
     int w_ = 0, h_ = 0;

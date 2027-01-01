@@ -1,4 +1,5 @@
 #include "match_internal.hpp"
+#include "omc/sim/set_down.hpp"
 
 namespace omc::app {
 
@@ -26,6 +27,11 @@ std::uint32_t type_hash(const std::string& s) {
 
 }
 
+static bool steps_aside(const MatchContext& ctx, const Unit& u) {
+    static const bool old = std::getenv("OMC_SITE_STEP_ASIDE_OLD") != nullptr;
+    return !old && u.speed.raw() != 0 && (u.flying || u.player == ctx.cfg.human_player);
+}
+
 void ArmedCommand::set_ghost(const MatchContext& ctx, const CameraRig& camera, const std::string& unit_id,
                              sim::Fixed x, sim::Fixed y, bool rules_ok, bool append) {
     if (!append) {
@@ -50,7 +56,7 @@ void ArmedCommand::set_ghost(const MatchContext& ctx, const CameraRig& camera, c
         }
         if (ok)
             for (const Unit& u : ctx.world.units()) {
-                if (!u.alive || u.flying || (gas && u.is_gas && u.resource_left > 0)) continue;
+                if (!u.alive || u.flying || steps_aside(ctx, u) || (gas && u.is_gas && u.resource_left > 0)) continue;
                 if (append && u.addon_body_kind != sim::World::kAddonNone && u.addon_host == sim::kNoTarget) continue;
                 const double ux = u.x.to_double(), uy = u.y.to_double(), r = u.radius.to_double();
                 const double nx = std::clamp(ux, double(cx), double(cx + 1)), ny = std::clamp(uy, double(cy),
@@ -79,6 +85,7 @@ const formats::Model* ArmedCommand::warp_model(const MatchContext& ctx) const {
 bool ArmedCommand::draws_warp_in(const MatchContext& ctx, const std::string& catalog_id, const formats::Model* drawn) {
     static const bool kOld = std::getenv("OMC_WARPIN_PRESENT_OLD") != nullptr;
     if (kOld || !drawn || !ctx.models || !ctx.store || catalog_id.empty()) return false;
+    if (!ctx.models->build_ready(*ctx.store, catalog_id)) return false;
     auto it = warp_build_model.find(catalog_id);
     if (it == warp_build_model.end())
         it = warp_build_model.emplace(catalog_id, ctx.models->ensure_build(*ctx.store, catalog_id)).first;
@@ -127,6 +134,53 @@ void ArmedCommand::clear_root() {
     root_abil.clear();
 }
 
+bool build_site_old() {
+    static const bool old = std::getenv("OMC_BUILD_SITE_OLD") != nullptr;
+    return old;
+}
+
+bool ArmedCommand::site_fits(const MatchContext& ctx, const CameraRig& camera, sim::Fixed wx, sim::Fixed wy, bool grid,
+                             std::uint32_t builder, sim::CmdError& why) const {
+    why = sim::CmdError::None;
+    const bool inside = wx.to_double() >= 0.0 && wy.to_double() >= 0.0 && wx.to_double() <= double(camera.map_w) &&
+                        wy.to_double() <= double(camera.map_h);
+    if (inside && builder != sim::kNoTarget && !ctx.world.build_site_fits(builder, wx, wy, proto, why)) {
+        if (why == sim::CmdError::None) why = sim::CmdError::CantBuildLocationBlocked;
+        return false;
+    }
+    if (site_clear(ctx, camera, wx, wy, grid)) return true;
+    why = sim::CmdError::CantBuildLocationBlocked;
+    if (!inside) return false;
+    if (!ctx.world.creep_placement_ok(proto, wx, wy))
+        why = proto.requires_creep ? sim::CmdError::CantBuildTooFarFromCreepSource : sim::CmdError::CantBuildTooCloseToCreepSource;
+    else if (!ctx.world.resource_halo_ok(proto, wx, wy)) why = sim::CmdError::CantBuildTooCloseToResources;
+    else if (proto.requires_vespene && !on_live_gas(ctx, wx, wy)) why = sim::CmdError::CantBuildOnThat;
+    else if (proto.needs_power && !ctx.world.powered_at(wx, wy, ctx.cfg.human_player))
+        why = sim::CmdError::CantBuildTooFarFromBuildPowerSource;
+    return false;
+}
+
+void ArmedCommand::show_site(const MatchContext& ctx, const CameraRig& camera, sim::Fixed wx, sim::Fixed wy, bool funds,
+                             bool fits, sim::CmdError why) {
+    const bool blocked = !fits && why == sim::CmdError::CantBuildLocationBlocked;
+    set_ghost(ctx, camera, proto.catalog_id, wx, wy, funds && (fits || blocked), false);
+    if (!funds) return;
+    if (fits) {
+        std::fill(ghost.cell_ok.begin(), ghost.cell_ok.end(), char(1));
+        return;
+    }
+    ghost.ok = false;
+    const sim::TerrainMap& ground = ctx.world.placement();
+    if (blocked && ground.configured()) {
+        const std::uint8_t level = ground.level_at(wx, wy);
+        for (std::size_t i = 0; i < ghost.cells.size(); ++i)
+            if (ground.level_at(sim::Fixed::from_double(ghost.cells[i].first + 0.5), sim::Fixed::from_double(ghost.cells[i].second + 0.5)) != level)
+                ghost.cell_ok[i] = 0;
+    }
+    if (std::find(ghost.cell_ok.begin(), ghost.cell_ok.end(), char(0)) == ghost.cell_ok.end())
+        std::fill(ghost.cell_ok.begin(), ghost.cell_ok.end(), char(0));
+}
+
 bool ArmedCommand::site_clear(const MatchContext& ctx, const CameraRig& camera, sim::Fixed wx, sim::Fixed wy,
                               bool grid) const {
     bool clear = wx.to_double() >= 0.0 && wy.to_double() >= 0.0 &&
@@ -134,7 +188,7 @@ bool ArmedCommand::site_clear(const MatchContext& ctx, const CameraRig& camera, 
     if (clear && grid && !on_grid(ctx, wx, wy)) clear = false;
     if (clear)
         for (const Unit& u : ctx.world.units()) {
-            if (!u.alive) continue;
+            if (!u.alive || steps_aside(ctx, u)) continue;
             if (proto.requires_vespene && u.is_gas && u.resource_left > 0)
                 continue;
             const sim::Fixed dx = u.x - wx, dy = u.y - wy;
@@ -290,6 +344,29 @@ bool MeleeGame::consume_modal_target(sim::Fixed wx, sim::Fixed wy, bool queued) 
     return true;
 }
 
+std::uint32_t MeleeGame::builder_for(sim::Fixed wx, sim::Fixed wy) const {
+    static const bool kFirstOld = std::getenv("OMC_BUILDER_FIRST_OLD") != nullptr;
+    std::uint32_t best = sim::kNoTarget;
+    bool best_busy = true;
+    sim::Fixed best_d = sim::Fixed::from_int(0);
+    for (std::uint32_t id : selection_) {
+        if (id >= world_.units().size()) continue;
+        const Unit& u = world_.unit(id);
+        if (!u.alive || !u.is_worker || u.player != cfg_.human_player) continue;
+        if (kFirstOld) return id;
+        const bool busy = u.construct_target != sim::kNoTarget || world_.worker_committed(id) ||
+                          std::any_of(order_rules_.build_queue.begin(), order_rules_.build_queue.end(),
+                                      [&](const auto& b) { return b.worker == id; });
+        const sim::Fixed dx = u.x - wx, dy = u.y - wy;
+        const sim::Fixed d = dx * dx + dy * dy;
+        if (best != sim::kNoTarget && (busy != best_busy ? busy : !(d < best_d))) continue;
+        best = id;
+        best_busy = busy;
+        best_d = d;
+    }
+    return best;
+}
+
 void MeleeGame::place_pending_build(sim::Fixed wx, sim::Fixed wy, bool have, bool shift) {
     bool placed = false;
     std::uint32_t bw = sim::kNoTarget;
@@ -297,17 +374,16 @@ void MeleeGame::place_pending_build(sim::Fixed wx, sim::Fixed wy, bool have, boo
         if (armed_.build_caster < world_.units().size() &&
             world_.unit(armed_.build_caster).alive) bw = armed_.build_caster;
     } else {
-        for (std::uint32_t id : selection_)
-            if (id < world_.units().size() && world_.unit(id).alive &&
-                world_.unit(id).is_worker && world_.unit(id).player == cfg_.human_player) {
-                bw = id;
-                break;
-            }
+        bw = builder_for(wx, wy);
     }
     if (bw != sim::kNoTarget && have) {
         static const bool kBuildClickGridOld = std::getenv("OMC_BUILD_CLICK_GRID_OLD") != nullptr;
         if (!kBuildClickGridOld) snap_build_site(wx, wy);
-        const bool clear = pending_site_clear(wx, wy);
+        sim::CmdError why = sim::CmdError::None;
+        const bool clear = build_site_old() ? pending_site_clear(wx, wy)
+                                            : armed_.site_fits(ctx_, camera_, wx, wy, !kBuildClickGridOld,
+                                                               armed_.build_caster == sim::kNoTarget ? bw : sim::kNoTarget, why);
+        if (!clear && why != sim::CmdError::None) world_.report_error(cfg_.human_player, why);
         if (clear && armed_.build_caster != sim::kNoTarget) {
             static const bool kTumorSpreadOld = std::getenv("OMC_TUMOR_SPREAD_OLD") != nullptr;
             const std::uint32_t founded = net_ ? sim::kNoTarget : place_charged_build(bw, wx, wy);
@@ -345,7 +421,13 @@ bool MeleeGame::minimap_place_armed(sim::Fixed wx, sim::Fixed wy, bool queued) {
         return true;
     }
     if (has_pending_ability_cast()) {
-        if (armed_.cast_mode == AbilTargetMode::Point) {
+        const data::Catalog::Entry* held = cat_ && !sim::SetDown::rally_queue_old() ? cat_->find("CAbil", armed_.cast_abil) : nullptr;
+        if (held && held->tag == "CAbilRally") {
+            if (!rally_selection(wx, wy, queued)) return true;
+            if (queued) armed_.cast_shift_kept = true;
+            else cancel_ability_cast();
+            cue_confirm_point(float(wx.to_double()), float(wy.to_double()), false);
+        } else if (armed_.cast_mode == AbilTargetMode::Point || armed_.cast_mode == AbilTargetMode::UnitOrPoint) {
             const std::uint32_t caster = human_lead_caster();
             if (caster != sim::kNoTarget && is_nova_cast(caster, armed_.cast_abil)) {
                 if (launch_nova(caster, wx, wy)) cancel_ability_cast();
@@ -458,7 +540,7 @@ bool MeleeGame::card_smart_click(const std::string& tag, const Control& ctrl, co
             for (const Unit& u : world_.units()) {
                 if (!u.alive || !u.is_gas || u.player != cfg_.human_player) continue;
                 const sim::Fixed r = u.radius + sim::Fixed::from_int(1), dx = u.x - gx, dy = u.y - gy;
-                if (dx * dx + dy * dy <= r * r) { node = u.id; break; }
+                if (dx * dx + dy * dy <= r * r && near_foot_counts(pick_volumes_, u.id)) { node = u.id; break; }
             }
         if (node == sim::kNoTarget || (world_.unit(node).resource_raw && world_.gas_harvest_ordered())) return false;
         ClientAction ga;
@@ -486,16 +568,7 @@ bool MeleeGame::card_smart_click(const std::string& tag, const Control& ctrl, co
         return any;
     }
     if (tag == "CAbilRally") {
-        bool any = false;
-        for (std::uint32_t id : selection_) {
-            if (!own(id)) continue;
-            const Unit& u = world_.unit(id);
-            const std::string props = u.flying ? cat_->liftoff_target(u.catalog_id) : u.catalog_id;
-            if (props.empty() || cat_->unit_rally_ability(props).empty()) continue;
-            rally_unit(id, gx, gy);
-            any = true;
-        }
-        return any;
+        return rally_selection(gx, gy, queued);
     }
     if (tag == "CAbilTransport") {
         const std::uint32_t transport = human_lead_caster();

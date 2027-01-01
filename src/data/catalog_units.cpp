@@ -187,6 +187,20 @@ int Catalog::resource_content(const std::string& unit_id) const {
     return 0;
 }
 
+std::string Catalog::resource_carry_behavior(const std::string& unit_id) const {
+    for (const std::string& beh : array_links("CUnit", unit_id, "BehaviorArray")) {
+        if (beh.empty()) continue;
+        const Entry* e = find("CBehavior", beh);
+        if (!e || e->tag != "CBehaviorResource") continue;
+        std::string carry = scalar("CBehavior", beh, "CarryResourceBehavior").value_or("");
+        if (carry.empty()) carry = tag_default_scalar(e->tag, "CarryResourceBehavior").value_or("");
+        for (std::size_t at = carry.find("##id##"); at != std::string::npos; at = carry.find("##id##", at + beh.size()))
+            carry.replace(at, 6, beh);
+        return carry;
+    }
+    return {};
+}
+
 std::string Catalog::resource_exhausted_alert(const std::string& unit_id) const {
     for (const std::string& beh : array_links("CUnit", unit_id, "BehaviorArray")) {
         if (beh.empty()) continue;
@@ -253,14 +267,19 @@ LoadRule Catalog::transport_load_rule(const std::string& unit_id) const {
     return r;
 }
 
-bool Catalog::transport_player_hold(const std::string& unit_id) const {
+bool Catalog::transport_flag(const std::string& unit_id, const char* name) const {
     const std::string ab = transport_ability(unit_id);
     if (ab.empty()) return false;
     bool on = false;
     for (const core::XmlNode& n : resolved("CAbil", ab))
-        if (n.name == "Flags" && n.attr_or("index", "") == "PlayerHold")
+        if (n.name == "Flags" && n.attr_or("index", "") == name)
             on = n.attr_or("value", "1") != "0";
     return on;
+}
+
+bool unload_card_old() {
+    static const bool old = std::getenv("OMC_UNLOAD_CARD_OLD") != nullptr;
+    return old;
 }
 
 bool Catalog::transport_unload_targeted(const std::string& unit_id) const {
@@ -277,7 +296,14 @@ bool Catalog::transport_unload_targeted(const std::string& unit_id) const {
             else if (idx == "UnloadAll") all_hidden = h;
         }
     }
-    return !at_hidden && all_hidden;
+    if (at_hidden || all_hidden || unload_card_old()) return !at_hidden && all_hidden;
+    bool at_shown = false, all_shown = false;
+    for (const AbilityCardButton& b : unit_ability_card_buttons(unit_id)) {
+        if (b.ability != ab) continue;
+        at_shown = at_shown || b.command == "UnloadAt";
+        all_shown = all_shown || b.command == "UnloadAll";
+    }
+    return at_shown && !all_shown;
 }
 
 double Catalog::transport_field(const std::string& unit_id, const char* field) const {
@@ -295,12 +321,12 @@ double Catalog::transport_load_range(const std::string& unit_id) const {
     return 0.0;
 }
 
-int Catalog::transport_capacity(const std::string& unit_id) const {
+int Catalog::transport_capacity(const std::string& unit_id, const char* limit) const {
     for (const std::string& ab : array_links("CUnit", unit_id, "AbilArray")) {
         if (ab.empty()) continue;
         const Entry* e = find("CAbil", ab);
         if (!e || e->tag != "CAbilTransport") continue;
-        if (auto s = scalar_num("CAbil", ab, "TotalCargoSpace")) return int(*s);
+        if (auto s = scalar_num("CAbil", ab, limit)) return int(*s);
         return 0;
     }
     return 0;

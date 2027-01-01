@@ -9,11 +9,34 @@
 
 namespace omc::render {
 
+inline constexpr float kDofRadiusPx = 3.0f;
+inline constexpr float kDofRadiusByHeight = -1.0f;
+
+struct DofRamp {
+    float start = 0.0f, end = 0.0f;
+    bool open() const { return end > start; }
+    float at(float away) const { return open() ? std::clamp((away - start) / (end - start), 0.0f, 1.0f) : 0.0f; }
+};
+
+inline DofRamp dof_far(const Camera& c) { return {c.dof_start, c.dof_end}; }
+inline DofRamp dof_near(const Camera& c) {
+    return c.dof_start_near == 0.0f && c.dof_end_near == 0.0f ? dof_far(c) : DofRamp{c.dof_start_near, c.dof_end_near};
+}
+inline bool dof_shows(const Camera& c) { return c.dof_amount > 0.0f && dof_far(c).open() && c.dof_radius_px != 0.0f && !c.orthographic; }
+inline float dof_blur(const Camera& c, float z) {
+    if (!dof_shows(c)) return 0.0f;
+    return std::min((z >= c.dof_focus ? dof_far(c).at(z - c.dof_focus) : dof_near(c).at(c.dof_focus - z)) * c.dof_amount, 1.0f);
+}
+inline float dof_radius(const Camera& c, float view_height, float px = kDofRadiusPx) {
+    return c.dof_radius_px >= 0.0f ? c.dof_radius_px : px * std::max(1.0f, view_height / 720.0f);
+}
+
 struct CameraControl {
     Vec3 focus{0, 0, 0};
     float distance = 20.0f;
     float yaw = 0.7853981634f;
     float pitch = 1.0f;
+    float roll = 0.0f;
     float height_offset = 0.0f;
 
     float min_distance = 2.0f;
@@ -24,8 +47,10 @@ struct CameraControl {
     float fovy = 0.654498f;
     float znear = 0.1f;
     float zfar = 20000.0f;
+    float shadow_clip = 0.0f;
     Vec3 world_up{0, 0, 1};
     bool mirror_x = false;
+    float dof_amount = 0.0f, dof_focus = 0.0f, dof_start = 0.0f, dof_end = 0.0f, dof_start_near = 0.0f, dof_end_near = 0.0f;
 
     Vec3 offset_dir() const {
         float cp = std::cos(pitch), sp = std::sin(pitch);
@@ -43,6 +68,12 @@ struct CameraControl {
     }
     Vec3 right() const { return normalize(cross(forward(), world_up)); }
     Vec3 cam_up() const { return cross(right(), forward()); }
+    Vec3 rolled_up() const {
+        if (roll == 0.0f) return world_up;
+        const Vec3 u = cam_up(), r = right();
+        const float c = std::cos(roll), s = std::sin(roll);
+        return {u.x * c + r.x * s, u.y * c + r.y * s, u.z * c + r.z * s};
+    }
 
     Vec3 ground_right() const {
         Vec3 r = right();
@@ -77,11 +108,19 @@ struct CameraControl {
         Camera c;
         c.eye = eye();
         c.center = target();
-        c.up = world_up;
+        c.up = rolled_up();
         c.fovy = fovy;
         c.znear = znear;
         c.zfar = zfar;
+        c.shadow_clip = shadow_clip;
         c.mirror_x = mirror_x;
+        c.dof_amount = dof_amount;
+        c.dof_focus = dof_focus;
+        c.dof_start = dof_start;
+        c.dof_end = dof_end;
+        c.dof_start_near = dof_start_near;
+        c.dof_end_near = dof_end_near;
+        c.dof_radius_px = kDofRadiusByHeight;
         return c;
     }
     Mat4 view_proj(float aspect) const { return camera().view_proj(aspect); }

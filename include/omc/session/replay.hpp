@@ -2,6 +2,8 @@
 
 #include <cstdint>
 #include <functional>
+#include <optional>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
@@ -89,10 +91,11 @@ enum class NoteKind : uint8_t {
     Book = 7,
     BookAutocast = 8,
     MissionInput = 9,
+    View = 10,
 };
-inline constexpr uint8_t kNoteKindLast = uint8_t(NoteKind::MissionInput);
+inline constexpr uint8_t kNoteKindLast = uint8_t(NoteKind::View);
 
-enum class MissionInputKind : int32_t { None = 0, CinematicSkip = 1, Surrender = 2, DialogButton = 3, TransmissionSkip = 4, MenuChoice = 5, PortraitLoaded = 6, UnitClick = 7, UnitHighlight = 8, PlanetLaunch = 9, PlanetCancel = 10, DialogControl = 11, StoryPanel = 12, PlanetSelect = 13, PlanetContact = 14, PlanetReady = 15, AbortMission = 16, LoadDone = 17, Key = 18, Chat = 19, TipSeen = 20 };
+enum class MissionInputKind : int32_t { None = 0, CinematicSkip = 1, Surrender = 2, DialogButton = 3, TransmissionSkip = 4, MenuChoice = 5, PortraitLoaded = 6, UnitClick = 7, UnitHighlight = 8, PlanetLaunch = 9, PlanetCancel = 10, DialogControl = 11, StoryPanel = 12, PlanetSelect = 13, PlanetContact = 14, PlanetReady = 15, AbortMission = 16, LoadDone = 17, Key = 18, Chat = 19, TipSeen = 20, CardButton = 21, MouseButton = 22, FilmOver = 23, HandOrder = 24, SaveGame = 25, Look = 26 };
 
 struct MissionInput {
     MissionInputKind kind = MissionInputKind::None;
@@ -161,6 +164,11 @@ struct AttachAnswer {
     sim::Fixed x{}, y{}, z{};
 };
 
+struct LoadingNote {
+    std::string image, title, subtitle, summary, text, help;
+    int32_t scale = -1, anchor = 0, x = 0, y = 0, w = 0, h = 0;
+};
+
 struct MissionRecord {
     std::string campaign;
     std::string mission;
@@ -168,6 +176,7 @@ struct MissionRecord {
     bool script_speed = false;
     bool room_rules = false;
     std::vector<AttachAnswer> attach_answers;
+    std::optional<LoadingNote> page;
     int32_t difficulty = 0;
     std::vector<std::pair<std::string, std::string>> banks;
     std::vector<MissionSample> samples;
@@ -211,6 +220,7 @@ struct OrderLog {
     uint64_t state_hash = 0;
     bool has_mission = false;
     MissionRecord mission;
+    std::shared_ptr<const std::vector<uint8_t>> state;
 
     int32_t team_of(std::size_t p) const { return p < player_teams.size() ? player_teams[p] : -1; }
     int32_t controller_of(std::size_t p) const { return p < player_controllers.size() ? player_controllers[p] : (p == 0 ? 0 : 1); }
@@ -284,11 +294,14 @@ public:
         t.is_stop = true;
         add(std::move(t));
     }
-    void on_command(int tick, uint32_t id, const sim::Command& c) override {
+    void on_command(int tick, uint32_t id, const sim::Command& c) override { add_command(tick, id, c, false); }
+    void on_queued_command(int tick, uint32_t id, const sim::Command& c) override { add_command(tick, id, c, true); }
+    void add_command(int tick, uint32_t id, const sim::Command& c, bool queued) {
         TimedOrder t;
         t.tick = tick;
         t.unit_id = id;
         t.is_command = true;
+        t.queued = queued;
         t.command = c;
         add(std::move(t));
     }

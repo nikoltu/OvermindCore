@@ -10,6 +10,8 @@ class Catalog;
 
 std::string unit_actor_id(const Catalog& catalog, const std::string& unit_id);
 
+std::string unit_model_id(const Catalog& catalog, const std::string& unit_id);
+
 std::optional<std::string> resolve_unit_model(const Catalog& catalog,
                                               const std::string& unit_id);
 

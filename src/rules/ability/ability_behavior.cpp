@@ -11,6 +11,7 @@
 #include "omc/core/env_once.hpp"
 #include "omc/core/xml.hpp"
 #include "omc/data/behavior_layers.hpp"
+#include "omc/data/requirements.hpp"
 #include "omc/sim/weapon.hpp"
 #include "omc/sim/world.hpp"
 
@@ -34,6 +35,19 @@ bool innate_hand_path(const data::Catalog& cat, const std::string& beh) {
         if (bb && bb->cloak) return true;
     }
     return false;
+}
+
+void read_queue_bonus(const data::Catalog& cat, const std::string& beh, sim::EffectNode& n) {
+    if (beh == "ReactorQueue" || OMC_ENV_ONCE("OMC_BEHAVIOR_QUEUE_OLD")) return;
+    for (const core::XmlNode& m : cat.resolved("CBehavior", beh)) {
+        if (m.name != "Modification") continue;
+        auto read = [&](const std::string& name, const std::string& value) {
+            if (name == "QueueCount") n.beh_queue_count = std::atoi(value.c_str());
+            if (name == "QueueSize") n.beh_queue_size = std::atoi(value.c_str());
+        };
+        for (const auto& a : m.attrs) read(a.first, a.second);
+        for (const core::XmlNode& c : m.children) read(c.name, c.attr_or("value", ""));
+    }
 }
 
 struct InnateTimedStandIn {
@@ -63,11 +77,82 @@ bool plain_damage_response(const data::Catalog& cat, const std::string& beh, con
     };
     for (const core::XmlNode& dr : cat.resolved("CBehavior", beh)) {
         if (dr.name != "DamageResponse") continue;
-        if (const std::string c = read(dr, "Chance"); !c.empty() && std::strtod(c.c_str(), nullptr) != 1.0) return false;
+        if (const std::string c = read(dr, "Chance"); !c.empty() && std::strtod(c.c_str(), nullptr) != 1.0 && response_chance_old())
+            return false;
         if (read(dr, "Location") == "Attacker" || !read(dr, "ValidatorArray").empty()) return false;
         if (const std::string f = read(dr, "TargetFilters"); f.find_first_not_of("-;,") != std::string::npos) return false;
     }
     return true;
+}
+
+std::vector<int32_t> add_tree(const data::Catalog& cat, sim::World& world, AbilityBuild& t) {
+    for (const auto& sp : t.tree_spawns)
+        if (sp.first >= 0 && sp.first < int32_t(t.tree.size()) && t.tree[std::size_t(sp.first)].spawn_proto < 0)
+            t.tree[std::size_t(sp.first)].spawn_proto = world.add_spawn_proto(make_unit(cat, sp.second, 0));
+    const int32_t count = int32_t(t.tree.size());
+    std::vector<int32_t> remap(t.tree.size(), -1);
+    auto to_global = [&](sim::EffectRef& e) {
+        if (e >= 0 && e < count) e = remap[std::size_t(e)];
+    };
+    for (int32_t i = 0; i < count; ++i) {
+        sim::EffectNode node = t.tree[std::size_t(i)];
+        for (sim::EffectRef& c : node.children) to_global(c);
+        to_global(node.initial);
+        to_global(node.periodic);
+        to_global(node.expire);
+        to_global(node.impact);
+        to_global(node.final_effect);
+        to_global(node.resp_handled);
+        to_global(node.death_resp);
+        to_global(node.refresh);
+        to_global(node.issue_effect);
+        to_global(node.missile_interrupt);
+        to_global(node.missile_launch);
+        to_global(node.missile_launch_fx);
+        for (sim::EffectRef& c : node.periodic_seq) to_global(c);
+        remap[std::size_t(i)] = world.add_effect(std::move(node));
+    }
+    return remap;
+}
+
+double behavior_life_regen(const data::Catalog& cat, const std::string& beh) {
+    double rate = 0.0;
+    for (const core::XmlNode& m : cat.resolved("CBehavior", beh)) {
+        if (m.name != "Modification") continue;
+        for (const core::XmlNode& v : m.children)
+            if (v.name == "VitalRegenArray" && v.attr_or("index", "") == "Life")
+                rate = std::strtod(v.attr_or("value", "0").c_str(), nullptr);
+    }
+    return rate;
+}
+
+void add_owner_need(const data::Catalog& cat, const std::string& req, sim::EffectNode& n) {
+    sim::ValidatorOp need;
+    need.kind = sim::ValidatorOp::PlayerRequirement;
+    need.requirement = req;
+    need.on_caster = true;
+    need.owner_need = data::eval_requirement(cat, req, "Use", data::TechState{}) ? 1 : 0;
+    n.beh_disable_roots.push_back(std::uint16_t(n.beh_disable_ops.size()));
+    n.beh_disable_ops.push_back(std::move(need));
+}
+
+void read_response_share(const data::Catalog& cat, const std::string& beh, sim::EffectNode& n,
+                         std::vector<std::string>* gaps_out) {
+    const data::Catalog::DamageResponse dmg = cat.behavior_damage_response(beh);
+    if (dmg.fraction != 1.0 && !sim::innate_stats_old()) {
+        if (plain_damage_response(cat, beh, dmg)) {
+            n.beh_resp_fraction = sim::Fixed::from_double(dmg.fraction);
+            if (!OMC_ENV_ONCE("OMC_SPELL_RESPONSE_OLD")) n.beh_resp_kinds = dmg.kinds;
+        } else if (gaps_out) gaps_out->push_back("the damage fraction of " + beh + " depends on a condition");
+    }
+    if (dmg.modify_amount < 0.0 && !OMC_ENV_ONCE("OMC_INNATE_RESPONSE_AMOUNT_OLD")) {
+        if (plain_damage_response(cat, beh, dmg)) {
+            n.beh_resp_amount = sim::Fixed::from_double(dmg.modify_amount);
+            n.beh_resp_kinds = dmg.kinds;
+        } else if (gaps_out) {
+            gaps_out->push_back("the damage reduction of " + beh + " depends on a condition");
+        }
+    }
 }
 
 sim::EffectRef innate_behavior_node(const data::Catalog& cat, sim::World& world, const std::string& beh,
@@ -101,12 +186,18 @@ sim::EffectRef innate_behavior_node(const data::Catalog& cat, sim::World& world,
         if (r >= 0) n.beh_disable_roots.push_back(std::uint16_t(r));
         else disable_built = false;
     }
+    read_queue_bonus(cat, beh, n);
     n.beh_off_constructing = cat.behavior_buff_flag(beh, "DisableWhileUnderConstruction");
     if (!disable_built) {
         n.beh_disable_ops.clear();
         n.beh_disable_roots.clear();
         if (gaps_out) gaps_out->push_back("a DisableValidator of " + beh + " not built");
     }
+    const std::string req = cat.scalar("CBehavior", beh, "Requirements").value_or("");
+    const bool own_path = req.empty() || beh == "ReactorQueue" || cat.requires_off_creep(req);
+    const bool needs_owner = !own_path && !OMC_ENV_ONCE("OMC_BEHAVIOR_REQ_OLD");
+    if (needs_owner) add_owner_need(cat, req, n);
+    n.beh_checks_lost = !disable_built || (!req.empty() && !needs_owner);
     if (disable_built) {
         n.final_effect = sub(cat.scalar("CBehavior", beh, "FinalEffect").value_or(""));
         const data::Catalog::DeathResponse dr = cat.behavior_death_response(beh);
@@ -119,6 +210,7 @@ sim::EffectRef innate_behavior_node(const data::Catalog& cat, sim::World& world,
         const data::Catalog::DamageResponse dmg = cat.behavior_damage_response(beh);
         if (dmg.present && !dmg.handled.empty()) n.resp_handled = sub(dmg.handled);
         n.beh_resp_fatal = dmg.fatal;
+        n.beh_resp_chance = response_chance(dmg);
         static const bool kRespMinOld = std::getenv("OMC_RESP_MINIMUM_OLD") != nullptr;
         if (!kRespMinOld && dmg.present) {
             n.beh_resp_kinds = dmg.kinds;
@@ -127,7 +219,7 @@ sim::EffectRef innate_behavior_node(const data::Catalog& cat, sim::World& world,
             n.beh_resp_clamp_max = sim::Fixed::from_double(dmg.clamp_max);
         }
     }
-    bool gated = !cat.scalar("CBehavior", beh, "Requirements").value_or("").empty() || innate_hand_path(cat, beh);
+    bool gated = (!req.empty() && !needs_owner) || innate_hand_path(cat, beh);
     for (const std::string& vid : cat.array_links("CBehavior", beh, "DisableValidatorArray")) {
         const auto* ve = cat.find("CValidator", vid);
         if (!ve || ve->tag != "CValidatorUnitCompareBehaviorCount") continue;
@@ -152,25 +244,14 @@ sim::EffectRef innate_behavior_node(const data::Catalog& cat, sim::World& world,
                 data::fold_modification_layers(cat, beh, *bb);
                 fill_buff_fields(*bb, n);
                 n.beh_cloak = bb->cloak;
+                read_lasting_rates(cat, beh, n);
+                if (needs_owner) n.beh_life_regen = sim::Fixed::from_double(behavior_life_regen(cat, beh));
                 if (!sim::innate_stats_old()) {
                     n.beh_food = sim::Fixed::from_double(bb->food);
                     n.beh_life_max = sim::Fixed::from_double(bb->life_max_bonus);
                 }
             }
-            if (const data::Catalog::DamageResponse dmg = cat.behavior_damage_response(beh);
-                dmg.fraction != 1.0 && !sim::innate_stats_old()) {
-                if (plain_damage_response(cat, beh, dmg)) n.beh_resp_fraction = sim::Fixed::from_double(dmg.fraction);
-                else if (gaps_out) gaps_out->push_back("the damage fraction of " + beh + " depends on a condition");
-            }
-            if (const data::Catalog::DamageResponse dmg = cat.behavior_damage_response(beh);
-                dmg.modify_amount < 0.0 && !OMC_ENV_ONCE("OMC_INNATE_RESPONSE_AMOUNT_OLD")) {
-                if (plain_damage_response(cat, beh, dmg)) {
-                    n.beh_resp_amount = sim::Fixed::from_double(dmg.modify_amount);
-                    n.beh_resp_kinds = dmg.kinds;
-                } else if (gaps_out) {
-                    gaps_out->push_back("the damage reduction of " + beh + " depends on a condition");
-                }
-            }
+            read_response_share(cat, beh, n, gaps_out);
             if (!OMC_ENV_ONCE("OMC_INNATE_DURATION_OLD"))
                 n.beh_update_disabled = cat.behavior_buff_flag(beh, "UpdateDurationWhileDisabled");
             n.beh_remove_ops = std::move(rv_ops);
@@ -185,8 +266,9 @@ sim::EffectRef innate_behavior_node(const data::Catalog& cat, sim::World& world,
                 n.duration = sim::Fixed::from_double(*bd);
                 n.beh_permanent = false;
             }
-        } else if (gaps_out) {
-            gaps_out->push_back("a RemoveValidator of " + beh + " not built");
+        } else {
+            n.beh_checks_lost = true;
+            if (gaps_out) gaps_out->push_back("a RemoveValidator of " + beh + " not built");
         }
     }
     static const bool kZonesOld = std::getenv("OMC_ZONES_OLD") != nullptr;
@@ -219,33 +301,8 @@ sim::EffectRef innate_behavior_node(const data::Catalog& cat, sim::World& world,
         for (sim::EffectNode& fn : t.tree)
             if (fn.frame_tag != 0 && std::find(t.frame_refs.begin(), t.frame_refs.end(), fn.frame_tag) != t.frame_refs.end())
                 fn.frame_saved = true;
-    for (const auto& sp : t.tree_spawns)
-        if (sp.first >= 0 && sp.first < int32_t(t.tree.size()) && t.tree[std::size_t(sp.first)].spawn_proto < 0)
-            t.tree[std::size_t(sp.first)].spawn_proto = world.add_spawn_proto(make_unit(cat, sp.second, 0));
     t.tree.push_back(std::move(n));
-    const int32_t count = int32_t(t.tree.size());
-    std::vector<int32_t> remap(t.tree.size(), -1);
-    auto to_global = [&](sim::EffectRef& e) {
-        if (e >= 0 && e < count) e = remap[std::size_t(e)];
-    };
-    for (int32_t i = 0; i < count; ++i) {
-        sim::EffectNode node = t.tree[std::size_t(i)];
-        for (sim::EffectRef& c : node.children) to_global(c);
-        to_global(node.initial);
-        to_global(node.periodic);
-        to_global(node.expire);
-        to_global(node.impact);
-        to_global(node.final_effect);
-        to_global(node.resp_handled);
-        to_global(node.death_resp);
-        to_global(node.issue_effect);
-        to_global(node.missile_interrupt);
-        to_global(node.missile_launch);
-        to_global(node.missile_launch_fx);
-        for (sim::EffectRef& c : node.periodic_seq) to_global(c);
-        remap[std::size_t(i)] = world.add_effect(std::move(node));
-    }
-    return remap.back();
+    return add_tree(cat, world, t).back();
 }
 
 }
@@ -260,6 +317,26 @@ std::vector<std::string> innate_behavior_gaps(const data::Catalog& cat, const st
 sim::EffectRef behavior_effect(const data::Catalog& cat, sim::World& world, const std::string& beh) {
     if (beh.empty() || !cat.find("CBehavior", beh)) return sim::kNoEffect;
     return innate_behavior_node(cat, world, beh);
+}
+
+sim::EffectRef effect_by_id(const data::Catalog& cat, sim::World& world, const std::string& effect_id,
+                            std::vector<std::string>* gaps_out) {
+    if (effect_id.empty() || !cat.find("CEffect", effect_id)) return sim::kNoEffect;
+    AbilityBuild t;
+    t.full_tree = true;
+    TreeBuild tb;
+    tb.full_validators = true;
+    tb.full_tolerated = &t.tolerated;
+    tb.until_destroyed = true;
+    const int32_t root = build_effect(cat, tb, effect_id, t);
+    if (root < 0 || !t.unbuilt.empty()) {
+        if (gaps_out) *gaps_out = t.unbuilt;
+        return sim::kNoEffect;
+    }
+    mark_growing_area(t);
+    for (sim::EffectNode& fn : t.tree)
+        if (std::find(t.frame_refs.begin(), t.frame_refs.end(), fn.frame_tag) != t.frame_refs.end()) fn.frame_saved = true;
+    return add_tree(cat, world, t)[std::size_t(root)];
 }
 
 std::unordered_map<std::string, std::vector<sim::EffectRef>> build_innate_behaviors(const data::Catalog& cat,
@@ -333,6 +410,54 @@ bool tree_releases_magazine(const data::Catalog& cat, const std::string& eff, in
     return false;
 }
 
+bool weapon_holds_channel(const data::Catalog& cat, const std::string& top) {
+    static const bool kOld = std::getenv("OMC_WEAPON_CHANNEL_OLD") != nullptr;
+    const auto channels = [&](const std::string& eff) { return cat.effect_subclass(eff) == "CreatePersistent" && cat.effect_flag_set(eff, "Channeled"); };
+    if (kOld || !channels(top)) return false;
+    const std::string next = cat.scalar("CEffect", top, "ExpireEffect").value_or("");
+    return !next.empty() && channels(next) && cat.effect_flag_set(next, "PersistUntilDestroyed");
+}
+
+bool weapon_fields_old() {
+    static const bool kOld = std::getenv("OMC_WEAPON_EFFECT_FIELDS_OLD") != nullptr;
+    return kOld || campaign_tree_old();
+}
+
+sim::EffectRef weapon_field_tree(const data::Catalog& cat, sim::World& world, const std::string& weapon, std::vector<std::string>* gaps_out) {
+    std::string top = cat.weapon_effect_id(weapon);
+    const bool channel = weapon_holds_channel(cat, top);
+    if (!channel && (weapon_fields_old() || !weapon_effect_fields(cat, top, 0))) return sim::kNoEffect;
+    const bool flies = cat.effect_subclass(top) == "LaunchMissile";
+    if (flies) top = cat.scalar("CEffect", top, "ImpactEffect").value_or("");
+    AbilityBuild t;
+    t.full_tree = true;
+    TreeBuild tb;
+    tb.ability_tree = tb.full_validators = true;
+    tb.full_tolerated = &t.tolerated;
+    tb.until_destroyed = channel;
+    tb.weapon_tag = behavior_id_hash(weapon);
+    tb.weapon_display = cat.weapon_damage_effect_id(weapon).value_or("");
+    const int32_t built = build_effect_rec(cat, tb, top, t, 1);
+    if (built < 0) t.unbuilt.push_back("effect " + top + " not built");
+    if (!flies && cat.missile_speed(weapon)) t.unbuilt.push_back("missile inside the effects of " + weapon);
+    if (!t.unbuilt.empty()) {
+        if (gaps_out) gaps_out->insert(gaps_out->end(), t.unbuilt.begin(), t.unbuilt.end());
+        return sim::kNoEffect;
+    }
+    mark_growing_area(t);
+    const bool reaches = weapon_reaches_shielded(cat, weapon);
+    for (sim::EffectNode& fn : t.tree) {
+        fn.weapon_hold = channel;
+        fn.reaches_shielded = reaches;
+        if (std::find(t.frame_refs.begin(), t.frame_refs.end(), fn.frame_tag) != t.frame_refs.end()) fn.frame_saved = true;
+    }
+    sim::EffectNode root;
+    root.kind = sim::EffectKind::Set;
+    root.children = {built};
+    t.tree.push_back(std::move(root));
+    return add_tree(cat, world, t).back();
+}
+
 sim::EffectRef weapon_side_node(const data::Catalog& cat, sim::World& world, const std::string& weapon,
                                 std::vector<std::string>* gaps_out, bool* whole = nullptr) {
     std::vector<std::string> effs;
@@ -350,11 +475,17 @@ sim::EffectRef weapon_side_node(const data::Catalog& cat, sim::World& world, con
     const bool escort = !kEscortOld && (cat.effect_subclass(top) == "EnumMagazine" || tree_releases_magazine(cat, top, 0));
     const bool tree = weapon_kills_source(cat, top, 0) || spine || swoop || escort;
     if (whole) *whole = tree;
+    if (!tree)
+        if (const sim::EffectRef own = weapon_field_tree(cat, world, weapon, gaps_out); own >= 0) {
+            if (whole) *whole = true;
+            return own;
+        }
     if (tree) effs.push_back(top);
     else weapon_side_behaviors(cat, top, 0, effs);
     if (effs.empty()) return -1;
     TreeBuild tb;
     tb.weapon_tree = tree;
+    tb.effect_fields = !weapon_fields_old();
     tb.weapon_display = spine ? cat.scalar("CWeapon", weapon, "DisplayEffect").value_or("") : std::string();
     AbilityBuild t;
     t.full_tree = true;
@@ -384,33 +515,8 @@ sim::EffectRef weapon_side_node(const data::Catalog& cat, sim::World& world, con
                 for (const sim::ValidatorOp& op : fn.validators)
                     if (op.kind == sim::ValidatorOp::NoMarker) fn.adds_marker = true;
         }
-    for (const auto& sp : t.tree_spawns)
-        if (sp.first >= 0 && sp.first < int32_t(t.tree.size()) && t.tree[std::size_t(sp.first)].spawn_proto < 0)
-            t.tree[std::size_t(sp.first)].spawn_proto = world.add_spawn_proto(make_unit(cat, sp.second, 0));
     t.tree.push_back(std::move(root));
-    const int32_t count = int32_t(t.tree.size());
-    std::vector<int32_t> remap(t.tree.size(), -1);
-    auto to_global = [&](sim::EffectRef& e) {
-        if (e >= 0 && e < count) e = remap[std::size_t(e)];
-    };
-    for (int32_t i = 0; i < count; ++i) {
-        sim::EffectNode node = t.tree[std::size_t(i)];
-        for (sim::EffectRef& c : node.children) to_global(c);
-        to_global(node.initial);
-        to_global(node.periodic);
-        to_global(node.expire);
-        to_global(node.impact);
-        to_global(node.final_effect);
-        to_global(node.resp_handled);
-        to_global(node.death_resp);
-        to_global(node.issue_effect);
-        to_global(node.missile_interrupt);
-        to_global(node.missile_launch);
-        to_global(node.missile_launch_fx);
-        for (sim::EffectRef& c : node.periodic_seq) to_global(c);
-        remap[std::size_t(i)] = world.add_effect(std::move(node));
-    }
-    return remap.back();
+    return add_tree(cat, world, t).back();
 }
 
 }

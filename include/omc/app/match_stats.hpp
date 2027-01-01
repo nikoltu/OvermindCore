@@ -126,6 +126,7 @@ const StatInfo& stat_line_info(StatLine line);
 std::string stat_number(double v);
 
 class StatRecorder final : public sim::StatSink {
+    friend struct MatchBytes;
 public:
     void observe(const sim::World& w);
     void observe_orders(const sim::World& w, const std::vector<TimedOrder>& orders, std::size_t upto);

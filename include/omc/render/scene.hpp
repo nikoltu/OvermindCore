@@ -128,6 +128,9 @@ struct SceneInstance {
     int seq = -1;
     float time_ms = 0.0f;
     float alive_ms = -1.0f;
+    double fx_clock_ms = -1.0;
+    double fx_scaled_ms = -1.0;
+    std::int8_t looped = -1;
     float clip_rate = 1.0f;
     std::uint64_t mesh_version = 0;
     float opacity = 1.0f;
@@ -150,6 +153,7 @@ struct SceneInstance {
     int reach_tip_bone = -1, reach_root_bone = -1, reach_weapon_bone = -1;
     std::array<float, 3> reach_target = {0.0f, 0.0f, 0.0f};
     const FogField* coverage = nullptr;
+    std::uint64_t source_id = 0;
     std::uint32_t trail_id = 0;
     float trail_time_s = 0.0f;
     Vec3 path_from{0, 0, 0};
@@ -157,7 +161,11 @@ struct SceneInstance {
     float path_ended_s = 0.0f;
     float emit_end_ms = -1.0f;
     bool clip_tail = false;
+    float clip_since_ms = -1.0f;
+    bool clip_split = false, tail_split = false;
     std::uint8_t pass_group = 0;
+    bool backdrop = false;
+    bool scenery = false;
 };
 
 // Lights a caller places in the scene beside the models' own lights (a glue cutscene's spot lights); empty outside such a render.
@@ -189,6 +197,9 @@ struct Camera {
     bool transparent_clear = false;
     bool clear_black = false;
     float dof_focus = 0.0f, dof_start = 0.0f, dof_end = 0.0f, dof_amount = 0.0f, dof_radius_px = 0.0f;
+    float dof_start_near = 0.0f, dof_end_near = 0.0f;
+    float shadow_clip = 0.0f;
+    bool story = false;
 
     Mat4 view_proj(float aspect) const {
         const float hw = ortho_half_w > 0.0f ? ortho_half_w : ortho_half_h * aspect;
@@ -206,6 +217,8 @@ RenderResult render_scene_session(const std::string& key, const std::vector<Scen
 bool render_scene_session_exists(const std::string& key, uint32_t width, uint32_t height);
 void release_scene_sessions();
 bool request_model_textures(const formats::Model& m, const casc::Storage* storage, const std::string& texture_root, uint32_t max_dim);
+bool upload_slices_old();
+bool model_uploaded(const formats::Model& m);
 uint32_t render_scene_session_texture_max();
 
 RenderResult render_scene(const std::vector<SceneInstance>& instances,

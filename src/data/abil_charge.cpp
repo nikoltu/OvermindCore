@@ -15,7 +15,11 @@ void merge_charge_node(const core::XmlNode& ch, ChargeSpec& out) {
     auto set = [&](const std::string& field, const std::string& value) {
         if (value.empty()) return;
         if (field == "CountMax") out.count_max = std::strtod(value.c_str(), nullptr);
-        else if (field == "CountStart") out.count_start = std::strtod(value.c_str(), nullptr);
+        else if (field == "CountStart") {
+            static const bool kOld = std::getenv("OMC_CHARGE_EMPTY_START_OLD") != nullptr;
+            out.count_start = std::strtod(value.c_str(), nullptr);
+            out.starts_empty = !kOld && out.count_start == 0.0;
+        }
         else if (field == "CountUse") out.count_use = std::strtod(value.c_str(), nullptr);
         else if (field == "TimeStart") out.time_start = std::strtod(value.c_str(), nullptr);
         else if (field == "TimeUse") out.time_use = std::strtod(value.c_str(), nullptr);

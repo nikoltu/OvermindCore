@@ -3,6 +3,7 @@
 #include <cmath>
 #include <cstdlib>
 #include "omc/core/env_once.hpp"
+#include "omc/render/pixel_ids.hpp"
 
 namespace omc::render {
 
@@ -90,15 +91,17 @@ void SceneRenderer::record(VkCommandBuffer cmd, const std::vector<const SceneIns
         }
     if (tun_.live_quality) sync_live_quality();
     FrameRecord fr(cmd, live, cam, pverts, pgroups, now());
+    if (pixel_shot()) fr.tap = std::make_unique<PixelTap>();
     textures_.bind_cloak_tile(gpu_, now(), textures_.cloak_tile);
     record_start(fr);
     record_globals(fr);
     fr.lap = FrameProfLap();
-    cull_instances(fr);
-    fill_fx_records(fr);
-    upload_records(fr);
-    fr.lap.lap("rec.fx_records");
+    { OMC_PROF_SCOPE("rec.cull"); cull_instances(fr); }
+    { OMC_PROF_SCOPE("rec.fx_rows"); fill_fx_records(fr); }
     record_bones(fr);
+    { OMC_PROF_SCOPE("rec.light_lists"); fill_light_lists(fr); }
+    { OMC_PROF_SCOPE("rec.upload"); upload_records(fr); }
+    fr.lap.lap("rec.fx_records");
     if (fr.draw_particles) upload_particles(fr);
     choose_copies(fr);
     record_shadow(fr);
@@ -114,6 +117,7 @@ void SceneRenderer::record(VkCommandBuffer cmd, const std::vector<const SceneIns
     depth_for_reading(fr);
     record_bloom(fr, tm);
     record_tonemap(fr, tm);
+    if (fr.tap) record_pixel_ids(fr, *pixel_shot());
     fr.lap.lap("rec.blended_and_post");
     scratch_.poses.begin();
 }

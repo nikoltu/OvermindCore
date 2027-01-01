@@ -8,6 +8,7 @@
 
 #include "omc/app/match_stats.hpp"
 #include "omc/app/melee.hpp"
+#include "omc/app/menu_sound.hpp"
 #include "omc/session/race.hpp"
 #include "omc/app/score_pages.hpp"
 #include "omc/app/shell_scale.hpp"
@@ -52,7 +53,7 @@ struct ShellHost {
     std::uint64_t check_misses(const std::vector<std::uint8_t>& out) const;
 
     bool wants_cursor(std::uint32_t view_w, std::uint32_t view_h) const;
-    void paint_cursor(casc::Storage& store, const data::Catalog& cat, const std::string& id, render::MenuLayers& layers, std::uint32_t view_w, std::uint32_t view_h,
+    void paint_cursor(casc::Storage& store, const std::optional<data::CursorLook>& look, render::MenuLayers& layers, std::uint32_t view_w, std::uint32_t view_h,
                       std::vector<std::uint8_t>& out);
 
     void keep_score(const MeleeGame& game, int own, int rival);
@@ -60,10 +61,12 @@ struct ShellHost {
     void draw_score_table(std::uint32_t view_w, std::uint32_t view_h, std::vector<std::uint8_t>& out, LobbyRace p0, LobbyRace p1) const;
 
     shell::UiState ui;
+    MenuSound menu_sound;
     shell::ShellPager ui_pager;
     shell::TouchRest ui_rest;
     std::vector<std::uint8_t> ui_canvas;
     IconAtlas cursor_icons;
+    std::optional<data::CursorLook> arrow;
     float cursor_x = -1.0f, cursor_y = -1.0f;
     bool software_cursor = false, cursor_drawn = false;
     MatchResult::Outcome last_outcome = MatchResult::Outcome::Ongoing;

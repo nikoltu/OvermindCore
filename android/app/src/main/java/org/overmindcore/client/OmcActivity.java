@@ -23,6 +23,7 @@ import android.view.Window;
 import android.view.ViewGroup;
 import android.os.PowerManager;
 import android.view.DisplayCutout;
+import android.view.RoundedCorner;
 import android.view.WindowInsets;
 import android.view.WindowManager;
 import android.widget.ImageView;
@@ -224,8 +225,14 @@ public class OmcActivity extends NativeActivity {
     public int[] safeInsets() {
         WindowInsets w = getWindow().getDecorView().getRootWindowInsets();
         DisplayCutout c = w == null ? null : w.getDisplayCutout();
-        if (c == null) return new int[] {0, 0, 0, 0};
-        return new int[] {c.getSafeInsetLeft(), c.getSafeInsetTop(), c.getSafeInsetRight(), c.getSafeInsetBottom()};
+        int round = 0;
+        if (w != null && Build.VERSION.SDK_INT >= 31)
+            for (int at : new int[] {RoundedCorner.POSITION_TOP_LEFT, RoundedCorner.POSITION_TOP_RIGHT, RoundedCorner.POSITION_BOTTOM_RIGHT, RoundedCorner.POSITION_BOTTOM_LEFT}) {
+                RoundedCorner corner = w.getRoundedCorner(at);
+                if (corner != null) round = Math.max(round, corner.getRadius());
+            }
+        if (c == null) return new int[] {0, 0, 0, 0, round};
+        return new int[] {c.getSafeInsetLeft(), c.getSafeInsetTop(), c.getSafeInsetRight(), c.getSafeInsetBottom(), round};
     }
 
     public int debuggable() {

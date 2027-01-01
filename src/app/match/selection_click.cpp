@@ -2,6 +2,19 @@
 
 namespace omc::app {
 
+namespace {
+
+std::vector<std::uint32_t> whole_brood(sim::World& world, std::uint32_t id) {
+    const sim::Unit& one = world.unit(id);
+    std::vector<std::uint32_t> out{id};
+    if (one.spawn_parent == sim::kNoTarget) return out;
+    for (const sim::Unit& u : world.units())
+        if (u.id != id && u.alive && !u.loaded && !u.hidden && u.player == one.player && u.spawn_parent == one.spawn_parent && u.catalog_id == one.catalog_id) out.push_back(u.id);
+    return out;
+}
+
+}
+
 void MeleeGame::release_drag(const PointerFrame& f) {
     const render::InputState& in = f.in;
     const Control& ctrl = f.ctrl;
@@ -34,6 +47,16 @@ void MeleeGame::release_drag(const PointerFrame& f) {
     }
     static const bool empty_clears_old = std::getenv("OMC_EMPTY_CLICK_CLEARS_OLD") != nullptr;
     if (!marquee && clicked_nothing && selection_.empty() && !empty_clears_old) set_selection(before);
+    if (player_options().select_conjoined && !marquee && !in.shift && selection_.size() == 1 && human_owns(selection_[0])) {
+        const std::vector<std::uint32_t> brood = whole_brood(world_, selection_[0]);
+        if (brood.size() > 1) select_capped(brood);
+    }
+    if (!player_options().select_foreign && !std::all_of(selection_.begin(), selection_.end(), [&](std::uint32_t id) { return human_owns(id); })) {
+        std::vector<std::uint32_t> own;
+        for (const std::uint32_t id : selection_)
+            if (human_owns(id)) own.push_back(id);
+        set_selection(own.empty() ? before : own);
+    }
 }
 
 bool MeleeGame::human_owns(std::uint32_t id) const {

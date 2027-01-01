@@ -34,7 +34,7 @@ Progress progress_of(const MatchContext& ctx, std::uint32_t sel) {
 void HudView::draw_progress(const MatchContext& ctx, HudPass& pass) {
     const HudPen& pen = pass.pen;
     const HudRect pb = hud_progress_bar_rect(pen.view_w, pen.view_h, &pass.console);
-    if (pass.info_off || ctx.cfg.human_player < 0 || pass.own_single == sim::kNoTarget || pb.w() <= 0 || pb.h() <= 0) return;
+    if (pass.info_off || pass.foreign || ctx.cfg.human_player < 0 || pass.own_single == sim::kNoTarget || pb.w() <= 0 || pb.h() <= 0) return;
     const std::uint32_t sel = pass.own_single;
     const Progress p = progress_of(ctx, sel);
     if (p.frac < 0.0f) return;

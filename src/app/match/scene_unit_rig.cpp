@@ -155,6 +155,9 @@ void SceneEmitter::unit_animate(UnitFrame& uf) {
         inst.seq = a.current_sequence();
     }
     inst.time_ms = a.current_time();
+    inst.looped = a.looped() ? 1 : 0;
+    static const bool kBodyRateOld = std::getenv("OMC_BODY_CLIP_RATE_OLD") != nullptr;
+    if (!kBodyRateOld) inst.clip_rate = a.current_rate();
     inst.global_layers = a.global_layers();
     unit_base_layers(uf, a);
 }

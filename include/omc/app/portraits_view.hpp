@@ -14,9 +14,12 @@ namespace omc::app {
 struct PortraitShot {
     std::int32_t portrait = 0;
     std::int32_t load_serial = 0;
-    std::string model, camera, animation;
+    std::string model, camera, light, animation;
     bool animation_loops = true, talking = false, shown = false;
     double animation_seconds = 0.0;
+    std::string base{};
+    bool holds = false, base_holds = false;
+    double base_seconds = 0.0;
     std::uint32_t w = 0, h = 0;
 };
 
@@ -31,6 +34,9 @@ struct PortraitsHost {
     std::function<bool(std::int32_t portrait)> film_failed;
     std::function<void(const campaign::PortraitReport&)> send;
     std::function<void(std::int32_t channel, const ui::PaintImage& picture)> surface;
+    std::function<void(std::vector<std::uint8_t>& rgba, std::uint32_t view_w, std::uint32_t view_h)> over;
+    std::function<bool(std::int32_t portrait)> awaited;
+    std::function<void(std::int32_t portrait)> loaded;
     PortraitRenderer* renderer = nullptr;
     double seconds_per_tick = 0.0;
 };
@@ -50,6 +56,7 @@ private:
         double tick = 0.0;
     };
     std::map<std::int32_t, Sent> reported_;
+    std::map<std::int32_t, int> told_;
 };
 
 }

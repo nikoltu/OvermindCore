@@ -1,16 +1,7 @@
+#include "omc/app/hangar_ability.hpp"
 #include "omc/app/melee_game.hpp"
 
 namespace omc::app {
-
-namespace {
-
-bool hangar_ability(const data::Catalog* cat, const std::string& abil_id) {
-    if (!cat || abil_id.empty()) return false;
-    const data::Catalog::Entry* e = cat->find("CAbil", abil_id);
-    return e && e->tag == "CAbilArmMagazine" && !cat->calldown_magazine(abil_id);
-}
-
-}
 
 bool MeleeGame::human_arm_hangar(const std::string& abil_id) {
     if (!hangar_ability(cat_, abil_id)) return false;

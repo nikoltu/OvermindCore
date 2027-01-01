@@ -15,6 +15,7 @@ struct RigLight {
     Vec3 dir{0, 0, -1};
     float color[3] = {0, 0, 0};
     float spec[3] = {0, 0, 0};
+    bool heeds_occlusion = false;
 };
 
 struct LightRig {
@@ -32,6 +33,7 @@ inline LightRig rig_from_env(const data::EnvLight& env) {
         if (v.x * v.x + v.y * v.y + v.z * v.z <= 1e-9f) return;
         d.present = true;
         d.dir = normalize(v);
+        d.heeds_occlusion = s.use_ambient_occlusion;
         for (int i = 0; i < 3; ++i) {
             d.color[i] = float(s.color[i] * s.color_multiplier);
             d.spec[i] = float(s.spec_color[i] * s.spec_multiplier);

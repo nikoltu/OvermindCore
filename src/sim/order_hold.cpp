@@ -2,6 +2,7 @@
 #include <utility>
 #include <vector>
 
+#include "omc/sim/set_down.hpp"
 #include "omc/sim/world.hpp"
 
 namespace omc::sim {
@@ -148,7 +149,7 @@ void World::detach_builder(uint32_t id) {
     if (bld < units_.size() && units_[bld].builder == id) units_[bld].builder = kNoTarget;
 }
 
-void World::set_rally(uint32_t id, Fixed x, Fixed y) {
+void World::set_rally(uint32_t id, Fixed x, Fixed y, int32_t row) {
     if (id >= units_.size()) return;
     if (abil_link_disabled(units_[id], units_[id].rally_abil_tag)) return;
     if (reporting()) {
@@ -156,23 +157,21 @@ void World::set_rally(uint32_t id, Fixed x, Fixed y) {
         c.kind = CommandKind::RallySet;
         c.x = x;
         c.y = y;
+        c.addon_kind = row;
         report_command(id, c);
     }
-    if (units_[id].dual_rally) {
-        for (const Unit& o : units_) {
-            if (!o.alive || o.resource_left <= 0) continue;
-            const Fixed dx = o.x - x, dy = o.y - y;
-            if (dx * dx + dy * dy <= o.radius * o.radius) {
-                units_[id].has_worker_rally = true;
-                units_[id].worker_rally_x = o.x;
-                units_[id].worker_rally_y = o.y;
-                return;
-            }
-        }
+    const uint32_t ore = SetDown::rally_ore(*this, id, x, y);
+    if (ore != kNoTarget || (row == kWorkerRallyRow && units_[id].dual_rally)) {
+        units_[id].has_worker_rally = true;
+        units_[id].worker_rally_x = ore != kNoTarget ? units_[ore].x : x;
+        units_[id].worker_rally_y = ore != kNoTarget ? units_[ore].y : y;
+        units_[id].worker_rally_path.clear();
+        return;
     }
     units_[id].has_rally = true;
     units_[id].rally_x = x;
     units_[id].rally_y = y;
+    units_[id].rally_path.clear();
 }
 
 void World::clear_rally(uint32_t id) {
@@ -183,7 +182,9 @@ void World::clear_rally(uint32_t id) {
         report_command(id, c);
     }
     units_[id].has_rally = false;
+    units_[id].rally_path.clear();
     units_[id].has_worker_rally = false;
+    units_[id].worker_rally_path.clear();
 }
 
 void World::start_patrol(uint32_t id, Order& o, bool queued) const {
